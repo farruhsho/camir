@@ -213,6 +213,18 @@ service cloud.firestore {
       allow delete: if isSuper() && sameClinic();
     }
 
+    // ---- касса: расходы наличных (append-only, только создание) ----
+    // Зеркалит cash_withdrawals: оформляет кассир, фиксируем автора; правка
+    // запрещена (append-only), удалить ошибочную запись может только супер-админ.
+    match /cash_expenses/{id} {
+      allow read: if hasPerm('payments.read') && (sameClinic() || isPlatform());
+      allow create: if hasPerm('payments.create')
+        && request.resource.data.created_by == request.auth.uid
+        && createSameClinic();
+      allow update: if false;
+      allow delete: if isSuper() && sameClinic();
+    }
+
     // ---- счётчики (MRN / номер очереди) — нужны в транзакциях создания
     // карты пациента и визита. Доступ только тем, кто реально создаёт записи,
     // чтобы «обезоруженный» новый аккаунт не мог накручивать счётчики.
@@ -299,6 +311,18 @@ service cloud.firestore {
       allow update: if hasPerm('inventory.manage')
         && sameClinic() && createSameClinic();
       allow delete: if hasPerm('inventory.manage') && sameClinic();
+    }
+
+    // ---- касса: справочник категорий расходов (каталог, свой на клинику) ----
+    // Зеркалит product_categories, но управление привязано к payments.create:
+    // кассир добавляет категорию расхода инлайн при оформлении расхода. Читать —
+    // любой активный сотрудник своей клиники; удалять — только супер-админ.
+    match /expense_categories/{id} {
+      allow read: if isActive() && (sameClinic() || isPlatform());
+      allow create: if hasPerm('payments.create') && createSameClinic();
+      allow update: if hasPerm('payments.create')
+        && sameClinic() && createSameClinic();
+      allow delete: if isSuper() && sameClinic();
     }
 
     // ---- клиники (реестр тенантов) ----

@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/export/xlsx_export.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
 import '../../../core/utils/formatters.dart';
@@ -15,12 +16,16 @@ import '../../auth/application/auth_controller.dart';
 import '../../patients/data/patients_repository.dart';
 import '../../patients/domain/patient.dart';
 import '../data/cash_repository.dart';
+import '../data/expenses_repository.dart';
 import '../data/payments_repository.dart';
 import '../data/services_repository.dart';
+import '../domain/cash_expense.dart';
 import '../domain/cash_shift.dart';
 import '../domain/cash_withdrawal.dart';
+import '../domain/expense_category.dart';
 import '../domain/payment.dart';
 import '../domain/service_item.dart';
+import 'cash_report_pdf.dart';
 import 'price_list_screen.dart';
 
 String _som(num v) => formatMoney(v.toString());
@@ -39,6 +44,12 @@ String _fmtTime(DateTime? d) {
   final l = d.toLocal();
   String two(int v) => v.toString().padLeft(2, '0');
   return '${two(l.hour)}:${two(l.minute)}';
+}
+
+/// ISO `YYYY-MM-DD` → `ДД.ММ.ГГГГ` (для заголовков отчёта); иначе как есть.
+String _dmyIso(String iso) {
+  final m = RegExp(r'^(\d{4})-(\d{2})-(\d{2})').firstMatch(iso);
+  return m == null ? iso : '${m.group(3)}.${m.group(2)}.${m.group(1)}';
 }
 
 /// SnackBar-хелпер экрана кассы.
@@ -82,6 +93,9 @@ class PaymentsScreen extends ConsumerWidget {
     final withdrawals =
         ref.watch(todayWithdrawalsProvider).valueOrNull ??
         const <CashWithdrawal>[];
+    // Расходы (cash_expenses) за день — уменьшают остаток «В кассе».
+    final expenses =
+        ref.watch(todayExpensesProvider).valueOrNull ?? const <CashExpense>[];
 
     return Scaffold(
       backgroundColor: AppColors.bg,
@@ -99,6 +113,11 @@ class PaymentsScreen extends ConsumerWidget {
               ),
             ),
           IconButton(
+            tooltip: 'Отчёт кассы',
+            icon: const Icon(Icons.summarize_outlined, size: 20),
+            onPressed: () => _exportCashReport(context, ref),
+          ),
+          IconButton(
             tooltip: 'Обновить',
             icon: const Icon(Icons.refresh, size: 20),
             onPressed: () {
@@ -106,6 +125,8 @@ class PaymentsScreen extends ConsumerWidget {
               ref.invalidate(todayRefundsProvider);
               ref.invalidate(currentShiftProvider);
               ref.invalidate(todayWithdrawalsProvider);
+              ref.invalidate(todayExpensesProvider);
+              ref.invalidate(expenseCategoriesProvider);
             },
           ),
         ],
@@ -135,12 +156,17 @@ class PaymentsScreen extends ConsumerWidget {
               0,
               (s, w) => s + w.amount,
             );
+            // Расходы (cash_expenses) за день — вычитаем полную сумму (способ
+            // оплаты расхода нужен только для отчётности).
+            final expensesSum = expenses.fold<num>(0, (s, e) => s + e.amount);
             // Начальный остаток учитываем только при открытой смене.
             final num opening = (shift != null && shift.isOpen)
                 ? shift.openingAmount
                 : 0;
-            // В кассе = остаток на начало + приход − возвраты − изъятия.
-            final inDrawer = opening + gross - refundedSum - withdrawnSum;
+            // В кассе = остаток на начало + приход − возвраты − изъятия −
+            // расходы.
+            final inDrawer =
+                opening + gross - refundedSum - withdrawnSum - expensesSum;
 
             return ListView(
               padding: const EdgeInsets.fromLTRB(16, 16, 16, 96),
@@ -156,6 +182,7 @@ class PaymentsScreen extends ConsumerWidget {
                           canManage: canCreate,
                           onOpen: () => _openShift(context, ref),
                           onWithdraw: () => _withdraw(context, ref),
+                          onExpense: () => _addExpense(context, ref),
                           onClose: () =>
                               _closeShift(context, ref, shift!, inDrawer),
                         ),
@@ -165,6 +192,8 @@ class PaymentsScreen extends ConsumerWidget {
                           inDrawer: inDrawer,
                           refundedSum: refundedSum,
                           withdrawnSum: withdrawnSum,
+                          expensesSum: expensesSum,
+                          expenses: expenses,
                           count: items.length,
                           payments: items,
                         ),
@@ -188,6 +217,10 @@ class PaymentsScreen extends ConsumerWidget {
                               canRefund: user?.can('payments.refund') ?? false,
                               onRefund: () => _refund(context, ref, p),
                             ),
+                        _CashOperations(
+                          withdrawals: withdrawals,
+                          expenses: expenses,
+                        ),
                       ],
                     ),
                   ),
@@ -272,6 +305,127 @@ class PaymentsScreen extends ConsumerWidget {
       if (context.mounted) {
         ref.invalidate(todayWithdrawalsProvider);
         _snack(context, 'Изъятие оформлено · ${_som(result.amount)}');
+      }
+    } catch (e) {
+      if (context.mounted) _snack(context, friendlyError(e), error: true);
+    }
+  }
+
+  /// Расход из кассы: сумма + категория (+ новая категория) + описание +
+  /// способ. Новая категория (если введена) сначала сохраняется в справочник.
+  Future<void> _addExpense(BuildContext context, WidgetRef ref) async {
+    final result =
+        await showDialog<
+          ({num amount, String category, String? description, String method})
+        >(context: context, builder: (_) => const _ExpenseDialog());
+    if (result == null) return;
+    try {
+      final repo = ref.read(expensesRepositoryProvider);
+      // Новая категория = отсутствует в объединении дефолтных и сохранённых
+      // (сравнение без учёта регистра). addCategory всё равно дедуплицирует,
+      // но лишнюю запись/аудит так не создаём.
+      final stored =
+          ref.read(expenseCategoriesProvider).valueOrNull ??
+          const <ExpenseCategory>[];
+      final known = <String>{
+        for (final n in kDefaultExpenseCategories) n.toLowerCase(),
+        for (final c in stored) c.name.toLowerCase(),
+      };
+      if (!known.contains(result.category.toLowerCase())) {
+        await repo.addCategory(result.category);
+        if (context.mounted) ref.invalidate(expenseCategoriesProvider);
+      }
+      await repo.addExpense(
+        amount: result.amount,
+        category: result.category,
+        description: result.description,
+        method: result.method,
+      );
+      if (context.mounted) {
+        ref.invalidate(todayExpensesProvider);
+        _snack(
+          context,
+          'Расход проведён · ${_som(result.amount)} · ${result.category}',
+        );
+      }
+    } catch (e) {
+      if (context.mounted) _snack(context, friendlyError(e), error: true);
+    }
+  }
+
+  /// Дневной отчёт кассы: выбор формата (Печать PDF / Excel) и выгрузка.
+  /// Данные берутся из уже загруженных провайдеров экрана (за сегодня).
+  Future<void> _exportCashReport(BuildContext context, WidgetRef ref) async {
+    final payments =
+        ref.read(todayPaymentsProvider).valueOrNull ?? const <Payment>[];
+    final refunds =
+        ref.read(todayRefundsProvider).valueOrNull ?? const <Payment>[];
+    final withdrawals =
+        ref.read(todayWithdrawalsProvider).valueOrNull ??
+        const <CashWithdrawal>[];
+    final expenses =
+        ref.read(todayExpensesProvider).valueOrNull ?? const <CashExpense>[];
+    final shift = ref.read(currentShiftProvider).valueOrNull;
+
+    final gross = payments.fold<num>(0, (s, p) => s + p.total);
+    final refundsSum = refunds.fold<num>(0, (s, p) => s + p.total);
+    final withdrawnSum = withdrawals.fold<num>(0, (s, w) => s + w.amount);
+    final expensesSum = expenses.fold<num>(0, (s, e) => s + e.amount);
+    final num opening = (shift != null && shift.isOpen)
+        ? shift.openingAmount
+        : 0;
+    final inDrawer = opening + gross - refundsSum - withdrawnSum - expensesSum;
+
+    // Приход по способам оплаты (смешанный платёж разносится по частям).
+    final incomeByMethod = <String, num>{
+      for (final m in kPayMethods)
+        m: payments.fold<num>(0, (s, p) => s + (p.methodBreakdown()[m] ?? 0)),
+    };
+    // Расходы по категориям (Σ по каждой).
+    final expensesByCategory = <String, num>{};
+    for (final e in expenses) {
+      expensesByCategory[e.category] =
+          (expensesByCategory[e.category] ?? 0) + e.amount;
+    }
+
+    final iso = PaymentsRepository.todayIso();
+    final dateLabel = _dmyIso(iso);
+
+    final format = await pickExportFormat(context);
+    if (format == null || !context.mounted) return;
+    try {
+      if (format == ExportFormat.printPdf) {
+        await printCashDayReport(
+          dateLabel: dateLabel,
+          incomeByMethod: incomeByMethod,
+          refunds: refundsSum,
+          withdrawals: withdrawnSum,
+          expensesByCategory: expensesByCategory,
+          inDrawer: inDrawer,
+          grossIncome: gross,
+        );
+      } else {
+        // Excel: одна вкладка «Касса», две колонки (Показатель · Сумма).
+        // Числа передаём как num — в файле это числовые ячейки.
+        const headers = <String>['Показатель', 'Сумма, сом'];
+        final rows = <List<Object?>>[
+          <Object?>['Приход (всего)', gross],
+          for (final m in kPayMethods)
+            <Object?>['  ${kPayMethodLabels[m]}', incomeByMethod[m] ?? 0],
+          <Object?>['Возвраты', refundsSum],
+          <Object?>['Изъятия', withdrawnSum],
+          <Object?>['Расходы (всего)', expensesSum],
+          for (final e in expensesByCategory.entries)
+            <Object?>['  ${e.key}', e.value],
+          <Object?>['В кассе', inDrawer],
+        ];
+        await exportRowsToXlsx(
+          fileName: 'Отчёт_кассы_$iso',
+          sheetName: 'Касса',
+          title: 'Отчёт кассы за $dateLabel',
+          headers: headers,
+          rows: rows,
+        );
       }
     } catch (e) {
       if (context.mounted) _snack(context, friendlyError(e), error: true);
@@ -413,6 +567,8 @@ class _Report extends StatelessWidget {
     required this.inDrawer,
     required this.refundedSum,
     required this.withdrawnSum,
+    required this.expensesSum,
+    required this.expenses,
     required this.count,
     required this.payments,
   });
@@ -420,7 +576,8 @@ class _Report extends StatelessWidget {
   /// Приход за день (валовый, все созданные сегодня).
   final num gross;
 
-  /// Остаток в кассе = остаток на начало + приход − возвраты − изъятия.
+  /// Остаток в кассе = остаток на начало + приход − возвраты − изъятия −
+  /// расходы.
   final num inDrawer;
 
   /// Возвраты, оформленные сегодня.
@@ -428,8 +585,23 @@ class _Report extends StatelessWidget {
 
   /// Изъятия из кассы, оформленные сегодня.
   final num withdrawnSum;
+
+  /// Расходы (cash_expenses), оформленные сегодня — сумма и список для разбивки.
+  final num expensesSum;
+  final List<CashExpense> expenses;
   final int count;
   final List<Payment> payments;
+
+  /// Расходы по категориям (Σ по каждой), в порядке убывания суммы.
+  List<MapEntry<String, num>> _byCategory() {
+    final map = <String, num>{};
+    for (final e in expenses) {
+      map[e.category] = (map[e.category] ?? 0) + e.amount;
+    }
+    final entries = map.entries.toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+    return entries;
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -472,6 +644,14 @@ class _Report extends StatelessWidget {
               const SizedBox(width: 12),
               Expanded(
                 child: KpiCard(
+                  icon: Icons.shopping_cart_checkout,
+                  value: _som(expensesSum),
+                  label: 'Расходы',
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: KpiCard(
                   icon: Icons.account_balance_wallet_outlined,
                   value: _som(inDrawer),
                   label: 'В кассе',
@@ -494,6 +674,22 @@ class _Report extends StatelessWidget {
               ),
           ],
         ),
+        // Разбивка расходов по категориям (только когда расходы были).
+        if (expensesSum > 0) ...[
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final e in _byCategory())
+                Pill(
+                  label: '${e.key}: ${_som(e.value)}',
+                  color: AppColors.red,
+                  bg: AppColors.redBg,
+                ),
+            ],
+          ),
+        ],
       ],
     );
   }
@@ -659,6 +855,7 @@ class _ShiftBar extends StatelessWidget {
     required this.canManage,
     required this.onOpen,
     required this.onWithdraw,
+    required this.onExpense,
     required this.onClose,
   });
 
@@ -666,6 +863,7 @@ class _ShiftBar extends StatelessWidget {
   final bool canManage;
   final VoidCallback onOpen;
   final VoidCallback onWithdraw;
+  final VoidCallback onExpense;
   final VoidCallback onClose;
 
   @override
@@ -742,6 +940,18 @@ class _ShiftBar extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(width: 10),
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: onExpense,
+                    icon: const Icon(Icons.shopping_cart_checkout, size: 18),
+                    label: const Text('Расход'),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
                 Expanded(
                   child: FilledButton.icon(
                     onPressed: onClose,
@@ -1025,6 +1235,313 @@ class _WithdrawDialogState extends State<_WithdrawDialog> {
           child: const Text('Изъять'),
         ),
       ],
+    );
+  }
+}
+
+/// Сентинел выпадашки категорий: «+ Новая категория» (раскрывает поле ввода).
+const String _kNewCategory = '__new_category__';
+
+/// Диалог расхода из кассы: сумма + категория (с возможностью создать новую) +
+/// описание + способ. Нужен `ref` для справочника категорий, поэтому
+/// [ConsumerStatefulWidget]. Возвращает запись
+/// `(amount, category, description?, method)` (или null при отмене).
+class _ExpenseDialog extends ConsumerStatefulWidget {
+  const _ExpenseDialog();
+
+  @override
+  ConsumerState<_ExpenseDialog> createState() => _ExpenseDialogState();
+}
+
+class _ExpenseDialogState extends ConsumerState<_ExpenseDialog> {
+  final _formKey = GlobalKey<FormState>();
+  final _amount = TextEditingController();
+  final _newCategory = TextEditingController();
+  final _description = TextEditingController();
+  String? _category;
+  String _method = kPayCash;
+
+  @override
+  void dispose() {
+    _amount.dispose();
+    _newCategory.dispose();
+    _description.dispose();
+    super.dispose();
+  }
+
+  /// Объединение дефолтных и сохранённых категорий: дефолтные в исходном
+  /// порядке, затем сохранённые, которых ещё нет (без учёта регистра).
+  List<String> _categoryOptions(List<ExpenseCategory> stored) {
+    final options = <String>[...kDefaultExpenseCategories];
+    final lower = {for (final o in options) o.toLowerCase()};
+    for (final c in stored) {
+      final name = c.name.trim();
+      if (name.isEmpty) continue;
+      if (lower.add(name.toLowerCase())) options.add(name);
+    }
+    return options;
+  }
+
+  void _submit() {
+    if (!_formKey.currentState!.validate()) return;
+    final amount = num.parse(_amount.text.trim().replaceAll(',', '.'));
+    final category = _category == _kNewCategory
+        ? _newCategory.text.trim()
+        : _category!;
+    final desc = _description.text.trim();
+    Navigator.pop(context, (
+      amount: amount,
+      category: category,
+      description: desc.isEmpty ? null : desc,
+      method: _method,
+    ));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final stored =
+        ref.watch(expenseCategoriesProvider).valueOrNull ??
+        const <ExpenseCategory>[];
+    final options = _categoryOptions(stored);
+    final isNew = _category == _kNewCategory;
+
+    return AlertDialog(
+      title: const Text('Расход из кассы'),
+      content: SizedBox(
+        width: 360,
+        child: Form(
+          key: _formKey,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              TextFormField(
+                controller: _amount,
+                autofocus: true,
+                keyboardType: const TextInputType.numberWithOptions(
+                  decimal: true,
+                ),
+                inputFormatters: money(),
+                decoration: const InputDecoration(
+                  labelText: 'Сумма, сом',
+                  isDense: true,
+                ),
+                validator: validatePositiveNum,
+              ),
+              const SizedBox(height: 12),
+              DropdownButtonFormField<String>(
+                initialValue: _category,
+                isExpanded: true,
+                decoration: const InputDecoration(
+                  labelText: 'Категория',
+                  isDense: true,
+                ),
+                items: [
+                  for (final c in options)
+                    DropdownMenuItem<String>(value: c, child: Text(c)),
+                  const DropdownMenuItem<String>(
+                    value: _kNewCategory,
+                    child: Text('+ Новая категория'),
+                  ),
+                ],
+                onChanged: (v) => setState(() => _category = v),
+                validator: (v) => v == null ? 'Выберите категорию' : null,
+              ),
+              if (isNew) ...[
+                const SizedBox(height: 12),
+                TextFormField(
+                  controller: _newCategory,
+                  autofocus: true,
+                  textCapitalization: TextCapitalization.sentences,
+                  decoration: const InputDecoration(
+                    labelText: 'Название категории',
+                    isDense: true,
+                  ),
+                  validator: (v) => (v == null || v.trim().isEmpty)
+                      ? 'Введите название'
+                      : null,
+                ),
+              ],
+              const SizedBox(height: 12),
+              TextFormField(
+                controller: _description,
+                textCapitalization: TextCapitalization.sentences,
+                minLines: 1,
+                maxLines: 3,
+                decoration: const InputDecoration(
+                  labelText: 'Описание (необязательно)',
+                  isDense: true,
+                ),
+              ),
+              const SizedBox(height: 12),
+              DropdownButtonFormField<String>(
+                initialValue: _method,
+                isExpanded: true,
+                decoration: const InputDecoration(
+                  labelText: 'Способ',
+                  isDense: true,
+                ),
+                items: [
+                  for (final m in kPayMethods)
+                    DropdownMenuItem<String>(
+                      value: m,
+                      child: Text(kPayMethodLabels[m] ?? m),
+                    ),
+                ],
+                onChanged: (v) => setState(() => _method = v ?? kPayCash),
+              ),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Отмена'),
+        ),
+        FilledButton(
+          style: FilledButton.styleFrom(backgroundColor: AppColors.red),
+          onPressed: _submit,
+          child: const Text('Провести расход'),
+        ),
+      ],
+    );
+  }
+}
+
+/// Секция «Операции кассы»: изъятия и расходы за день единым списком, свежие
+/// сверху. Скрывается целиком, если за день не было ни изъятий, ни расходов.
+class _CashOperations extends StatelessWidget {
+  const _CashOperations({required this.withdrawals, required this.expenses});
+
+  final List<CashWithdrawal> withdrawals;
+  final List<CashExpense> expenses;
+
+  @override
+  Widget build(BuildContext context) {
+    if (withdrawals.isEmpty && expenses.isEmpty) {
+      return const SizedBox.shrink();
+    }
+    // Единый список операций: изъятия + расходы, сортировка по времени (свежие
+    // сверху); записи без времени — в конец.
+    final ops =
+        <({DateTime? at, bool isExpense, String? subtitle, num amount})>[
+          for (final w in withdrawals)
+            (
+              at: w.createdAt,
+              isExpense: false,
+              subtitle: w.reason,
+              amount: w.amount,
+            ),
+          for (final e in expenses)
+            (
+              at: e.createdAt,
+              isExpense: true,
+              subtitle: [
+                e.category,
+                if (e.description != null && e.description!.isNotEmpty)
+                  e.description!,
+              ].join(' · '),
+              amount: e.amount,
+            ),
+        ]..sort((a, b) {
+          final ax = a.at;
+          final bx = b.at;
+          if (ax == null && bx == null) return 0;
+          if (ax == null) return 1;
+          if (bx == null) return -1;
+          return bx.compareTo(ax);
+        });
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const SizedBox(height: 16),
+        const _SectionTitle('Операции кассы'),
+        const SizedBox(height: 8),
+        for (final op in ops)
+          _CashOpTile(
+            time: _fmtTime(op.at),
+            isExpense: op.isExpense,
+            subtitle: op.subtitle,
+            amount: op.amount,
+          ),
+      ],
+    );
+  }
+}
+
+/// Компактная плитка одной операции кассы (изъятие / расход): время · тип ·
+/// описание/категория · −сумма.
+class _CashOpTile extends StatelessWidget {
+  const _CashOpTile({
+    required this.time,
+    required this.isExpense,
+    required this.subtitle,
+    required this.amount,
+  });
+
+  final String time;
+  final bool isExpense;
+  final String? subtitle;
+  final num amount;
+
+  @override
+  Widget build(BuildContext context) {
+    final sub = subtitle;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: AppCard(
+        padding: const EdgeInsets.all(12),
+        child: Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Pill(
+                        label: isExpense ? 'Расход' : 'Изъятие',
+                        color: isExpense ? AppColors.red : AppColors.amber,
+                        bg: isExpense ? AppColors.redBg : AppColors.amberBg,
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        time,
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          color: AppColors.sub,
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (sub != null && sub.isNotEmpty) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      sub,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        color: AppColors.sub,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            const SizedBox(width: 10),
+            Text(
+              '−${_som(amount)}',
+              style: const TextStyle(
+                fontWeight: FontWeight.w700,
+                color: AppColors.red,
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

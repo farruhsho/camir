@@ -11,6 +11,7 @@ import '../../features/inventory/data/categories_repository.dart';
 import '../../features/inventory/data/warehouse_repository.dart';
 import '../../features/patients/presentation/patients_screen.dart';
 import '../../features/payments/data/cash_repository.dart';
+import '../../features/payments/data/expenses_repository.dart';
 import '../../features/payments/data/payments_repository.dart';
 import '../../features/payments/data/services_repository.dart';
 import '../../features/staff/data/staff_repository.dart';
@@ -54,6 +55,8 @@ Future<void> switchActiveClinic(WidgetRef ref, String clinicId) async {
   ref.invalidate(todayRefundsProvider);
   ref.invalidate(currentShiftProvider);
   ref.invalidate(todayWithdrawalsProvider);
+  ref.invalidate(todayExpensesProvider);
+  ref.invalidate(expenseCategoriesProvider);
   ref.invalidate(activeServicesProvider);
   ref.invalidate(allServicesProvider);
   ref.invalidate(analysesListProvider);
