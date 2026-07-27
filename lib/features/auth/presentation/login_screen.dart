@@ -1,16 +1,14 @@
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../../core/auth/role_catalog.dart';
 import '../../../core/storage/ui_prefs.dart';
 import '../../../core/utils/error_messages.dart';
 import '../../../core/widgets/cadmir_logo.dart';
 import '../application/auth_controller.dart';
 
 /// Экран входа «Цадмир». Только вход по email + паролю — аккаунты создаёт
-/// владелец платформы через «Сотрудники»/«Клиники», саморегистрации нет.
-/// Кнопки быстрого входа по роли доступны только в debug-сборке (kDebugMode).
+/// владелец платформы через «Сотрудники»/«Клиники»; саморегистрации и
+/// тестовых кнопок быстрого входа нет (продакшен).
 class LoginScreen extends ConsumerStatefulWidget {
   const LoginScreen({super.key});
 
@@ -76,25 +74,6 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
     }
   }
 
-  /// Быстрый вход по роли — ТОЛЬКО для отладки (вызывается из-под kDebugMode).
-  /// В release-сборке ветка вызова отсутствует, метод отшейкивается вместе с
-  /// [AuthController.loginAsRole].
-  Future<void> _quickLogin(String role) async {
-    setState(() {
-      _loading = true;
-      _error = null;
-    });
-    final auth = ref.read(authControllerProvider.notifier);
-    try {
-      await auth.loginAsRole(role);
-      // Router redirect handles navigation on success.
-    } catch (e) {
-      if (mounted) setState(() => _error = friendlyError(e));
-    } finally {
-      if (mounted) setState(() => _loading = false);
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
@@ -130,66 +109,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                         textAlign: TextAlign.center,
                         style: textTheme.bodySmall,
                       ),
-                      // Быстрый вход по роли — только в debug-сборке; в release
-                      // ветка (kDebugMode == false) вырезается компилятором.
-                      if (kDebugMode) ...[
-                        const SizedBox(height: 24),
-                        Text(
-                          'Быстрый вход (для теста)',
-                          textAlign: TextAlign.center,
-                          style: textTheme.labelMedium?.copyWith(
-                            color: scheme.onSurfaceVariant,
-                          ),
-                        ),
-                        const SizedBox(height: 10),
-                        Row(
-                          children: [
-                            Expanded(
-                              child: FilledButton.tonalIcon(
-                                onPressed: _loading
-                                    ? null
-                                    : () => _quickLogin(roleReception),
-                                icon: const Icon(
-                                  Icons.badge_outlined,
-                                  size: 18,
-                                ),
-                                label: const Text('Ресепшен'),
-                              ),
-                            ),
-                            const SizedBox(width: 10),
-                            Expanded(
-                              child: FilledButton.tonalIcon(
-                                onPressed: _loading
-                                    ? null
-                                    : () => _quickLogin(roleSuperadmin),
-                                icon: const Icon(
-                                  Icons.shield_outlined,
-                                  size: 18,
-                                ),
-                                label: const Text('Супер-админ'),
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 20),
-                        Row(
-                          children: [
-                            const Expanded(child: Divider()),
-                            Padding(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 10,
-                              ),
-                              child: Text(
-                                'или вручную',
-                                style: textTheme.bodySmall,
-                              ),
-                            ),
-                            const Expanded(child: Divider()),
-                          ],
-                        ),
-                        const SizedBox(height: 8),
-                      ] else
-                        const SizedBox(height: 28),
+                      const SizedBox(height: 28),
                       TextFormField(
                         controller: _email,
                         focusNode: _emailFocus,

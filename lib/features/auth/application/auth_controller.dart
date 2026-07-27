@@ -56,14 +56,6 @@ class AuthController extends Notifier<AuthState> {
     _reloadClinicIdentity();
   }
 
-  /// Быстрый вход по роли (для тестирования) — анонимный Firebase-вход + роль.
-  /// Throws [AuthException] on failure.
-  Future<void> loginAsRole(String role) async {
-    final user = await _repo.loginAsRole(role);
-    state = AuthState(AuthStatus.authenticated, user);
-    _reloadClinicIdentity();
-  }
-
   Future<void> logout() async {
     await _repo.logout();
     state = const AuthState(AuthStatus.unauthenticated);
