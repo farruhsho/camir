@@ -8,6 +8,9 @@ import '../../../core/widgets/async_value_widget.dart';
 import '../../../core/widgets/koz_widgets.dart';
 import '../../auth/application/auth_controller.dart';
 import '../data/followup_repository.dart';
+import '../../messaging/domain/patient_message.dart';
+import '../../messaging/presentation/send_message_dialog.dart';
+import '../../patients/data/patients_repository.dart';
 import '../domain/followup.dart';
 
 /// Экран «Наблюдение» — recall-лист диспансерного наблюдения.
@@ -174,13 +177,44 @@ class _FollowUpScreenState extends ConsumerState<FollowUpScreen> {
   }
 }
 
-class _TaskTile extends StatelessWidget {
+class _TaskTile extends ConsumerWidget {
   const _TaskTile({required this.task});
 
   final FollowUpTask task;
 
+  /// Открыть мессенджер с приглашением на контроль.
+  ///
+  /// Карту пациента читаем ТОЧЕЧНО здесь, а не тащим согласие через весь
+  /// recall-лист: список строится из анализов и фибросканов, пациентов в нём
+  /// нет, и поле «согласие» приехало бы в каждую задачу пустым — то есть
+  /// система показывала бы «согласие не отмечено» даже там, где оно есть.
+  Future<void> _message(BuildContext context, WidgetRef ref) async {
+    bool? consent;
+    String? phone = task.phone;
+    try {
+      final p = await ref.read(patientsRepositoryProvider).byId(task.patientId);
+      consent = p.messagingConsent;
+      phone = p.phone ?? phone;
+    } catch (e) {
+      // Карта недоступна — пишем с тем, что есть в задаче, и с честным
+      // предупреждением «согласие не отмечено»: молча подставить «согласен»
+      // значило бы выдать догадку за факт.
+      debugPrint('followup: карта ${task.patientId} недоступна: $e');
+    }
+    if (!context.mounted) return;
+    await showSendMessageDialog(
+      context,
+      ref,
+      patientId: task.patientId,
+      patientName: task.patientName,
+      phone: phone,
+      consent: consent,
+      template: MessageTemplate.followupInvite,
+    );
+  }
+
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final (Color fg, Color bg) = task.isOverdue
         ? (AppColors.red, AppColors.redBg)
         : (AppColors.amber, AppColors.amberBg);
@@ -247,6 +281,12 @@ class _TaskTile extends StatelessWidget {
                 ],
               ),
             ),
+            if (canMessage(task.phone))
+              IconButton(
+                tooltip: 'Написать в WhatsApp',
+                icon: const Icon(Icons.chat_outlined, size: 18),
+                onPressed: () => _message(context, ref),
+              ),
             if ((task.phone ?? '').isNotEmpty)
               IconButton(
                 tooltip: 'Скопировать телефон',

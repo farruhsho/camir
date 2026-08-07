@@ -12,6 +12,8 @@ import '../../../core/widgets/koz_widgets.dart';
 import '../../analyses/data/analyses_repository.dart';
 import '../../analyses/domain/analysis_record.dart';
 import '../../attachments/presentation/attachments_card.dart';
+import '../../messaging/domain/patient_message.dart';
+import '../../messaging/presentation/send_message_dialog.dart';
 import '../../analyses/domain/trend.dart';
 import '../../auth/application/auth_controller.dart';
 import '../../encounters/data/encounters_repository.dart';
@@ -330,6 +332,35 @@ class _PatientCardPageState extends ConsumerState<_PatientCardPage> {
     }
   }
 
+  /// Написать пациенту. Повод выбирает сотрудник: система не угадывает, зачем
+  /// звонят — «результат готов» и «напоминание о визите» это разные события,
+  /// и подставить не тот текст хуже, чем спросить.
+  Future<void> _message() async {
+    final template = await showDialog<MessageTemplate>(
+      context: context,
+      builder: (ctx) => SimpleDialog(
+        title: const Text('О чём написать?'),
+        children: [
+          for (final t in MessageTemplate.values)
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(ctx, t),
+              child: Text(t.label),
+            ),
+        ],
+      ),
+    );
+    if (template == null || !mounted) return;
+    await showSendMessageDialog(
+      context,
+      ref,
+      patientId: _patient.id,
+      patientName: _patient.fullName,
+      phone: _patient.phone,
+      consent: _patient.messagingConsent,
+      template: template,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final user = ref.watch(authControllerProvider).user;
@@ -342,6 +373,12 @@ class _PatientCardPageState extends ConsumerState<_PatientCardPage> {
       appBar: AppBar(
         title: const Text('Карта пациента'),
         actions: [
+          if (canMessage(_patient.phone))
+            IconButton(
+              tooltip: 'Написать в WhatsApp',
+              icon: const Icon(Icons.chat_outlined),
+              onPressed: _message,
+            ),
           if (canEdit)
             IconButton(
               tooltip: 'Редактировать',
@@ -900,6 +937,9 @@ class _PatientEditDialogState extends ConsumerState<_PatientEditDialog> {
   late final _phone = TextEditingController(
     text: extractUzPhoneLocal(widget.patient.phone),
   );
+
+  /// Согласие на сообщения: три состояния, `null` — не спрашивали.
+  late bool? _messagingConsent = widget.patient.messagingConsent;
   late final _disease = TextEditingController(
     text: widget.patient.disease ?? '',
   );
@@ -976,6 +1016,7 @@ class _PatientEditDialogState extends ConsumerState<_PatientEditDialog> {
             disease: _disease.text.trim(),
             referral: _referral,
             consultation: _consultation.text.trim(),
+            messagingConsent: _messagingConsent,
           );
       if (mounted) Navigator.of(context).pop(updated);
     } catch (e) {
@@ -984,6 +1025,39 @@ class _PatientEditDialogState extends ConsumerState<_PatientEditDialog> {
       if (mounted) setState(() => _saving = false);
     }
   }
+
+  /// Согласие на сообщения в мессенджеры.
+  ///
+  /// Три состояния, а не галочка: «не спрашивали» — это пробел в карте, а
+  /// «отказался» — решение пациента. Галочка свела бы их в одно «нет» и
+  /// приписала бы пациенту отказ, которого он не давал.
+  Widget _consentField() => InputDecorator(
+    decoration: const InputDecoration(
+      labelText: 'Сообщения в мессенджеры',
+      isDense: true,
+      border: InputBorder.none,
+    ),
+    child: Wrap(
+      spacing: 8,
+      children: [
+        ChoiceChip(
+          label: const Text('не спрашивали'),
+          selected: _messagingConsent == null,
+          onSelected: (_) => setState(() => _messagingConsent = null),
+        ),
+        ChoiceChip(
+          label: const Text('согласен'),
+          selected: _messagingConsent == true,
+          onSelected: (_) => setState(() => _messagingConsent = true),
+        ),
+        ChoiceChip(
+          label: const Text('отказался'),
+          selected: _messagingConsent == false,
+          onSelected: (_) => setState(() => _messagingConsent = false),
+        ),
+      ],
+    ),
+  );
 
   @override
   Widget build(BuildContext context) {
@@ -1081,6 +1155,8 @@ class _PatientEditDialogState extends ConsumerState<_PatientEditDialog> {
                     ),
                   ],
                 ),
+                const SizedBox(height: 12),
+                _consentField(),
                 const SizedBox(height: 12),
                 TextFormField(
                   controller: _address,

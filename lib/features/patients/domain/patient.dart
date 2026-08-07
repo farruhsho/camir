@@ -102,6 +102,7 @@ class Patient {
     this.referral,
     this.consultation,
     this.registeredAt,
+    this.messagingConsent,
   }) : _birthYear = birthYear;
 
   final String id;
@@ -165,6 +166,15 @@ class Patient {
 
   /// Телефон в формате `+996XXXXXXXXX`.
   final String? phone;
+
+  /// Согласие пациента на сообщения в мессенджеры.
+  ///
+  /// ТРИ состояния, и различать их обязательно: `true` — согласился,
+  /// `false` — отказался, `null` — не спрашивали. Свести `null` к `false`
+  /// значило бы приписать пациенту отказ, которого он не давал; свести к
+  /// `true` — отправлять сообщения без согласия. У всех карт, заведённых до
+  /// появления поля, здесь `null`, и это честно.
+  final bool? messagingConsent;
 
   /// Вид болезни (первичное направление гематолога).
   final String? disease;
@@ -297,6 +307,9 @@ class Patient {
       birthDate: readBirthDate(map['birth_date']),
       birthYear: readYear(map['birth_year']),
       phone: str(map['phone']),
+      messagingConsent: map['messaging_consent'] is bool
+          ? map['messaging_consent'] as bool
+          : null,
       disease: str(map['disease']),
       referral: str(map['referral']),
       consultation: str(map['consultation']),
@@ -332,6 +345,7 @@ class Patient {
             '${d.month.toString().padLeft(2, '0')}-'
             '${d.day.toString().padLeft(2, '0')}',
       if (phone != null && phone!.isNotEmpty) 'phone': phone,
+      'messaging_consent': ?messagingConsent,
       if (disease != null && disease!.isNotEmpty) 'disease': disease,
       if (referral != null && referral!.isNotEmpty) 'referral': referral,
       if (consultation != null && consultation!.isNotEmpty)

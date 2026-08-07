@@ -139,6 +139,7 @@ class PatientsRepository {
     String? disease,
     String? referral,
     String? consultation,
+    bool? messagingConsent,
   }) async {
     final mrn = await _nextMrn();
     final year = birthDate?.year ?? birthYear;
@@ -159,6 +160,9 @@ class PatientsRepository {
       'birth_year': year,
       if (birthDate != null) 'birth_date': _isoDate(birthDate),
       if (_clean(phone) != null) 'phone': _clean(phone),
+      // Согласие на сообщения: null не пишем — «не спрашивали» это
+      // отсутствие поля, а не сохранённое «нет».
+      'messaging_consent': ?messagingConsent,
       if (_clean(disease) != null) 'disease': _clean(disease),
       if (_clean(referral) != null) 'referral': _clean(referral),
       if (_clean(consultation) != null) 'consultation': _clean(consultation),
@@ -203,6 +207,7 @@ class PatientsRepository {
     String? disease,
     String? referral,
     String? consultation,
+    bool? messagingConsent,
   }) async {
     final year = birthDate?.year ?? birthYear;
     await _col.doc(id).update(<String, dynamic>{
@@ -220,6 +225,9 @@ class PatientsRepository {
       'birth_year': year,
       if (birthDate != null) 'birth_date': _isoDate(birthDate),
       'phone': _clean(phone),
+      // На правке карты согласие пишем всегда, включая явное «нет»:
+      // отказ пациента — это факт, который должен сохраниться.
+      'messaging_consent': messagingConsent ?? FieldValue.delete(),
       'disease': _clean(disease),
       'referral': _clean(referral),
       'consultation': _clean(consultation),
