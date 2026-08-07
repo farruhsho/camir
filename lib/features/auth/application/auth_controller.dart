@@ -1,5 +1,6 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/auth/clinic_session.dart';
 import '../../clinics/data/clinics_repository.dart';
 import '../data/auth_repository.dart';
 import '../domain/auth_user.dart';
@@ -67,12 +68,29 @@ class AuthController extends Notifier<AuthState> {
   Future<void> login(String email, String password) async {
     final user = await _repo.login(email, password);
     state = AuthState(AuthStatus.authenticated, user);
-    _reloadClinicIdentity();
+    _resetSessionScope();
   }
 
   Future<void> logout() async {
     await _repo.logout();
     state = const AuthState(AuthStatus.unauthenticated);
-    _reloadClinicIdentity();
+    _resetSessionScope();
+  }
+
+  /// Сброс всего, что закешировано под прежнюю сессию.
+  ///
+  /// Раньше при выходе инвалидировался ТОЛЬКО документ клиники, а живые
+  /// подписки на платежи, приёмы, склад и аудит оставались висеть с данными
+  /// прежнего пользователя. Для одной клиники это давало показ чужой смены
+  /// до перезагрузки стримов; при двух клиниках на одном рабочем месте —
+  /// данные соседней клиники. Firestore с включённой офлайн-персистентностью
+  /// отдаёт их из локального кэша, не спрашивая сервер, поэтому надеяться на
+  /// отказ правил здесь нельзя.
+  ///
+  /// Тот же список уже применялся при переключении клиники
+  /// ([switchActiveClinic]) — выход просто им не пользовался.
+  void _resetSessionScope() {
+    ref.invalidate(currentClinicProvider);
+    invalidateClinicScoped(ref.invalidate);
   }
 }

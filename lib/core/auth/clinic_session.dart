@@ -18,6 +18,51 @@ import '../../features/staff/data/staff_repository.dart';
 import '../../features/visits/data/visit_repository.dart';
 import 'clinic_scope.dart';
 
+/// Провайдеры, закешированные под конкретный `clinic_id`.
+///
+/// Это keep-alive (не autoDispose) провайдеры: они переживают уход с экрана и
+/// держат данные ТОЙ клиники, под которую загрузились. Поэтому при любой смене
+/// скоупа сессии — переключении клиники, ВЫХОДЕ и ВХОДЕ — их обязательно
+/// сбрасывать, иначе следующий пользователь на этом же рабочем месте увидит
+/// данные предыдущего. У Firestore включена офлайн-персистентность, так что
+/// подписка отдаёт документы из локального кэша, не спрашивая сервер.
+///
+/// autoDispose-провайдеры сюда не входят: они перечитаются сами при заходе на
+/// экран. Инвалидировать их всё равно безопасно (no-op, если не активны).
+final List<ProviderOrFamily> kClinicScopedProviders = <ProviderOrFamily>[
+  todayVisitsProvider,
+  todayPaymentsProvider,
+  todayRefundsProvider,
+  currentShiftProvider,
+  todayWithdrawalsProvider,
+  todayExpensesProvider,
+  expenseCategoriesProvider,
+  activeServicesProvider,
+  allServicesProvider,
+  analysesListProvider,
+  fibroscanListProvider,
+  warehouseStockProvider,
+  warehouseMovementsProvider,
+  productCategoriesProvider,
+  analysisTypesProvider,
+  activeAnalysisTypesProvider,
+  fibroRefsProvider,
+  staffListProvider,
+  auditLogProvider,
+  dashboardProvider,
+  patientsListProvider,
+];
+
+/// Сбрасывает все привязанные к клинике провайдеры.
+///
+/// Принимает саму функцию инвалидции, а не `ref`: вызывать нужно и из виджета
+/// (`WidgetRef`), и из контроллера (`Ref`), а общего супертипа у них нет.
+void invalidateClinicScoped(void Function(ProviderOrFamily) invalidate) {
+  for (final p in kClinicScopedProviders) {
+    invalidate(p);
+  }
+}
+
 /// Смена активной клиники платформенного владельца — ЕДИНАЯ точка ре-скоупа
 /// сессии на другую клинику.
 ///
@@ -50,27 +95,7 @@ Future<void> switchActiveClinic(WidgetRef ref, String clinicId) async {
 
   // (3) Все keep-alive списочные провайдеры — данные перезагрузятся под новый
   // clinic_id (порядок не важен, инвалидция ленивая).
-  ref.invalidate(todayVisitsProvider);
-  ref.invalidate(todayPaymentsProvider);
-  ref.invalidate(todayRefundsProvider);
-  ref.invalidate(currentShiftProvider);
-  ref.invalidate(todayWithdrawalsProvider);
-  ref.invalidate(todayExpensesProvider);
-  ref.invalidate(expenseCategoriesProvider);
-  ref.invalidate(activeServicesProvider);
-  ref.invalidate(allServicesProvider);
-  ref.invalidate(analysesListProvider);
-  ref.invalidate(fibroscanListProvider);
-  ref.invalidate(warehouseStockProvider);
-  ref.invalidate(warehouseMovementsProvider);
-  ref.invalidate(productCategoriesProvider);
-  ref.invalidate(analysisTypesProvider);
-  ref.invalidate(activeAnalysisTypesProvider);
-  ref.invalidate(fibroRefsProvider);
-  ref.invalidate(staffListProvider);
-  ref.invalidate(auditLogProvider);
-  ref.invalidate(dashboardProvider);
-  ref.invalidate(patientsListProvider);
+  invalidateClinicScoped(ref.invalidate);
 
   // Дожидаемся документа новой клиники, чтобы навигация после переключения шла
   // уже по её модулям. Ошибку глушим — навигация всё равно продолжится, а

@@ -1180,3 +1180,74 @@ describe('Платформенный админ ≠ супер-админ кли
     );
   });
 });
+
+describe('Касса: платёж привязан к настоящей смене', () => {
+  // Поле shift_id проставляет КЛИЕНТ, а на нём держится сверка кассы. Без
+  // проверки платёж можно записать в чужую или уже закрытую смену — и
+  // расхождение закрытой смены, уже сохранённое в её документе, разъедется.
+  const pay = (over = {}) => ({
+    clinic_id: CLINIC_A,
+    patient_name: 'Иванов',
+    items: [{ service: 'ОАК', price: 350, qty: 1 }],
+    total: 350,
+    method: 'cash',
+    status: 'paid',
+    day: dayKey(),
+    created_by: 'cashierA',
+    ...over,
+  });
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      await setDoc(doc(db, 'cash_shifts', 'sh-open-a'), {
+        clinic_id: CLINIC_A, day: dayKey(), opening_amount: 0,
+        status: 'open', opened_by: 'cashierA',
+      });
+      await setDoc(doc(db, 'cash_shifts', 'sh-closed-a'), {
+        clinic_id: CLINIC_A, day: dayKey(), opening_amount: 0,
+        status: 'closed', opened_by: 'cashierA', counted_amount: 0,
+      });
+      await setDoc(doc(db, 'cash_shifts', 'sh-open-b'), {
+        clinic_id: CLINIC_B, day: dayKey(), opening_amount: 0,
+        status: 'open', opened_by: 'cashierB',
+      });
+    });
+  });
+
+  it('платёж в открытую смену своей клиники проходит', async () => {
+    await assertSucceeds(
+      setDoc(doc(ctx('cashierA'), 'payments', 'p-ok'),
+        pay({ shift_id: 'sh-open-a' })),
+    );
+  });
+
+  it('платёж без смены по-прежнему проходит', async () => {
+    // Иначе касса встала бы там, где смену просто не открыли, и легаси-записи
+    // стали бы невалидными.
+    await assertSucceeds(
+      setDoc(doc(ctx('cashierA'), 'payments', 'p-noshift'), pay()),
+    );
+  });
+
+  it('платёж в ЗАКРЫТУЮ смену отклоняется', async () => {
+    await assertFails(
+      setDoc(doc(ctx('cashierA'), 'payments', 'p-closed'),
+        pay({ shift_id: 'sh-closed-a' })),
+    );
+  });
+
+  it('платёж в смену ЧУЖОЙ клиники отклоняется', async () => {
+    await assertFails(
+      setDoc(doc(ctx('cashierA'), 'payments', 'p-foreign'),
+        pay({ shift_id: 'sh-open-b' })),
+    );
+  });
+
+  it('платёж в несуществующую смену отклоняется', async () => {
+    await assertFails(
+      setDoc(doc(ctx('cashierA'), 'payments', 'p-ghost'),
+        pay({ shift_id: 'нет-такой-смены' })),
+    );
+  });
+});

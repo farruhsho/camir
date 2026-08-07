@@ -340,10 +340,35 @@ service cloud.firestore {
         && request.resource.data.status == 'paid'
         && request.resource.data.created_by == request.auth.uid
         && isCurrentDay(request.resource.data.get('day', ''))
+        && validShiftRef()
         && createSameClinic();
       // Правок ровно две, и обе узкие: возврат и одноразовая привязка чека ККМ.
       allow update: if refundUpdate() || fiscalAttachUpdate();
       allow delete: if isSuper() && sameClinic();
+    }
+
+    // Смена, в которую клиент записывает платёж, обязана существовать, быть
+    // ОТКРЫТОЙ и принадлежать той же клинике.
+    //
+    // Поле `shift_id` проставляет КЛИЕНТ, а на нём держится вся сверка кассы
+    // (CashSummary отбирает операции смены именно по нему). Без проверки платёж
+    // можно было записать в чужую или уже закрытую смену: сверка закрытой
+    // смены разошлась бы задним числом, а её расхождение уже сохранено в
+    // документе и никем не пересчитывается.
+    //
+    // Отсутствие `shift_id` допустимо: платежи вне смены и записи, созданные до
+    // появления поля, остаются валидными — иначе касса встала бы там, где смену
+    // просто не открыли.
+    function validShiftRef() {
+      return !('shift_id' in request.resource.data)
+        || request.resource.data.shift_id == null
+        || (exists(/databases/$(database)/documents/cash_shifts/$(request.resource.data.shift_id))
+            && shiftDoc(request.resource.data.shift_id).get('clinic_id', '') == myClinic()
+            && shiftDoc(request.resource.data.shift_id).get('status', '') == 'open');
+    }
+
+    function shiftDoc(id) {
+      return get(/databases/$(database)/documents/cash_shifts/$(id)).data;
     }
 
     // Возврат: paid -> refunded, при этом сумма/состав/день/способ/имя

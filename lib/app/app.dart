@@ -3,6 +3,7 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/theme/theme_controller.dart';
+import '../core/utils/day_rollover.dart';
 import 'router.dart';
 import 'theme.dart';
 
@@ -37,6 +38,11 @@ class CadmirApp extends ConsumerWidget {
       darkTheme: KozTheme.dark(),
       themeMode: ref.watch(themeModeProvider),
       routerConfig: router,
+      // Сторож смены суток оборачивает ВСЁ приложение, а не отдельный экран:
+      // дневные подписки живут дольше любого экрана, и следить за датой должен
+      // тот, кто живёт столько же (см. DayRolloverGuard).
+      builder: (context, child) =>
+          DayRolloverGuard(child: child ?? const SizedBox.shrink()),
     );
   }
 }
