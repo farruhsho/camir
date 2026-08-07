@@ -169,6 +169,32 @@ class StaffRepository {
   /// [updateRole]). Платформенный владелец использует это, чтобы «донастроить»
   /// доступ поверх шаблона роли. Только супер-админ/владелец (гейт в
   /// firestore.rules).
+  /// Ставка процента от выработки.
+  ///
+  /// `null` очищает поле — это «ставка не задана» (специалист на окладе либо
+  /// про него забыли), и система тогда не начисляет ничего и говорит об этом.
+  /// Ноль — осознанная ставка, начисление будет нулевым.
+  Future<void> updateSalaryPercent(String uid, num? percent) async {
+    if (percent != null && (percent < 0 || percent > 100)) {
+      throw ArgumentError.value(percent, 'percent', 'Ставка вне 0–100%');
+    }
+    await _staff.doc(uid).update(<String, dynamic>{
+      'salary_percent': percent ?? FieldValue.delete(),
+      'updated_by': _auth.currentUser?.uid,
+      'updated_at': FieldValue.serverTimestamp(),
+    });
+    await logAudit(
+      module: 'staff',
+      entity: 'staff',
+      entityId: uid,
+      action: 'update',
+      summary: percent == null
+          ? 'Снята ставка процента'
+          : 'Ставка процента: $percent%',
+      changes: <String, dynamic>{'salary_percent': percent},
+    );
+  }
+
   Future<void> updatePermissions(String uid, List<String> permissions) async {
     await _staff.doc(uid).update(<String, dynamic>{
       'permissions': permissions,

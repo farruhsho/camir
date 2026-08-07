@@ -473,6 +473,24 @@
           "order": "ASCENDING"
         }
       ]
+    },
+    {
+      "collectionGroup": "payroll_runs",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "clinic_id",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "from_iso",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "to_iso",
+          "order": "ASCENDING"
+        }
+      ]
     }
   ],
   "fieldOverrides": []

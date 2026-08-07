@@ -89,6 +89,14 @@ const kAppDestinations = <AppDestination>[
     '/debts',
     permissions: ['payments.read'],
   ),
+  // Выработка и процент — начисление специалистам от того, что они принесли.
+  AppDestination(
+    Icons.badge_outlined,
+    Icons.badge,
+    'Выработка',
+    '/payroll',
+    permissions: ['dashboard.view'],
+  ),
   // Отчёты — сводка за произвольный период (директорский экран).
   AppDestination(
     Icons.insights_outlined,

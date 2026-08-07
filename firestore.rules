@@ -502,6 +502,39 @@ service cloud.firestore {
       return request.resource.data.diff(resource.data).affectedKeys();
     }
 
+    // ---- зарплата: начисление процента специалисту ----
+    // Идентификатор документа собирается из клиники, специалиста и периода
+    // (см. payoutDocId), поэтому повторное начисление за тот же месяц
+    // невозможно физически: create на существующий документ Firestore
+    // отклонит. Именно это, а не проверка в интерфейсе, гарантирует, что
+    // человеку не заплатят дважды.
+    //
+    // Начисление НЕПРАВИМО по сути: выработка, ставка и сумма фиксируются в
+    // момент расчёта. Через месяц платежи могут вернуть, а ставку поменять —
+    // расчёт обязан оставаться воспроизводимым. Единственная разрешённая
+    // правка — отметка о фактической выплате.
+    match /payroll_runs/{id} {
+      allow read: if hasPerm('payments.read') && (sameClinic() || isPlatform());
+      // Начисляет тот, кто видит деньги целиком, — право дашборда директора.
+      allow create: if hasPerm('dashboard.view')
+        && request.resource.data.created_by == request.auth.uid
+        && request.resource.data.amount is number
+        && request.resource.data.amount > 0
+        && request.resource.data.percent is number
+        && request.resource.data.percent >= 0
+        && request.resource.data.percent <= 100
+        && request.resource.data.performer_id is string
+        && request.resource.data.performer_id != ''
+        && createSameClinic();
+      allow update: if hasPerm('dashboard.view')
+        && sameClinic() && createSameClinic()
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['paid_at', 'paid_by', 'paid_by_name']);
+      // Удалить нельзя даже супер-админу: удаление начисления открыло бы
+      // возможность заплатить за тот же период второй раз.
+      allow delete: if false;
+    }
+
     // ---- касса: счета (частичная оплата и задолженность) ----
     // Счёт говорит, что оказано и сколько должны; платёж — сколько денег
     // пришло. Долг это разница. Счёт САМ ПО СЕБЕ не выручка и в кассу не

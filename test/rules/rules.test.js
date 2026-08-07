@@ -1561,3 +1561,102 @@ describe('Касса: счета и задолженность', () => {
     );
   });
 });
+
+describe('Зарплата: процент специалиста', () => {
+  // Главное свойство — идемпотентность: id документа собран из клиники,
+  // специалиста и периода, поэтому второй раз за тот же месяц начислить
+  // невозможно физически, а не «интерфейс не даст».
+  const run = (over = {}) => ({
+    clinic_id: CLINIC_A,
+    performer_id: 'doctorA',
+    performer_name: 'Сидорова А. А.',
+    from_iso: '2026-08-01',
+    to_iso: '2026-08-31',
+    revenue: 50000,
+    percent: 20,
+    amount: 10000,
+    created_by: 'directorA',
+    ...over,
+  });
+
+  const ID = `${CLINIC_A}__doctorA__2026-08-01_2026-08-31`;
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      await setDoc(doc(c.firestore(), 'payroll_runs', ID), run());
+    });
+  });
+
+  it('директор начисляет процент', async () => {
+    await assertSucceeds(
+      setDoc(doc(ctx('directorA'), 'payroll_runs',
+        `${CLINIC_A}__doctorA__2026-09-01_2026-09-30`),
+        run({ from_iso: '2026-09-01', to_iso: '2026-09-30' })),
+    );
+  });
+
+  it('ставка вне 0–100 отклоняется', async () => {
+    await assertFails(
+      setDoc(doc(ctx('directorA'), 'payroll_runs', 'pr-bad'),
+        run({ percent: 150 })),
+    );
+    await assertFails(
+      setDoc(doc(ctx('directorA'), 'payroll_runs', 'pr-neg'),
+        run({ percent: -1 })),
+    );
+  });
+
+  it('нулевое и отрицательное начисление отклоняется', async () => {
+    await assertFails(
+      setDoc(doc(ctx('directorA'), 'payroll_runs', 'pr-zero'),
+        run({ amount: 0 })),
+    );
+    await assertFails(
+      setDoc(doc(ctx('directorA'), 'payroll_runs', 'pr-minus'),
+        run({ amount: -5000 })),
+    );
+  });
+
+  it('сумму и выработку начисления переписать нельзя', async () => {
+    // Через месяц платежи могут вернуть, а ставку поменять — расчёт обязан
+    // оставаться воспроизводимым.
+    await assertFails(
+      updateDoc(doc(ctx('directorA'), 'payroll_runs', ID), { amount: 99999 }),
+    );
+    await assertFails(
+      updateDoc(doc(ctx('directorA'), 'payroll_runs', ID), { revenue: 1 }),
+    );
+    await assertFails(
+      updateDoc(doc(ctx('directorA'), 'payroll_runs', ID), { percent: 90 }),
+    );
+  });
+
+  it('отметка о выплате разрешена', async () => {
+    await assertSucceeds(
+      updateDoc(doc(ctx('directorA'), 'payroll_runs', ID), {
+        paid_by: 'directorA',
+      }),
+    );
+  });
+
+  it('начисление не удаляется даже супер-админом', async () => {
+    // Удаление открыло бы возможность заплатить за тот же период второй раз.
+    await assertFails(deleteDoc(doc(ctx('root'), 'payroll_runs', ID)));
+  });
+
+  it('кассир начислять не может', async () => {
+    // Процент — директорская операция: кассир видит деньги, но не распределяет.
+    await assertFails(
+      setDoc(doc(ctx('cashierA'), 'payroll_runs', 'pr-cash'),
+        run({ created_by: 'cashierA' })),
+    );
+  });
+
+  it('чужая клиника начисление не видит и не создаёт', async () => {
+    await assertFails(getDoc(doc(ctx('regB'), 'payroll_runs', ID)));
+    await assertFails(
+      setDoc(doc(ctx('directorA'), 'payroll_runs', 'pr-cross'),
+        run({ clinic_id: CLINIC_B })),
+    );
+  });
+});

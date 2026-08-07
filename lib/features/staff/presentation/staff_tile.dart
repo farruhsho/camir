@@ -169,6 +169,8 @@ class StaffTile extends ConsumerWidget {
                       changeStaffRole(context, ref, staff);
                     case 'permissions':
                       editStaffPermissions(context, ref, staff);
+                    case 'percent':
+                      editSalaryPercent(context, ref, staff);
                     case 'disabled':
                       toggleStaffDisabled(context, ref, staff);
                   }
@@ -182,6 +184,10 @@ class StaffTile extends ConsumerWidget {
                     value: 'permissions',
                     child: Text('Права'),
                   ),
+                  const PopupMenuItem(
+                    value: 'percent',
+                    child: Text('Ставка процента'),
+                  ),
                   PopupMenuItem(
                     value: 'disabled',
                     child: Text(staff.disabled ? 'Включить' : 'Отключить'),
@@ -191,6 +197,105 @@ class StaffTile extends ConsumerWidget {
           ],
         ),
       ),
+    );
+  }
+}
+
+/// Ставка процента от выработки.
+///
+/// Пустое поле — «ставка не задана»: система тогда покажет выработку, но
+/// начислять не будет и скажет об этом. Ноль — осознанный оклад. Свести их к
+/// одному значению значило бы молча не заплатить человеку.
+Future<void> editSalaryPercent(
+  BuildContext context,
+  WidgetRef ref,
+  StaffMember staff,
+) async {
+  final controller = TextEditingController(
+    text: staff.salaryPercent?.toString() ?? '',
+  );
+  final result = await showDialog<({bool save, num? percent})>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: const Text('Ставка процента'),
+      content: SizedBox(
+        width: 400,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              staff.fullName,
+              style: const TextStyle(
+                fontWeight: FontWeight.w700,
+                color: AppColors.ink,
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: controller,
+              autofocus: true,
+              keyboardType: const TextInputType.numberWithOptions(
+                decimal: true,
+              ),
+              decoration: const InputDecoration(
+                labelText: 'Процент от выработки',
+                hintText: 'например 20',
+                suffixText: '%',
+                isDense: true,
+              ),
+            ),
+            const SizedBox(height: 8),
+            const Text(
+              'Процент считается от выручки по услугам, где сотрудник указан '
+              'исполнителем, за вычетом возвращённых чеков. Пустое поле — '
+              'ставка не задана, начисление не считается.',
+              style: TextStyle(fontSize: 11.5, color: AppColors.sub),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(ctx),
+          child: const Text('Отмена'),
+        ),
+        if (staff.salaryPercent != null)
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, (save: true, percent: null)),
+            child: const Text('Снять ставку'),
+          ),
+        FilledButton(
+          onPressed: () {
+            final v = num.tryParse(controller.text.trim().replaceAll(',', '.'));
+            Navigator.pop(ctx, (save: true, percent: v));
+          },
+          child: const Text('Сохранить'),
+        ),
+      ],
+    ),
+  );
+  controller.dispose();
+  if (result == null || !result.save || !context.mounted) return;
+
+  final messenger = ScaffoldMessenger.of(context);
+  try {
+    await ref
+        .read(staffRepositoryProvider)
+        .updateSalaryPercent(staff.uid, result.percent);
+    ref.invalidate(staffListProvider);
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(
+          result.percent == null
+              ? 'Ставка снята'
+              : 'Ставка: ${result.percent}%',
+        ),
+      ),
+    );
+  } catch (e) {
+    messenger.showSnackBar(
+      SnackBar(content: Text(friendlyError(e)), backgroundColor: AppColors.red),
     );
   }
 }

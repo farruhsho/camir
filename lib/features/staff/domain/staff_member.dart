@@ -19,6 +19,7 @@ class StaffMember {
     this.signaturePng,
     this.position,
     this.createdAt,
+    this.salaryPercent,
   });
 
   /// UID Firebase Auth (он же id документа staff).
@@ -57,6 +58,14 @@ class StaffMember {
   final String? position;
 
   final DateTime? createdAt;
+
+  /// Ставка процента от выработки.
+  ///
+  /// `null` — ставка НЕ задана (специалист на окладе либо про него забыли);
+  /// `0` — задана и равна нулю. Разница существенная: в первом случае система
+  /// не начисляет ничего и говорит об этом, во втором — начисляет ноль
+  /// осознанно. Свести их к нулю значило бы молча не заплатить человеку.
+  final num? salaryPercent;
 
   /// Инициалы для аватара.
   String get initials {
@@ -106,6 +115,7 @@ class StaffMember {
           ? null
           : map['position'].toString().trim(),
       createdAt: readTs(map['created_at']),
+      salaryPercent: map['salary_percent'] as num?,
     );
   }
 }
