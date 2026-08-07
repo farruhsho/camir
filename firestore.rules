@@ -331,11 +331,16 @@ service cloud.firestore {
         && request.resource.data.created_by == request.auth.uid
         && isCurrentDay(request.resource.data.get('day', ''))
         && createSameClinic();
-      // Единственная разрешённая правка — возврат: paid -> refunded, при этом
-      // сумма/состав/день/способ/имя пациента НЕ меняются. Это же отсекает
-      // двойной возврат (из refunded перейти нельзя). Клиника обязана совпадать
-      // до и после (sameClinic + createSameClinic).
-      allow update: if hasPerm('payments.refund')
+      // Правок ровно две, и обе узкие: возврат и одноразовая привязка чека ККМ.
+      allow update: if refundUpdate() || fiscalAttachUpdate();
+      allow delete: if isSuper() && sameClinic();
+    }
+
+    // Возврат: paid -> refunded, при этом сумма/состав/день/способ/имя
+    // пациента НЕ меняются. Это же отсекает двойной возврат (из refunded
+    // перейти нельзя). Клиника обязана совпадать до и после.
+    function refundUpdate() {
+      return hasPerm('payments.refund')
         && resource.data.status == 'paid'
         && request.resource.data.status == 'refunded'
         // День возврата — тоже текущий: иначе возврат можно было бы «увести» в
@@ -360,9 +365,63 @@ service cloud.firestore {
         // иначе возврат мог бы «переехать» в чужую сверку.
         && request.resource.data.get('shift_id', '')
              == resource.data.get('shift_id', '')
+        // Чек ККМ возвратом не переписывается: иначе через «возврат» можно было
+        // бы подменить номер уже фискализированной продажи.
+        && request.resource.data.get('fiscal_number', '')
+             == resource.data.get('fiscal_number', '')
         && sameClinic()
         && createSameClinic();
-      allow delete: if isSuper() && sameClinic();
+    }
+
+    // Фискализация, шаг 0: привязка номера чека облачной ККМ к уже
+    // проведённому платежу.
+    //
+    // Почему это отдельная правка, а не поле при создании: требовать номер В
+    // МОМЕНТ оплаты значит останавливать кассу вместе с кассовым аппаратом,
+    // а это гарантия того, что систему начнут обходить.
+    //
+    // Почему РОВНО ОДИН РАЗ: `fiscal_number` можно проставить только там, где
+    // его ещё нет. Разрешить перезапись — значит сделать учёт фискализации
+    // декоративным: любой номер можно было бы поправить задним числом под
+    // выборочную проверку. Ошибочный номер исправляется возвратом и новой
+    // продажей — ровно как на самой ККМ.
+    //
+    // Состав и сумма платежа этой правкой не затрагиваются вовсе: список
+    // разрешённых ключей закрыт hasOnly.
+    function fiscalAttachUpdate() {
+      return hasPerm('payments.create')
+        && sameClinic() && createSameClinic()
+        && request.resource.data.status == resource.data.status
+        && touched().hasOnly(['fiscal_number', 'fiscal_refund_number',
+                              'fiscal_attached_by', 'fiscal_attached_at'])
+        && request.resource.data.fiscal_attached_by == request.auth.uid
+        // Правка обязана нести номер: одни только служебные поля
+        // (кто/когда привязал) без самого чека — это запись ни о чём.
+        && touched().hasAny(['fiscal_number', 'fiscal_refund_number'])
+        // Номер продажи: либо не трогаем, либо ставим впервые и непустым.
+        //
+        // Проверяем именно ЗАТРОНУТОСТЬ ключа, а не равенство значений через
+        // .get(key, ''): у платежа без поля обе стороны дали бы '' и запись
+        // пустой строки прошла бы как «ничего не изменилось». Пустой чек — это
+        // не чек, и хранить его как значение нельзя.
+        && (
+          !touched().hasAny(['fiscal_number'])
+          || (resource.data.get('fiscal_number', '') == ''
+              && request.resource.data.get('fiscal_number', '') != '')
+        )
+        // Номер возврата — то же правило, и только у возвращённого платежа:
+        // чек возврата на непроведённый возврат означал бы фиктивную операцию.
+        && (
+          !touched().hasAny(['fiscal_refund_number'])
+          || (resource.data.get('fiscal_refund_number', '') == ''
+              && request.resource.data.get('fiscal_refund_number', '') != ''
+              && resource.data.status == 'refunded')
+        );
+    }
+
+    // Ключи, затронутые правкой текущего документа.
+    function touched() {
+      return request.resource.data.diff(resource.data).affectedKeys();
     }
 
     // ---- касса: прайс-лист услуг (кассир читает, чтобы собрать чек) ----
@@ -393,6 +452,12 @@ service cloud.firestore {
         && request.resource.data.opening_amount == resource.data.opening_amount
         && request.resource.data.day == resource.data.day
         && request.resource.data.opened_by == resource.data.opened_by
+        // Разрыв фискализации закрывается только с объяснением. Смену НЕ
+        // запираем намертво (ККМ ломается, а уйти с открытой сменой нельзя —
+        // следующая откроется поверх и сверка развалится), но и закрыть молча
+        // не даём: причина остаётся в документе смены и в журнале.
+        && (request.resource.data.get('fiscal_gap_count', 0) == 0
+            || request.resource.data.get('fiscal_gap_reason', '').size() >= 10)
         && sameClinic()
         && createSameClinic();
       allow delete: if isSuper() && sameClinic();

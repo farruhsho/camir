@@ -23,6 +23,7 @@ import '../data/services_repository.dart';
 import '../domain/cash_expense.dart';
 import '../domain/cash_shift.dart';
 import '../domain/cash_summary.dart';
+import '../domain/fiscal.dart';
 import '../domain/cash_withdrawal.dart';
 import '../domain/expense_category.dart';
 import '../domain/payment.dart';
@@ -203,6 +204,10 @@ class PaymentsScreen extends ConsumerWidget {
                               payment: p,
                               canRefund: user?.can('payments.refund') ?? false,
                               onRefund: () => _refund(context, ref, p),
+                              canFiscalize:
+                                  user?.can('payments.create') ?? false,
+                              onAttachFiscal: () =>
+                                  _attachFiscal(context, ref, p),
                             ),
                         _CashOperations(
                           withdrawals: withdrawals,
@@ -291,11 +296,19 @@ class PaymentsScreen extends ConsumerWidget {
     CashShift shift,
     num expected,
   ) async {
-    final counted = await showDialog<num>(
-      context: context,
-      builder: (_) => _CloseShiftDialog(expected: expected),
+    // Разрыв фискализации считаем ДО диалога, чтобы кассир увидел его прежде,
+    // чем начнёт пересчитывать деньги: привязать чеки ещё можно, а после
+    // закрытия смены разрыв останется в её документе навсегда.
+    final gap = findFiscalGaps(
+      ref.read(todayPaymentsProvider).valueOrNull ?? const <Payment>[],
+      shiftId: shift.id,
     );
-    if (counted == null) return;
+    final result = await showDialog<({num counted, String? reason})>(
+      context: context,
+      builder: (_) => _CloseShiftDialog(expected: expected, gap: gap),
+    );
+    if (result == null) return;
+    final counted = result.counted;
     final fresh = _currentSummary(ref);
     // Смену могли закрыть на другом рабочем месте, пока был открыт диалог.
     if (!fresh.hasOpenShift) {
@@ -308,7 +321,13 @@ class PaymentsScreen extends ConsumerWidget {
     try {
       await ref
           .read(cashRepositoryProvider)
-          .closeShift(shift.id, counted, expectedAmount: expected);
+          .closeShift(
+            shift.id,
+            counted,
+            expectedAmount: expected,
+            fiscalGapCount: gap.missingCount,
+            fiscalGapReason: result.reason,
+          );
       if (context.mounted) {
         ref.invalidate(currentShiftProvider);
         final diff = counted - expected;
@@ -403,6 +422,14 @@ class PaymentsScreen extends ConsumerWidget {
       for (final m in kPayMethods)
         m: payments.fold<num>(0, (s, p) => s + (p.methodBreakdown()[m] ?? 0)),
     };
+    // Разрыв фискализации по ОТКРЫТОЙ смене. Если смены нет, разрыв не
+    // считаем: приписать платежи несуществующей смене нельзя, а показать
+    // «0 без чека» там, где проверка не проводилась, — значит соврать.
+    final openShift = ref.read(currentShiftProvider).valueOrNull;
+    final fiscalGap = openShift == null
+        ? const FiscalGap(missing: [], missingRefunds: [], checkedCount: 0)
+        : findFiscalGaps(payments, shiftId: openShift.id);
+
     // Расходы по категориям (Σ по каждой).
     final expensesByCategory = <String, num>{};
     for (final e in expenses) {
@@ -446,6 +473,12 @@ class PaymentsScreen extends ConsumerWidget {
           <Object?>['  в т.ч. наличными', summary.cashExpenses],
           <Object?>['Остаток на начало смены', summary.opening],
           <Object?>[drawerLabel, summary.inDrawer],
+          // Разрыв фискализации — в отчёт отдельной строкой: это то, что
+          // увидит проверка, и молчать о нём в дневном отчёте нельзя.
+          if (!fiscalGap.isClean) ...[
+            <Object?>['Без чека ККМ, шт', fiscalGap.missingCount],
+            <Object?>['Без чека ККМ, сумма', fiscalGap.missingAmount],
+          ],
         ];
         await exportRowsToXlsx(
           fileName: 'Отчёт_кассы_$iso',
@@ -455,6 +488,32 @@ class PaymentsScreen extends ConsumerWidget {
           rows: rows,
         );
       }
+    } catch (e) {
+      if (context.mounted) _snack(context, friendlyError(e), error: true);
+    }
+  }
+
+  /// Привязать номер чека облачной ККМ к уже проведённому платежу.
+  ///
+  /// Отдельным действием, а не полем в форме оплаты: ККМ ломается, и требовать
+  /// номер В МОМЕНТ платежа значит останавливать кассу вместе с кассовым
+  /// аппаратом. Привязать можно ровно один раз — переписать номер не даст ни
+  /// репозиторий, ни правила Firestore.
+  Future<void> _attachFiscal(
+    BuildContext context,
+    WidgetRef ref,
+    Payment p,
+  ) async {
+    final number = await showDialog<String>(
+      context: context,
+      builder: (_) => _FiscalNumberDialog(payment: p),
+    );
+    if (number == null || number.isEmpty) return;
+    try {
+      await ref
+          .read(paymentsRepositoryProvider)
+          .attachFiscalNumber(p.id, number);
+      if (context.mounted) _snack(context, 'Чек № $number привязан');
     } catch (e) {
       if (context.mounted) _snack(context, friendlyError(e), error: true);
     }
@@ -718,11 +777,22 @@ class _PaymentTile extends StatelessWidget {
     required this.payment,
     required this.canRefund,
     required this.onRefund,
+    required this.canFiscalize,
+    required this.onAttachFiscal,
   });
 
   final Payment payment;
   final bool canRefund;
   final VoidCallback onRefund;
+
+  /// Кассир может привязать номер чека ККМ (право `payments.create`).
+  final bool canFiscalize;
+  final VoidCallback onAttachFiscal;
+
+  /// Платежу нужен чек ККМ, но номера нет.
+  bool get _needsFiscal =>
+      paymentNeedsFiscal(payment) &&
+      (payment.fiscalNumber == null || payment.fiscalNumber!.trim().isEmpty);
 
   /// Детальный просмотр платежа со ВСЕМИ полями (список → деталь).
   void _showDetail(BuildContext context) {
@@ -743,6 +813,18 @@ class _PaymentTile extends StatelessWidget {
         DetailRow('Итого', _som(p.total), strong: true),
         DetailRow('Способ оплаты', p.methodLabel),
         DetailRow('Статус', p.statusLabel),
+        // Отсутствие чека показываем явной строкой, а не пустотой: пустое поле
+        // читается как «неважно», а это разрыв, который увидит проверка.
+        if (paymentNeedsFiscal(p))
+          DetailRow(
+            'Чек ККМ',
+            p.fiscalNumber ?? 'не привязан',
+            strong: p.fiscalNumber == null,
+          )
+        else
+          const DetailRow('Чек ККМ', 'не требуется (не через кассу)'),
+        if (p.isRefunded)
+          DetailRow('Чек возврата', p.fiscalRefundNumber ?? 'не привязан'),
         if (p.note != null) DetailRow('Комментарий', p.note!),
         DetailRow('День', p.day),
         if (p.isRefunded) ...[
@@ -812,6 +894,16 @@ class _PaymentTile extends StatelessWidget {
                       ),
                       const SizedBox(width: 6),
                       Pill(label: p.methodLabel),
+                      if (_needsFiscal) ...[
+                        const SizedBox(width: 6),
+                        const StatusBadge(
+                          'без чека ККМ',
+                          kind: BadgeKind.warning,
+                        ),
+                      ] else if (p.fiscalNumber != null) ...[
+                        const SizedBox(width: 6),
+                        Pill(label: 'чек ${p.fiscalNumber}'),
+                      ],
                     ],
                   ),
                 ],
@@ -831,6 +923,15 @@ class _PaymentTile extends StatelessWidget {
                         : null,
                   ),
                 ),
+                if (canFiscalize && _needsFiscal)
+                  TextButton(
+                    onPressed: onAttachFiscal,
+                    style: TextButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                    ),
+                    child: const Text('Чек ККМ'),
+                  ),
                 if (canRefund && !p.isRefunded)
                   TextButton(
                     onPressed: onRefund,
@@ -846,6 +947,91 @@ class _PaymentTile extends StatelessWidget {
           ],
         ),
       ),
+    );
+  }
+}
+
+/// Ввод номера чека облачной ККМ.
+///
+/// Формат номера у разных ОФД свой (номер, серия, ФПД), поэтому маской не
+/// проверяем: отказать кассиру в верном номере из-за нашей догадки о формате
+/// хуже, чем принять любой непустой.
+class _FiscalNumberDialog extends StatefulWidget {
+  const _FiscalNumberDialog({required this.payment});
+
+  final Payment payment;
+
+  @override
+  State<_FiscalNumberDialog> createState() => _FiscalNumberDialogState();
+}
+
+class _FiscalNumberDialogState extends State<_FiscalNumberDialog> {
+  final _formKey = GlobalKey<FormState>();
+  final _number = TextEditingController();
+
+  @override
+  void dispose() {
+    _number.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = widget.payment;
+    return AlertDialog(
+      title: const Text('Чек ККМ'),
+      content: SizedBox(
+        width: 380,
+        child: Form(
+          key: _formKey,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                '${p.patientName} · ${_som(p.total)} · ${p.methodLabel}',
+                style: const TextStyle(
+                  fontWeight: FontWeight.w700,
+                  color: AppColors.ink,
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextFormField(
+                controller: _number,
+                autofocus: true,
+                maxLength: kFiscalNumberMaxLength,
+                decoration: const InputDecoration(
+                  labelText: 'Номер чека',
+                  hintText: 'как напечатан на чеке ККМ',
+                  isDense: true,
+                  counterText: '',
+                ),
+                validator: (v) =>
+                    (v ?? '').trim().isEmpty ? 'Введите номер чека' : null,
+              ),
+              const SizedBox(height: 4),
+              const Text(
+                'Привязать можно один раз. Ошибочный номер исправляется '
+                'возвратом и новой продажей — как и на самой ККМ.',
+                style: TextStyle(fontSize: 11.5, color: AppColors.sub),
+              ),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Отмена'),
+        ),
+        FilledButton(
+          onPressed: () {
+            if (!_formKey.currentState!.validate()) return;
+            Navigator.pop(context, _number.text.trim());
+          },
+          child: const Text('Привязать'),
+        ),
+      ],
     );
   }
 }
@@ -1072,9 +1258,12 @@ class _OpenShiftDialogState extends State<_OpenShiftDialog> {
 /// Диалог закрытия смены: показывает ожидаемую сумму, принимает факт и
 /// показывает разницу «вживую». Возвращает пересчитанную сумму ([num]).
 class _CloseShiftDialog extends StatefulWidget {
-  const _CloseShiftDialog({required this.expected});
+  const _CloseShiftDialog({required this.expected, required this.gap});
 
   final num expected;
+
+  /// Платежи смены без номера чека ККМ. Пустой разрыв — обычное закрытие.
+  final FiscalGap gap;
 
   @override
   State<_CloseShiftDialog> createState() => _CloseShiftDialogState();
@@ -1083,6 +1272,7 @@ class _CloseShiftDialog extends StatefulWidget {
 class _CloseShiftDialogState extends State<_CloseShiftDialog> {
   final _formKey = GlobalKey<FormState>();
   final _counted = TextEditingController();
+  final _gapReason = TextEditingController();
   num? _countedVal;
 
   @override
@@ -1098,6 +1288,7 @@ class _CloseShiftDialogState extends State<_CloseShiftDialog> {
   @override
   void dispose() {
     _counted.dispose();
+    _gapReason.dispose();
     super.dispose();
   }
 
@@ -1150,6 +1341,54 @@ class _CloseShiftDialogState extends State<_CloseShiftDialog> {
                   return null;
                 },
               ),
+              if (!widget.gap.isClean) ...[
+                const SizedBox(height: 12),
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: AppColors.amberBg,
+                    borderRadius: BorderRadius.circular(AppColors.rField),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Text(
+                        'Без чека ККМ: ${widget.gap.missingCount} '
+                        'на ${_som(widget.gap.missingAmount)}',
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w700,
+                          color: AppColors.amber,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      const Text(
+                        'Смену можно закрыть, но причина останется в её '
+                        'журнале. Если чеки пробиты — закройте диалог и '
+                        'привяжите номера к платежам.',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: AppColors.amber,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      TextFormField(
+                        controller: _gapReason,
+                        maxLength: 160,
+                        decoration: const InputDecoration(
+                          labelText: 'Причина',
+                          hintText: 'ККМ не работала с 14:00',
+                          isDense: true,
+                          counterText: '',
+                        ),
+                        validator: (v) => isValidFiscalGapReason(v)
+                            ? null
+                            : 'Опишите причину подробнее',
+                      ),
+                    ],
+                  ),
+                ),
+              ],
               if (diff != null) ...[
                 const SizedBox(height: 12),
                 Row(
@@ -1187,7 +1426,10 @@ class _CloseShiftDialogState extends State<_CloseShiftDialog> {
           onPressed: () {
             if (!_formKey.currentState!.validate()) return;
             final n = num.parse(_counted.text.trim().replaceAll(',', '.'));
-            Navigator.pop(context, n);
+            Navigator.pop(context, (
+              counted: n,
+              reason: widget.gap.isClean ? null : _gapReason.text.trim(),
+            ));
           },
           child: const Text('Закрыть смену'),
         ),

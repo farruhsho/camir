@@ -6,6 +6,7 @@ import '../../../core/auth/clinic_scope.dart';
 import '../../../core/utils/date_range.dart';
 import '../../../core/utils/formatters.dart';
 import '../../audit/data/audit_repository.dart';
+import '../domain/fiscal.dart';
 import '../domain/payment.dart';
 import 'open_shift.dart';
 
@@ -65,6 +66,7 @@ class PaymentsRepository {
     required String method,
     Map<String, num>? splits,
     String? note,
+    String? fiscalNumber,
   }) async {
     final total = items.fold<num>(0, (acc, i) => acc + i.subtotal);
     final uid = FirebaseAuth.instance.currentUser?.uid;
@@ -114,6 +116,9 @@ class PaymentsRepository {
       'splits': ?storedSplits,
       'status': kPayPaid,
       if (note != null && note.trim().isNotEmpty) 'note': note.trim(),
+      // Номер чека ККМ. Пустой не пишем: отсутствие поля означает «чек не
+      // привязан», и это должно отличаться от привязанной пустой строки.
+      'fiscal_number': ?_trimmedOrNull(fiscalNumber),
       'day': day,
       'shift_id': ?shiftId,
       'created_by': uid,
@@ -211,7 +216,11 @@ class PaymentsRepository {
   /// возврата (`refund_day` — для дневного отчёта) и причиной. Не удаляет
   /// запись (учёт append-only). Двойной возврат отсекается правилами
   /// (update разрешён только из статуса `paid`).
-  Future<void> refund(String id, {String? reason}) async {
+  Future<void> refund(
+    String id, {
+    String? reason,
+    String? fiscalRefundNumber,
+  }) async {
     final r = reason?.trim();
     final hasReason = r != null && r.isNotEmpty;
     await _col.doc(id).update(<String, dynamic>{
@@ -220,6 +229,8 @@ class PaymentsRepository {
       'refunded_by': FirebaseAuth.instance.currentUser?.uid,
       'refund_day': todayIso(),
       if (hasReason) 'refund_reason': r,
+      // Возврат на ККМ — отдельная операция со своим чеком.
+      'fiscal_refund_number': ?_trimmedOrNull(fiscalRefundNumber),
     });
     await logAudit(
       module: 'payments',
@@ -231,6 +242,96 @@ class PaymentsRepository {
           : 'Оформлен возврат платежа',
       changes: hasReason ? <String, dynamic>{'refund_reason': r} : null,
     );
+  }
+
+  /// Привязывает номер чека ККМ к уже проведённому платежу.
+  ///
+  /// Зачем отдельная операция, если номер вводится при оплате: ККМ ломается,
+  /// интернет пропадает, кассир торопится. Требовать номер В МОМЕНТ платежа
+  /// значит останавливать кассу вместе с кассовым аппаратом — а это гарантия
+  /// того, что систему начнут обходить.
+  ///
+  /// Привязать можно РОВНО ОДИН РАЗ: у платежа, где номер уже стоит, метод
+  /// откажет (и то же самое независимо проверяют правила Firestore). Иначе
+  /// номер можно было бы переписать задним числом, и учёт фискализации стал бы
+  /// декоративным.
+  Future<void> attachFiscalNumber(String id, String number) async {
+    final n = number.trim();
+    if (n.isEmpty) {
+      throw const PaymentException('Введите номер чека ККМ.');
+    }
+    if (n.length > kFiscalNumberMaxLength) {
+      throw PaymentException(
+        'Номер чека длиннее $kFiscalNumberMaxLength символов — '
+        'проверьте, не попал ли в поле лишний текст.',
+      );
+    }
+    final snap = await _col.doc(id).get();
+    if (!snap.exists) {
+      throw const PaymentException('Платёж не найден.');
+    }
+    final existing = snap.data()?['fiscal_number']?.toString().trim() ?? '';
+    if (existing.isNotEmpty) {
+      throw PaymentException(
+        'У платежа уже есть чек № $existing. Переписать номер нельзя — '
+        'если он ошибочный, оформите возврат и проведите платёж заново.',
+      );
+    }
+    await _col.doc(id).update(<String, dynamic>{
+      'fiscal_number': n,
+      'fiscal_attached_by': FirebaseAuth.instance.currentUser?.uid,
+      'fiscal_attached_at': FieldValue.serverTimestamp(),
+    });
+    await logAudit(
+      module: 'payments',
+      entity: 'payment',
+      entityId: id,
+      action: 'fiscalize',
+      summary: 'Привязан чек ККМ № $n',
+      changes: <String, dynamic>{'fiscal_number': n},
+    );
+  }
+
+  /// Привязывает номер чека ВОЗВРАТА к уже возвращённому платежу.
+  /// Правила те же, что и у [attachFiscalNumber]: один раз и без перезаписи.
+  Future<void> attachFiscalRefundNumber(String id, String number) async {
+    final n = number.trim();
+    if (n.isEmpty) {
+      throw const PaymentException('Введите номер чека возврата.');
+    }
+    final snap = await _col.doc(id).get();
+    if (!snap.exists) {
+      throw const PaymentException('Платёж не найден.');
+    }
+    final data = snap.data() ?? const <String, dynamic>{};
+    if (data['status']?.toString() != kPayRefunded) {
+      throw const PaymentException(
+        'Чек возврата привязывается только к возвращённому платежу.',
+      );
+    }
+    final existing = data['fiscal_refund_number']?.toString().trim() ?? '';
+    if (existing.isNotEmpty) {
+      throw PaymentException('У возврата уже есть чек № $existing.');
+    }
+    await _col.doc(id).update(<String, dynamic>{
+      'fiscal_refund_number': n,
+      'fiscal_attached_by': FirebaseAuth.instance.currentUser?.uid,
+      'fiscal_attached_at': FieldValue.serverTimestamp(),
+    });
+    await logAudit(
+      module: 'payments',
+      entity: 'payment',
+      entityId: id,
+      action: 'fiscalize',
+      summary: 'Привязан чек возврата № $n',
+      changes: <String, dynamic>{'fiscal_refund_number': n},
+    );
+  }
+
+  /// Пустая строка — это «не заполнено», а не значение.
+  static String? _trimmedOrNull(String? v) {
+    final t = v?.trim();
+    return (t == null || t.isEmpty) ? null : t;
   }
 }
 

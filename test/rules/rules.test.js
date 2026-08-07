@@ -927,3 +927,163 @@ describe('Вложения: карточки файлов', () => {
     );
   });
 });
+
+describe('Фискализация: чек ККМ', () => {
+  const pay = (over = {}) => ({
+    clinic_id: CLINIC_A,
+    patient_name: 'Иванов',
+    items: [{ service: 'ОАК', price: 350, qty: 1 }],
+    total: 350,
+    method: 'cash',
+    status: 'paid',
+    day: dayKey(),
+    shift_id: 'shift-1',
+    created_by: 'cashierA',
+    ...over,
+  });
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      await setDoc(doc(db, 'payments', 'f-new'), pay());
+      await setDoc(doc(db, 'payments', 'f-has'), pay({ fiscal_number: 'ККМ-777' }));
+      await setDoc(doc(db, 'payments', 'f-refunded'), pay({
+        status: 'refunded', fiscal_number: 'ККМ-1', refund_day: dayKey(),
+      }));
+      await setDoc(doc(db, 'payments', 'f-paid'), pay());
+      await setDoc(doc(db, 'payments', 'f-refund-src'), pay({
+        fiscal_number: 'ККМ-9',
+      }));
+      await setDoc(doc(db, 'cash_shifts', 'sh-gap'), {
+        clinic_id: CLINIC_A, day: dayKey(), opening_amount: 1000,
+        status: 'open', opened_by: 'cashierA',
+      });
+      await setDoc(doc(db, 'cash_shifts', 'sh-gap2'), {
+        clinic_id: CLINIC_A, day: dayKey(), opening_amount: 1000,
+        status: 'open', opened_by: 'cashierA',
+      });
+      await setDoc(doc(db, 'cash_shifts', 'sh-clean'), {
+        clinic_id: CLINIC_A, day: dayKey(), opening_amount: 1000,
+        status: 'open', opened_by: 'cashierA',
+      });
+    });
+  });
+
+  it('кассир привязывает чек к платежу без чека', async () => {
+    await assertSucceeds(
+      updateDoc(doc(ctx('cashierA'), 'payments', 'f-new'), {
+        fiscal_number: 'ККМ-100', fiscal_attached_by: 'cashierA',
+      }),
+    );
+  });
+
+  it('уже привязанный чек переписать нельзя', async () => {
+    // Иначе номер можно было бы поправить задним числом под проверку, и учёт
+    // фискализации стал бы декоративным.
+    await assertFails(
+      updateDoc(doc(ctx('cashierA'), 'payments', 'f-has'), {
+        fiscal_number: 'ККМ-подмена', fiscal_attached_by: 'cashierA',
+      }),
+    );
+  });
+
+  it('пустой номер за чек не считается', async () => {
+    await assertFails(
+      updateDoc(doc(ctx('cashierA'), 'payments', 'f-paid'), {
+        fiscal_number: '', fiscal_attached_by: 'cashierA',
+      }),
+    );
+  });
+
+  it('под видом привязки чека нельзя поменять сумму или статус', async () => {
+    // Список изменяемых ключей закрыт hasOnly — «заодно» протащить правку
+    // состава чека невозможно.
+    await assertFails(
+      updateDoc(doc(ctx('cashierA'), 'payments', 'f-paid'), {
+        fiscal_number: 'ККМ-101', fiscal_attached_by: 'cashierA', total: 1,
+      }),
+    );
+    await assertFails(
+      updateDoc(doc(ctx('cashierA'), 'payments', 'f-paid'), {
+        fiscal_number: 'ККМ-102', fiscal_attached_by: 'cashierA',
+        status: 'refunded',
+      }),
+    );
+  });
+
+  it('чужим uid привязать чек нельзя', async () => {
+    await assertFails(
+      updateDoc(doc(ctx('cashierA'), 'payments', 'f-paid'), {
+        fiscal_number: 'ККМ-103', fiscal_attached_by: 'regA',
+      }),
+    );
+  });
+
+  it('чек возврата — только у возвращённого платежа', async () => {
+    await assertFails(
+      updateDoc(doc(ctx('cashierA'), 'payments', 'f-paid'), {
+        fiscal_refund_number: 'ККМ-В-1', fiscal_attached_by: 'cashierA',
+      }),
+    );
+    await assertSucceeds(
+      updateDoc(doc(ctx('cashierA'), 'payments', 'f-refunded'), {
+        fiscal_refund_number: 'ККМ-В-1', fiscal_attached_by: 'cashierA',
+      }),
+    );
+  });
+
+  it('возврат не переписывает чек продажи', async () => {
+    // Иначе через «возврат» можно было бы подменить номер фискализированной
+    // продажи.
+    await assertFails(
+      updateDoc(doc(ctx('cashierA'), 'payments', 'f-refund-src'), {
+        status: 'refunded', refund_day: dayKey(),
+        fiscal_number: 'ККМ-подмена',
+      }),
+    );
+  });
+
+  it('смену с разрывом нельзя закрыть без объяснения', async () => {
+    await assertFails(
+      updateDoc(doc(ctx('cashierA'), 'cash_shifts', 'sh-gap'), {
+        status: 'closed', counted_amount: 1000, expected_amount: 1000,
+        difference: 0, fiscal_gap_count: 3,
+      }),
+    );
+    await assertFails(
+      updateDoc(doc(ctx('cashierA'), 'cash_shifts', 'sh-gap'), {
+        status: 'closed', counted_amount: 1000, expected_amount: 1000,
+        difference: 0, fiscal_gap_count: 3, fiscal_gap_reason: 'ок',
+      }),
+    );
+  });
+
+  it('смена с разрывом закрывается с внятной причиной', async () => {
+    // Запирать кассира в конце дня нельзя: уйти с открытой сменой тоже нельзя,
+    // следующая откроется поверх и сверка развалится.
+    await assertSucceeds(
+      updateDoc(doc(ctx('cashierA'), 'cash_shifts', 'sh-gap2'), {
+        status: 'closed', counted_amount: 1000, expected_amount: 1000,
+        difference: 0, fiscal_gap_count: 3,
+        fiscal_gap_reason: 'ККМ не работала с 14:00, чеки пробьём утром',
+      }),
+    );
+  });
+
+  it('смена без разрыва закрывается как раньше', async () => {
+    await assertSucceeds(
+      updateDoc(doc(ctx('cashierA'), 'cash_shifts', 'sh-clean'), {
+        status: 'closed', counted_amount: 1000, expected_amount: 1000,
+        difference: 0,
+      }),
+    );
+  });
+
+  it('чужая клиника чек не привязывает', async () => {
+    await assertFails(
+      updateDoc(doc(ctx('cashierB'), 'payments', 'f-paid'), {
+        fiscal_number: 'ККМ-чужой', fiscal_attached_by: 'cashierB',
+      }),
+    );
+  });
+});

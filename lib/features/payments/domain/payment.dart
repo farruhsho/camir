@@ -143,6 +143,8 @@ class Payment {
     this.createdAt,
     this.refundedAt,
     this.refundReason,
+    this.fiscalNumber,
+    this.fiscalRefundNumber,
   });
 
   final String id;
@@ -179,6 +181,20 @@ class Payment {
   final DateTime? createdAt;
   final DateTime? refundedAt;
   final String? refundReason;
+
+  /// Номер чека облачной ККМ (фискализация, шаг 0).
+  ///
+  /// Необязателен НАМЕРЕННО: сделать его обязательным при создании значит
+  /// остановить кассу, когда ККМ недоступна. Номер можно привязать позже —
+  /// ровно один раз, переписать его нельзя (см. firestore.rules и
+  /// `PaymentsRepository.attachFiscalNumber`). `null` — чек не привязан:
+  /// это НЕ то же самое, что «чека не требуется» (см. `paymentNeedsFiscal`).
+  final String? fiscalNumber;
+
+  /// Номер чека ВОЗВРАТА. На ККМ возврат — отдельная операция со своим чеком,
+  /// поэтому и номер отдельный: один и тот же номер на продажу и возврат
+  /// означал бы, что возврат не пробит.
+  final String? fiscalRefundNumber;
 
   bool get isRefunded => status == kPayRefunded;
 
@@ -268,6 +284,8 @@ class Payment {
       createdAt: ts(map['created_at']),
       refundedAt: ts(map['refunded_at']),
       refundReason: str(map['refund_reason']),
+      fiscalNumber: str(map['fiscal_number']),
+      fiscalRefundNumber: str(map['fiscal_refund_number']),
     );
   }
 }

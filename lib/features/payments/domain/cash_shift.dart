@@ -29,6 +29,8 @@ class CashShift {
     this.expectedAmount,
     this.difference,
     required this.status,
+    this.fiscalGapCount = 0,
+    this.fiscalGapReason,
   });
 
   final String id;
@@ -61,6 +63,23 @@ class CashShift {
 
   final String status;
 
+  /// Сколько платежей смены закрыто БЕЗ номера фискального чека.
+  ///
+  /// Ноль — либо разрыва не было, либо смена закрыта до появления контроля.
+  /// Эти два случая различает [fiscalGapReason]: он есть только там, где
+  /// разрыв был и его объяснили.
+  final int fiscalGapCount;
+
+  /// Объяснение разрыва, введённое кассиром при закрытии.
+  ///
+  /// Смену не запираем намертво (ККМ ломается, а уйти с открытой сменой нельзя
+  /// — следующая откроется поверх и сверка развалится), но и закрыть молча не
+  /// даём: причина остаётся в документе смены и в журнале.
+  final String? fiscalGapReason;
+
+  /// Смена закрыта с незакрытым фискальным разрывом.
+  bool get hasFiscalGap => fiscalGapCount > 0;
+
   bool get isOpen => status == kShiftOpen;
   bool get isClosed => status == kShiftClosed;
   String get statusLabel => kShiftStatusLabels[status] ?? status;
@@ -89,6 +108,8 @@ class CashShift {
       expectedAmount: map['expected_amount'] as num?,
       difference: map['difference'] as num?,
       status: map['status']?.toString() ?? kShiftOpen,
+      fiscalGapCount: (map['fiscal_gap_count'] as num?)?.toInt() ?? 0,
+      fiscalGapReason: str(map['fiscal_gap_reason']),
     );
   }
 }

@@ -7,6 +7,7 @@ import '../../../core/utils/date_range.dart';
 import '../../../core/utils/formatters.dart';
 import '../../audit/data/audit_repository.dart';
 import '../domain/cash_shift.dart';
+import '../domain/fiscal.dart';
 import '../domain/cash_withdrawal.dart';
 import 'open_shift.dart';
 import 'payments_repository.dart';
@@ -132,9 +133,21 @@ class CashRepository {
     String shiftId,
     num countedAmount, {
     required num expectedAmount,
+    int fiscalGapCount = 0,
+    String? fiscalGapReason,
   }) async {
     final uid = FirebaseAuth.instance.currentUser?.uid;
     final difference = countedAmount - expectedAmount;
+    // Разрыв фискализации не запирает смену, но и не проходит молча: без
+    // объяснения закрыть нельзя. Кассир не может уйти с открытой сменой —
+    // следующая откроется поверх и сверка развалится, — поэтому выход есть,
+    // но он оставляет след.
+    if (fiscalGapCount > 0 && !isValidFiscalGapReason(fiscalGapReason)) {
+      throw const PaymentException(
+        'В смене есть платежи без номера чека ККМ. Привяжите чеки или '
+        'опишите причину — она останется в журнале смены.',
+      );
+    }
     await _shifts.doc(shiftId).update(<String, dynamic>{
       'status': kShiftClosed,
       'counted_amount': countedAmount,
@@ -142,6 +155,8 @@ class CashRepository {
       'difference': difference,
       'closed_by': uid,
       'closed_at': FieldValue.serverTimestamp(),
+      if (fiscalGapCount > 0) 'fiscal_gap_count': fiscalGapCount,
+      if (fiscalGapCount > 0) 'fiscal_gap_reason': fiscalGapReason!.trim(),
     });
     final diffLabel = difference == 0
         ? 'касса сходится'
@@ -155,11 +170,14 @@ class CashRepository {
       action: 'status_change',
       summary:
           'Закрыта смена · по факту '
-          '${formatMoney(countedAmount.toString())} · $diffLabel',
+          '${formatMoney(countedAmount.toString())} · $diffLabel'
+          '${fiscalGapCount > 0 ? ' · без чека ККМ: $fiscalGapCount' : ''}',
       changes: <String, dynamic>{
         'counted_amount': countedAmount,
         'expected_amount': expectedAmount,
         'difference': difference,
+        if (fiscalGapCount > 0) 'fiscal_gap_count': fiscalGapCount,
+        if (fiscalGapCount > 0) 'fiscal_gap_reason': fiscalGapReason?.trim(),
       },
     );
   }
