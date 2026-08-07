@@ -10,6 +10,7 @@ import '../../../core/widgets/confirm_dialog.dart';
 import '../../../core/widgets/koz_widgets.dart';
 import '../../auth/application/auth_controller.dart';
 import '../data/services_repository.dart';
+import '../../service_costing/presentation/service_materials_sheet.dart';
 import '../domain/service_item.dart';
 
 /// Стандартный набор услуг клиники «Цадмир» для быстрого наполнения прайса.
@@ -119,6 +120,18 @@ class PriceListScreen extends ConsumerWidget {
                               onTap: () => _edit(context, ref, s),
                               child: Row(
                                 children: [
+                                  // Нормы расхода — рядом с ценой, а не в
+                                  // отдельном разделе: себестоимость правят
+                                  // тогда же, когда смотрят на цену.
+                                  IconButton(
+                                    tooltip: 'Нормы расхода',
+                                    icon: const Icon(
+                                      Icons.science_outlined,
+                                      size: 18,
+                                    ),
+                                    onPressed: () =>
+                                        showServiceMaterialsSheet(context, s),
+                                  ),
                                   Expanded(
                                     child: Column(
                                       crossAxisAlignment:

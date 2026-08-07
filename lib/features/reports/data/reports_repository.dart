@@ -4,6 +4,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/utils/date_range.dart';
 import '../../encounters/data/encounters_repository.dart';
 import '../../inventory/data/warehouse_repository.dart';
+import '../../service_costing/data/service_materials_repository.dart';
+import '../../service_costing/domain/service_material.dart';
 import '../../inventory/domain/warehouse_movement.dart';
 import '../../encounters/domain/encounter.dart';
 import '../../orders/data/orders_repository.dart';
@@ -66,6 +68,21 @@ class ReportsRepository {
       'склад',
     );
 
+    // Нормы расхода и цены товаров — для маржи по услуге. Разрез
+    // необязательный: без склада и норм отчёт по деньгам остаётся полным.
+    final materials = await _safe<ServiceMaterial>(
+      () => _ref.read(serviceMaterialsRepositoryProvider).list(),
+      'нормы расхода',
+    );
+    Map<String, num> unitCosts = const <String, num>{};
+    try {
+      unitCosts = await _ref
+          .read(serviceMaterialsRepositoryProvider)
+          .unitCosts();
+    } catch (e) {
+      debugPrint('reports: цены партий недоступны: $e');
+    }
+
     return buildPeriodReport(
       range: range,
       payments: payments,
@@ -75,6 +92,8 @@ class ReportsRepository {
       orders: orders,
       encounters: encounters,
       stockMovements: stock,
+      materials: materials,
+      unitCostOf: (productId) => unitCosts[productId],
     );
   }
 

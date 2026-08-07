@@ -469,6 +469,39 @@ service cloud.firestore {
       allow delete: if isSuper() && sameClinic();
     }
 
+    // ---- нормы расхода на услугу (себестоимость и маржа) ----
+    // Сколько какого товара уходит на одну услугу. Читают все, кто видит
+    // прайс: без норм отчёт по марже показывал бы услугу без себестоимости
+    // как стопроцентно прибыльную.
+    //
+    // Ведёт справочник тот же, кто ведёт прайс (`services.manage`): норма —
+    // это ценообразующая величина, и разводить её с ценой по разным ролям
+    // значит гарантировать расхождение.
+    match /service_materials/{id} {
+      allow read: if (hasPerm('services.read') || hasPerm('inventory.read'))
+        && (sameClinic() || isPlatform());
+      allow create: if hasPerm('services.manage')
+        && request.resource.data.service_id is string
+        && request.resource.data.service_id != ''
+        && request.resource.data.product_id is string
+        && request.resource.data.product_id != ''
+        // Ноль или отрицательная норма молча обнулила бы себестоимость услуги.
+        && request.resource.data.qty_per_service is number
+        && request.resource.data.qty_per_service > 0
+        && createSameClinic();
+      // Услугу и товар менять нельзя: это была бы уже ДРУГАЯ норма, а история
+      // правок связала бы её со старой парой.
+      allow update: if hasPerm('services.manage')
+        && sameClinic() && createSameClinic()
+        && request.resource.data.service_id == resource.data.service_id
+        && request.resource.data.product_id == resource.data.product_id
+        && request.resource.data.qty_per_service is number
+        && request.resource.data.qty_per_service > 0;
+      // Норму можно удалить: в отличие от медицинских записей это настройка,
+      // а не факт о пациенте. Удаление пишется в аудит.
+      allow delete: if hasPerm('services.manage') && sameClinic();
+    }
+
     // ---- касса: смены (открытие/закрытие; учёт append-only) ----
     match /cash_shifts/{id} {
       allow read: if hasPerm('payments.read') && (sameClinic() || isPlatform());

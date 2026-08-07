@@ -10,6 +10,7 @@ import '../../../core/widgets/async_value_widget.dart';
 import '../../../core/widgets/koz_widgets.dart';
 import '../../auth/application/auth_controller.dart';
 import '../data/reports_repository.dart';
+import '../../service_costing/domain/service_material.dart';
 import '../domain/period_report.dart';
 
 String _som(num v) => formatMoney(v.toString());
@@ -79,6 +80,7 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
                       const SizedBox(height: 16),
                       _totals(r),
                       const SizedBox(height: 16),
+                      _marginSection(r),
                       _cogsNotice(r),
                       _table('Выручка по услугам', r.byService, money: true),
                       _unlinkedNotice(r),
@@ -240,6 +242,127 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
     ],
   );
 
+  /// Маржа по услугам — по НОРМАМ расхода.
+  ///
+  /// Себестоимость здесь нормативная, а не фактическая: списание со склада не
+  /// знает, на какую услугу пошло, поэтому привязать конкретные израсходованные
+  /// партии к услуге нечем. Это сказано в подписи прямо — «маржа» без оговорки
+  /// читалась бы как прибыль, а в ней нет ни зарплат, ни аренды.
+  Widget _marginSection(PeriodReport r) {
+    if (r.margins.isEmpty) return const SizedBox.shrink();
+    final s = r.marginSummary;
+    final withNorms = r.margins.where((m) => !m.cost.hasNoNorms).toList();
+    if (withNorms.isEmpty) return const SizedBox.shrink();
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 16),
+      child: AppCard(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                const Expanded(
+                  child: Text(
+                    'Маржа по услугам',
+                    style: TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w700,
+                      color: AppColors.ink,
+                    ),
+                  ),
+                ),
+                Text(
+                  _som(s.margin),
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w800,
+                    color: s.margin < 0 ? AppColors.red : AppColors.green,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 4),
+            Text(
+              'Выручка ${_som(s.revenueCovered)} − расходники '
+              '${_som(s.costCovered)}. Зарплаты, аренда и оборудование сюда '
+              'НЕ входят: это маржа по расходным материалам, а не прибыль.',
+              style: const TextStyle(fontSize: 11.5, color: AppColors.sub),
+            ),
+            const SizedBox(height: 10),
+            for (final m in withNorms) _marginRow(m),
+            // Пока охват неполный, отчёт описывает лишь часть бизнеса, и
+            // молчать об этом нельзя: директор иначе примет долю за целое.
+            if (s.servicesWithoutNorms > 0) ...[
+              const SizedBox(height: 10),
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: AppColors.amberBg,
+                  borderRadius: BorderRadius.circular(AppColors.rField),
+                ),
+                child: Text(
+                  'Нормы расхода заданы не для всех услуг: '
+                  '${s.servicesWithoutNorms} без норм на '
+                  '${_som(s.revenueWithoutNorms)} выручки. Расчёт охватывает '
+                  '${(s.coverage * 100).toStringAsFixed(0)}% выручки периода — '
+                  'остальное в маржу не попало вовсе, а не посчитано с нулевой '
+                  'себестоимостью.',
+                  style: const TextStyle(
+                    fontSize: 11.5,
+                    color: AppColors.amber,
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _marginRow(ServiceMargin m) {
+    final margin = m.margin;
+    final pct = m.marginPercent;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Row(
+        children: [
+          if (m.isLoss) ...[
+            const Icon(Icons.trending_down, size: 16, color: AppColors.red),
+            const SizedBox(width: 6),
+          ],
+          Expanded(
+            child: Text(
+              '${m.serviceName}  ×${m.count}',
+              style: const TextStyle(fontSize: 13),
+            ),
+          ),
+          // Неполная норма помечается прямо в строке: иначе заниженная
+          // себестоимость выглядела бы как высокая маржа.
+          if (!m.cost.complete)
+            const Padding(
+              padding: EdgeInsets.only(right: 8),
+              child: Text(
+                'с/с неполная',
+                style: TextStyle(fontSize: 11, color: AppColors.amber),
+              ),
+            ),
+          Text(
+            margin == null
+                ? '—'
+                : '${_som(margin)}${pct == null ? '' : '  ${pct.toStringAsFixed(0)}%'}',
+            style: TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w600,
+              color: m.isLoss ? AppColors.red : AppColors.ink,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   /// Себестоимость израсходованного — отдельным блоком, а не строкой в итоге.
   ///
   /// Складывать её с расходами нельзя: закупку обычно проводят и кассовым
@@ -395,6 +518,20 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
         ],
       for (final l in r.byService)
         <Object?>['Услуги', l.label, l.count, l.amount],
+      for (final m in r.margins.where((x) => !x.cost.hasNoNorms))
+        <Object?>[
+          'Маржа по услугам',
+          '${m.serviceName}${m.cost.complete ? '' : ' (с/с неполная)'}',
+          m.count,
+          m.margin,
+        ],
+      if (r.marginSummary.servicesWithoutNorms > 0)
+        <Object?>[
+          'Маржа по услугам',
+          'Без норм расхода: ${r.marginSummary.servicesWithoutNorms} услуг',
+          '',
+          r.marginSummary.revenueWithoutNorms,
+        ],
       for (final l in r.byPerformer)
         <Object?>['Специалисты', l.label, l.count, l.amount],
       for (final l in r.expensesByCategory)

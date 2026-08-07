@@ -91,6 +91,15 @@ const STAFF = {
       'audit.read', 'orders.read', 'encounters.read',
     ],
   },
+  // Ресепшен ведёт прайс — и, значит, нормы расхода: норма ценообразующая,
+  // разводить её с ценой по разным ролям значит гарантировать расхождение.
+  receptionA: {
+    clinic_id: CLINIC_A,
+    role: 'Ресепшен',
+    permissions: [
+      'services.read', 'services.manage', 'inventory.read', 'payments.read',
+    ],
+  },
   storekeeperA: {
     clinic_id: CLINIC_A,
     role: 'Кладовщик',
@@ -1248,6 +1257,105 @@ describe('Касса: платёж привязан к настоящей сме
     await assertFails(
       setDoc(doc(ctx('cashierA'), 'payments', 'p-ghost'),
         pay({ shift_id: 'нет-такой-смены' })),
+    );
+  });
+});
+
+describe('Нормы расхода на услугу', () => {
+  const norm = (over = {}) => ({
+    clinic_id: CLINIC_A,
+    service_id: 'svc-oak',
+    service_name: 'ОАК',
+    product_id: 'prod-1',
+    product_name: 'Реактив',
+    qty_per_service: 2,
+    ...over,
+  });
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      await setDoc(doc(db, 'service_materials', 'n1'), norm());
+      await setDoc(doc(db, 'service_materials', 'n-b'), norm({
+        clinic_id: CLINIC_B,
+      }));
+    });
+  });
+
+  it('ведущий прайс заводит норму', async () => {
+    // Норма — ценообразующая величина; разводить её с ценой по разным ролям
+    // значит гарантировать расхождение.
+    await assertSucceeds(
+      setDoc(doc(ctx('receptionA'), 'service_materials', 'n-new'), norm()),
+    );
+  });
+
+  it('нулевая и отрицательная норма отклоняются', async () => {
+    // Ноль молча обнулил бы себестоимость услуги.
+    await assertFails(
+      setDoc(doc(ctx('receptionA'), 'service_materials', 'n-zero'),
+        norm({ qty_per_service: 0 })),
+    );
+    await assertFails(
+      setDoc(doc(ctx('receptionA'), 'service_materials', 'n-neg'),
+        norm({ qty_per_service: -1 })),
+    );
+  });
+
+  it('норма без услуги или без товара отклоняется', async () => {
+    await assertFails(
+      setDoc(doc(ctx('receptionA'), 'service_materials', 'n-nosvc'),
+        norm({ service_id: '' })),
+    );
+    await assertFails(
+      setDoc(doc(ctx('receptionA'), 'service_materials', 'n-noprod'),
+        norm({ product_id: '' })),
+    );
+  });
+
+  it('услугу и товар у существующей нормы менять нельзя', async () => {
+    // Это была бы уже ДРУГАЯ норма, а история правок связала бы её со старой.
+    await assertFails(
+      updateDoc(doc(ctx('receptionA'), 'service_materials', 'n1'), {
+        service_id: 'svc-другая',
+      }),
+    );
+    await assertFails(
+      updateDoc(doc(ctx('receptionA'), 'service_materials', 'n1'), {
+        product_id: 'prod-другой',
+      }),
+    );
+    await assertSucceeds(
+      updateDoc(doc(ctx('receptionA'), 'service_materials', 'n1'), {
+        qty_per_service: 3,
+      }),
+    );
+  });
+
+  it('без права вести прайс норму не завести', async () => {
+    // Кассир видит цены, но не задаёт себестоимость.
+    await assertFails(
+      setDoc(doc(ctx('cashierA'), 'service_materials', 'n-cash'), norm()),
+    );
+  });
+
+  it('склад видит нормы, но не правит', async () => {
+    // Кладовщику норма нужна, чтобы понимать расход; менять её — не его дело.
+    await assertSucceeds(
+      getDoc(doc(ctx('storekeeperA'), 'service_materials', 'n1')),
+    );
+    await assertFails(
+      updateDoc(doc(ctx('storekeeperA'), 'service_materials', 'n1'), {
+        qty_per_service: 99,
+      }),
+    );
+  });
+
+  it('чужая клиника нормы не видит и не правит', async () => {
+    await assertFails(getDoc(doc(ctx('receptionA'), 'service_materials', 'n-b')));
+    await assertFails(
+      setDoc(doc(ctx('receptionA'), 'service_materials', 'n-cross'),
+        norm({ clinic_id: CLINIC_B })),
     );
   });
 });

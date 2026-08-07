@@ -4,6 +4,7 @@ import '../../orders/domain/lab_order.dart';
 import '../../payments/domain/cash_expense.dart';
 import '../../inventory/domain/warehouse_movement.dart';
 import '../../payments/domain/payment.dart';
+import '../../service_costing/domain/service_material.dart';
 import '../../visits/domain/visit.dart';
 
 /// Строка разреза «сколько и на какую сумму».
@@ -49,6 +50,7 @@ class PeriodReport {
     required this.unlinkedRevenue,
     this.costOfGoods = 0,
     this.uncostedWriteOffQty = 0,
+    this.margins = const <ServiceMargin>[],
   });
 
   final DateRange range;
@@ -114,6 +116,14 @@ class PeriodReport {
   /// Себестоимость посчитана для всего, что списали за период.
   bool get cogsComplete => uncostedWriteOffQty <= 0;
 
+  /// Маржа по услугам — считается по НОРМАМ расхода, а не по фактически
+  /// израсходованным партиям: списание со склада не знает, на какую услугу
+  /// пошло. Пустой список — норм не заведено ни для одной услуги периода.
+  final List<ServiceMargin> margins;
+
+  /// Сводка по марже.
+  MarginSummary get marginSummary => summarizeMargins(margins);
+
   /// Итог: приход − возвраты − расходы. Изъятия сюда не входят — это
   /// перемещение денег, а не затрата. Себестоимость тоже не входит,
   /// см. [costOfGoods].
@@ -148,6 +158,8 @@ PeriodReport buildPeriodReport({
   List<LabOrder> orders = const <LabOrder>[],
   List<Encounter> encounters = const <Encounter>[],
   List<WarehouseMovement> stockMovements = const <WarehouseMovement>[],
+  List<ServiceMaterial> materials = const <ServiceMaterial>[],
+  num? Function(String productId)? unitCostOf,
   int newPatients = 0,
 }) {
   final paid = payments.where((p) => !p.isRefunded).toList();
@@ -267,6 +279,26 @@ PeriodReport buildPeriodReport({
     return out;
   }
 
+  // ── Маржа по услугам ──────────────────────────────────────────────────────
+  // Строится из УЖЕ посчитанного разреза по услугам, поэтому количество и
+  // выручка гарантированно те же, что видит директор строкой выше.
+  final serviceLines = lines(services);
+  final margins = (materials.isEmpty || unitCostOf == null)
+      ? const <ServiceMargin>[]
+      : buildServiceMargins(
+          revenueByService: [
+            for (final l in serviceLines)
+              (
+                serviceId: l.key,
+                serviceName: l.label,
+                count: l.count,
+                revenue: l.amount,
+              ),
+          ],
+          materials: materials,
+          unitCostOf: unitCostOf,
+        );
+
   return PeriodReport(
     range: range,
     // ВАЛОВЫЙ приход: без фильтра по статусу. Возвращённые платежи вычитает
@@ -276,7 +308,7 @@ PeriodReport buildPeriodReport({
     refunds: refunds.fold<num>(0, (s, p) => s + p.total),
     expenses: expenses.fold<num>(0, (s, e) => s + e.amount),
     paymentsCount: payments.length,
-    byService: lines(services),
+    byService: serviceLines,
     byPerformer: lines(performers),
     expensesByCategory: [
       for (final e in byCategory.entries)
@@ -297,5 +329,6 @@ PeriodReport buildPeriodReport({
     unlinkedRevenue: unlinked,
     costOfGoods: cogs,
     uncostedWriteOffQty: uncostedQty,
+    margins: margins,
   );
 }
