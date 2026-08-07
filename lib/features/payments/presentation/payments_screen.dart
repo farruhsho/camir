@@ -11,6 +11,7 @@ import '../../../core/utils/error_messages.dart';
 import '../../../core/utils/formatters.dart';
 import '../../../core/utils/input_formatters.dart';
 import '../../../core/widgets/async_value_widget.dart';
+import '../../../core/widgets/confirm_dialog.dart';
 import '../../../core/widgets/detail_sheet.dart';
 import '../../../core/widgets/koz_widgets.dart';
 import '../../auth/application/auth_controller.dart';
@@ -18,6 +19,7 @@ import '../../patients/data/patients_repository.dart';
 import '../../patients/domain/patient.dart';
 import '../data/cash_repository.dart';
 import '../data/expenses_repository.dart';
+import '../data/invoices_repository.dart';
 import '../data/payments_repository.dart';
 import '../data/services_repository.dart';
 import '../domain/cash_expense.dart';
@@ -2193,6 +2195,60 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
     setState(() {});
   }
 
+  /// Выставить счёт вместо оплаты — услуга оказана, деньги придут позже.
+  ///
+  /// В кассу при этом НЕ попадает ничего: счёт не выручка, пока по нему не
+  /// заплатили. Иначе сверка смены показала бы деньги, которых в ящике нет.
+  Future<void> _invoice() async {
+    if (_items.isEmpty) return;
+    final ok = await confirmDialog(
+      context,
+      title: 'Выставить счёт?',
+      message:
+          'Услуги на ${_som(_total)} будут записаны как долг пациента. '
+          'В кассу сейчас ничего не поступает — оплату примете в разделе '
+          '«Долги», целиком или частями.',
+      confirmLabel: 'Выставить',
+      danger: false,
+    );
+    if (!ok || !mounted) return;
+
+    setState(() => _saving = true);
+    try {
+      final invoice = await ref
+          .read(invoicesRepositoryProvider)
+          .create(
+            patientId: _patientId,
+            patientName: _name.text,
+            mrn: _mrn,
+            items: _items,
+            discountReason: _discountReason.text,
+            note: _note.text,
+          );
+      ref.invalidate(debtsProvider);
+      if (mounted) {
+        Navigator.of(context).pop();
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Счёт на ${_som(invoice.total)} выставлен — долг в разделе «Долги»',
+            ),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _saving = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(friendlyError(e)),
+            backgroundColor: AppColors.red,
+          ),
+        );
+      }
+    }
+  }
+
   Future<void> _save() async {
     if (_items.isEmpty || !_balanced) return;
     final entries = _splitEntries;
@@ -2427,6 +2483,14 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
           onPressed: _saving ? null : () => Navigator.pop(context),
           child: const Text('Отмена'),
         ),
+        // Счёт вместо оплаты: услугу оказали, деньги придут потом. Кнопка тут
+        // же, а не в отдельном разделе, — решение «платит сейчас или в долг»
+        // принимается ровно в этот момент, с уже собранным составом услуг.
+        if (_items.isNotEmpty)
+          OutlinedButton(
+            onPressed: (_saving || _discountError != null) ? null : _invoice,
+            child: const Text('В долг'),
+          ),
         FilledButton(
           onPressed: (_saving || !_balanced) ? null : _save,
           child: _saving

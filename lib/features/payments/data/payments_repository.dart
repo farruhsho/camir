@@ -68,6 +68,7 @@ class PaymentsRepository {
     String? note,
     String? fiscalNumber,
     String? discountReason,
+    String? invoiceId,
   }) async {
     // Те же правила независимо проверяет firestore.rules: клиент даёт понятную
     // ошибку, граница — гарантию.
@@ -133,6 +134,7 @@ class PaymentsRepository {
       // конечную сумму, но и то, сколько отдали и почему.
       'gross_total': items.fold<num>(0, (acc, i) => acc + i.gross),
       'discount_reason': ?_trimmedOrNull(discountReason),
+      'invoice_id': ?_trimmedOrNull(invoiceId),
       'day': day,
       'shift_id': ?shiftId,
       'created_by': uid,

@@ -1455,3 +1455,109 @@ describe('Касса: скидки', () => {
     );
   });
 });
+
+describe('Касса: счета и задолженность', () => {
+  // Счёт говорит, что оказано и сколько должны; платёж — сколько денег пришло.
+  // Правка суммы задним числом либо создала бы долг из ничего, либо списала бы
+  // существующий, поэтому состав и сумма неизменны.
+  const inv = (over = {}) => ({
+    clinic_id: CLINIC_A,
+    patient_name: 'Иванов',
+    items: [{ service: 'Пакет', price: 5000, qty: 1 }],
+    total: 5000,
+    gross_total: 5000,
+    status: 'open',
+    day: dayKey(),
+    created_by: 'cashierA',
+    ...over,
+  });
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      await setDoc(doc(db, 'invoices', 'inv-1'), inv());
+      await setDoc(doc(db, 'invoices', 'inv-2'), inv());
+      await setDoc(doc(db, 'invoices', 'inv-3'), inv());
+      await setDoc(doc(db, 'invoices', 'inv-paid'), inv({ status: 'paid' }));
+      await setDoc(doc(db, 'invoices', 'inv-b'), inv({ clinic_id: CLINIC_B }));
+    });
+  });
+
+  it('кассир выставляет счёт', async () => {
+    await assertSucceeds(
+      setDoc(doc(ctx('cashierA'), 'invoices', 'inv-new'), inv()),
+    );
+  });
+
+  it('счёт на ноль или минус не выставить', async () => {
+    await assertFails(
+      setDoc(doc(ctx('cashierA'), 'invoices', 'inv-zero'), inv({ total: 0 })),
+    );
+    await assertFails(
+      setDoc(doc(ctx('cashierA'), 'invoices', 'inv-neg'), inv({ total: -100 })),
+    );
+  });
+
+  it('сумму и состав счёта переписать нельзя', async () => {
+    // По счёту уже могли принять деньги: правка суммы создала бы долг из
+    // ничего или списала бы существующий.
+    await assertFails(
+      updateDoc(doc(ctx('cashierA'), 'invoices', 'inv-1'), {
+        status: 'paid', total: 100,
+      }),
+    );
+    await assertFails(
+      updateDoc(doc(ctx('cashierA'), 'invoices', 'inv-1'), {
+        status: 'paid', items: [{ service: 'Другое', price: 1, qty: 1 }],
+      }),
+    );
+  });
+
+  it('счёт закрывается оплатой', async () => {
+    await assertSucceeds(
+      updateDoc(doc(ctx('cashierA'), 'invoices', 'inv-1'), { status: 'paid' }),
+    );
+  });
+
+  it('аннулировать можно только с причиной', async () => {
+    await assertFails(
+      updateDoc(doc(ctx('cashierA'), 'invoices', 'inv-2'), {
+        status: 'cancelled',
+      }),
+    );
+    await assertSucceeds(
+      updateDoc(doc(ctx('cashierA'), 'invoices', 'inv-2'), {
+        status: 'cancelled', cancel_reason: 'ошибка оформления',
+      }),
+    );
+  });
+
+  it('закрытый счёт не «воскресает»', async () => {
+    // Иначе оплаченный счёт можно было бы снова сделать долгом.
+    await assertFails(
+      updateDoc(doc(ctx('cashierA'), 'invoices', 'inv-paid'), {
+        status: 'open',
+      }),
+    );
+  });
+
+  it('счёт не удаляется даже супер-админом', async () => {
+    // Он основание для долга: убрать бесследно значит переписать историю.
+    await assertFails(deleteDoc(doc(ctx('root'), 'invoices', 'inv-3')));
+  });
+
+  it('чужая клиника счёт не видит и не правит', async () => {
+    await assertFails(getDoc(doc(ctx('cashierA'), 'invoices', 'inv-b')));
+    await assertFails(
+      setDoc(doc(ctx('cashierA'), 'invoices', 'inv-cross'),
+        inv({ clinic_id: CLINIC_B })),
+    );
+  });
+
+  it('без права кассы счёт не завести', async () => {
+    await assertFails(
+      setDoc(doc(ctx('doctorA'), 'invoices', 'inv-doc'),
+        inv({ created_by: 'doctorA' })),
+    );
+  });
+});

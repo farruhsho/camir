@@ -502,6 +502,42 @@ service cloud.firestore {
       return request.resource.data.diff(resource.data).affectedKeys();
     }
 
+    // ---- касса: счета (частичная оплата и задолженность) ----
+    // Счёт говорит, что оказано и сколько должны; платёж — сколько денег
+    // пришло. Долг это разница. Счёт САМ ПО СЕБЕ не выручка и в кассу не
+    // попадает, поэтому проверки дня здесь нет: выставить счёт задним числом
+    // безвредно, деньги от этого не появятся.
+    match /invoices/{id} {
+      allow read: if hasPerm('payments.read') && (sameClinic() || isPlatform());
+      allow create: if hasPerm('payments.create')
+        && request.resource.data.status == 'open'
+        && request.resource.data.created_by == request.auth.uid
+        && request.resource.data.total is number
+        && request.resource.data.total > 0
+        && createSameClinic();
+      // Состав и сумма счёта НЕИЗМЕННЫ: по нему уже могли принять деньги, и
+      // правка суммы задним числом либо создала бы долг из ничего, либо
+      // списала бы существующий. Меняется только статус — по маршруту
+      // open → paid | cancelled, из которых выхода нет.
+      allow update: if hasPerm('payments.create')
+        && sameClinic() && createSameClinic()
+        && resource.data.status == 'open'
+        && request.resource.data.status in ['paid', 'cancelled']
+        && request.resource.data.total == resource.data.total
+        && request.resource.data.items == resource.data.items
+        && request.resource.data.day == resource.data.day
+        && request.resource.data.get('patient_id', '')
+             == resource.data.get('patient_id', '')
+        && request.resource.data.created_by == resource.data.created_by
+        // Аннулирование — только с причиной: счёт это обязательство пациента,
+        // и снять его молча нельзя.
+        && (request.resource.data.status != 'cancelled'
+            || request.resource.data.get('cancel_reason', '').size() >= 3);
+      // Счёт не удаляется даже супер-админом: он основание для долга, и
+      // бесследно убрать его значит переписать историю расчётов.
+      allow delete: if false;
+    }
+
     // ---- касса: прайс-лист услуг (кассир читает, чтобы собрать чек) ----
     match /services/{id} {
       allow read: if (hasPerm('services.read') || hasPerm('payments.create'))

@@ -81,6 +81,14 @@ const kAppDestinations = <AppDestination>[
     '/patients',
     permissions: ['patients.read'],
   ),
+  // Задолженности — незакрытые счета: услуга оказана, деньги не получены.
+  AppDestination(
+    Icons.account_balance_wallet_outlined,
+    Icons.account_balance_wallet,
+    'Долги',
+    '/debts',
+    permissions: ['payments.read'],
+  ),
   // Отчёты — сводка за произвольный период (директорский экран).
   AppDestination(
     Icons.insights_outlined,

@@ -195,6 +195,7 @@ class Payment {
     this.fiscalNumber,
     this.fiscalRefundNumber,
     this.discountReason,
+    this.invoiceId,
   });
 
   final String id;
@@ -252,6 +253,13 @@ class Payment {
   /// объяснения нет, а в отчёте видно только итог. Основание уходит и в
   /// документ, и в журнал аудита.
   final String? discountReason;
+
+  /// Счёт, по которому проведён платёж (`invoices/{id}`).
+  ///
+  /// `null` — обычная разовая оплата: услугу оказали и тут же оплатили
+  /// целиком, счёт для этого заводить незачем. Счёт нужен ровно тогда, когда
+  /// оказанное и полученное расходятся, — то есть при частичной оплате.
+  final String? invoiceId;
 
   /// Сумма скидок по всем строкам чека.
   num get discountTotal => items.fold<num>(0, (s, i) => s + i.discount);
@@ -352,6 +360,7 @@ class Payment {
       fiscalNumber: str(map['fiscal_number']),
       fiscalRefundNumber: str(map['fiscal_refund_number']),
       discountReason: str(map['discount_reason']),
+      invoiceId: str(map['invoice_id']),
     );
   }
 }
