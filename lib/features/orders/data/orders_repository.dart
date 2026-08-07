@@ -246,6 +246,25 @@ class OrdersRepository {
 
   /// Отменяет заказ. Причина обязательна — иначе отмена превращается в способ
   /// молча убрать назначение из отчётности.
+  /// Заказ по id — для скана штрихкода с пробирки.
+  ///
+  /// Точечное чтение, а не поиск по списку: рабочий список показывает только
+  /// ОТКРЫТЫЕ заказы за период, а отсканировать могут пробирку недельной
+  /// давности или уже закрытый заказ — и об этом надо сказать прямо, а не
+  /// «не найдено».
+  ///
+  /// Чужая клиника отсекается ЗДЕСЬ ЖЕ, а не только правилами: правила вернут
+  /// permission-denied, но по нему нельзя отличить «нет доступа» от «нет
+  /// документа», а лаборанту нужен внятный ответ. Настоящая граница всё равно
+  /// в firestore.rules — эта проверка лишь для сообщения.
+  Future<LabOrder?> byId(String id) async {
+    final doc = await _col.doc(id).get();
+    if (!doc.exists) return null;
+    final data = doc.data() ?? const <String, dynamic>{};
+    if (data['clinic_id'] != ClinicScope.current) return null;
+    return LabOrder.fromMap({...data, 'id': doc.id});
+  }
+
   Future<void> cancel(LabOrder order, {required String reason}) {
     final r = reason.trim();
     if (r.isEmpty) {

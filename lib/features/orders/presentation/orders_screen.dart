@@ -8,6 +8,8 @@ import '../../../core/widgets/koz_widgets.dart';
 import '../../auth/application/auth_controller.dart';
 import '../data/orders_repository.dart';
 import '../domain/lab_order.dart';
+import '../domain/specimen_code.dart';
+import 'specimen_label_pdf.dart';
 
 /// Экран «Назначения» — рабочий список исследований.
 ///
@@ -27,6 +29,19 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
   /// Фильтр по статусу; `null` — все открытые.
   String? _status;
   String? _busyId;
+
+  /// Поле для сканера штрихкодов. Сканер работает как HID-клавиатура: он
+  /// «печатает» код в активное поле и жмёт Enter — поэтому отдельного
+  /// плагина не нужно, достаточно обычного TextField с onSubmitted.
+  final _scan = TextEditingController();
+  final _scanFocus = FocusNode();
+
+  @override
+  void dispose() {
+    _scan.dispose();
+    _scanFocus.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -54,6 +69,24 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
       appBar: AppBar(
         title: const Text('Назначения'),
         actions: [
+          IconButton(
+            tooltip: 'Этикетки на пробирки',
+            icon: const Icon(Icons.label_outline, size: 20),
+            onPressed: () {
+              // Печатаем то, что сейчас на экране (с учётом фильтра): у
+              // пациента обычно 2–4 пробирки, и печать по одной гарантирует
+              // путаницу, какая наклейка к какой.
+              final visible = orders.valueOrNull ?? const <LabOrder>[];
+              final items = _status == null
+                  ? visible
+                  : visible.where((o) => o.status == _status).toList();
+              if (items.isEmpty) {
+                _say('Печатать нечего: список пуст.', error: true);
+                return;
+              }
+              _printLabels(items);
+            },
+          ),
           IconButton(
             tooltip: 'Обновить',
             icon: const Icon(Icons.refresh, size: 20),
@@ -84,6 +117,8 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
                         _summary(all, counts),
+                        const SizedBox(height: 12),
+                        _scanField(canWrite),
                         const SizedBox(height: 12),
                         _filters(counts, all.length),
                         const SizedBox(height: 16),
@@ -246,6 +281,118 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
         ),
       ),
     );
+  }
+
+  /// Поле приёма пробирки по штрихкоду.
+  Widget _scanField(bool canWrite) => AppCard(
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        TextField(
+          controller: _scan,
+          focusNode: _scanFocus,
+          decoration: const InputDecoration(
+            labelText: 'Сканировать пробирку',
+            hintText: 'наведите сканер или введите код с этикетки',
+            prefixIcon: Icon(Icons.qr_code_scanner, size: 20),
+            isDense: true,
+          ),
+          textInputAction: TextInputAction.search,
+          onSubmitted: (v) => _onScan(v, canWrite),
+        ),
+        const SizedBox(height: 6),
+        const Text(
+          'Сканер работает как клавиатура: код попадёт в это поле сам. '
+          'Найденный заказ сразу берётся в работу.',
+          style: TextStyle(fontSize: 11.5, color: AppColors.sub),
+        ),
+      ],
+    ),
+  );
+
+  /// Обработка скана: код → заказ → взять в работу.
+  ///
+  /// Каждый отказ объясняется своей причиной. Свести их в одно «не найдено»
+  /// значило бы оставить лаборанта с пробиркой в руке и без понимания, что
+  /// с ней делать: чужая наклейка, вчерашняя проба и уже выполненный заказ —
+  /// это три разные ситуации с тремя разными действиями.
+  Future<void> _onScan(String raw, bool canWrite) async {
+    final value = raw.trim();
+    if (value.isEmpty) return;
+    _scan.clear();
+    // Фокус возвращаем сразу: лаборант сканирует пробирки одну за другой, и
+    // потеря фокуса после первой означала бы, что вторая уедет «в никуда».
+    _scanFocus.requestFocus();
+
+    final id = parseSpecimenCode(value);
+    if (id == null) {
+      _say(
+        'Это не код пробы «Цадмир». Отсканирован чужой штрихкод — '
+        'проверьте, та ли наклейка.',
+        error: true,
+      );
+      return;
+    }
+
+    LabOrder? order;
+    try {
+      order = await ref.read(ordersRepositoryProvider).byId(id);
+    } catch (e) {
+      _say(friendlyError(e), error: true);
+      return;
+    }
+    if (!mounted) return;
+
+    if (order == null) {
+      // Не различаем «нет документа» и «чужая клиника» намеренно: разный ответ
+      // подтвердил бы существование чужой пробы.
+      _say('Заказ по этой наклейке не найден.', error: true);
+      return;
+    }
+    if (order.status == kOrderCancelled) {
+      _say(
+        'Назначение отменено${order.cancelReason != null ? ': ${order.cancelReason}' : ''}. '
+        'Пробу не обрабатывайте.',
+        error: true,
+      );
+      return;
+    }
+    if (order.status == kOrderResulted) {
+      _say(
+        'По этому заказу результат уже внесён (${order.patientName}). '
+        'Возможно, наклейка от старой пробирки.',
+        error: true,
+      );
+      return;
+    }
+    if (order.status == kOrderInProgress) {
+      _say('${order.patientName} — уже в работе.');
+      return;
+    }
+    if (!canWrite) {
+      _say('${order.patientName} · ${order.analysisTypeName}');
+      return;
+    }
+    await _takeInWork(order);
+  }
+
+  void _say(String message, {bool error = false}) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message),
+        backgroundColor: error ? AppColors.red : null,
+      ),
+    );
+  }
+
+  /// Печать этикеток на пробирки для выбранных заказов.
+  Future<void> _printLabels(List<LabOrder> orders) async {
+    try {
+      await printSpecimenLabels(orders);
+    } catch (e) {
+      _say(friendlyError(e), error: true);
+    }
   }
 
   Future<void> _act(
