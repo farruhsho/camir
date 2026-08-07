@@ -67,7 +67,16 @@ class PaymentsRepository {
     Map<String, num>? splits,
     String? note,
     String? fiscalNumber,
+    String? discountReason,
   }) async {
+    // Те же правила независимо проверяет firestore.rules: клиент даёт понятную
+    // ошибку, граница — гарантию.
+    final discountError = validateDiscounts(
+      items: items,
+      reason: discountReason,
+    );
+    if (discountError != null) throw PaymentException(discountError);
+
     final total = items.fold<num>(0, (acc, i) => acc + i.subtotal);
     final uid = FirebaseAuth.instance.currentUser?.uid;
     final name = patientName.trim().isEmpty ? 'Без карты' : patientName.trim();
@@ -97,6 +106,7 @@ class PaymentsRepository {
 
     // Платёж штампуется сменой, в которую он попал: за день с двумя сменами
     // без этого вторая сверка подхватывала бы выручку первой.
+    final discountTotal = items.fold<num>(0, (acc, i) => acc + i.discount);
     final day = todayIso();
     final shiftId = await openShiftId(
       _db,
@@ -119,6 +129,10 @@ class PaymentsRepository {
       // Номер чека ККМ. Пустой не пишем: отсутствие поля означает «чек не
       // привязан», и это должно отличаться от привязанной пустой строки.
       'fiscal_number': ?_trimmedOrNull(fiscalNumber),
+      // Итог до скидок и основание — чтобы отчёт и аудит видели не только
+      // конечную сумму, но и то, сколько отдали и почему.
+      'gross_total': items.fold<num>(0, (acc, i) => acc + i.gross),
+      'discount_reason': ?_trimmedOrNull(discountReason),
       'day': day,
       'shift_id': ?shiftId,
       'created_by': uid,
@@ -132,6 +146,14 @@ class PaymentsRepository {
       summary:
           'Проведён платёж: $name · ${formatMoney(total.toString())} · '
           '${kPayMethodLabels[effectiveMethod] ?? effectiveMethod}',
+      // Скидка попадает в журнал отдельной записью: сумма чека сама по себе
+      // не показывает, что часть денег не взяли и по какому основанию.
+      changes: discountTotal > 0
+          ? <String, dynamic>{
+              'discount': discountTotal,
+              'discount_reason': discountReason?.trim(),
+            }
+          : null,
     );
     final doc = await ref.get();
     return Payment.fromMap({...?doc.data(), 'id': doc.id});

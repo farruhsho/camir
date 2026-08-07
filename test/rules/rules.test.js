@@ -60,8 +60,15 @@ const STAFF = {
     permissions: [
       'payments.read', 'payments.create', 'payments.refund', 'visits.read',
       // Кассир видит назначения, но НЕ создаёт их — это проверяется тестом.
+      // Скидку он тоже не даёт: это отдельное право (разделение обязанностей).
       'orders.read',
     ],
+  },
+  // Кассир со скидочным правом — им обладает Ресепшен.
+  cashierDiscountA: {
+    clinic_id: CLINIC_A,
+    role: 'Ресепшен',
+    permissions: ['payments.read', 'payments.create', 'payments.discount'],
   },
   cashierB: {
     clinic_id: CLINIC_B,
@@ -1356,6 +1363,95 @@ describe('Нормы расхода на услугу', () => {
     await assertFails(
       setDoc(doc(ctx('receptionA'), 'service_materials', 'n-cross'),
         norm({ clinic_id: CLINIC_B })),
+    );
+  });
+});
+
+describe('Касса: скидки', () => {
+  // Скидка — единственный способ легально провести меньше денег, чем стоит
+  // услуга. Поэтому у неё отдельное право и обязательное основание: иначе
+  // сумма меньше, объяснения нет, а в отчёте виден только итог.
+  const pay = (over = {}) => ({
+    clinic_id: CLINIC_A,
+    patient_name: 'Иванов',
+    items: [{ service: 'ОАК', price: 350, qty: 1 }],
+    total: 350,
+    gross_total: 350,
+    method: 'cash',
+    status: 'paid',
+    day: dayKey(),
+    created_by: 'cashierDiscountA',
+    ...over,
+  });
+
+  it('со скидочным правом и основанием чек проходит', async () => {
+    await assertSucceeds(
+      setDoc(doc(ctx('cashierDiscountA'), 'payments', 'd-ok'),
+        pay({ total: 300, gross_total: 350, discount_reason: 'пенсионеру' })),
+    );
+  });
+
+  it('без права на скидку чек со скидкой отклоняется', async () => {
+    await assertFails(
+      setDoc(doc(ctx('cashierA'), 'payments', 'd-noperm'),
+        pay({
+          created_by: 'cashierA', total: 300, gross_total: 350,
+          discount_reason: 'пенсионеру',
+        })),
+    );
+  });
+
+  it('скидка без основания отклоняется', async () => {
+    await assertFails(
+      setDoc(doc(ctx('cashierDiscountA'), 'payments', 'd-noreason'),
+        pay({ total: 300, gross_total: 350 })),
+    );
+    await assertFails(
+      setDoc(doc(ctx('cashierDiscountA'), 'payments', 'd-shortreason'),
+        pay({ total: 300, gross_total: 350, discount_reason: '-' })),
+    );
+  });
+
+  it('«скидка» с отрицательным знаком (наценка) отклоняется', async () => {
+    // gross_total меньше total означал бы наценку мимо прайса.
+    await assertFails(
+      setDoc(doc(ctx('cashierDiscountA'), 'payments', 'd-markup'),
+        pay({ total: 400, gross_total: 350, discount_reason: 'наценка' })),
+    );
+  });
+
+  it('отрицательный итог отклоняется', async () => {
+    // Иначе «продажа» стала бы выдачей денег из кассы.
+    await assertFails(
+      setDoc(doc(ctx('cashierDiscountA'), 'payments', 'd-negative'),
+        pay({ total: -100, gross_total: 350, discount_reason: 'ошибка' })),
+    );
+  });
+
+  it('чек БЕЗ скидки проходит и без скидочного права', async () => {
+    // Обычная работа кассира не должна требовать нового права.
+    await assertSucceeds(
+      setDoc(doc(ctx('cashierA'), 'payments', 'd-plain'),
+        pay({ created_by: 'cashierA' })),
+    );
+  });
+
+  it('возврат не переписывает скидку и её основание', async () => {
+    // Иначе возврат стал бы способом задним числом «объяснить» скидку.
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      await setDoc(doc(c.firestore(), 'payments', 'd-refund'),
+        pay({ total: 300, gross_total: 350, discount_reason: 'пенсионеру' }));
+    });
+    await assertFails(
+      updateDoc(doc(ctx('cashierA'), 'payments', 'd-refund'), {
+        status: 'refunded', refund_day: dayKey(),
+        discount_reason: 'другое основание',
+      }),
+    );
+    await assertFails(
+      updateDoc(doc(ctx('cashierA'), 'payments', 'd-refund'), {
+        status: 'refunded', refund_day: dayKey(), gross_total: 300,
+      }),
     );
   });
 });

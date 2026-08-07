@@ -341,10 +341,47 @@ service cloud.firestore {
         && request.resource.data.created_by == request.auth.uid
         && isCurrentDay(request.resource.data.get('day', ''))
         && validShiftRef()
+        && validDiscount()
         && createSameClinic();
       // Правок ровно две, и обе узкие: возврат и одноразовая привязка чека ККМ.
       allow update: if refundUpdate() || fiscalAttachUpdate();
       allow delete: if isSuper() && sameClinic();
+    }
+
+    // Скидка — отдельное право и обязательное основание.
+    //
+    // Почему это граница, а не удобство: скидка уменьшает сумму чека, то есть
+    // это единственный способ легально провести меньше денег, чем стоит услуга.
+    // Без права и без основания она превращается в канал вывода: сумма меньше,
+    // объяснения нет, а в отчёте видно только итог.
+    //
+    // Величину скидки по строкам правила проверить не могут (items — массив
+    // карт, обойти его в языке правил нечем), поэтому здесь стоит то, что
+    // проверяемо: право, основание и неотрицательный итог. Построчную проверку
+    // делает `validateDiscounts` в домене — и она покрыта тестами.
+    function validDiscount() {
+      // Два инварианта БЕЗУСЛОВНЫ — они верны и для чека без скидки:
+      //   * итог не отрицателен (иначе «продажа» стала бы выдачей денег);
+      //   * итог до скидок не МЕНЬШЕ итога к оплате.
+      // Второй ловит наценку, проведённую мимо прайса. Первая версия проверяла
+      // его только внутри ветки «есть скидка», и наценка проскакивала: при
+      // gross < total признак скидки ложен, и проверка не выполнялась вовсе.
+      return request.resource.data.total >= 0
+        && grossTotal() >= request.resource.data.total
+        && (!hasDiscount()
+            || (hasPerm('payments.discount')
+                && request.resource.data.get('discount_reason', '').size() >= 3));
+    }
+
+    // Итог до скидок. Отсутствие поля означает «скидки не было», поэтому
+    // умолчание — сам итог, а не ноль: иначе legacy-чек не прошёл бы проверку.
+    function grossTotal() {
+      return request.resource.data.get(
+        'gross_total', request.resource.data.total);
+    }
+
+    function hasDiscount() {
+      return grossTotal() > request.resource.data.total;
     }
 
     // Смена, в которую клиент записывает платёж, обязана существовать, быть
@@ -404,6 +441,12 @@ service cloud.firestore {
         // бы подменить номер уже фискализированной продажи.
         && request.resource.data.get('fiscal_number', '')
              == resource.data.get('fiscal_number', '')
+        // Скидка и её основание при возврате тоже неизменны: иначе возврат стал
+        // бы способом задним числом «объяснить» уже проведённую скидку.
+        && request.resource.data.get('gross_total', 0)
+             == resource.data.get('gross_total', 0)
+        && request.resource.data.get('discount_reason', '')
+             == resource.data.get('discount_reason', '')
         && sameClinic()
         && createSameClinic();
     }

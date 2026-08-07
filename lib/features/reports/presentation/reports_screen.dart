@@ -237,6 +237,13 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
         children: [
           Pill(label: 'Платежей: ${r.paymentsCount}'),
           Pill(label: 'Средний чек: ${_som(r.averageCheck)}'),
+          if (r.discounts > 0)
+            Pill(
+              label:
+                  'Скидки: ${_som(r.discounts)} '
+                  '(${(r.discountShare * 100).toStringAsFixed(1)}% от прайса, '
+                  'чеков: ${r.discountedChecks})',
+            ),
         ],
       ),
     ],
@@ -500,6 +507,15 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
       <Object?>['Итоги', 'Возвраты', '', r.refunds],
       <Object?>['Итоги', 'Расходы', '', r.expenses],
       <Object?>['Итоги', 'Итог', '', r.net],
+      if (r.discounts > 0) ...[
+        <Object?>[
+          'Итоги',
+          'По прайсу (до скидок)',
+          '',
+          r.revenueBeforeDiscounts,
+        ],
+        <Object?>['Итоги', 'Скидки', r.discountedChecks, r.discounts],
+      ],
       if (r.unlinkedRevenue > 0)
         <Object?>['Итоги', 'Не разложено по прайсу', '', r.unlinkedRevenue],
       if (r.costOfGoods > 0)

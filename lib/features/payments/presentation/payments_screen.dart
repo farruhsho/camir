@@ -807,9 +807,18 @@ class _PaymentTile extends StatelessWidget {
         for (final it in p.items)
           DetailRow(
             it.service,
-            '${_som(it.price)} × ${it.qty} = ${_som(it.subtotal)}',
+            '${_som(it.price)} × ${it.qty}'
+            // Скидку показываем прямо в строке услуги: иначе в карточке
+            // платежа видно только «взяли меньше», без объяснения почему.
+            '${it.hasDiscount ? ' − ${_som(it.discount)}' : ''}'
+            ' = ${_som(it.subtotal)}',
           ),
         const DetailRow.section('Оплата'),
+        if (p.hasDiscount) ...[
+          DetailRow('По прайсу', _som(p.grossTotal)),
+          DetailRow('Скидка', '− ${_som(p.discountTotal)}'),
+          DetailRow('Основание скидки', p.discountReason ?? '—', strong: true),
+        ],
         DetailRow('Итого', _som(p.total), strong: true),
         DetailRow('Способ оплаты', p.methodLabel),
         DetailRow('Статус', p.statusLabel),
@@ -947,6 +956,119 @@ class _PaymentTile extends StatelessWidget {
           ],
         ),
       ),
+    );
+  }
+}
+
+/// Сумма в том виде, в каком её ждёт поле ввода: целые — без хвоста «.0».
+String _moneyText(num v) =>
+    v == v.truncateToDouble() ? v.toInt().toString() : v.toString();
+
+/// Скидка на строку чека.
+///
+/// Ввод — процентом или суммой: кассир думает «минус 10%», а бухгалтерия
+/// считает деньгами. Возвращается всегда СУММА: восстановленная из процента
+/// она разошлась бы с пробитым чеком на копейки.
+class _DiscountDialog extends StatefulWidget {
+  const _DiscountDialog({required this.item});
+
+  final PaymentItem item;
+
+  @override
+  State<_DiscountDialog> createState() => _DiscountDialogState();
+}
+
+class _DiscountDialogState extends State<_DiscountDialog> {
+  late final _amount = TextEditingController(
+    text: widget.item.discount > 0 ? _moneyText(widget.item.discount) : '',
+  );
+
+  @override
+  void dispose() {
+    _amount.dispose();
+    super.dispose();
+  }
+
+  num get _value => num.tryParse(_amount.text.trim().replaceAll(',', '.')) ?? 0;
+
+  void _setPercent(int percent) {
+    // Округляем до сома: тыйыны в чеке всё равно не пробиваются.
+    final v = (widget.item.gross * percent / 100).roundToDouble();
+    setState(() => _amount.text = _moneyText(v));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final it = widget.item;
+    final over = _value > it.gross;
+    return AlertDialog(
+      title: const Text('Скидка'),
+      content: SizedBox(
+        width: 380,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              '${it.service} · ${_som(it.gross)}',
+              style: const TextStyle(
+                fontWeight: FontWeight.w700,
+                color: AppColors.ink,
+              ),
+            ),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              children: [
+                for (final p in const <int>[5, 10, 15, 20, 50])
+                  ActionChip(
+                    label: Text('−$p%'),
+                    onPressed: () => _setPercent(p),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _amount,
+              autofocus: true,
+              keyboardType: const TextInputType.numberWithOptions(
+                decimal: true,
+              ),
+              inputFormatters: money(),
+              onChanged: (_) => setState(() {}),
+              decoration: const InputDecoration(
+                labelText: 'Скидка, сом',
+                isDense: true,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              over
+                  ? 'Скидка больше стоимости услуги — чек ушёл бы в минус.'
+                  : 'К оплате: ${_som(it.gross - _value)}',
+              style: TextStyle(
+                fontSize: 12,
+                color: over ? AppColors.red : AppColors.sub,
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Отмена'),
+        ),
+        if (it.discount > 0)
+          TextButton(
+            onPressed: () => Navigator.pop(context, 0),
+            child: const Text('Убрать'),
+          ),
+        FilledButton(
+          onPressed: over ? null : () => Navigator.pop(context, _value),
+          child: const Text('Применить'),
+        ),
+      ],
     );
   }
 }
@@ -1839,6 +1961,7 @@ class _NewPaymentDialog extends ConsumerStatefulWidget {
 class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
   final _name = TextEditingController();
   final List<PaymentItem> _items = <PaymentItem>[];
+  final _discountReason = TextEditingController();
   final _note = TextEditingController();
   String? _patientId;
   String? _mrn;
@@ -1858,6 +1981,26 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
   bool _splitTouched = false;
 
   num get _total => _items.fold<num>(0, (s, i) => s + i.subtotal);
+  num get _discountTotal => _items.fold<num>(0, (s, i) => s + i.discount);
+
+  /// Право давать скидку — отдельное от права проводить платежи: скидка это
+  /// единственный способ легально взять меньше, чем стоит услуга.
+  bool get _canDiscount =>
+      ref.read(authControllerProvider).user?.can('payments.discount') ?? false;
+
+  /// Скидка на строку. Вводится процентом (так о ней думают), но хранится
+  /// суммой: из процента сумма восстанавливается с расхождением в копейках,
+  /// а они потом не сходятся в кассе.
+  Future<void> _setDiscount(int i) async {
+    final it = _items[i];
+    final result = await showDialog<num>(
+      context: context,
+      builder: (_) => _DiscountDialog(item: it),
+    );
+    if (result == null) return;
+    setState(() => _items[i] = it.copyWith(discount: result));
+    _syncDefaultSplit();
+  }
 
   num _amt(TextEditingController c) =>
       num.tryParse(c.text.trim().replaceAll(',', '.')) ?? 0;
@@ -1874,15 +2017,19 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
   };
 
   /// Можно проводить: есть услуги и ненулевые способы точно покрывают итог.
+  /// Ошибка по скидкам, мешающая провести чек (`null` — всё в порядке).
+  String? get _discountError =>
+      validateDiscounts(items: _items, reason: _discountReason.text);
+
   bool get _balanced =>
       _items.isNotEmpty &&
       _total > 0 &&
+      _discountError == null &&
       _splitEntries.isNotEmpty &&
       sameMoney(_distributed, _total);
 
   /// Денежное значение для префилла поля (без лишних нулей дробной части).
-  String _moneyInput(num v) =>
-      v == v.truncateToDouble() ? v.toInt().toString() : v.toString();
+  String _moneyInput(num v) => _moneyText(v);
 
   @override
   void initState() {
@@ -1898,6 +2045,7 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
     _cash.dispose();
     _card.dispose();
     _transfer.dispose();
+    _discountReason.dispose();
     super.dispose();
   }
 
@@ -2066,6 +2214,7 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
             patientName: _name.text,
             mrn: _mrn,
             items: _items,
+            discountReason: _discountReason.text,
             method: method,
             splits: splits,
             note: _note.text,
@@ -2185,6 +2334,43 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
                   ),
                 ],
               ),
+              if (_discountTotal > 0) ...[
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    const Expanded(
+                      child: Text(
+                        'Скидка',
+                        style: TextStyle(color: AppColors.sub),
+                      ),
+                    ),
+                    Text(
+                      '− ${_som(_discountTotal)}',
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w700,
+                        color: AppColors.accent,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: _discountReason,
+                  maxLength: 120,
+                  onChanged: (_) => setState(() {}),
+                  decoration: const InputDecoration(
+                    labelText: 'Основание скидки',
+                    hintText: 'пенсионеру, сотруднику, акция…',
+                    isDense: true,
+                    counterText: '',
+                  ),
+                ),
+                const Text(
+                  'Обязательно: основание попадёт в чек и в журнал. Без него '
+                  'скидка — это просто меньше денег в кассе без объяснения.',
+                  style: TextStyle(fontSize: 11.5, color: AppColors.sub),
+                ),
+              ],
               const SizedBox(height: 16),
               const Align(
                 alignment: Alignment.centerLeft,
@@ -2288,13 +2474,41 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
             onPressed: () => _setQty(i, 1),
           ),
           SizedBox(
-            width: 80,
-            child: Text(
-              _som(it.subtotal),
-              textAlign: TextAlign.right,
-              style: const TextStyle(fontWeight: FontWeight.w600),
+            width: 88,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                Text(
+                  _som(it.subtotal),
+                  textAlign: TextAlign.right,
+                  style: const TextStyle(fontWeight: FontWeight.w600),
+                ),
+                // Прайсовую цену показываем зачёркнутой рядом со скидочной:
+                // иначе в чеке не видно, что скидка вообще была.
+                if (it.hasDiscount)
+                  Text(
+                    _som(it.gross),
+                    textAlign: TextAlign.right,
+                    style: const TextStyle(
+                      fontSize: 11,
+                      color: AppColors.muted,
+                      decoration: TextDecoration.lineThrough,
+                    ),
+                  ),
+              ],
             ),
           ),
+          if (_canDiscount)
+            IconButton(
+              visualDensity: VisualDensity.compact,
+              tooltip: 'Скидка',
+              icon: Icon(
+                Icons.percent,
+                size: 18,
+                color: it.hasDiscount ? AppColors.accent : null,
+              ),
+              onPressed: () => _setDiscount(i),
+            ),
           IconButton(
             visualDensity: VisualDensity.compact,
             icon: const Icon(Icons.delete_outline, size: 20),

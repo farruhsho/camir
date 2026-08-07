@@ -22,6 +22,31 @@ const Map<String, String> kPayMethodLabels = <String, String>{
 /// Порядок способов для выпадашки (одиночный выбор — без [kPayMixed]).
 const List<String> kPayMethods = <String>[kPayCash, kPayCard, kPayTransfer];
 
+/// Проверяет скидки чека и возвращает человеческую ошибку либо `null`.
+///
+/// Чистая функция: те же правила независимо проверяют firestore.rules, поэтому
+/// обойти их, дёрнув Firestore мимо приложения, нельзя.
+String? validateDiscounts({
+  required List<PaymentItem> items,
+  required String? reason,
+}) {
+  for (final i in items) {
+    if (i.discount < 0) {
+      return 'Скидка не может быть отрицательной.';
+    }
+    // Скидка больше стоимости строки означала бы отрицательный чек — то есть
+    // выдачу денег из кассы под видом продажи.
+    if (i.discount > i.gross) {
+      return 'Скидка на «${i.service}» больше стоимости услуги.';
+    }
+  }
+  final total = items.fold<num>(0, (s, i) => s + i.discount);
+  if (total > 0 && (reason == null || reason.trim().length < 3)) {
+    return 'Укажите основание скидки — оно попадёт в чек и в журнал.';
+  }
+  return null;
+}
+
 /// Считает две денежные суммы равными с точностью до тыйына (страхует от
 /// накопленной погрешности `double` при сравнении «распределено == итог»).
 bool sameMoney(num a, num b) => (a - b).abs() < 0.005;
@@ -56,6 +81,7 @@ class PaymentItem {
     this.serviceId,
     this.performerId,
     this.performerName,
+    this.discount = 0,
   });
 
   /// Название услуги — остаётся как есть: чек должен читаться и тогда, когда
@@ -71,13 +97,33 @@ class PaymentItem {
   final String? performerId;
   final String? performerName;
 
-  /// Сумма строки (цена × количество).
-  num get subtotal => price * qty;
+  /// Скидка на строку — АБСОЛЮТНАЯ сумма в сомах, а не процент.
+  ///
+  /// Процент удобен при вводе, но хранить его нельзя: 33% от 350 — это
+  /// бесконечная дробь, и восстановленная из процента сумма разошлась бы с
+  /// пробитым чеком на копейки, которые потом не сходятся в кассе. Поэтому
+  /// процент живёт только в форме ввода, а в документ попадают деньги.
+  ///
+  /// До появления этого поля скидку делали «своей услугой» с уменьшенной ценой:
+  /// она была невидима для отчётности, аудита и расчёта маржи.
+  final num discount;
+
+  /// Стоимость строки ДО скидки.
+  num get gross => price * qty;
+
+  /// Сумма строки к оплате (цена × количество − скидка).
+  num get subtotal => gross - discount;
+
+  /// Скидка в процентах — для показа. `0`, когда скидки нет.
+  double get discountPercent => gross == 0 ? 0 : (discount / gross) * 100;
+
+  bool get hasDiscount => discount > 0;
 
   Map<String, dynamic> toMap() => <String, dynamic>{
     'service': service,
     'price': price,
     'qty': qty,
+    if (discount > 0) 'discount': discount,
     if (serviceId != null && serviceId!.isNotEmpty) 'service_id': serviceId,
     if (performerId != null && performerId!.isNotEmpty)
       'performer_id': performerId,
@@ -92,6 +138,7 @@ class PaymentItem {
     String? serviceId,
     String? performerId,
     String? performerName,
+    num? discount,
   }) => PaymentItem(
     service: service ?? this.service,
     price: price ?? this.price,
@@ -99,6 +146,7 @@ class PaymentItem {
     serviceId: serviceId ?? this.serviceId,
     performerId: performerId ?? this.performerId,
     performerName: performerName ?? this.performerName,
+    discount: discount ?? this.discount,
   );
 
   factory PaymentItem.fromMap(Map<String, dynamic> m) {
@@ -114,6 +162,7 @@ class PaymentItem {
       serviceId: str(m['service_id']),
       performerId: str(m['performer_id']),
       performerName: str(m['performer_name']),
+      discount: (m['discount'] as num?) ?? 0,
     );
   }
 }
@@ -145,6 +194,7 @@ class Payment {
     this.refundReason,
     this.fiscalNumber,
     this.fiscalRefundNumber,
+    this.discountReason,
   });
 
   final String id;
@@ -195,6 +245,21 @@ class Payment {
   /// поэтому и номер отдельный: один и тот же номер на продажу и возврат
   /// означал бы, что возврат не пробит.
   final String? fiscalRefundNumber;
+
+  /// Основание скидки — обязательно, когда скидка есть.
+  ///
+  /// Без него «скидка 50%» превращается в канал вывода денег: сумма меньше,
+  /// объяснения нет, а в отчёте видно только итог. Основание уходит и в
+  /// документ, и в журнал аудита.
+  final String? discountReason;
+
+  /// Сумма скидок по всем строкам чека.
+  num get discountTotal => items.fold<num>(0, (s, i) => s + i.discount);
+
+  /// Стоимость чека ДО скидок.
+  num get grossTotal => items.fold<num>(0, (s, i) => s + i.gross);
+
+  bool get hasDiscount => discountTotal > 0;
 
   bool get isRefunded => status == kPayRefunded;
 
@@ -286,6 +351,7 @@ class Payment {
       refundReason: str(map['refund_reason']),
       fiscalNumber: str(map['fiscal_number']),
       fiscalRefundNumber: str(map['fiscal_refund_number']),
+      discountReason: str(map['discount_reason']),
     );
   }
 }

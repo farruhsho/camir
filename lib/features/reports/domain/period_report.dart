@@ -51,6 +51,8 @@ class PeriodReport {
     this.costOfGoods = 0,
     this.uncostedWriteOffQty = 0,
     this.margins = const <ServiceMargin>[],
+    this.discounts = 0,
+    this.discountedChecks = 0,
   });
 
   final DateRange range;
@@ -123,6 +125,23 @@ class PeriodReport {
 
   /// Сводка по марже.
   MarginSummary get marginSummary => summarizeMargins(margins);
+
+  /// Сумма скидок за период.
+  ///
+  /// Ради этой строки скидки и сделаны полем, а не «своей услугой» с
+  /// уменьшенной ценой: так они были невидимы для отчётности и аудита, и
+  /// вопрос «сколько мы раздали скидками за месяц» был неотвечаем.
+  final num discounts;
+
+  /// Сколько чеков прошло со скидкой.
+  final int discountedChecks;
+
+  /// Приход, если бы скидок не давали. [revenue] уже за их вычетом.
+  num get revenueBeforeDiscounts => revenue + discounts;
+
+  /// Доля скидок от прайсовой стоимости оказанного.
+  double get discountShare =>
+      revenueBeforeDiscounts == 0 ? 0 : discounts / revenueBeforeDiscounts;
 
   /// Итог: приход − возвраты − расходы. Изъятия сюда не входят — это
   /// перемещение денег, а не затрата. Себестоимость тоже не входит,
@@ -330,5 +349,10 @@ PeriodReport buildPeriodReport({
     costOfGoods: cogs,
     uncostedWriteOffQty: uncostedQty,
     margins: margins,
+    // По ВСЕМ платежам периода, а не только по неотменённым: скидку дали и
+    // тогда, когда чек потом вернули, — и в разговоре «сколько раздали» это
+    // считается.
+    discounts: payments.fold<num>(0, (s, p) => s + p.discountTotal),
+    discountedChecks: payments.where((p) => p.hasDiscount).length,
   );
 }

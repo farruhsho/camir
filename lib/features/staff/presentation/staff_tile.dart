@@ -57,6 +57,7 @@ const Map<String, String> kPermissionLabels = <String, String>{
   'payments.read': 'Касса: просмотр',
   'payments.create': 'Касса: приём оплаты',
   'payments.refund': 'Касса: возвраты',
+  'payments.discount': 'Касса: скидки',
   'services.read': 'Услуги: просмотр',
   'services.manage': 'Услуги: управление',
   'audit.read': 'Журнал: просмотр',
