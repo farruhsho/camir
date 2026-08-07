@@ -11,12 +11,19 @@ import '../../../core/widgets/detail_sheet.dart';
 import '../../../core/widgets/koz_widgets.dart';
 import '../../analyses/data/analyses_repository.dart';
 import '../../analyses/domain/analysis_record.dart';
+import '../../analyses/domain/trend.dart';
 import '../../auth/application/auth_controller.dart';
+import '../../encounters/data/encounters_repository.dart';
+import '../../encounters/domain/encounter.dart';
+import '../../encounters/presentation/encounter_screen.dart';
 import '../../fibroscan/data/fibroscan_repository.dart';
 import '../../fibroscan/domain/fibroscan_record.dart';
+import '../../icd/data/icd_repository.dart';
+import '../../icd/domain/icd_code.dart';
 import '../data/patients_repository.dart';
 import '../domain/patient.dart';
 import 'birth_date_field.dart';
+import 'patient_trend_card.dart';
 
 /// Текущий поисковый запрос по картотеке (дебаунсится экраном).
 final patientsQueryProvider = StateProvider.autoDispose<String>((ref) => '');
@@ -89,6 +96,14 @@ class PatientsScreen extends ConsumerStatefulWidget {
 
 class _PatientsScreenState extends ConsumerState<PatientsScreen> {
   final _searchController = TextEditingController();
+
+  /// Когортный фильтр: код МКБ-10 или `null` — все пациенты.
+  ///
+  /// Отвечает на вопрос, который до появления кода был неотвечаем в принципе:
+  /// «сколько у нас пациентов с ВГС». Фильтр применяется НА КЛИЕНТЕ поверх уже
+  /// загруженной выборки — отдельный индекс и запрос под каждую когорту не
+  /// нужны, а картотека центра в такую выборку укладывается.
+  String? _cohort;
   Timer? _debounce;
 
   @override
@@ -150,11 +165,15 @@ class _PatientsScreenState extends ConsumerState<PatientsScreen> {
                 ),
               ),
             ),
+            _cohortBar(),
             Expanded(
               child: AsyncValueWidget<List<Patient>>(
                 value: stable,
                 onRetry: () => ref.invalidate(patientsListProvider),
-                builder: (items) {
+                builder: (all) {
+                  final items = _cohort == null
+                      ? all
+                      : all.where((p) => p.icdCode == _cohort).toList();
                   if (items.isEmpty) {
                     return const Center(
                       child: Text(
@@ -174,6 +193,59 @@ class _PatientsScreenState extends ConsumerState<PatientsScreen> {
             ),
           ],
         ),
+      ),
+    );
+  }
+
+  /// Полоса когорт: диагнозы, которые РЕАЛЬНО встречаются в загруженной
+  /// выборке, с числом пациентов. Показывать все коды справочника нельзя —
+  /// половина кнопок вела бы в пустой список.
+  Widget _cohortBar() {
+    final all = ref.watch(patientsListProvider).valueOrNull;
+    if (all == null || all.isEmpty) return const SizedBox.shrink();
+
+    final counts = <String, int>{};
+    for (final p in all) {
+      final c = p.icdCode;
+      if (c != null && c.isNotEmpty) counts[c] = (counts[c] ?? 0) + 1;
+    }
+    if (counts.isEmpty) return const SizedBox.shrink();
+
+    final codes = ref.watch(activeIcdCodesProvider).valueOrNull;
+    String titleFor(String code) {
+      final match = codes?.where((c) => c.code == code);
+      return (match == null || match.isEmpty) ? code : match.first.display;
+    }
+
+    final ordered = counts.keys.toList()..sort();
+    return SizedBox(
+      height: 48,
+      child: ListView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(right: 8),
+            child: ChoiceChip(
+              label: Text('Все · ${all.length}'),
+              selected: _cohort == null,
+              onSelected: (_) => setState(() => _cohort = null),
+            ),
+          ),
+          for (final code in ordered)
+            Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: Tooltip(
+                message: titleFor(code),
+                child: ChoiceChip(
+                  label: Text('$code · ${counts[code]}'),
+                  selected: _cohort == code,
+                  onSelected: (_) =>
+                      setState(() => _cohort = _cohort == code ? null : code),
+                ),
+              ),
+            ),
+        ],
       ),
     );
   }
@@ -283,6 +355,10 @@ class _PatientCardPageState extends ConsumerState<_PatientCardPage> {
           children: [
             _header(),
             const SizedBox(height: 16),
+            // Динамика — ВЫШЕ журналов: врач сначала смотрит, куда движется
+            // пациент, и лишь потом разбирает отдельные записи.
+            _trendSection(analyses, fibroscan),
+            _encountersSection(),
             _fibroscanSection(fibroscan),
             const SizedBox(height: 16),
             _analysesSection(analyses),
@@ -290,6 +366,170 @@ class _PatientCardPageState extends ConsumerState<_PatientCardPage> {
         ),
       ),
     );
+  }
+
+  /// График динамики по объединённым данным анализов и фиброскана.
+  ///
+  /// Рисуется, только когда ОБА источника загружены: смешивать загруженное с
+  /// ещё не пришедшим — значит показать врачу неполный ряд как полный.
+  Widget _trendSection(
+    AsyncValue<List<AnalysisRecord>> analyses,
+    AsyncValue<List<FibroscanRecord>> fibroscan,
+  ) {
+    final a = analyses.valueOrNull;
+    final f = fibroscan.valueOrNull;
+    if (a == null || f == null) return const SizedBox.shrink();
+    final series = buildTrendSeries(analyses: a, fibroscans: f);
+    if (series.every((s) => !s.hasDynamics)) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 16),
+      child: PatientTrendCard(series: series),
+    );
+  }
+
+  /// Секция «Приёмы врача» — первая настоящая ЭМК в карте.
+  ///
+  /// До неё «историей» пациента были два плоских журнала: анализы и фиброскан.
+  /// Осмотра, жалоб, анамнеза и диагноза не существовало вовсе.
+  Widget _encountersSection() {
+    final user = ref.watch(authControllerProvider).user;
+    if (!(user?.can('encounters.read') ?? false)) {
+      return const SizedBox.shrink();
+    }
+    final canWrite = user?.can('encounters.write') ?? false;
+    final encounters = ref.watch(patientEncountersProvider(_patient.id));
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 16),
+      child: AppCard(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                const Icon(
+                  Icons.medical_services_outlined,
+                  size: 20,
+                  color: AppColors.accent,
+                ),
+                const SizedBox(width: 8),
+                const Expanded(
+                  child: Text(
+                    'Приёмы врача',
+                    style: TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w700,
+                      color: AppColors.ink,
+                    ),
+                  ),
+                ),
+                if (canWrite)
+                  TextButton.icon(
+                    onPressed: _startEncounter,
+                    icon: const Icon(Icons.add, size: 18),
+                    label: const Text('Начать приём'),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            encounters.when(
+              loading: () => const Padding(
+                padding: EdgeInsets.symmetric(vertical: 16),
+                child: Center(child: CircularProgressIndicator()),
+              ),
+              error: (e, _) => Text(
+                friendlyError(e),
+                style: const TextStyle(fontSize: 12, color: AppColors.red),
+              ),
+              data: (items) => items.isEmpty
+                  ? const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 12),
+                      child: Text(
+                        'Приёмов ещё не было',
+                        style: TextStyle(color: AppColors.sub),
+                      ),
+                    )
+                  : Column(
+                      children: [for (final e in items) _encounterTile(e)],
+                    ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _encounterTile(Encounter e) => Padding(
+    padding: const EdgeInsets.only(bottom: 8),
+    child: AppCard(
+      padding: const EdgeInsets.all(12),
+      onTap: () => _openEncounter(e),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  e.summary,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w600,
+                    color: AppColors.ink,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  children: [
+                    Pill(
+                      label: _dmy(DateTime.tryParse(e.day) ?? DateTime.now()),
+                    ),
+                    if (e.icdCode != null) Pill(label: e.icdCode!),
+                    if (e.doctorName != null) Pill(label: e.doctorName!),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          StatusBadge(e.statusLabel, kind: e.statusKind),
+        ],
+      ),
+    ),
+  );
+
+  Future<void> _startEncounter() async {
+    final me = ref.read(authControllerProvider).user;
+    try {
+      final created = await ref
+          .read(encountersRepositoryProvider)
+          .create(
+            patientId: _patient.id,
+            patientName: _patient.fullName,
+            mrn: _patient.mrn,
+            doctorName: me?.fullName,
+          );
+      ref.invalidate(patientEncountersProvider(_patient.id));
+      if (mounted) await _openEncounter(created);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(friendlyError(e)),
+            backgroundColor: AppColors.red,
+          ),
+        );
+      }
+    }
+  }
+
+  Future<void> _openEncounter(Encounter e) async {
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(builder: (_) => EncounterScreen(encounter: e)),
+    );
+    ref.invalidate(patientEncountersProvider(_patient.id));
   }
 
   Widget _header() {
@@ -303,6 +543,19 @@ class _PatientCardPageState extends ConsumerState<_PatientCardPage> {
               ? '${_patient.birthDisplay} · $age ${yearsWord(age)}'
               : _patient.birthDisplay,
         ),
+      // Пол показываем ТОЛЬКО когда он заполнен: у карт, заведённых до
+      // появления поля, «Не указан» был бы шумом на каждой карточке.
+      if (_patient.sex != null) _infoChip(Icons.wc_outlined, _patient.sexLabel),
+      if (_patient.icdCode != null)
+        _infoChip(Icons.medical_information_outlined, _patient.icdCode!),
+      if (_patient.bloodDisplay != null)
+        _infoChip(Icons.bloodtype_outlined, _patient.bloodDisplay!),
+      if (_patient.address != null)
+        _infoChip(Icons.home_outlined, _patient.address!),
+      if (_patient.pin != null)
+        _infoChip(Icons.badge_outlined, 'ПИН ${_patient.pin}'),
+      if (_patient.email != null)
+        _infoChip(Icons.mail_outline, _patient.email!),
       if (_patient.phone != null)
         _infoChip(Icons.phone_outlined, _patient.phone!),
       if (_patient.referralLabel != null)
@@ -349,6 +602,41 @@ class _PatientCardPageState extends ConsumerState<_PatientCardPage> {
               ),
             ],
           ),
+          // Аллергии — не «ещё одно поле», а то, что обязано попасться врачу
+          // на глаза ДО назначения, поэтому это плашка над чипами, а не чип
+          // среди прочих.
+          if (_patient.hasAllergies) ...[
+            const SizedBox(height: 12),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: AppColors.redBg,
+                borderRadius: BorderRadius.circular(AppColors.rField),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Icon(
+                    Icons.warning_amber_rounded,
+                    size: 18,
+                    color: AppColors.red,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'Аллергия: ${_patient.allergies}',
+                      style: const TextStyle(
+                        fontSize: 13,
+                        color: AppColors.red,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
           const SizedBox(height: 12),
           Wrap(spacing: 8, runSpacing: 8, children: chips),
           if (_patient.consultation != null) ...[
@@ -614,7 +902,19 @@ class _PatientEditDialogState extends ConsumerState<_PatientEditDialog> {
   late final _consultation = TextEditingController(
     text: widget.patient.consultation ?? '',
   );
+  late final _address = TextEditingController(
+    text: widget.patient.address ?? '',
+  );
+  late final _pin = TextEditingController(text: widget.patient.pin ?? '');
+  late final _email = TextEditingController(text: widget.patient.email ?? '');
+  late final _allergies = TextEditingController(
+    text: widget.patient.allergies ?? '',
+  );
   late String? _referral = widget.patient.referral;
+  late String? _sex = widget.patient.sex;
+  late String? _icdCode = widget.patient.icdCode;
+  late String? _bloodGroup = widget.patient.bloodGroup;
+  late String? _rhFactor = widget.patient.rhFactor;
   bool _saving = false;
   String? _error;
 
@@ -627,6 +927,10 @@ class _PatientEditDialogState extends ConsumerState<_PatientEditDialog> {
       _phone,
       _disease,
       _consultation,
+      _address,
+      _pin,
+      _email,
+      _allergies,
     ]) {
       c.dispose();
     }
@@ -654,6 +958,14 @@ class _PatientEditDialogState extends ConsumerState<_PatientEditDialog> {
             lastName: _lastName.text.trim(),
             firstName: _firstName.text.trim(),
             middleName: _middleName.text.trim(),
+            sex: _sex,
+            address: _address.text.trim(),
+            pin: _pin.text.trim(),
+            email: _email.text.trim(),
+            bloodGroup: _bloodGroup,
+            rhFactor: _rhFactor,
+            allergies: _allergies.text.trim(),
+            icdCode: _icdCode,
             birthYear: _birthDate?.year ?? legacyYear,
             birthDate: _birthDate,
             phone: assembleUzPhone(_phone.text),
@@ -706,6 +1018,27 @@ class _PatientEditDialogState extends ConsumerState<_PatientEditDialog> {
                   validator: _optionalName,
                 ),
                 const SizedBox(height: 12),
+                // Пол — необязателен (у старых карт его нет), но от него зависят
+                // референсы анализов по полу: гемоглобин, гематокрит,
+                // эритроциты, ферритин, креатинин, СОЭ.
+                DropdownButtonFormField<String?>(
+                  initialValue: _sex,
+                  isExpanded: true,
+                  decoration: const InputDecoration(labelText: 'Пол'),
+                  items: [
+                    const DropdownMenuItem<String?>(
+                      value: null,
+                      child: Text('Не указан'),
+                    ),
+                    for (final v in kSexValues)
+                      DropdownMenuItem<String?>(
+                        value: v,
+                        child: Text(kSexLabels[v] ?? v),
+                      ),
+                  ],
+                  onChanged: (v) => setState(() => _sex = v),
+                ),
+                const SizedBox(height: 12),
                 Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
@@ -746,9 +1079,161 @@ class _PatientEditDialogState extends ConsumerState<_PatientEditDialog> {
                 ),
                 const SizedBox(height: 12),
                 TextFormField(
+                  controller: _address,
+                  textCapitalization: TextCapitalization.sentences,
+                  decoration: const InputDecoration(labelText: 'Адрес'),
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(
+                      child: TextFormField(
+                        controller: _pin,
+                        keyboardType: TextInputType.number,
+                        inputFormatters: digitsOnly(kPinLength),
+                        decoration: const InputDecoration(
+                          labelText: 'ПИН',
+                          helperText: '14 цифр',
+                        ),
+                        // Незаполненный ПИН допустим (его вводят не всегда),
+                        // но заполненный обязан быть полным — иначе он не
+                        // годится ни для одной государственной формы.
+                        validator: (v) {
+                          final t = (v ?? '').trim();
+                          if (t.isEmpty) return null;
+                          return t.length == kPinLength
+                              ? null
+                              : 'Должно быть $kPinLength цифр';
+                        },
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: TextFormField(
+                        controller: _email,
+                        keyboardType: TextInputType.emailAddress,
+                        decoration: const InputDecoration(labelText: 'Email'),
+                        validator: (v) {
+                          final t = (v ?? '').trim();
+                          if (t.isEmpty) return null;
+                          return RegExp(
+                                r'^[^@\s]+@[^@\s]+\.[^@\s]+$',
+                              ).hasMatch(t)
+                              ? null
+                              : 'Проверьте адрес';
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: DropdownButtonFormField<String?>(
+                        initialValue: _bloodGroup,
+                        isExpanded: true,
+                        decoration: const InputDecoration(
+                          labelText: 'Группа крови',
+                        ),
+                        items: [
+                          const DropdownMenuItem<String?>(
+                            value: null,
+                            child: Text('Не указана'),
+                          ),
+                          for (final e in kBloodGroupLabels.entries)
+                            DropdownMenuItem<String?>(
+                              value: e.key,
+                              child: Text(e.value),
+                            ),
+                        ],
+                        onChanged: (v) => setState(() => _bloodGroup = v),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: DropdownButtonFormField<String?>(
+                        initialValue: _rhFactor,
+                        isExpanded: true,
+                        decoration: const InputDecoration(labelText: 'Резус'),
+                        items: [
+                          const DropdownMenuItem<String?>(
+                            value: null,
+                            child: Text('Не указан'),
+                          ),
+                          for (final e in kRhLabels.entries)
+                            DropdownMenuItem<String?>(
+                              value: e.key,
+                              child: Text(e.value),
+                            ),
+                        ],
+                        onChanged: (v) => setState(() => _rhFactor = v),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                TextFormField(
+                  controller: _allergies,
+                  textCapitalization: TextCapitalization.sentences,
+                  maxLines: 2,
+                  decoration: const InputDecoration(
+                    labelText: 'Аллергии',
+                    helperText: 'Показывается в карте предупреждением',
+                  ),
+                ),
+                const SizedBox(height: 12),
+                // Диагноз кодом МКБ-10 — именно он делает картотеку регистром:
+                // по нему считаются когорты. Свободная строка ниже остаётся для
+                // уточнений и для старых карт, где кода нет.
+                Consumer(
+                  builder: (context, ref, _) {
+                    final codes =
+                        ref.watch(activeIcdCodesProvider).valueOrNull ??
+                        const <IcdCode>[];
+                    // Код из карты, которого уже нет в активном справочнике,
+                    // подмешиваем отдельным пунктом — иначе сохранение молча
+                    // стёрло бы диагноз.
+                    final current = _icdCode;
+                    final missing =
+                        current != null && !codes.any((c) => c.code == current);
+                    return DropdownButtonFormField<String?>(
+                      initialValue: current,
+                      isExpanded: true,
+                      decoration: const InputDecoration(
+                        labelText: 'Диагноз (МКБ-10)',
+                      ),
+                      items: [
+                        const DropdownMenuItem<String?>(
+                          value: null,
+                          child: Text('Не указан'),
+                        ),
+                        if (missing)
+                          DropdownMenuItem<String?>(
+                            value: current,
+                            child: Text('$current — (нет в справочнике)'),
+                          ),
+                        for (final c in codes)
+                          DropdownMenuItem<String?>(
+                            value: c.code,
+                            child: Text(
+                              c.display,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                      ],
+                      onChanged: (v) => setState(() => _icdCode = v),
+                    );
+                  },
+                ),
+                const SizedBox(height: 12),
+                TextFormField(
                   controller: _disease,
                   textCapitalization: TextCapitalization.sentences,
-                  decoration: const InputDecoration(labelText: 'Вид болезни'),
+                  decoration: const InputDecoration(
+                    labelText: 'Вид болезни (уточнение)',
+                  ),
                 ),
                 const SizedBox(height: 12),
                 DropdownButtonFormField<String>(

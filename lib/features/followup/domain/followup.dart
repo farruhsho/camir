@@ -1,0 +1,321 @@
+import '../../analyses/domain/analysis_record.dart';
+import '../../fibroscan/domain/fibroscan_record.dart';
+
+/// План диспансерного наблюдения и recall-лист «кого звать».
+///
+/// Зачем это здесь. Пациент с хроническим гепатитом наблюдается годами по
+/// протоколу: контрольная эластометрия раз в год, ПЦР на терапии каждые
+/// 3–6 месяцев, АЛТ/АСТ каждые полгода, при выраженном фиброзе — АФП-скрининг
+/// ГЦК. Пациент, не пришедший на контроль, — это одновременно потерянный
+/// клинический результат и потерянный чек.
+///
+/// Ни один из 34 модулей D-Clinics такого не содержит: их «напоминания» — про
+/// ПРЕДСТОЯЩИЙ приём, то есть про того, кто уже записался. Здесь наоборот —
+/// система сама находит тех, кто НЕ записался и должен был.
+///
+/// Данные для расчёта уже есть: дата последнего фиброскана и его стадия, даты
+/// последних анализов по видам. Ничего нового собирать не нужно.
+
+/// Что именно просрочено.
+enum FollowUpKind {
+  /// Контрольная эластометрия (фиброскан).
+  elastography,
+
+  /// Контроль вирусной нагрузки (ПЦР).
+  viralLoad,
+
+  /// Контроль трансаминаз (АЛТ/АСТ).
+  transaminases,
+
+  /// АФП-скрининг гепатоцеллюлярной карциномы при выраженном фиброзе.
+  afpScreening,
+}
+
+extension FollowUpKindInfo on FollowUpKind {
+  String get label => switch (this) {
+    FollowUpKind.elastography => 'Контрольная эластометрия',
+    FollowUpKind.viralLoad => 'Контроль вирусной нагрузки (ПЦР)',
+    FollowUpKind.transaminases => 'Контроль АЛТ/АСТ',
+    FollowUpKind.afpScreening => 'АФП-скрининг ГЦК',
+  };
+
+  /// Интервал наблюдения в месяцах.
+  ///
+  /// Значения — типовые для хронических вирусных гепатитов. Клиника может
+  /// вести пациента по другому протоколу, поэтому это НАПОМИНАНИЕ, а не
+  /// назначение: система подсказывает, кого стоит позвать, решение за врачом.
+  int get months => switch (this) {
+    FollowUpKind.elastography => 12,
+    FollowUpKind.viralLoad => 6,
+    FollowUpKind.transaminases => 6,
+    FollowUpKind.afpScreening => 6,
+  };
+}
+
+/// Насколько срочно звать.
+enum FollowUpUrgency {
+  /// Срок прошёл.
+  overdue,
+
+  /// Подходит в ближайшие 30 дней.
+  soon,
+}
+
+/// Одна задача recall-листа.
+class FollowUpTask {
+  const FollowUpTask({
+    required this.patientId,
+    required this.patientName,
+    this.phone,
+    required this.kind,
+    required this.lastDateIso,
+    required this.dueDateIso,
+    required this.daysLate,
+    this.note,
+  });
+
+  final String patientId;
+  final String patientName;
+  final String? phone;
+  final FollowUpKind kind;
+
+  /// Когда исследование делали в последний раз.
+  final String lastDateIso;
+
+  /// Когда его следовало повторить.
+  final String dueDateIso;
+
+  /// Дней просрочки; отрицательное — срок ещё не наступил.
+  final int daysLate;
+
+  /// Уточнение («стадия F4» и т.п.).
+  final String? note;
+
+  bool get isOverdue => daysLate > 0;
+
+  FollowUpUrgency get urgency =>
+      isOverdue ? FollowUpUrgency.overdue : FollowUpUrgency.soon;
+
+  /// Подпись срока: «просрочено на 42 дня» / «через 12 дней».
+  String get dueLabel {
+    if (daysLate > 0) return 'просрочено на $daysLate ${_days(daysLate)}';
+    if (daysLate == 0) return 'срок сегодня';
+    final left = -daysLate;
+    return 'через $left ${_days(left)}';
+  }
+
+  static String _days(int n) {
+    final n100 = n % 100;
+    if (n100 >= 11 && n100 <= 14) return 'дней';
+    return switch (n % 10) {
+      1 => 'день',
+      2 || 3 || 4 => 'дня',
+      _ => 'дней',
+    };
+  }
+}
+
+/// Стадии фиброза, при которых нужен АФП-скрининг ГЦК.
+const Set<String> kAdvancedFibrosisStages = <String>{'F3', 'F4'};
+
+/// Наблюдения одного пациента, из которых считается план.
+class PatientObservations {
+  const PatientObservations({
+    required this.patientId,
+    required this.patientName,
+    this.phone,
+    this.lastElastographyIso,
+    this.lastFibrosisStage,
+    this.lastViralLoadIso,
+    this.lastTransaminaseIso,
+    this.lastAfpIso,
+  });
+
+  final String patientId;
+  final String patientName;
+  final String? phone;
+
+  final String? lastElastographyIso;
+
+  /// Стадия последнего фиброскана (`F0-F1`…`F4`) — от неё зависит, нужен ли
+  /// АФП-скрининг.
+  final String? lastFibrosisStage;
+
+  final String? lastViralLoadIso;
+  final String? lastTransaminaseIso;
+  final String? lastAfpIso;
+}
+
+/// Строит recall-лист.
+///
+/// [today] передаётся явно — расчёт обязан быть детерминированным и
+/// тестируемым. [horizonDays] — насколько вперёд заглядывать (по умолчанию 30:
+/// «эта неделя плюс запас», чтобы регистратура успела дозвониться).
+///
+/// Задача создаётся ТОЛЬКО когда исследование уже делали хотя бы раз: система
+/// напоминает о ПОВТОРЕ по протоколу, а не назначает обследование пациенту,
+/// которого никто не вёл. Иначе в списке оказалась бы вся картотека.
+List<FollowUpTask> buildFollowUpTasks(
+  List<PatientObservations> patients, {
+  required DateTime today,
+  int horizonDays = 30,
+}) {
+  final out = <FollowUpTask>[];
+
+  void consider(
+    PatientObservations p,
+    FollowUpKind kind,
+    String? lastIso, {
+    String? note,
+  }) {
+    if (lastIso == null || lastIso.isEmpty) return;
+    final last = DateTime.tryParse(lastIso);
+    if (last == null) return;
+    final due = DateTime(last.year, last.month + kind.months, last.day);
+    final daysLate = DateTime(
+      today.year,
+      today.month,
+      today.day,
+    ).difference(DateTime(due.year, due.month, due.day)).inDays;
+    if (daysLate < -horizonDays) return; // ещё рано напоминать
+    out.add(
+      FollowUpTask(
+        patientId: p.patientId,
+        patientName: p.patientName,
+        phone: p.phone,
+        kind: kind,
+        lastDateIso: lastIso,
+        dueDateIso: _iso(due),
+        daysLate: daysLate,
+        note: note,
+      ),
+    );
+  }
+
+  for (final p in patients) {
+    consider(
+      p,
+      FollowUpKind.elastography,
+      p.lastElastographyIso,
+      note: p.lastFibrosisStage == null
+          ? null
+          : 'последняя стадия ${p.lastFibrosisStage}',
+    );
+    consider(p, FollowUpKind.viralLoad, p.lastViralLoadIso);
+    consider(p, FollowUpKind.transaminases, p.lastTransaminaseIso);
+
+    // АФП-скрининг — только при выраженном фиброзе. Для F0–F2 он не показан, и
+    // тянуть таких пациентов в список значит утопить в шуме тех, кому он нужен.
+    if (kAdvancedFibrosisStages.contains(p.lastFibrosisStage)) {
+      consider(
+        p,
+        FollowUpKind.afpScreening,
+        // Если АФП не сдавали ни разу, отсчитываем от эластометрии, которая и
+        // установила выраженный фиброз: именно с неё возникло показание.
+        p.lastAfpIso ?? p.lastElastographyIso,
+        note: 'стадия ${p.lastFibrosisStage}',
+      );
+    }
+  }
+
+  // Сначала самые просроченные — регистратура звонит сверху вниз.
+  out.sort((a, b) {
+    final c = b.daysLate.compareTo(a.daysLate);
+    return c != 0 ? c : a.patientName.compareTo(b.patientName);
+  });
+  return out;
+}
+
+/// Собирает наблюдения пациентов из журналов анализов и фиброскана.
+///
+/// [stageOf] вычисляет стадию фиброза по LSM (справочник живёт в Firestore,
+/// поэтому передаётся снаружи, а домен остаётся чистым).
+/// Записи без привязки к карте пропускаются: позвонить «висячей» записи нельзя.
+///
+/// [patients] необязателен: ФИО и телефон денормализованы в самих записях, так
+/// что recall-лист строится БЕЗ вычитывания всей картотеки. Карта-справочник
+/// нужна лишь для актуализации (в карте телефон могли поменять после анализа).
+List<PatientObservations> collectObservations({
+  required List<AnalysisRecord> analyses,
+  required List<FibroscanRecord> fibroscans,
+  Map<String, ({String name, String? phone})> patients =
+      const <String, ({String name, String? phone})>{},
+  String Function(num lsm)? stageOf,
+}) {
+  final byId = <String, _Acc>{};
+
+  _Acc accFor(String id, {String? fallbackName, String? fallbackPhone}) {
+    final p = patients[id];
+    return byId.putIfAbsent(
+      id,
+      () => _Acc(
+        name: p?.name ?? fallbackName ?? '—',
+        phone: p?.phone ?? fallbackPhone,
+      ),
+    );
+  }
+
+  for (final f in fibroscans) {
+    final id = f.patientId;
+    if (id == null || id.isEmpty) continue;
+    final a = accFor(id, fallbackName: f.fullName);
+    if (_isNewer(f.date, a.elastography)) {
+      a.elastography = f.date;
+      final lsm = f.lsm;
+      a.stage = (lsm != null && stageOf != null) ? stageOf(lsm) : null;
+    }
+  }
+
+  for (final r in analyses) {
+    final id = r.patientId;
+    if (id == null || id.isEmpty) continue;
+    // Пустой результат — исследование назначено, но не выполнено: как точка
+    // отсчёта наблюдения оно не годится.
+    if (!r.hasResult) continue;
+    final a = accFor(id, fallbackName: r.fullName, fallbackPhone: r.phone);
+    final t = r.analysisType.toUpperCase();
+    if (t.contains('ПЦР')) {
+      if (_isNewer(r.date, a.viralLoad)) a.viralLoad = r.date;
+    }
+    if (t.contains('АЛТ') || t.contains('АСТ') || t.contains('БИОХИМИЯ')) {
+      if (_isNewer(r.date, a.transaminases)) a.transaminases = r.date;
+    }
+    if (t.contains('АФП')) {
+      if (_isNewer(r.date, a.afp)) a.afp = r.date;
+    }
+  }
+
+  return [
+    for (final e in byId.entries)
+      PatientObservations(
+        patientId: e.key,
+        patientName: e.value.name,
+        phone: e.value.phone,
+        lastElastographyIso: e.value.elastography,
+        lastFibrosisStage: e.value.stage,
+        lastViralLoadIso: e.value.viralLoad,
+        lastTransaminaseIso: e.value.transaminases,
+        lastAfpIso: e.value.afp,
+      ),
+  ];
+}
+
+class _Acc {
+  _Acc({required this.name, this.phone});
+  final String name;
+  final String? phone;
+  String? elastography;
+  String? stage;
+  String? viralLoad;
+  String? transaminases;
+  String? afp;
+}
+
+/// ISO-даты сравниваются лексикографически.
+bool _isNewer(String candidate, String? current) =>
+    current == null || candidate.compareTo(current) > 0;
+
+String _iso(DateTime d) =>
+    '${d.year.toString().padLeft(4, '0')}-'
+    '${d.month.toString().padLeft(2, '0')}-'
+    '${d.day.toString().padLeft(2, '0')}';

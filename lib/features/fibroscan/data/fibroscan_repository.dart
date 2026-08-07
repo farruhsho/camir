@@ -3,6 +3,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/auth/clinic_scope.dart';
+import '../../../core/constants/search.dart';
 import '../../audit/data/audit_repository.dart';
 import '../domain/fibroscan_record.dart';
 
@@ -27,14 +28,19 @@ class FibroscanRepository {
   /// диагнозу / году рождения (фильтр на клиенте, т.к. Firestore не умеет
   /// подстроку). Парсинг каждого документа обёрнут в try/catch: один битый
   /// документ (например, из старой схемы) не должен ронять весь список.
+  ///
+  /// При активном поиске выборка расширяется до [kSearchScanCeiling] — иначе
+  /// фильтр «видит» лишь последние [limit] исследований и старое исследование
+  /// не находится вообще (см. `lib/core/constants/search.dart`).
   Future<List<FibroscanRecord>> list({String? q, int limit = 200}) async {
+    final needle = q?.trim().toLowerCase() ?? '';
+    final fetchLimit = needle.isEmpty ? limit : kSearchScanCeiling;
     final snap = await _col
         .where('clinic_id', isEqualTo: ClinicScope.current)
         .orderBy('created_at', descending: true)
-        .limit(limit)
+        .limit(fetchLimit)
         .get();
     var records = _mapDocs(snap.docs);
-    final needle = q?.trim().toLowerCase() ?? '';
     if (needle.isNotEmpty) {
       records = records
           .where(
@@ -43,6 +49,7 @@ class FibroscanRepository {
                 r.diagnosis.toLowerCase().contains(needle) ||
                 r.birthYear.toString().contains(needle),
           )
+          .take(limit)
           .toList();
     }
     return records;

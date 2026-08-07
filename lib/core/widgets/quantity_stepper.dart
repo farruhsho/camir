@@ -121,8 +121,9 @@ class _StepperField extends StatefulWidget {
 }
 
 class _StepperFieldState extends State<_StepperField> {
-  late final TextEditingController _controller =
-      TextEditingController(text: QuantityStepper.format(widget.value));
+  late final TextEditingController _controller = TextEditingController(
+    text: QuantityStepper.format(widget.value),
+  );
   final FocusNode _focus = FocusNode();
 
   @override
@@ -172,9 +173,7 @@ class _StepperFieldState extends State<_StepperField> {
       enabled: widget.enabled,
       textAlign: TextAlign.center,
       keyboardType: const TextInputType.numberWithOptions(decimal: true),
-      inputFormatters: [
-        FilteringTextInputFormatter.allow(RegExp(r'[0-9.,]')),
-      ],
+      inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'[0-9.,]'))],
       decoration: const InputDecoration(
         isDense: true,
         contentPadding: EdgeInsets.symmetric(vertical: 8, horizontal: 4),

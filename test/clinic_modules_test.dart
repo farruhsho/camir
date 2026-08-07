@@ -30,8 +30,10 @@ void main() {
     });
 
     test('гематология — с фиброскном', () {
-      expect(clinicTypeFor('hematology').modules.contains(kModFibroscan),
-          isTrue);
+      expect(
+        clinicTypeFor('hematology').modules.contains(kModFibroscan),
+        isTrue,
+      );
     });
 
     test('неизвестный/старый тип -> гематология (back-compat)', () {
@@ -44,8 +46,10 @@ void main() {
     test('глазная клиника: /fibroscan исчезает из меню и из route-гарда', () {
       final eye = clinicTypeFor('ophthalmology').modules;
 
-      final routes =
-          allowedDestinations(super_, eye).map((d) => d.route).toList();
+      final routes = allowedDestinations(
+        super_,
+        eye,
+      ).map((d) => d.route).toList();
       expect(routes, isNot(contains('/fibroscan')));
       expect(routes, contains('/reception'));
       expect(routes, contains('/analyses'));
@@ -60,8 +64,10 @@ void main() {
 
     test('гематология: /fibroscan на месте', () {
       final hema = clinicTypeFor('hematology').modules;
-      final routes =
-          allowedDestinations(super_, hema).map((d) => d.route).toList();
+      final routes = allowedDestinations(
+        super_,
+        hema,
+      ).map((d) => d.route).toList();
       expect(routes, contains('/fibroscan'));
       expect(routeEnabledForModules('/fibroscan', hema), isTrue);
     });

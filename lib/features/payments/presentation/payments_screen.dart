@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/pdf/pdf_brand.dart';
 import '../../../core/export/xlsx_export.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
@@ -21,6 +22,7 @@ import '../data/payments_repository.dart';
 import '../data/services_repository.dart';
 import '../domain/cash_expense.dart';
 import '../domain/cash_shift.dart';
+import '../domain/cash_summary.dart';
 import '../domain/cash_withdrawal.dart';
 import '../domain/expense_category.dart';
 import '../domain/payment.dart';
@@ -143,30 +145,16 @@ class PaymentsScreen extends ConsumerWidget {
           value: payments,
           onRetry: () => ref.invalidate(todayPaymentsProvider),
           builder: (items) {
-            // Приход в кассу за день = все платежи, СОЗДАННЫЕ сегодня (валовый).
-            final gross = items.fold<num>(0, (s, p) => s + p.total);
-            // Расход = возвраты, оформленные СЕГОДНЯ (по refund_day) — деньги,
-            // ушедшие из сегодняшней кассы, даже если платёж был создан раньше.
-            final refundedSum = refundsToday.fold<num>(
-              0,
-              (s, p) => s + p.total,
+            // ЕДИНЫЙ расчёт кассы (см. CashSummary): экран, дневной отчёт,
+            // сверка смены и дашборд считают по одной и той же формуле, а в
+            // денежный ящик попадают только наличные операции.
+            final summary = CashSummary.of(
+              shift: shift,
+              payments: items,
+              refunds: refundsToday,
+              withdrawals: withdrawals,
+              expenses: expenses,
             );
-            // Изъятия (расход из кассы), оформленные сегодня.
-            final withdrawnSum = withdrawals.fold<num>(
-              0,
-              (s, w) => s + w.amount,
-            );
-            // Расходы (cash_expenses) за день — вычитаем полную сумму (способ
-            // оплаты расхода нужен только для отчётности).
-            final expensesSum = expenses.fold<num>(0, (s, e) => s + e.amount);
-            // Начальный остаток учитываем только при открытой смене.
-            final num opening = (shift != null && shift.isOpen)
-                ? shift.openingAmount
-                : 0;
-            // В кассе = остаток на начало + приход − возвраты − изъятия −
-            // расходы.
-            final inDrawer =
-                opening + gross - refundedSum - withdrawnSum - expensesSum;
 
             return ListView(
               padding: const EdgeInsets.fromLTRB(16, 16, 16, 96),
@@ -183,18 +171,17 @@ class PaymentsScreen extends ConsumerWidget {
                           onOpen: () => _openShift(context, ref),
                           onWithdraw: () => _withdraw(context, ref),
                           onExpense: () => _addExpense(context, ref),
-                          onClose: () =>
-                              _closeShift(context, ref, shift!, inDrawer),
+                          onClose: () => _closeShift(
+                            context,
+                            ref,
+                            shift!,
+                            summary.inDrawer,
+                          ),
                         ),
                         const SizedBox(height: 16),
                         _Report(
-                          gross: gross,
-                          inDrawer: inDrawer,
-                          refundedSum: refundedSum,
-                          withdrawnSum: withdrawnSum,
-                          expensesSum: expensesSum,
+                          summary: summary,
                           expenses: expenses,
-                          count: items.length,
                           payments: items,
                         ),
                         const SizedBox(height: 16),
@@ -245,10 +232,24 @@ class PaymentsScreen extends ConsumerWidget {
   }
 
   /// Открыть смену: спросить остаток на начало, создать смену.
+  ///
+  /// Начальный остаток предзаполняется фактом последней ЗАКРЫТОЙ смены за
+  /// сегодня — так наличные не «рвутся» между сменами. Кассир может исправить
+  /// значение, если деньги инкассировали между сменами.
   Future<void> _openShift(BuildContext context, WidgetRef ref) async {
+    num? carriedOver;
+    try {
+      carriedOver = await ref
+          .read(cashRepositoryProvider)
+          .lastClosedCountedAmount();
+    } catch (_) {
+      // Подсказка необязательна: не смогли прочитать — просто не подставляем.
+      carriedOver = null;
+    }
+    if (!context.mounted) return;
     final amount = await showDialog<num>(
       context: context,
-      builder: (_) => const _OpenShiftDialog(),
+      builder: (_) => _OpenShiftDialog(carriedOver: carriedOver),
     );
     if (amount == null) return;
     try {
@@ -262,7 +263,28 @@ class PaymentsScreen extends ConsumerWidget {
     }
   }
 
+  /// Текущая сводка кассы из уже загруженных провайдеров экрана. Один вход для
+  /// закрытия смены и для дневного отчёта — чтобы обе операции считали ровно то
+  /// же, что показано на экране.
+  static CashSummary _currentSummary(WidgetRef ref) => CashSummary.of(
+    shift: ref.read(currentShiftProvider).valueOrNull,
+    payments: ref.read(todayPaymentsProvider).valueOrNull ?? const <Payment>[],
+    refunds: ref.read(todayRefundsProvider).valueOrNull ?? const <Payment>[],
+    withdrawals:
+        ref.read(todayWithdrawalsProvider).valueOrNull ??
+        const <CashWithdrawal>[],
+    expenses:
+        ref.read(todayExpensesProvider).valueOrNull ?? const <CashExpense>[],
+  );
+
   /// Закрыть смену: показать ожидаемую сумму, ввести факт, показать разницу.
+  ///
+  /// Ожидаемая сумма ПЕРЕСЧИТЫВАЕТСЯ непосредственно перед записью, а не берётся
+  /// снимком из момента открытия диалога: источники кассы теперь живые
+  /// (`.snapshots()`), и пока кассир пересчитывает деньги, коллега на другом
+  /// рабочем месте может провести платёж. Иначе в `expected_amount` и
+  /// `difference` попало бы устаревшее число — то есть ложная недостача,
+  /// сохранённая в базу навсегда.
   Future<void> _closeShift(
     BuildContext context,
     WidgetRef ref,
@@ -274,8 +296,19 @@ class PaymentsScreen extends ConsumerWidget {
       builder: (_) => _CloseShiftDialog(expected: expected),
     );
     if (counted == null) return;
+    final fresh = _currentSummary(ref);
+    // Смену могли закрыть на другом рабочем месте, пока был открыт диалог.
+    if (!fresh.hasOpenShift) {
+      if (context.mounted) {
+        _snack(context, 'Смена уже закрыта', error: true);
+      }
+      return;
+    }
+    expected = fresh.inDrawer;
     try {
-      await ref.read(cashRepositoryProvider).closeShift(shift.id, counted);
+      await ref
+          .read(cashRepositoryProvider)
+          .closeShift(shift.id, counted, expectedAmount: expected);
       if (context.mounted) {
         ref.invalidate(currentShiftProvider);
         final diff = counted - expected;
@@ -358,23 +391,12 @@ class PaymentsScreen extends ConsumerWidget {
   Future<void> _exportCashReport(BuildContext context, WidgetRef ref) async {
     final payments =
         ref.read(todayPaymentsProvider).valueOrNull ?? const <Payment>[];
-    final refunds =
-        ref.read(todayRefundsProvider).valueOrNull ?? const <Payment>[];
-    final withdrawals =
-        ref.read(todayWithdrawalsProvider).valueOrNull ??
-        const <CashWithdrawal>[];
     final expenses =
         ref.read(todayExpensesProvider).valueOrNull ?? const <CashExpense>[];
-    final shift = ref.read(currentShiftProvider).valueOrNull;
 
-    final gross = payments.fold<num>(0, (s, p) => s + p.total);
-    final refundsSum = refunds.fold<num>(0, (s, p) => s + p.total);
-    final withdrawnSum = withdrawals.fold<num>(0, (s, w) => s + w.amount);
-    final expensesSum = expenses.fold<num>(0, (s, e) => s + e.amount);
-    final num opening = (shift != null && shift.isOpen)
-        ? shift.openingAmount
-        : 0;
-    final inDrawer = opening + gross - refundsSum - withdrawnSum - expensesSum;
+    // Тот же CashSummary, что и на экране — отчёт не может разойтись с тем,
+    // что кассир видит перед собой.
+    final summary = _currentSummary(ref);
 
     // Приход по способам оплаты (смешанный платёж разносится по частям).
     final incomeByMethod = <String, num>{
@@ -398,26 +420,32 @@ class PaymentsScreen extends ConsumerWidget {
         await printCashDayReport(
           dateLabel: dateLabel,
           incomeByMethod: incomeByMethod,
-          refunds: refundsSum,
-          withdrawals: withdrawnSum,
+          refunds: summary.refunds,
+          withdrawals: summary.withdrawals,
           expensesByCategory: expensesByCategory,
-          inDrawer: inDrawer,
-          grossIncome: gross,
+          inDrawer: summary.inDrawer,
+          grossIncome: summary.grossIncome,
+          brand: ref.read(pdfBrandProvider),
         );
       } else {
         // Excel: одна вкладка «Касса», две колонки (Показатель · Сумма).
         // Числа передаём как num — в файле это числовые ячейки.
         const headers = <String>['Показатель', 'Сумма, сом'];
+        final drawerLabel = summary.hasOpenShift
+            ? 'В кассе (наличные)'
+            : 'Наличные за день';
         final rows = <List<Object?>>[
-          <Object?>['Приход (всего)', gross],
+          <Object?>['Приход (всего)', summary.grossIncome],
           for (final m in kPayMethods)
             <Object?>['  ${kPayMethodLabels[m]}', incomeByMethod[m] ?? 0],
-          <Object?>['Возвраты', refundsSum],
-          <Object?>['Изъятия', withdrawnSum],
-          <Object?>['Расходы (всего)', expensesSum],
+          <Object?>['Возвраты', summary.refunds],
+          <Object?>['Изъятия', summary.withdrawals],
+          <Object?>['Расходы (всего)', summary.expenses],
           for (final e in expensesByCategory.entries)
             <Object?>['  ${e.key}', e.value],
-          <Object?>['В кассе', inDrawer],
+          <Object?>['  в т.ч. наличными', summary.cashExpenses],
+          <Object?>['Остаток на начало смены', summary.opening],
+          <Object?>[drawerLabel, summary.inDrawer],
         ];
         await exportRowsToXlsx(
           fileName: 'Отчёт_кассы_$iso',
@@ -563,33 +591,18 @@ class PaymentsScreen extends ConsumerWidget {
 
 class _Report extends StatelessWidget {
   const _Report({
-    required this.gross,
-    required this.inDrawer,
-    required this.refundedSum,
-    required this.withdrawnSum,
-    required this.expensesSum,
+    required this.summary,
     required this.expenses,
-    required this.count,
     required this.payments,
   });
 
-  /// Приход за день (валовый, все созданные сегодня).
-  final num gross;
+  /// Единый расчёт кассы (приход, возвраты, изъятия, расходы, остаток в ящике).
+  final CashSummary summary;
 
-  /// Остаток в кассе = остаток на начало + приход − возвраты − изъятия −
-  /// расходы.
-  final num inDrawer;
-
-  /// Возвраты, оформленные сегодня.
-  final num refundedSum;
-
-  /// Изъятия из кассы, оформленные сегодня.
-  final num withdrawnSum;
-
-  /// Расходы (cash_expenses), оформленные сегодня — сумма и список для разбивки.
-  final num expensesSum;
+  /// Расходы за период — списком, для разбивки по статьям.
   final List<CashExpense> expenses;
-  final int count;
+
+  /// Платежи за период — для разбивки прихода по способам оплаты.
   final List<Payment> payments;
 
   /// Расходы по категориям (Σ по каждой), в порядке убывания суммы.
@@ -620,7 +633,7 @@ class _Report extends StatelessWidget {
               Expanded(
                 child: KpiCard(
                   icon: Icons.payments_outlined,
-                  value: _som(gross),
+                  value: _som(summary.grossIncome),
                   label: 'Собрано сегодня',
                   accent: true,
                 ),
@@ -629,7 +642,7 @@ class _Report extends StatelessWidget {
               Expanded(
                 child: KpiCard(
                   icon: Icons.undo_outlined,
-                  value: _som(refundedSum),
+                  value: _som(summary.refunds),
                   label: 'Возвраты',
                 ),
               ),
@@ -637,7 +650,7 @@ class _Report extends StatelessWidget {
               Expanded(
                 child: KpiCard(
                   icon: Icons.north_east,
-                  value: _som(withdrawnSum),
+                  value: _som(summary.withdrawals),
                   label: 'Изъято',
                 ),
               ),
@@ -645,7 +658,7 @@ class _Report extends StatelessWidget {
               Expanded(
                 child: KpiCard(
                   icon: Icons.shopping_cart_checkout,
-                  value: _som(expensesSum),
+                  value: _som(summary.expenses),
                   label: 'Расходы',
                 ),
               ),
@@ -653,8 +666,13 @@ class _Report extends StatelessWidget {
               Expanded(
                 child: KpiCard(
                   icon: Icons.account_balance_wallet_outlined,
-                  value: _som(inDrawer),
-                  label: 'В кассе',
+                  value: _som(summary.inDrawer),
+                  // Без открытой смены остаток на начало неизвестен, поэтому это
+                  // не «в кассе», а движение наличных за день — подписываем
+                  // честно, чтобы цифру не читали как содержимое ящика.
+                  label: summary.hasOpenShift
+                      ? 'В кассе (наличные)'
+                      : 'Наличные за день',
                 ),
               ),
             ],
@@ -665,7 +683,7 @@ class _Report extends StatelessWidget {
           spacing: 8,
           runSpacing: 8,
           children: [
-            Pill(label: 'Платежей: $count'),
+            Pill(label: 'Платежей: ${summary.paymentsCount}'),
             for (final m in kPayMethods)
               Pill(
                 label: '${kPayMethodLabels[m]}: ${_som(byMethod(m))}',
@@ -675,7 +693,7 @@ class _Report extends StatelessWidget {
           ],
         ),
         // Разбивка расходов по категориям (только когда расходы были).
-        if (expensesSum > 0) ...[
+        if (summary.expenses > 0) ...[
           const SizedBox(height: 8),
           Wrap(
             spacing: 8,
@@ -970,7 +988,11 @@ class _ShiftBar extends StatelessWidget {
 
 /// Диалог открытия смены: остаток на начало (KGS «сом»). Возвращает [num].
 class _OpenShiftDialog extends StatefulWidget {
-  const _OpenShiftDialog();
+  const _OpenShiftDialog({this.carriedOver});
+
+  /// Фактический остаток последней закрытой смены за сегодня — подставляется в
+  /// поле как начальный остаток (null, если закрытых смен ещё не было).
+  final num? carriedOver;
 
   @override
   State<_OpenShiftDialog> createState() => _OpenShiftDialogState();
@@ -978,7 +1000,9 @@ class _OpenShiftDialog extends StatefulWidget {
 
 class _OpenShiftDialogState extends State<_OpenShiftDialog> {
   final _formKey = GlobalKey<FormState>();
-  final _amount = TextEditingController();
+  late final TextEditingController _amount = TextEditingController(
+    text: widget.carriedOver == null ? '' : '${widget.carriedOver}',
+  );
 
   @override
   void dispose() {
@@ -988,26 +1012,42 @@ class _OpenShiftDialogState extends State<_OpenShiftDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final carried = widget.carriedOver;
     return AlertDialog(
       title: const Text('Открыть смену'),
       content: SizedBox(
         width: 320,
         child: Form(
           key: _formKey,
-          child: TextFormField(
-            controller: _amount,
-            autofocus: true,
-            keyboardType: const TextInputType.numberWithOptions(decimal: true),
-            inputFormatters: money(),
-            decoration: const InputDecoration(
-              labelText: 'Сумма на начало, сом',
-              isDense: true,
-            ),
-            validator: (v) {
-              final n = num.tryParse((v ?? '').trim().replaceAll(',', '.'));
-              if (n == null || n < 0) return 'Введите сумму';
-              return null;
-            },
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              TextFormField(
+                controller: _amount,
+                autofocus: true,
+                keyboardType: const TextInputType.numberWithOptions(
+                  decimal: true,
+                ),
+                inputFormatters: money(),
+                decoration: const InputDecoration(
+                  labelText: 'Сумма на начало, сом',
+                  isDense: true,
+                ),
+                validator: (v) {
+                  final n = num.tryParse((v ?? '').trim().replaceAll(',', '.'));
+                  if (n == null || n < 0) return 'Введите сумму';
+                  return null;
+                },
+              ),
+              if (carried != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  'Перенесено из прошлой смены: ${_som(carried)}',
+                  style: const TextStyle(fontSize: 12, color: AppColors.sub),
+                ),
+              ],
+            ],
           ),
         ),
       ),
@@ -1698,7 +1738,15 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
     );
     if (!mounted || chosen == null) return;
     setState(() {
-      _items.add(PaymentItem(service: chosen.name, price: chosen.price));
+      // service_id обязателен для позиции ИЗ ПРАЙСА: по нему считается выручка
+      // по услугам, и он переживает переименование позиции.
+      _items.add(
+        PaymentItem(
+          serviceId: chosen.id,
+          service: chosen.name,
+          price: chosen.price,
+        ),
+      );
       _syncDefaultSplit();
     });
   }

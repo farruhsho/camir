@@ -17,7 +17,10 @@ mixin _$AuthUser {
 
  String get id; String get email; String get fullName; bool get isSuperuser; String? get branchId; String? get cabinet; List<String> get permissions; List<String> get roles;// Мульти-клиничность: активная клиника сотрудника (`null` — не назначена) и
 // признак платформенного администратора (управление клиниками).
- String? get clinicId; bool get isPlatformAdmin;
+ String? get clinicId; bool get isPlatformAdmin;// Реквизиты для печатных бланков: должность и факсимиле подписи (PNG в
+// base64). Держим в сессии, чтобы печать не читала профиль отдельным
+// запросом на каждый бланк.
+ String? get position; String? get signaturePng;
 /// Create a copy of AuthUser
 /// with the given fields replaced by the non-null parameter values.
 @JsonKey(includeFromJson: false, includeToJson: false)
@@ -30,16 +33,16 @@ $AuthUserCopyWith<AuthUser> get copyWith => _$AuthUserCopyWithImpl<AuthUser>(thi
 
 @override
 bool operator ==(Object other) {
-  return identical(this, other) || (other.runtimeType == runtimeType&&other is AuthUser&&(identical(other.id, id) || other.id == id)&&(identical(other.email, email) || other.email == email)&&(identical(other.fullName, fullName) || other.fullName == fullName)&&(identical(other.isSuperuser, isSuperuser) || other.isSuperuser == isSuperuser)&&(identical(other.branchId, branchId) || other.branchId == branchId)&&(identical(other.cabinet, cabinet) || other.cabinet == cabinet)&&const DeepCollectionEquality().equals(other.permissions, permissions)&&const DeepCollectionEquality().equals(other.roles, roles)&&(identical(other.clinicId, clinicId) || other.clinicId == clinicId)&&(identical(other.isPlatformAdmin, isPlatformAdmin) || other.isPlatformAdmin == isPlatformAdmin));
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is AuthUser&&(identical(other.id, id) || other.id == id)&&(identical(other.email, email) || other.email == email)&&(identical(other.fullName, fullName) || other.fullName == fullName)&&(identical(other.isSuperuser, isSuperuser) || other.isSuperuser == isSuperuser)&&(identical(other.branchId, branchId) || other.branchId == branchId)&&(identical(other.cabinet, cabinet) || other.cabinet == cabinet)&&const DeepCollectionEquality().equals(other.permissions, permissions)&&const DeepCollectionEquality().equals(other.roles, roles)&&(identical(other.clinicId, clinicId) || other.clinicId == clinicId)&&(identical(other.isPlatformAdmin, isPlatformAdmin) || other.isPlatformAdmin == isPlatformAdmin)&&(identical(other.position, position) || other.position == position)&&(identical(other.signaturePng, signaturePng) || other.signaturePng == signaturePng));
 }
 
 @JsonKey(includeFromJson: false, includeToJson: false)
 @override
-int get hashCode => Object.hash(runtimeType,id,email,fullName,isSuperuser,branchId,cabinet,const DeepCollectionEquality().hash(permissions),const DeepCollectionEquality().hash(roles),clinicId,isPlatformAdmin);
+int get hashCode => Object.hash(runtimeType,id,email,fullName,isSuperuser,branchId,cabinet,const DeepCollectionEquality().hash(permissions),const DeepCollectionEquality().hash(roles),clinicId,isPlatformAdmin,position,signaturePng);
 
 @override
 String toString() {
-  return 'AuthUser(id: $id, email: $email, fullName: $fullName, isSuperuser: $isSuperuser, branchId: $branchId, cabinet: $cabinet, permissions: $permissions, roles: $roles, clinicId: $clinicId, isPlatformAdmin: $isPlatformAdmin)';
+  return 'AuthUser(id: $id, email: $email, fullName: $fullName, isSuperuser: $isSuperuser, branchId: $branchId, cabinet: $cabinet, permissions: $permissions, roles: $roles, clinicId: $clinicId, isPlatformAdmin: $isPlatformAdmin, position: $position, signaturePng: $signaturePng)';
 }
 
 
@@ -50,7 +53,7 @@ abstract mixin class $AuthUserCopyWith<$Res>  {
   factory $AuthUserCopyWith(AuthUser value, $Res Function(AuthUser) _then) = _$AuthUserCopyWithImpl;
 @useResult
 $Res call({
- String id, String email, String fullName, bool isSuperuser, String? branchId, String? cabinet, List<String> permissions, List<String> roles, String? clinicId, bool isPlatformAdmin
+ String id, String email, String fullName, bool isSuperuser, String? branchId, String? cabinet, List<String> permissions, List<String> roles, String? clinicId, bool isPlatformAdmin, String? position, String? signaturePng
 });
 
 
@@ -67,7 +70,7 @@ class _$AuthUserCopyWithImpl<$Res>
 
 /// Create a copy of AuthUser
 /// with the given fields replaced by the non-null parameter values.
-@pragma('vm:prefer-inline') @override $Res call({Object? id = null,Object? email = null,Object? fullName = null,Object? isSuperuser = null,Object? branchId = freezed,Object? cabinet = freezed,Object? permissions = null,Object? roles = null,Object? clinicId = freezed,Object? isPlatformAdmin = null,}) {
+@pragma('vm:prefer-inline') @override $Res call({Object? id = null,Object? email = null,Object? fullName = null,Object? isSuperuser = null,Object? branchId = freezed,Object? cabinet = freezed,Object? permissions = null,Object? roles = null,Object? clinicId = freezed,Object? isPlatformAdmin = null,Object? position = freezed,Object? signaturePng = freezed,}) {
   return _then(_self.copyWith(
 id: null == id ? _self.id : id // ignore: cast_nullable_to_non_nullable
 as String,email: null == email ? _self.email : email // ignore: cast_nullable_to_non_nullable
@@ -79,7 +82,9 @@ as String?,permissions: null == permissions ? _self.permissions : permissions //
 as List<String>,roles: null == roles ? _self.roles : roles // ignore: cast_nullable_to_non_nullable
 as List<String>,clinicId: freezed == clinicId ? _self.clinicId : clinicId // ignore: cast_nullable_to_non_nullable
 as String?,isPlatformAdmin: null == isPlatformAdmin ? _self.isPlatformAdmin : isPlatformAdmin // ignore: cast_nullable_to_non_nullable
-as bool,
+as bool,position: freezed == position ? _self.position : position // ignore: cast_nullable_to_non_nullable
+as String?,signaturePng: freezed == signaturePng ? _self.signaturePng : signaturePng // ignore: cast_nullable_to_non_nullable
+as String?,
   ));
 }
 
@@ -164,10 +169,10 @@ return $default(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeWhen<TResult extends Object?>(TResult Function( String id,  String email,  String fullName,  bool isSuperuser,  String? branchId,  String? cabinet,  List<String> permissions,  List<String> roles,  String? clinicId,  bool isPlatformAdmin)?  $default,{required TResult orElse(),}) {final _that = this;
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>(TResult Function( String id,  String email,  String fullName,  bool isSuperuser,  String? branchId,  String? cabinet,  List<String> permissions,  List<String> roles,  String? clinicId,  bool isPlatformAdmin,  String? position,  String? signaturePng)?  $default,{required TResult orElse(),}) {final _that = this;
 switch (_that) {
 case _AuthUser() when $default != null:
-return $default(_that.id,_that.email,_that.fullName,_that.isSuperuser,_that.branchId,_that.cabinet,_that.permissions,_that.roles,_that.clinicId,_that.isPlatformAdmin);case _:
+return $default(_that.id,_that.email,_that.fullName,_that.isSuperuser,_that.branchId,_that.cabinet,_that.permissions,_that.roles,_that.clinicId,_that.isPlatformAdmin,_that.position,_that.signaturePng);case _:
   return orElse();
 
 }
@@ -185,10 +190,10 @@ return $default(_that.id,_that.email,_that.fullName,_that.isSuperuser,_that.bran
 /// }
 /// ```
 
-@optionalTypeArgs TResult when<TResult extends Object?>(TResult Function( String id,  String email,  String fullName,  bool isSuperuser,  String? branchId,  String? cabinet,  List<String> permissions,  List<String> roles,  String? clinicId,  bool isPlatformAdmin)  $default,) {final _that = this;
+@optionalTypeArgs TResult when<TResult extends Object?>(TResult Function( String id,  String email,  String fullName,  bool isSuperuser,  String? branchId,  String? cabinet,  List<String> permissions,  List<String> roles,  String? clinicId,  bool isPlatformAdmin,  String? position,  String? signaturePng)  $default,) {final _that = this;
 switch (_that) {
 case _AuthUser():
-return $default(_that.id,_that.email,_that.fullName,_that.isSuperuser,_that.branchId,_that.cabinet,_that.permissions,_that.roles,_that.clinicId,_that.isPlatformAdmin);case _:
+return $default(_that.id,_that.email,_that.fullName,_that.isSuperuser,_that.branchId,_that.cabinet,_that.permissions,_that.roles,_that.clinicId,_that.isPlatformAdmin,_that.position,_that.signaturePng);case _:
   throw StateError('Unexpected subclass');
 
 }
@@ -205,10 +210,10 @@ return $default(_that.id,_that.email,_that.fullName,_that.isSuperuser,_that.bran
 /// }
 /// ```
 
-@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>(TResult? Function( String id,  String email,  String fullName,  bool isSuperuser,  String? branchId,  String? cabinet,  List<String> permissions,  List<String> roles,  String? clinicId,  bool isPlatformAdmin)?  $default,) {final _that = this;
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>(TResult? Function( String id,  String email,  String fullName,  bool isSuperuser,  String? branchId,  String? cabinet,  List<String> permissions,  List<String> roles,  String? clinicId,  bool isPlatformAdmin,  String? position,  String? signaturePng)?  $default,) {final _that = this;
 switch (_that) {
 case _AuthUser() when $default != null:
-return $default(_that.id,_that.email,_that.fullName,_that.isSuperuser,_that.branchId,_that.cabinet,_that.permissions,_that.roles,_that.clinicId,_that.isPlatformAdmin);case _:
+return $default(_that.id,_that.email,_that.fullName,_that.isSuperuser,_that.branchId,_that.cabinet,_that.permissions,_that.roles,_that.clinicId,_that.isPlatformAdmin,_that.position,_that.signaturePng);case _:
   return null;
 
 }
@@ -220,7 +225,7 @@ return $default(_that.id,_that.email,_that.fullName,_that.isSuperuser,_that.bran
 @JsonSerializable()
 
 class _AuthUser extends AuthUser {
-  const _AuthUser({required this.id, required this.email, required this.fullName, this.isSuperuser = false, this.branchId, this.cabinet, final  List<String> permissions = const <String>[], final  List<String> roles = const <String>[], this.clinicId, this.isPlatformAdmin = false}): _permissions = permissions,_roles = roles,super._();
+  const _AuthUser({required this.id, required this.email, required this.fullName, this.isSuperuser = false, this.branchId, this.cabinet, final  List<String> permissions = const <String>[], final  List<String> roles = const <String>[], this.clinicId, this.isPlatformAdmin = false, this.position, this.signaturePng}): _permissions = permissions,_roles = roles,super._();
   factory _AuthUser.fromJson(Map<String, dynamic> json) => _$AuthUserFromJson(json);
 
 @override final  String id;
@@ -247,6 +252,11 @@ class _AuthUser extends AuthUser {
 // признак платформенного администратора (управление клиниками).
 @override final  String? clinicId;
 @override@JsonKey() final  bool isPlatformAdmin;
+// Реквизиты для печатных бланков: должность и факсимиле подписи (PNG в
+// base64). Держим в сессии, чтобы печать не читала профиль отдельным
+// запросом на каждый бланк.
+@override final  String? position;
+@override final  String? signaturePng;
 
 /// Create a copy of AuthUser
 /// with the given fields replaced by the non-null parameter values.
@@ -261,16 +271,16 @@ Map<String, dynamic> toJson() {
 
 @override
 bool operator ==(Object other) {
-  return identical(this, other) || (other.runtimeType == runtimeType&&other is _AuthUser&&(identical(other.id, id) || other.id == id)&&(identical(other.email, email) || other.email == email)&&(identical(other.fullName, fullName) || other.fullName == fullName)&&(identical(other.isSuperuser, isSuperuser) || other.isSuperuser == isSuperuser)&&(identical(other.branchId, branchId) || other.branchId == branchId)&&(identical(other.cabinet, cabinet) || other.cabinet == cabinet)&&const DeepCollectionEquality().equals(other._permissions, _permissions)&&const DeepCollectionEquality().equals(other._roles, _roles)&&(identical(other.clinicId, clinicId) || other.clinicId == clinicId)&&(identical(other.isPlatformAdmin, isPlatformAdmin) || other.isPlatformAdmin == isPlatformAdmin));
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is _AuthUser&&(identical(other.id, id) || other.id == id)&&(identical(other.email, email) || other.email == email)&&(identical(other.fullName, fullName) || other.fullName == fullName)&&(identical(other.isSuperuser, isSuperuser) || other.isSuperuser == isSuperuser)&&(identical(other.branchId, branchId) || other.branchId == branchId)&&(identical(other.cabinet, cabinet) || other.cabinet == cabinet)&&const DeepCollectionEquality().equals(other._permissions, _permissions)&&const DeepCollectionEquality().equals(other._roles, _roles)&&(identical(other.clinicId, clinicId) || other.clinicId == clinicId)&&(identical(other.isPlatformAdmin, isPlatformAdmin) || other.isPlatformAdmin == isPlatformAdmin)&&(identical(other.position, position) || other.position == position)&&(identical(other.signaturePng, signaturePng) || other.signaturePng == signaturePng));
 }
 
 @JsonKey(includeFromJson: false, includeToJson: false)
 @override
-int get hashCode => Object.hash(runtimeType,id,email,fullName,isSuperuser,branchId,cabinet,const DeepCollectionEquality().hash(_permissions),const DeepCollectionEquality().hash(_roles),clinicId,isPlatformAdmin);
+int get hashCode => Object.hash(runtimeType,id,email,fullName,isSuperuser,branchId,cabinet,const DeepCollectionEquality().hash(_permissions),const DeepCollectionEquality().hash(_roles),clinicId,isPlatformAdmin,position,signaturePng);
 
 @override
 String toString() {
-  return 'AuthUser(id: $id, email: $email, fullName: $fullName, isSuperuser: $isSuperuser, branchId: $branchId, cabinet: $cabinet, permissions: $permissions, roles: $roles, clinicId: $clinicId, isPlatformAdmin: $isPlatformAdmin)';
+  return 'AuthUser(id: $id, email: $email, fullName: $fullName, isSuperuser: $isSuperuser, branchId: $branchId, cabinet: $cabinet, permissions: $permissions, roles: $roles, clinicId: $clinicId, isPlatformAdmin: $isPlatformAdmin, position: $position, signaturePng: $signaturePng)';
 }
 
 
@@ -281,7 +291,7 @@ abstract mixin class _$AuthUserCopyWith<$Res> implements $AuthUserCopyWith<$Res>
   factory _$AuthUserCopyWith(_AuthUser value, $Res Function(_AuthUser) _then) = __$AuthUserCopyWithImpl;
 @override @useResult
 $Res call({
- String id, String email, String fullName, bool isSuperuser, String? branchId, String? cabinet, List<String> permissions, List<String> roles, String? clinicId, bool isPlatformAdmin
+ String id, String email, String fullName, bool isSuperuser, String? branchId, String? cabinet, List<String> permissions, List<String> roles, String? clinicId, bool isPlatformAdmin, String? position, String? signaturePng
 });
 
 
@@ -298,7 +308,7 @@ class __$AuthUserCopyWithImpl<$Res>
 
 /// Create a copy of AuthUser
 /// with the given fields replaced by the non-null parameter values.
-@override @pragma('vm:prefer-inline') $Res call({Object? id = null,Object? email = null,Object? fullName = null,Object? isSuperuser = null,Object? branchId = freezed,Object? cabinet = freezed,Object? permissions = null,Object? roles = null,Object? clinicId = freezed,Object? isPlatformAdmin = null,}) {
+@override @pragma('vm:prefer-inline') $Res call({Object? id = null,Object? email = null,Object? fullName = null,Object? isSuperuser = null,Object? branchId = freezed,Object? cabinet = freezed,Object? permissions = null,Object? roles = null,Object? clinicId = freezed,Object? isPlatformAdmin = null,Object? position = freezed,Object? signaturePng = freezed,}) {
   return _then(_AuthUser(
 id: null == id ? _self.id : id // ignore: cast_nullable_to_non_nullable
 as String,email: null == email ? _self.email : email // ignore: cast_nullable_to_non_nullable
@@ -310,7 +320,9 @@ as String?,permissions: null == permissions ? _self._permissions : permissions /
 as List<String>,roles: null == roles ? _self._roles : roles // ignore: cast_nullable_to_non_nullable
 as List<String>,clinicId: freezed == clinicId ? _self.clinicId : clinicId // ignore: cast_nullable_to_non_nullable
 as String?,isPlatformAdmin: null == isPlatformAdmin ? _self.isPlatformAdmin : isPlatformAdmin // ignore: cast_nullable_to_non_nullable
-as bool,
+as bool,position: freezed == position ? _self.position : position // ignore: cast_nullable_to_non_nullable
+as String?,signaturePng: freezed == signaturePng ? _self.signaturePng : signaturePng // ignore: cast_nullable_to_non_nullable
+as String?,
   ));
 }
 

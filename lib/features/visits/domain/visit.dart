@@ -9,15 +9,26 @@ import '../../patients/domain/patient.dart' show kReferralLabels;
 /// (инлайн в регистратуре) проводит оплату → [kVisitPaid]; после направления к
 /// специалисту приём закрывается → [kVisitDone]. Прежняя «доска очереди»
 /// (waiting/in_progress) упразднена.
+///
+/// Терминальные ветки: [kVisitCancelled] — приём отменён (ошибка регистратуры
+/// или отказ пациента), [kVisitNoShow] — пациент не пришёл. Без них ошибочно
+/// заведённый приём висел в списке навсегда: репозиторий умел только
+/// create/markPaid/markDone, а удалять визиты из приложения нельзя.
+/// Отмена ТРЕБУЕТ причину и пишется в аудит — иначе «отмена» превращается в
+/// способ прятать приёмы из отчётности.
 const String kVisitAwaitingPayment = 'awaiting_payment';
 const String kVisitPaid = 'paid';
 const String kVisitDone = 'done';
+const String kVisitCancelled = 'cancelled';
+const String kVisitNoShow = 'no_show';
 
 /// Статус приёма → русская подпись.
 const Map<String, String> kVisitStatusLabels = <String, String>{
   kVisitAwaitingPayment: 'Ожидает оплаты',
   kVisitPaid: 'Оплачено',
   kVisitDone: 'Завершён',
+  kVisitCancelled: 'Отменён',
+  kVisitNoShow: 'Не явился',
 };
 
 /// Статус → семантический цвет [StatusBadge] (см. [BadgeKind]).
@@ -25,7 +36,15 @@ const Map<String, BadgeKind> kVisitStatusKind = <String, BadgeKind>{
   kVisitAwaitingPayment: BadgeKind.warning,
   kVisitPaid: BadgeKind.info,
   kVisitDone: BadgeKind.success,
+  kVisitCancelled: BadgeKind.neutral,
+  kVisitNoShow: BadgeKind.danger,
 };
+
+/// Статусы, из которых приём ещё можно закрыть отменой или неявкой.
+///
+/// Оплаченный приём отменить нельзя: деньги уже в кассе, и «отмена» разошлась
+/// бы с кассовым отчётом. Для оплаченного правильный путь — возврат в кассе.
+const Set<String> kVisitCancellableFrom = <String>{kVisitAwaitingPayment};
 
 /// Приём пациента клиники «Цадмир».
 ///
@@ -45,16 +64,21 @@ class Visit {
     required this.birthYear,
     this.phone,
     this.referral,
+    this.serviceId,
     this.serviceName,
     this.servicePrice,
     required this.status,
     this.queueNumber = 0,
     required this.day,
     this.note,
+    this.doctorId,
+    this.doctorName,
     this.createdBy,
     this.createdAt,
     this.paidAt,
     this.doneAt,
+    this.closedAt,
+    this.cancelReason,
   });
 
   final String id;
@@ -72,6 +96,11 @@ class Visit {
 
   /// Направление: [kReferralFibroscan] / [kReferralAnalyses] / [kReferralConsult].
   final String? referral;
+
+  /// Ссылка на услугу прайса (`services/{id}`) — `null` для «своей услуги».
+  /// Нужна, чтобы платёж, созданный из приёма, нёс `service_id` и выручка
+  /// раскладывалась по прайсу, а не по совпадению названий.
+  final String? serviceId;
 
   /// Название услуги, за которую платит пациент (из прайса или своя).
   final String? serviceName;
@@ -100,6 +129,21 @@ class Visit {
   /// Когда приём завершён (`paid` → `done`).
   final DateTime? doneAt;
 
+  /// Когда приём закрыт отменой или неявкой.
+  final DateTime? closedAt;
+
+  /// Причина отмены (обязательна при [kVisitCancelled], см. репозиторий).
+  final String? cancelReason;
+
+  /// Специалист, к которому направлен приём (`staff/{uid}`), и его ФИО
+  /// денормализацией — чтобы список и отчёты рисовались без чтения профиля.
+  ///
+  /// До этого поля врача в системе не существовало вообще: у приёма был только
+  /// `created_by` (то есть регистратор), поэтому любая аналитика по врачам,
+  /// направлениям и выработке была невозможна в принципе.
+  final String? doctorId;
+  final String? doctorName;
+
   /// Русская подпись статуса.
   String get statusLabel => kVisitStatusLabels[status] ?? status;
 
@@ -118,6 +162,18 @@ class Visit {
 
   /// Приём завершён (терминальный статус).
   bool get isDone => status == kVisitDone;
+
+  /// Приём отменён.
+  bool get isCancelled => status == kVisitCancelled;
+
+  /// Пациент не явился.
+  bool get isNoShow => status == kVisitNoShow;
+
+  /// Приём закрыт (дальше по нему ничего не происходит).
+  bool get isClosed => isDone || isCancelled || isNoShow;
+
+  /// Можно ли ещё отменить приём или отметить неявку.
+  bool get canCancel => kVisitCancellableFrom.contains(status);
 
   /// Инициалы для аватара (первые буквы двух первых слов ФИО).
   String get initials {
@@ -164,16 +220,21 @@ class Visit {
       birthYear: readInt(map['birth_year']),
       phone: str(map['phone']),
       referral: str(map['referral']),
+      serviceId: str(map['service_id']),
       serviceName: str(map['service_name']),
       servicePrice: readNum(map['service_price']),
       status: str(map['status']) ?? kVisitAwaitingPayment,
       queueNumber: readInt(map['queue_number']),
       day: map['day']?.toString() ?? '',
       note: str(map['note']),
+      doctorId: str(map['doctor_id']),
+      doctorName: str(map['doctor_name']),
       createdBy: str(map['created_by']),
       createdAt: readTs(map['created_at']),
       paidAt: readTs(map['paid_at']),
       doneAt: readTs(map['done_at']),
+      closedAt: readTs(map['closed_at']),
+      cancelReason: str(map['cancel_reason']),
     );
   }
 
@@ -186,9 +247,12 @@ class Visit {
     'birth_year': birthYear,
     if (phone != null && phone!.isNotEmpty) 'phone': phone,
     if (referral != null && referral!.isNotEmpty) 'referral': referral,
+    if (serviceId != null && serviceId!.isNotEmpty) 'service_id': serviceId,
     if (serviceName != null && serviceName!.isNotEmpty)
       'service_name': serviceName,
     if (servicePrice != null) 'service_price': servicePrice,
+    if (doctorId != null && doctorId!.isNotEmpty) 'doctor_id': doctorId,
+    if (doctorName != null && doctorName!.isNotEmpty) 'doctor_name': doctorName,
     'status': status,
     'queue_number': queueNumber,
     'day': day,

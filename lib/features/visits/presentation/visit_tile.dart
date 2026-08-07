@@ -24,6 +24,8 @@ class VisitTile extends StatelessWidget {
     this.onPay,
     this.onRoute,
     this.onDone,
+    this.onCancel,
+    this.onNoShow,
   });
 
   final Visit visit;
@@ -38,6 +40,12 @@ class VisitTile extends StatelessWidget {
 
   /// Завершить приём (только для `paid`).
   final VoidCallback? onDone;
+
+  /// Отменить приём (спрашивает причину) — только до оплаты.
+  final VoidCallback? onCancel;
+
+  /// Отметить неявку пациента — только до оплаты.
+  final VoidCallback? onNoShow;
 
   /// Открывает единый детальный просмотр «список → деталь» со ВСЕМИ полями приёма.
   void _showDetail(BuildContext context) {
@@ -170,15 +178,34 @@ class VisitTile extends StatelessWidget {
   /// Кнопки действий для текущего статуса приёма (только те, для которых
   /// передан колбэк).
   List<Widget> _buildActions() {
-    if (visit.isAwaitingPayment && onPay != null) {
+    if (visit.isAwaitingPayment) {
       return [
-        _ActionButton(
-          label: 'Оплатить',
-          icon: Icons.payments_outlined,
-          style: _ActionStyle.primary,
-          busy: busy,
-          onTap: onPay!,
-        ),
+        if (onPay != null)
+          _ActionButton(
+            label: 'Оплатить',
+            icon: Icons.payments_outlined,
+            style: _ActionStyle.primary,
+            busy: busy,
+            onTap: onPay!,
+          ),
+        // Отмена и неявка доступны только до оплаты: по оплаченному приёму
+        // деньги уже в кассе, и закрывать его надо возвратом.
+        if (onNoShow != null)
+          _ActionButton(
+            label: 'Не явился',
+            icon: Icons.person_off_outlined,
+            style: _ActionStyle.neutral,
+            busy: busy,
+            onTap: onNoShow!,
+          ),
+        if (onCancel != null)
+          _ActionButton(
+            label: 'Отменить',
+            icon: Icons.cancel_outlined,
+            style: _ActionStyle.neutral,
+            busy: busy,
+            onTap: onCancel!,
+          ),
       ];
     }
     if (visit.isPaid) {

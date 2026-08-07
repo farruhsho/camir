@@ -119,7 +119,15 @@ class AuthRepository {
       isSuperuser: isSuper,
       clinicId: clinicId.isEmpty ? null : clinicId,
       isPlatformAdmin: isPlatformAdmin,
+      position: _trimmedOrNull(data['position']),
+      signaturePng: _trimmedOrNull(data['signature_png']),
     );
+  }
+
+  /// Непустая обрезанная строка либо `null` (поля профиля необязательны).
+  static String? _trimmedOrNull(dynamic v) {
+    final s = v?.toString().trim();
+    return (s == null || s.isEmpty) ? null : s;
   }
 
   /// Best-effort синхронизация полей прав в staff/{uid} (role, permissions,

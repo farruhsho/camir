@@ -3,10 +3,12 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/auth/clinic_scope.dart';
+import '../../../core/utils/date_range.dart';
 import '../../../core/utils/formatters.dart';
 import '../../audit/data/audit_repository.dart';
 import '../domain/cash_shift.dart';
 import '../domain/cash_withdrawal.dart';
+import 'open_shift.dart';
 import 'payments_repository.dart';
 
 final cashRepositoryProvider = Provider<CashRepository>(
@@ -14,15 +16,16 @@ final cashRepositoryProvider = Provider<CashRepository>(
 );
 
 /// Открытая смена за сегодня (или null, если смена ещё не открыта / уже
-/// закрыта). keep-alive: используется на экране кассы для расчёта «В кассе».
-final currentShiftProvider = FutureProvider<CashShift?>(
-  (ref) => ref.watch(cashRepositoryProvider).currentShift(),
+/// закрыта). Живая подписка: смену могли открыть/закрыть на другом рабочем
+/// месте, а от неё зависит весь расчёт «В кассе».
+final currentShiftProvider = StreamProvider<CashShift?>(
+  (ref) => ref.watch(cashRepositoryProvider).watchCurrentShift(),
 );
 
 /// Изъятия из кассы, оформленные СЕГОДНЯ (по полю `day`), свежие сверху —
 /// расход из сегодняшней кассы.
-final todayWithdrawalsProvider = FutureProvider<List<CashWithdrawal>>(
-  (ref) => ref.watch(cashRepositoryProvider).withdrawalsToday(),
+final todayWithdrawalsProvider = StreamProvider<List<CashWithdrawal>>(
+  (ref) => ref.watch(cashRepositoryProvider).watchWithdrawalsToday(),
 );
 
 /// Смены и изъятия кассы «Цадмир» в **Firestore** (коллекции `cash_shifts`,
@@ -39,19 +42,52 @@ class CashRepository {
   CollectionReference<Map<String, dynamic>> get _withdrawals =>
       _db.collection('cash_withdrawals');
 
-  /// Открытая смена за сегодня или null. Запрос по одному полю `day`
-  /// (single-field авто-индекс), выбор открытой — на клиенте (за день их
-  /// единицы, обычно одна).
-  Future<CashShift?> currentShift() async {
-    final snap = await _shifts
-        .where('clinic_id', isEqualTo: ClinicScope.current)
-        .where('day', isEqualTo: PaymentsRepository.todayIso())
-        .get();
+  /// Запрос «смены за сегодня» — общий для чтения и подписки.
+  Query<Map<String, dynamic>> _shiftsTodayQuery() => _shifts
+      .where('clinic_id', isEqualTo: ClinicScope.current)
+      .where('day', isEqualTo: PaymentsRepository.todayIso());
+
+  static CashShift? _openShift(QuerySnapshot<Map<String, dynamic>> snap) {
     for (final d in snap.docs) {
       final s = CashShift.fromMap({...d.data(), 'id': d.id});
       if (s.isOpen) return s;
     }
     return null;
+  }
+
+  /// Открытая смена за сегодня или null. Запрос по `clinic_id` + `day`, выбор
+  /// открытой — на клиенте (за день их единицы, обычно одна).
+  Future<CashShift?> currentShift() async =>
+      _openShift(await _shiftsTodayQuery().get());
+
+  /// Живая подписка на открытую смену.
+  Stream<CashShift?> watchCurrentShift() =>
+      _shiftsTodayQuery().snapshots().map(_openShift);
+
+  /// Фактический остаток последней ЗАКРЫТОЙ смены за сегодня — предлагается как
+  /// начальный остаток следующей смены.
+  ///
+  /// Без этого касса рвалась: `opening_amount` новой смены вводили руками и
+  /// никак не связывали с `counted_amount` предыдущей, поэтому сквозная
+  /// непрерывность наличных не гарантировалась. Возвращает `null`, если
+  /// закрытых смен за день нет (первая смена — остаток вводит кассир).
+  Future<num?> lastClosedCountedAmount() async {
+    final snap = await _shifts
+        .where('clinic_id', isEqualTo: ClinicScope.current)
+        .where('day', isEqualTo: PaymentsRepository.todayIso())
+        .get();
+    CashShift? last;
+    for (final d in snap.docs) {
+      final s = CashShift.fromMap({...d.data(), 'id': d.id});
+      if (!s.isClosed || s.countedAmount == null) continue;
+      final prev = last?.closedAt;
+      final cur = s.closedAt;
+      if (last == null ||
+          (cur != null && (prev == null || cur.isAfter(prev)))) {
+        last = s;
+      }
+    }
+    return last?.countedAmount;
   }
 
   /// Открывает смену на сегодня с начальным остатком [openingAmount].
@@ -85,35 +121,57 @@ class CashRepository {
   }
 
   /// Закрывает смену [shiftId], фиксируя фактически пересчитанную сумму
-  /// [countedAmount]. Начальный остаток/день/автор открытия не меняются
+  /// [countedAmount] и ОЖИДАВШУЮСЯ [expectedAmount] (`CashSummary.inDrawer` на
+  /// момент закрытия). Начальный остаток/день/автор открытия не меняются
   /// (гарантируется и правилами Firestore).
-  Future<void> closeShift(String shiftId, num countedAmount) async {
+  ///
+  /// Расхождение сохраняется полем `difference` (факт − ожидание): раньше оно
+  /// существовало только как текст всплывающего сообщения, поэтому свести
+  /// недостачи по кассирам за период было невозможно.
+  Future<void> closeShift(
+    String shiftId,
+    num countedAmount, {
+    required num expectedAmount,
+  }) async {
     final uid = FirebaseAuth.instance.currentUser?.uid;
+    final difference = countedAmount - expectedAmount;
     await _shifts.doc(shiftId).update(<String, dynamic>{
       'status': kShiftClosed,
       'counted_amount': countedAmount,
+      'expected_amount': expectedAmount,
+      'difference': difference,
       'closed_by': uid,
       'closed_at': FieldValue.serverTimestamp(),
     });
+    final diffLabel = difference == 0
+        ? 'касса сходится'
+        : difference > 0
+        ? 'излишек ${formatMoney(difference.toString())}'
+        : 'недостача ${formatMoney(difference.abs().toString())}';
     await logAudit(
       module: 'payments',
       entity: 'cash_shift',
       entityId: shiftId,
       action: 'status_change',
       summary:
-          'Закрыта смена · в кассе по факту '
-          '${formatMoney(countedAmount.toString())}',
-      changes: <String, dynamic>{'counted_amount': countedAmount},
+          'Закрыта смена · по факту '
+          '${formatMoney(countedAmount.toString())} · $diffLabel',
+      changes: <String, dynamic>{
+        'counted_amount': countedAmount,
+        'expected_amount': expectedAmount,
+        'difference': difference,
+      },
     );
   }
 
-  /// Изъятия из кассы за сегодня (по полю `day`), свежие сверху. Single-field
-  /// запрос (авто-индекс), сортировка на клиенте по времени создания.
-  Future<List<CashWithdrawal>> withdrawalsToday() async {
-    final snap = await _withdrawals
-        .where('clinic_id', isEqualTo: ClinicScope.current)
-        .where('day', isEqualTo: PaymentsRepository.todayIso())
-        .get();
+  /// Запрос «изъятия за сегодня» — общий для чтения и подписки.
+  Query<Map<String, dynamic>> _withdrawalsTodayQuery() => _withdrawals
+      .where('clinic_id', isEqualTo: ClinicScope.current)
+      .where('day', isEqualTo: PaymentsRepository.todayIso());
+
+  static List<CashWithdrawal> _parseWithdrawals(
+    QuerySnapshot<Map<String, dynamic>> snap,
+  ) {
     final items = snap.docs
         .map((d) => CashWithdrawal.fromMap({...d.data(), 'id': d.id}))
         .toList();
@@ -128,16 +186,60 @@ class CashRepository {
     return items;
   }
 
+  /// Изъятия из кассы за сегодня (по полю `day`), свежие сверху. Сортировка на
+  /// клиенте по времени создания.
+  Future<List<CashWithdrawal>> withdrawalsToday() async =>
+      _parseWithdrawals(await _withdrawalsTodayQuery().get());
+
+  /// Живая подписка на сегодняшние изъятия.
+  Stream<List<CashWithdrawal>> watchWithdrawalsToday() =>
+      _withdrawalsTodayQuery().snapshots().map(_parseWithdrawals);
+
+  /// Изъятия за период (обе границы включительно).
+  Future<List<CashWithdrawal>> withdrawalsForPeriod(DateRange range) async {
+    final r = range.normalized();
+    final snap = await _withdrawals
+        .where('clinic_id', isEqualTo: ClinicScope.current)
+        .where('day', isGreaterThanOrEqualTo: r.fromIso)
+        .where('day', isLessThanOrEqualTo: r.toIso)
+        .orderBy('day', descending: true)
+        .get();
+    return _parseWithdrawals(snap);
+  }
+
+  /// Смены за период — источник для отчёта по расхождениям кассы
+  /// (`expected_amount` / `difference` сохраняются при закрытии смены).
+  Future<List<CashShift>> shiftsForPeriod(DateRange range) async {
+    final r = range.normalized();
+    final snap = await _shifts
+        .where('clinic_id', isEqualTo: ClinicScope.current)
+        .where('day', isGreaterThanOrEqualTo: r.fromIso)
+        .where('day', isLessThanOrEqualTo: r.toIso)
+        .orderBy('day', descending: true)
+        .get();
+    return snap.docs
+        .map((d) => CashShift.fromMap({...d.data(), 'id': d.id}))
+        .toList();
+  }
+
   /// Оформляет изъятие (расход) наличных из кассы. [reason] обязательна на
-  /// уровне экрана; пустую строку не сохраняем.
+  /// уровне экрана; пустую строку не сохраняем. Изъятие штампуется `shift_id`
+  /// открытой смены, чтобы за день с двумя сменами каждая сводилась отдельно.
   Future<void> withdraw(num amount, String reason) async {
     final uid = FirebaseAuth.instance.currentUser?.uid;
     final r = reason.trim();
+    final day = PaymentsRepository.todayIso();
+    final shiftId = await openShiftId(
+      _db,
+      clinicId: ClinicScope.current,
+      day: day,
+    );
     final ref = await _withdrawals.add(<String, dynamic>{
       'clinic_id': ClinicScope.current,
       'amount': amount,
       if (r.isNotEmpty) 'reason': r,
-      'day': PaymentsRepository.todayIso(),
+      'day': day,
+      'shift_id': ?shiftId,
       'created_by': uid,
       'created_at': FieldValue.serverTimestamp(),
     });

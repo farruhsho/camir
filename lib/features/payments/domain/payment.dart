@@ -36,12 +36,40 @@ const Map<String, String> kPayStatusLabels = <String, String>{
 };
 
 /// Строка чека: услуга, цена за единицу, количество.
+///
+/// [serviceId] и [performerId] — ссылки, без которых аналитика невозможна в
+/// принципе:
+///  * до появления [serviceId] строка хранила только НАЗВАНИЕ услуги, поэтому
+///    переименование позиции в прайсе рвало связь с ней, а «выручка по услуге»
+///    считалась совпадением строк;
+///  * [performerId] отвечает на вопрос «кто оказал услугу»: у платежа есть лишь
+///    `created_by`, а это КАССИР, а не специалист. Без него нельзя посчитать ни
+///    выработку врача, ни его процент, ни доходность направления.
+///
+/// Оба поля необязательные: строки, созданные раньше, и «своя услуга» (ручной
+/// ввод названия и цены) их не имеют.
 class PaymentItem {
-  const PaymentItem({required this.service, required this.price, this.qty = 1});
+  const PaymentItem({
+    required this.service,
+    required this.price,
+    this.qty = 1,
+    this.serviceId,
+    this.performerId,
+    this.performerName,
+  });
 
+  /// Название услуги — остаётся как есть: чек должен читаться и тогда, когда
+  /// позицию удалили из прайса.
   final String service;
   final num price;
   final int qty;
+
+  /// Ссылка на `services/{id}` (null — своя услуга или запись до миграции).
+  final String? serviceId;
+
+  /// Специалист, оказавший услугу (`staff/{uid}`), + денормализованное ФИО.
+  final String? performerId;
+  final String? performerName;
 
   /// Сумма строки (цена × количество).
   num get subtotal => price * qty;
@@ -50,19 +78,44 @@ class PaymentItem {
     'service': service,
     'price': price,
     'qty': qty,
+    if (serviceId != null && serviceId!.isNotEmpty) 'service_id': serviceId,
+    if (performerId != null && performerId!.isNotEmpty)
+      'performer_id': performerId,
+    if (performerName != null && performerName!.isNotEmpty)
+      'performer_name': performerName,
   };
 
-  PaymentItem copyWith({String? service, num? price, int? qty}) => PaymentItem(
+  PaymentItem copyWith({
+    String? service,
+    num? price,
+    int? qty,
+    String? serviceId,
+    String? performerId,
+    String? performerName,
+  }) => PaymentItem(
     service: service ?? this.service,
     price: price ?? this.price,
     qty: qty ?? this.qty,
+    serviceId: serviceId ?? this.serviceId,
+    performerId: performerId ?? this.performerId,
+    performerName: performerName ?? this.performerName,
   );
 
-  factory PaymentItem.fromMap(Map<String, dynamic> m) => PaymentItem(
-    service: m['service']?.toString() ?? '',
-    price: (m['price'] as num?) ?? num.tryParse('${m['price']}') ?? 0,
-    qty: (m['qty'] as num?)?.toInt() ?? 1,
-  );
+  factory PaymentItem.fromMap(Map<String, dynamic> m) {
+    String? str(dynamic v) {
+      final s = v?.toString();
+      return (s == null || s.isEmpty) ? null : s;
+    }
+
+    return PaymentItem(
+      service: m['service']?.toString() ?? '',
+      price: (m['price'] as num?) ?? num.tryParse('${m['price']}') ?? 0,
+      qty: (m['qty'] as num?)?.toInt() ?? 1,
+      serviceId: str(m['service_id']),
+      performerId: str(m['performer_id']),
+      performerName: str(m['performer_name']),
+    );
+  }
 }
 
 /// Платёж кассы клиники «Цадмир» (коллекция Firestore `payments`).
@@ -85,6 +138,7 @@ class Payment {
     required this.status,
     this.note,
     required this.day,
+    this.shiftId,
     this.createdBy,
     this.createdAt,
     this.refundedAt,
@@ -114,6 +168,12 @@ class Payment {
 
   /// День оплаты `YYYY-MM-DD` — для дешёвого запроса «за сегодня».
   final String day;
+
+  /// Смена (`cash_shifts/{id}`), в которую проведён платёж. `null` — платёж вне
+  /// открытой смены либо запись, созданная до появления поля. Нужен, чтобы за
+  /// один день корректно свести ДВЕ смены: без него сверка второй смены
+  /// подхватывала выручку первой (см. [CashSummary]).
+  final String? shiftId;
 
   final String? createdBy;
   final DateTime? createdAt;
@@ -149,6 +209,11 @@ class Payment {
     if (s != null && s.isNotEmpty) return s;
     return <String, num>{method: total};
   }
+
+  /// Наличная часть платежа (для смешанного — только доля [kPayCash]).
+  /// Именно она попадает в денежный ящик и участвует в сверке смены; оплата
+  /// картой и переводом в ящик не попадает.
+  num get cashAmount => methodBreakdown()[kPayCash] ?? 0;
 
   /// Краткое перечисление услуг для строки списка.
   String get itemsSummary => items
@@ -198,6 +263,7 @@ class Payment {
       status: map['status']?.toString() ?? kPayPaid,
       note: str(map['note']),
       day: map['day']?.toString() ?? '',
+      shiftId: str(map['shift_id']),
       createdBy: str(map['created_by']),
       createdAt: ts(map['created_at']),
       refundedAt: ts(map['refunded_at']),

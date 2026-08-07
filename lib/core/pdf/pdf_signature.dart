@@ -1,0 +1,155 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:pdf/pdf.dart';
+import 'package:pdf/widgets.dart' as pw;
+
+import 'pdf_brand.dart';
+import 'pdf_header.dart';
+
+/// Максимальный размер факсимиле/штампа в base64.
+///
+/// Документ Firestore ограничен 1 MiB, и в нём же лежат все остальные поля
+/// профиля. 250 КБ base64 (~180 КБ PNG) — с запасом достаточно для подписи в
+/// 600×200 и одновременно не превращает документ сотрудника в файловое
+/// хранилище: для настоящих вложений нужен Firebase Storage, а не поле.
+const int kFacsimileMaxBase64 = 250 * 1024;
+
+/// Декодирует base64-PNG из документа. `null` — пусто или битые данные:
+/// бланк должен печататься даже с испорченным факсимиле, просто без него.
+Uint8List? decodeFacsimile(String? base64Png) {
+  final s = base64Png?.trim();
+  if (s == null || s.isEmpty) return null;
+  try {
+    return base64Decode(s);
+  } catch (_) {
+    return null;
+  }
+}
+
+/// Подвал бланка: подпись специалиста, штамп клиники, номер документа и QR.
+///
+/// Заменяет прежнюю «линию для подписи» — `Подпись врача: ____________`.
+/// Такой бланк не имел ни автора, ни номера, ни способа проверки: по закону
+/// КР «Об электронной подписи» юридической силы у него нет, и подделать его
+/// может кто угодно. Здесь бланк получает
+///  * факсимиле подписи и ФИО/должность специалиста — видно, КТО выдал;
+///  * штамп клиники — видно, ГДЕ выдали;
+///  * сквозной номер — на него можно сослаться;
+///  * QR с номером и датой — быстрая сверка с оригиналом в системе.
+///
+/// Ни QR, ни факсимиле НЕ являются квалифицированной ЭЦП и не заменяют её.
+/// Это реквизиты бумажного документа, а не электронная подпись.
+pw.Widget pdfSignatureBlock({
+  required PdfBrand brand,
+  String? specialistName,
+  String? specialistPosition,
+  String? signaturePng,
+  String? documentNumber,
+  required String printedDateLabel,
+}) {
+  final signature = decodeFacsimile(signaturePng);
+  final stamp = decodeFacsimile(brand.stampPng);
+  final qrPayload = documentNumber == null
+      ? null
+      : 'CADMIR|$documentNumber|$printedDateLabel';
+
+  return pw.Column(
+    crossAxisAlignment: pw.CrossAxisAlignment.stretch,
+    children: [
+      pw.Divider(color: PdfColor.fromInt(0xFFE4EAE7)),
+      pw.SizedBox(height: 8),
+      pw.Row(
+        crossAxisAlignment: pw.CrossAxisAlignment.start,
+        children: [
+          // Левая колонка — кто подписал.
+          pw.Expanded(
+            child: pw.Column(
+              crossAxisAlignment: pw.CrossAxisAlignment.start,
+              children: [
+                if (signature != null)
+                  pw.Image(pw.MemoryImage(signature), height: 34)
+                else
+                  // Факсимиле не загружено — печатаем линию, как раньше:
+                  // подписать от руки всегда можно.
+                  pw.Container(
+                    width: 170,
+                    padding: const pw.EdgeInsets.only(top: 18),
+                    decoration: const pw.BoxDecoration(
+                      border: pw.Border(
+                        bottom: pw.BorderSide(
+                          color: PdfColor.fromInt(kPdfSub),
+                          width: 0.7,
+                        ),
+                      ),
+                    ),
+                  ),
+                pw.SizedBox(height: 4),
+                pw.Text(
+                  specialistName?.trim().isNotEmpty == true
+                      ? specialistName!.trim()
+                      : 'Подпись специалиста',
+                  style: pw.TextStyle(fontSize: 10),
+                ),
+                if (specialistPosition?.trim().isNotEmpty == true)
+                  pw.Text(
+                    specialistPosition!.trim(),
+                    style: pw.TextStyle(
+                      fontSize: 9,
+                      color: PdfColor.fromInt(kPdfSub),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          // Центр — штамп клиники.
+          if (stamp != null)
+            pw.Padding(
+              padding: const pw.EdgeInsets.symmetric(horizontal: 12),
+              child: pw.Image(pw.MemoryImage(stamp), height: 62),
+            ),
+          // Правая колонка — номер, дата и QR для сверки.
+          pw.Column(
+            crossAxisAlignment: pw.CrossAxisAlignment.end,
+            children: [
+              if (documentNumber != null)
+                pw.Text(
+                  'Бланк № $documentNumber',
+                  style: pw.TextStyle(
+                    fontSize: 10,
+                    fontWeight: pw.FontWeight.bold,
+                  ),
+                ),
+              pw.Text(
+                'Дата печати: $printedDateLabel',
+                style: pw.TextStyle(
+                  fontSize: 9,
+                  color: PdfColor.fromInt(kPdfSub),
+                ),
+              ),
+              if (qrPayload != null) ...[
+                pw.SizedBox(height: 4),
+                // barcode лежит транзитивно под пакетом pdf — отдельная
+                // зависимость не нужна.
+                pw.BarcodeWidget(
+                  barcode: pw.Barcode.qrCode(),
+                  data: qrPayload,
+                  width: 52,
+                  height: 52,
+                  drawText: false,
+                ),
+              ],
+            ],
+          ),
+        ],
+      ),
+      if (brand.licenseNo != null && brand.licenseNo!.isNotEmpty) ...[
+        pw.SizedBox(height: 6),
+        pw.Text(
+          'Лицензия на медицинскую деятельность № ${brand.licenseNo}',
+          style: pw.TextStyle(fontSize: 8, color: PdfColor.fromInt(kPdfSub)),
+        ),
+      ],
+    ],
+  );
+}

@@ -83,5 +83,4 @@ class DefaultFirebaseOptions {
     storageBucket: 'cadmir-erp.firebasestorage.app',
     iosBundleId: 'com.example.cadmir',
   );
-
 }

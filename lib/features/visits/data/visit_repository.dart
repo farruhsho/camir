@@ -3,6 +3,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/auth/clinic_scope.dart';
+import '../../../core/utils/date_range.dart';
 import '../../audit/data/audit_repository.dart';
 import '../domain/visit.dart';
 
@@ -46,6 +47,7 @@ class VisitRepository {
     required int birthYear,
     String? phone,
     String? referral,
+    String? serviceId,
     String? serviceName,
     num? servicePrice,
     String? note,
@@ -72,6 +74,7 @@ class VisitRepository {
         'birth_year': birthYear,
         if (_clean(phone) != null) 'phone': _clean(phone),
         if (_clean(referral) != null) 'referral': _clean(referral),
+        if (_clean(serviceId) != null) 'service_id': _clean(serviceId),
         if (_clean(serviceName) != null) 'service_name': _clean(serviceName),
         'service_price': ?servicePrice,
         'status': kVisitAwaitingPayment,
@@ -95,16 +98,17 @@ class VisitRepository {
     return visit;
   }
 
-  /// Приёмы за сегодня, по возрастанию `queue_number`. [statuses] —
-  /// опциональный фильтр по статусам (на клиенте), чтобы не плодить составные
-  /// индексы.
-  Future<List<Visit>> listToday({Set<String>? statuses}) async {
-    final day = todayIso();
-    final snap = await _col
-        .where('clinic_id', isEqualTo: ClinicScope.current)
-        .where('day', isEqualTo: day)
-        .orderBy('queue_number')
-        .get();
+  /// Запрос «приёмы за сегодня» (по возрастанию `queue_number`). Общий для
+  /// разового чтения и для живой подписки, чтобы они не разошлись.
+  Query<Map<String, dynamic>> _todayQuery() => _col
+      .where('clinic_id', isEqualTo: ClinicScope.current)
+      .where('day', isEqualTo: todayIso())
+      .orderBy('queue_number');
+
+  List<Visit> _parseVisits(
+    QuerySnapshot<Map<String, dynamic>> snap,
+    Set<String>? statuses,
+  ) {
     var visits = snap.docs
         .map((d) => Visit.fromMap({...d.data(), 'id': d.id}))
         .toList();
@@ -112,6 +116,98 @@ class VisitRepository {
       visits = visits.where((v) => statuses.contains(v.status)).toList();
     }
     return visits;
+  }
+
+  /// Приёмы за сегодня, по возрастанию `queue_number`. [statuses] —
+  /// опциональный фильтр по статусам (на клиенте), чтобы не плодить составные
+  /// индексы.
+  Future<List<Visit>> listToday({Set<String>? statuses}) async {
+    final snap = await _todayQuery().get();
+    return _parseVisits(snap, statuses);
+  }
+
+  /// Живая подписка на приёмы за сегодня — тот же запрос, что [listToday], но
+  /// через `snapshots()`.
+  ///
+  /// Нужна потому, что регистратура — многопользовательский экран: два
+  /// регистратора за соседними окнами видели рассинхронизированные списки до
+  /// тех пор, пока кто-нибудь не нажмёт «Обновить». Подписка не требует ни
+  /// сервера, ни новых зависимостей, ни изменения модели.
+  Stream<List<Visit>> watchToday({Set<String>? statuses}) =>
+      _todayQuery().snapshots().map((snap) => _parseVisits(snap, statuses));
+
+  /// Приёмы за период (обе границы включительно) — источник журнала приёмов и
+  /// отчёта стойки (записей / отменено / неявки). Индекс
+  /// `(clinic_id, day, queue_number)` уже есть; порядок `orderBy` начинается с
+  /// поля диапазона, как требует Firestore. [statuses] фильтруется на клиенте,
+  /// чтобы не плодить индексы под каждую комбинацию.
+  Future<List<Visit>> listForPeriod(
+    DateRange range, {
+    Set<String>? statuses,
+  }) async {
+    final r = range.normalized();
+    final snap = await _col
+        .where('clinic_id', isEqualTo: ClinicScope.current)
+        .where('day', isGreaterThanOrEqualTo: r.fromIso)
+        .where('day', isLessThanOrEqualTo: r.toIso)
+        .orderBy('day', descending: true)
+        .orderBy('queue_number')
+        .get();
+    return _parseVisits(snap, statuses);
+  }
+
+  /// Закрывает приём отменой ([kVisitCancelled]) или неявкой ([kVisitNoShow]).
+  ///
+  /// [reason] обязательна для отмены: без причины «отмена» становится способом
+  /// молча убрать приём из отчётности. Для неявки причина необязательна.
+  /// Отменить можно только НЕОПЛАЧЕННЫЙ приём ([Visit.canCancel]): по
+  /// оплаченному деньги уже в кассе, и правильный путь — возврат, иначе отчёт
+  /// кассы разойдётся со списком приёмов.
+  Future<void> close(
+    Visit visit, {
+    required String status,
+    String? reason,
+  }) async {
+    if (status != kVisitCancelled && status != kVisitNoShow) {
+      throw ArgumentError.value(
+        status,
+        'status',
+        'Недопустимый статус закрытия',
+      );
+    }
+    if (!visit.canCancel) {
+      throw StateError(
+        'Приём в статусе «${visit.statusLabel}» закрыть нельзя. '
+        'Для оплаченного приёма оформите возврат в кассе.',
+      );
+    }
+    final r = reason?.trim();
+    if (status == kVisitCancelled && (r == null || r.isEmpty)) {
+      throw ArgumentError.value(reason, 'reason', 'Укажите причину отмены');
+    }
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    await _col.doc(visit.id).update(<String, dynamic>{
+      'status': status,
+      'closed_at': FieldValue.serverTimestamp(),
+      if (r != null && r.isNotEmpty) 'cancel_reason': r,
+      'clinic_id': ClinicScope.current,
+      'updated_by': uid,
+      'updated_at': FieldValue.serverTimestamp(),
+    });
+    final label = kVisitStatusLabels[status] ?? status;
+    await logAudit(
+      module: 'visits',
+      entity: 'visit',
+      entityId: visit.id,
+      action: 'status_change',
+      summary: r == null || r.isEmpty
+          ? 'Приём закрыт: $label · талон №${visit.queueNumber}'
+          : 'Приём закрыт: $label · талон №${visit.queueNumber} · $r',
+      changes: <String, dynamic>{
+        'status': status,
+        if (r != null && r.isNotEmpty) 'cancel_reason': r,
+      },
+    );
   }
 
   /// Переводит приём в статус `paid` (после инкассации в регистратуре).
@@ -162,9 +258,12 @@ class VisitRepository {
   }
 }
 
-/// Приёмы на сегодня (все статусы, по возрастанию номера). Обновляется через
-/// `invalidate` после регистрации/оплаты/завершения. Экран регистратуры
-/// фильтрует статусы на клиенте.
-final todayVisitsProvider = FutureProvider<List<Visit>>(
-  (ref) => ref.watch(visitRepositoryProvider).listToday(),
+/// Приёмы на сегодня (все статусы, по возрастанию номера) — ЖИВАЯ подписка.
+///
+/// `StreamProvider`, а не `FutureProvider`: список обновляется у всех
+/// открытых регистратур сразу, без нажатия «Обновить». Сохранённые
+/// `ref.invalidate(todayVisitsProvider)` остаются валидными (пересоздают
+/// подписку) и нужны при смене клиники и при переходе суток.
+final todayVisitsProvider = StreamProvider<List<Visit>>(
+  (ref) => ref.watch(visitRepositoryProvider).watchToday(),
 );

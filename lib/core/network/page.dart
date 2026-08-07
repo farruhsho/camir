@@ -1,6 +1,11 @@
 /// Mirrors the backend's offset/limit pagination envelope.
 class Page<T> {
-  Page({required this.items, required this.total, required this.offset, required this.limit});
+  Page({
+    required this.items,
+    required this.total,
+    required this.offset,
+    required this.limit,
+  });
 
   final List<T> items;
   final int total;

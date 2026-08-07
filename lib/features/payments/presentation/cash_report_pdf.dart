@@ -3,6 +3,8 @@ import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
 
+import '../../../core/pdf/pdf_brand.dart';
+import '../../../core/pdf/pdf_header.dart';
 import '../../../core/utils/formatters.dart';
 import '../domain/payment.dart' show kPayMethods, kPayMethodLabels;
 
@@ -63,6 +65,7 @@ Future<void> printCashDayReport({
   required Map<String, num> expensesByCategory,
   required num inDrawer,
   required num grossIncome,
+  required PdfBrand brand,
 }) async {
   final font = await _loadCyrillic();
   final theme = pw.ThemeData.withFont(base: font, bold: font, italic: font);
@@ -77,7 +80,7 @@ Future<void> printCashDayReport({
       build: (context) => pw.Column(
         crossAxisAlignment: pw.CrossAxisAlignment.stretch,
         children: [
-          _header(dateLabel),
+          _header(brand, dateLabel),
           pw.SizedBox(height: 16),
           _sectionTitle('Приход по способам оплаты'),
           pw.SizedBox(height: 6),
@@ -118,25 +121,11 @@ Future<void> printCashDayReport({
 }
 
 /// Шапка отчёта: клиника, заголовок «Отчёт кассы», дата.
-pw.Widget _header(String dateLabel) {
+pw.Widget _header(PdfBrand brand, String dateLabel) {
   return pw.Column(
     crossAxisAlignment: pw.CrossAxisAlignment.stretch,
     children: [
-      pw.Text(
-        'Медицинский центр «Цадмир»',
-        style: pw.TextStyle(
-          fontSize: 18,
-          fontWeight: pw.FontWeight.bold,
-          color: PdfColor.fromInt(_teal),
-        ),
-      ),
-      pw.SizedBox(height: 2),
-      pw.Text(
-        'Гематологический центр',
-        style: pw.TextStyle(fontSize: 11, color: PdfColor.fromInt(_sub)),
-      ),
-      pw.SizedBox(height: 4),
-      pw.Divider(thickness: 1, color: PdfColor.fromInt(_teal)),
+      pdfBrandHeader(brand),
       pw.SizedBox(height: 10),
       pw.Center(
         child: pw.Text(

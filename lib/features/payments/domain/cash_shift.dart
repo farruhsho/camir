@@ -26,6 +26,8 @@ class CashShift {
     this.closedAt,
     this.closedBy,
     this.countedAmount,
+    this.expectedAmount,
+    this.difference,
     required this.status,
   });
 
@@ -45,6 +47,17 @@ class CashShift {
 
   /// Фактически пересчитанная сумма при закрытии (null, пока смена открыта).
   final num? countedAmount;
+
+  /// Сколько наличных ОЖИДАЛОСЬ в ящике на момент закрытия (расчёт
+  /// `CashSummary.inDrawer`). Сохраняется вместе с фактом, иначе расхождение
+  /// невозможно восстановить: раньше ожидаемая сумма жила только в тексте
+  /// всплывающего сообщения и исчезала вместе с ним.
+  final num? expectedAmount;
+
+  /// Расхождение при закрытии: факт − ожидание. Плюс — излишек, минус —
+  /// недостача. Хранится отдельно (а не вычисляется), чтобы сводить недостачи
+  /// по кассирам за период даже после правок расчётной логики.
+  final num? difference;
 
   final String status;
 
@@ -73,6 +86,8 @@ class CashShift {
       closedAt: ts(map['closed_at']),
       closedBy: str(map['closed_by']),
       countedAmount: map['counted_amount'] as num?,
+      expectedAmount: map['expected_amount'] as num?,
+      difference: map['difference'] as num?,
       status: map['status']?.toString() ?? kShiftOpen,
     );
   }

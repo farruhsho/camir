@@ -15,10 +15,15 @@ import '../features/dashboard/presentation/dashboard_screen.dart';
 import '../features/fibroscan/presentation/fibroscan_screen.dart';
 import '../features/fibroscan_refs/presentation/fibroscan_refs_screen.dart';
 import '../features/inventory/presentation/inventory_screen.dart';
+import '../features/followup/presentation/followup_screen.dart';
+import '../features/icd/presentation/icd_screen.dart';
+import '../features/orders/presentation/orders_screen.dart';
 import '../features/patients/presentation/patients_screen.dart';
+import '../features/reports/presentation/reports_screen.dart';
 import '../features/payments/presentation/payments_screen.dart';
 import '../features/reception/presentation/reception_screen.dart';
 import '../features/splash/splash_screen.dart';
+import '../features/staff/presentation/my_signature_screen.dart';
 import '../features/staff/presentation/staff_screen.dart';
 
 final routerProvider = Provider<GoRouter>((ref) {
@@ -44,6 +49,9 @@ final routerProvider = Provider<GoRouter>((ref) {
           ),
           GoRoute(path: '/payments', builder: (_, _) => const PaymentsScreen()),
           GoRoute(path: '/patients', builder: (_, _) => const PatientsScreen()),
+          GoRoute(path: '/reports', builder: (_, _) => const ReportsScreen()),
+          GoRoute(path: '/orders', builder: (_, _) => const OrdersScreen()),
+          GoRoute(path: '/followup', builder: (_, _) => const FollowUpScreen()),
           // Фиброскан (эластография печени) и Анализы (лаборатория) — профильные
           // экраны «Цадмир». Гейтинг по правам fibroscan.write / analyses.write
           // через kAppDestinations + redirect.
@@ -58,6 +66,10 @@ final routerProvider = Provider<GoRouter>((ref) {
           ),
           // Управление персоналом — только супер-админ (гейт staff.manage).
           GoRoute(path: '/staff', builder: (_, _) => const StaffScreen()),
+          GoRoute(
+            path: '/my-signature',
+            builder: (_, _) => const MySignatureScreen(),
+          ),
           // Реестр клиник — только платформенный админ (гейт clinics.manage +
           // жёсткая проверка isPlatformAdmin на самом экране).
           GoRoute(path: '/clinics', builder: (_, _) => const ClinicsScreen()),
@@ -68,6 +80,7 @@ final routerProvider = Provider<GoRouter>((ref) {
             path: '/analysis-types',
             builder: (_, _) => const AnalysisTypesScreen(),
           ),
+          GoRoute(path: '/icd', builder: (_, _) => const IcdScreen()),
           GoRoute(
             path: '/fibroscan-refs',
             builder: (_, _) => const FibroscanRefsScreen(),

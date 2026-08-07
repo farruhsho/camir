@@ -40,18 +40,27 @@ service cloud.firestore {
     function staffData() {
       return get(/databases/$(database)/documents/staff/$(request.auth.uid)).data;
     }
-    // Активный сотрудник с профилем и НЕ отключённый (disabled != true).
+    // ВАЖНО про чтение полей профиля. В языке правил обращение к
+    // ОТСУТСТВУЮЩЕМУ ключу карты — не `null`, а ОШИБКА ВЫЧИСЛЕНИЯ: всё правило
+    // немедленно падает в deny. Поэтому все поля профиля читаются через
+    // `.get(ключ, значение_по_умолчанию)`.
+    //
+    // Это не теория: тесты правил (test/rules) ловят ровно это. Документ
+    // staff/{uid}, заведённый вручную через консоль Firebase без поля
+    // `disabled` (а в README именно ручной bootstrap первого супер-админа),
+    // раньше приводил к тому, что сотрудник не мог сделать НИЧЕГО, причём с
+    // непрозрачным permission-denied вместо понятной причины.
     function isActive() {
-      return hasStaff() && staffData().disabled != true;
+      return hasStaff() && staffData().get('disabled', false) != true;
     }
     function isSuper() {
-      return isActive() && staffData().is_superuser == true;
+      return isActive() && staffData().get('is_superuser', false) == true;
     }
     // Есть ли у сотрудника право p (супер-админ имеет все права).
     function hasPerm(p) {
       return isActive() && (
-        staffData().is_superuser == true ||
-        (staffData().permissions is list && staffData().permissions.hasAny([p]))
+        staffData().get('is_superuser', false) == true ||
+        staffData().get('permissions', []).hasAny([p])
       );
     }
 
@@ -59,7 +68,7 @@ service cloud.firestore {
     // Клиника текущего сотрудника. Вызывается только после isActive()/hasPerm()
     // (короткое замыкание &&), поэтому staff/{uid} гарантированно существует.
     function myClinic() {
-      return staffData().clinic_id;
+      return staffData().get('clinic_id', '');
     }
     // Платформенный владелец (управляет клиниками, заводит им админов).
     // Платформенный управляющий: явный флаг is_platform_admin ЛИБО супер-админ
@@ -69,17 +78,52 @@ service cloud.firestore {
     // данных остаётся в ДОМАШНЕЙ клинике владельца (sameClinic на
     // create/update/delete). Управление персоналом (staff) — под isPlatform.
     function isPlatform() {
-      return isActive() && (staffData().is_platform_admin == true
-        || staffData().is_superuser == true);
+      return isActive() && (staffData().get('is_platform_admin', false) == true
+        || staffData().get('is_superuser', false) == true);
     }
     // Существующий документ принадлежит клинике сотрудника (read/update/delete).
+    // Документ без `clinic_id` (наследие до мультиарендности) не принадлежит
+    // никому: сравнение с '' не пройдёт ни у одного сотрудника с заполненной
+    // клиникой — и это правильнее, чем ошибка вычисления.
     function sameClinic() {
-      return resource.data.clinic_id == myClinic();
+      return resource.data.get('clinic_id', '') == myClinic();
     }
     // Записываемый документ адресован клинике сотрудника (create/update) —
     // отсекает создание чужих и «увод» в другую клинику.
     function createSameClinic() {
-      return request.resource.data.clinic_id == myClinic();
+      return request.resource.data.get('clinic_id', '') == myClinic();
+    }
+
+    // ---- кассовая дисциплина: дневной ключ ----
+    // Дневной ключ `YYYY-MM-DD` из отметки времени запроса (серверное время).
+    function dayKey(ts) {
+      return string(ts.year())
+        + '-' + (ts.month() < 10 ? '0' : '') + string(ts.month())
+        + '-' + (ts.day() < 10 ? '0' : '') + string(ts.day());
+    }
+    // Поле `day` кассовых документов задаёт КЛИЕНТ (PaymentsRepository.todayIso
+    // считает его от локального времени устройства), а по нему собирается весь
+    // дневной отчёт и сверка смены. Раньше правила его не проверяли вовсе, то
+    // есть выручку технически можно было провести ЛЮБЫМ числом и подложить в
+    // чужой день (или в закрытый период).
+    //
+    // Проверяем окно, а не точное равенство, по трём причинам:
+    //   • request.time — UTC, а клиника живёт в UTC+6: около полуночи локальная
+    //     дата на сутки опережает серверную;
+    //   • часы на рабочей машине могут расходиться;
+    //   • ГЛАВНОЕ — офлайн-режим (persistenceEnabled в lib/main.dart): платёж,
+    //     проведённый без сети, долетает до сервера позже, и на момент проверки
+    //     request.time уже другой день. Окно назад в 3 суток переживает
+    //     выходные без интернета.
+    // Вперёд допускаем только сутки (часовой пояс), назад — трое. Подстановка
+    // произвольной даты (прошлый месяц, следующий год) при этом закрыта.
+    function isCurrentDay(d) {
+      return d is string
+        && (d == dayKey(request.time + duration.value(1, 'd'))
+            || d == dayKey(request.time)
+            || d == dayKey(request.time - duration.value(1, 'd'))
+            || d == dayKey(request.time - duration.value(2, 'd'))
+            || d == dayKey(request.time - duration.value(3, 'd')));
     }
 
     // ---- пациенты ----
@@ -92,11 +136,91 @@ service cloud.firestore {
     }
 
     // ---- визиты (регистратура/очередь) ----
+    // Правка приёма — это ТОЛЬКО смена статуса по разрешённому маршруту
+    // (паритет с payments, где переходы уже валидируются):
+    //   awaiting_payment → paid | cancelled | no_show
+    //   paid            → done
+    // Обратных переходов нет, из done/cancelled/no_show выхода нет — это
+    // отсекает и повторную оплату, и «воскрешение» отменённого приёма.
+    // Оплаченный приём отменить нельзя: деньги уже в кассе, правильный путь —
+    // возврат (иначе кассовый отчёт разойдётся со списком приёмов).
+    // День, номер талона и автор создания при этом неизменны — иначе приём
+    // можно было бы перенести в чужой день или перебить номер очереди.
     match /visits/{id} {
       allow read: if hasPerm('visits.read') && (sameClinic() || isPlatform());
       allow create: if hasPerm('visits.create') && createSameClinic();
       allow update: if hasPerm('visits.update')
-        && sameClinic() && createSameClinic();
+        && sameClinic() && createSameClinic()
+        && ((resource.data.status == 'awaiting_payment'
+              && request.resource.data.status in ['paid', 'cancelled', 'no_show'])
+            || (resource.data.status == 'paid'
+              && request.resource.data.status == 'done'))
+        && request.resource.data.day == resource.data.day
+        && request.resource.data.queue_number == resource.data.queue_number
+        && request.resource.data.mrn == resource.data.mrn
+        && request.resource.data.get('created_by', '')
+             == resource.data.get('created_by', '');
+      allow delete: if isSuper() && sameClinic();
+    }
+
+    // ---- врачебные приёмы (ЭМК) ----
+    // ПОДПИСАННЫЙ ПРИЁМ НЕИЗМЕНЯЕМ. Медицинская запись, которую можно
+    // переписать задним числом, не годится ни как основание для лечения, ни
+    // как доказательство: нельзя показать, что именно видел врач в момент
+    // решения. Ошибку исправляют НОВЫМ приёмом со ссылкой на прежний
+    // (`supersedes_id`), как это делается с бумажной историей болезни.
+    //
+    // Пациент и день приёма неизменны: иначе запись можно было бы «перевесить»
+    // на другого пациента или в другой день уже после осмотра.
+    match /encounters/{id} {
+      allow read: if hasPerm('encounters.read')
+        && (sameClinic() || isPlatform());
+      allow create: if hasPerm('encounters.write')
+        && request.resource.data.status == 'draft'
+        && request.resource.data.patient_id is string
+        && request.resource.data.patient_id != ''
+        && createSameClinic();
+      allow update: if hasPerm('encounters.write')
+        && sameClinic() && createSameClinic()
+        && resource.data.status == 'draft'
+        && request.resource.data.status in ['draft', 'signed']
+        && request.resource.data.patient_id == resource.data.patient_id
+        && request.resource.data.day == resource.data.day;
+      // Удаление закрыто даже супер-админу: медицинская запись не удаляется,
+      // черновик просто остаётся черновиком.
+      allow delete: if false;
+    }
+
+    // ---- заказы исследований (назначения) ----
+    // Замыкают цепочку «назначил → оплатили → выполнили → выдали».
+    // Правка — ТОЛЬКО смена статуса по разрешённому маршруту (паритет с
+    // payments и visits):
+    //   ordered     → paid | in_progress | cancelled
+    //   paid        → in_progress | cancelled
+    //   in_progress → resulted | cancelled
+    // Из resulted и cancelled выхода нет: закрытый заказ не «воскрешается»,
+    // иначе по нему можно было бы выдать второй результат.
+    // Пациент, вид исследования и день назначения неизменны — иначе заказ
+    // можно было бы переписать на другого пациента уже после оплаты.
+    match /orders/{id} {
+      allow read: if hasPerm('orders.read') && (sameClinic() || isPlatform());
+      allow create: if hasPerm('orders.write')
+        && request.resource.data.status == 'ordered'
+        && request.resource.data.patient_id is string
+        && request.resource.data.patient_id != ''
+        && createSameClinic();
+      allow update: if hasPerm('orders.write')
+        && sameClinic() && createSameClinic()
+        && ((resource.data.status == 'ordered'
+              && request.resource.data.status in ['paid', 'in_progress', 'cancelled'])
+            || (resource.data.status == 'paid'
+              && request.resource.data.status in ['in_progress', 'cancelled'])
+            || (resource.data.status == 'in_progress'
+              && request.resource.data.status in ['resulted', 'cancelled']))
+        && request.resource.data.patient_id == resource.data.patient_id
+        && request.resource.data.day == resource.data.day
+        && request.resource.data.analysis_type_name
+             == resource.data.analysis_type_name;
       allow delete: if isSuper() && sameClinic();
     }
 
@@ -124,8 +248,15 @@ service cloud.firestore {
     match /products/{id} {
       allow read: if hasPerm('inventory.read') && (sameClinic() || isPlatform());
       allow create: if hasPerm('inventory.manage') && createSameClinic();
-      allow update: if hasPerm('inventory.manage')
-        && sameClinic() && createSameClinic();
+      allow update: if sameClinic() && createSameClinic() && (
+          hasPerm('inventory.manage')
+          // Списывающий (медсестра, лаборант) правит ТОЛЬКО остаток: движение и
+          // новое значение `stock` пишутся одной транзакцией, поэтому без этого
+          // права списание отклонялось бы целиком — карточку товара при этом
+          // трогать по-прежнему нельзя.
+          || (hasPerm('inventory.write_off')
+              && request.resource.data.diff(resource.data).affectedKeys()
+                   .hasOnly(['stock', 'updated_by', 'updated_at'])));
       allow delete: if isSuper() && sameClinic();
     }
 
@@ -139,13 +270,35 @@ service cloud.firestore {
       allow delete: if isSuper() && sameClinic();
     }
 
+    // ---- склад: партии (приход со своей ценой и своим сроком годности) ----
+    // Партия создаётся приходом и расходуется в порядке FEFO; `remaining`
+    // уменьшается в той же транзакции, что и движение расхода.
+    match /stock_batches/{id} {
+      allow read: if hasPerm('inventory.read') && (sameClinic() || isPlatform());
+      // Право то же, что на создание движения: партию заводит именно приход,
+      // отдельной возможности «создать партию» в системе нет.
+      allow create: if (hasPerm('inventory.write_off')
+          || hasPerm('inventory.manage'))
+        && createSameClinic();
+      allow update: if sameClinic() && createSameClinic() && (
+          hasPerm('inventory.manage')
+          // Списывающему разрешено менять только остаток партии: цену, срок
+          // годности и поставщика расход править не должен.
+          || (hasPerm('inventory.write_off')
+              && request.resource.data.diff(resource.data).affectedKeys()
+                   .hasOnly(['remaining', 'updated_at'])));
+      allow delete: if isSuper() && sameClinic();
+    }
+
     // ---- касса: платежи (append-only; возврат = единственная правка) ----
     match /payments/{id} {
       allow read: if hasPerm('payments.read') && (sameClinic() || isPlatform());
-      // Создаёт кассир; фиксируем автора и стартовый статус.
+      // Создаёт кассир; фиксируем автора, стартовый статус и текущий день
+      // (см. isCurrentDay — защита от проведения выручки задним числом).
       allow create: if hasPerm('payments.create')
         && request.resource.data.status == 'paid'
         && request.resource.data.created_by == request.auth.uid
+        && isCurrentDay(request.resource.data.get('day', ''))
         && createSameClinic();
       // Единственная разрешённая правка — возврат: paid -> refunded, при этом
       // сумма/состав/день/способ/имя пациента НЕ меняются. Это же отсекает
@@ -154,16 +307,28 @@ service cloud.firestore {
       allow update: if hasPerm('payments.refund')
         && resource.data.status == 'paid'
         && request.resource.data.status == 'refunded'
+        // День возврата — тоже текущий: иначе возврат можно было бы «увести» в
+        // произвольный день и вынуть деньги из чужого отчёта.
+        && isCurrentDay(request.resource.data.get('refund_day', ''))
         && request.resource.data.total == resource.data.total
         && request.resource.data.items == resource.data.items
         && request.resource.data.day == resource.data.day
         && request.resource.data.method == resource.data.method
+        // splits пиннятся вместе с method: наличный остаток кассы считается
+        // именно из них (Payment.cashAmount), поэтому подмена разбивки при
+        // возврате позволила бы вынуть наличные, не создав недостачи.
+        && request.resource.data.get('splits', {})
+             == resource.data.get('splits', {})
         && request.resource.data.patient_name == resource.data.patient_name
         && request.resource.data.created_by == resource.data.created_by
         && request.resource.data.created_at == resource.data.created_at
         && request.resource.data.get('patient_id', '')
              == resource.data.get('patient_id', '')
         && request.resource.data.get('mrn', '') == resource.data.get('mrn', '')
+        // Смена, в которую платёж попал, при возврате не переписывается —
+        // иначе возврат мог бы «переехать» в чужую сверку.
+        && request.resource.data.get('shift_id', '')
+             == resource.data.get('shift_id', '')
         && sameClinic()
         && createSameClinic();
       allow delete: if isSuper() && sameClinic();
@@ -182,10 +347,11 @@ service cloud.firestore {
     // ---- касса: смены (открытие/закрытие; учёт append-only) ----
     match /cash_shifts/{id} {
       allow read: if hasPerm('payments.read') && (sameClinic() || isPlatform());
-      // Открывает кассир; фиксируем автора и стартовый статус `open`.
+      // Открывает кассир; фиксируем автора, стартовый статус `open` и день.
       allow create: if hasPerm('payments.create')
         && request.resource.data.status == 'open'
         && request.resource.data.opened_by == request.auth.uid
+        && isCurrentDay(request.resource.data.get('day', ''))
         && createSameClinic();
       // Единственная правка — закрытие смены: open -> closed, при этом
       // начальный остаток/день/автор открытия НЕ меняются (реконсиляция
@@ -204,22 +370,25 @@ service cloud.firestore {
     // ---- касса: изъятия наличных (append-only, только создание) ----
     match /cash_withdrawals/{id} {
       allow read: if hasPerm('payments.read') && (sameClinic() || isPlatform());
-      // Оформляет кассир; фиксируем автора. Правка запрещена (append-only),
-      // удалить ошибочную запись может только супер-админ.
+      // Оформляет кассир; фиксируем автора и день. Правка запрещена
+      // (append-only), удалить ошибочную запись может только супер-админ.
       allow create: if hasPerm('payments.create')
         && request.resource.data.created_by == request.auth.uid
+        && isCurrentDay(request.resource.data.get('day', ''))
         && createSameClinic();
       allow update: if false;
       allow delete: if isSuper() && sameClinic();
     }
 
     // ---- касса: расходы наличных (append-only, только создание) ----
-    // Зеркалит cash_withdrawals: оформляет кассир, фиксируем автора; правка
-    // запрещена (append-only), удалить ошибочную запись может только супер-админ.
+    // Зеркалит cash_withdrawals: оформляет кассир, фиксируем автора и день;
+    // правка запрещена (append-only), удалить ошибочную запись может только
+    // супер-админ.
     match /cash_expenses/{id} {
       allow read: if hasPerm('payments.read') && (sameClinic() || isPlatform());
       allow create: if hasPerm('payments.create')
         && request.resource.data.created_by == request.auth.uid
+        && isCurrentDay(request.resource.data.get('day', ''))
         && createSameClinic();
       allow update: if false;
       allow delete: if isSuper() && sameClinic();
@@ -228,11 +397,21 @@ service cloud.firestore {
     // ---- счётчики (MRN / номер очереди) — нужны в транзакциях создания
     // карты пациента и визита. Доступ только тем, кто реально создаёт записи,
     // чтобы «обезоруженный» новый аккаунт не мог накручивать счётчики.
-    // Изоляция клиник обеспечена схемой id: counters/{clinic_id}__patients и
-    // counters/{clinic_id}__queue-<день> — у документа счётчика нет поля
-    // clinic_id, поэтому здесь оставляем ролевую проверку без sameClinic(). ----
+    //
+    // ИЗОЛЯЦИЯ КЛИНИК. У документа счётчика нет поля clinic_id — клиника
+    // закодирована в ИМЕНИ документа: counters/{clinic_id}__patients и
+    // counters/{clinic_id}__queue-{день} (см. patients_repository.dart и
+    // visit_repository.dart). Имя формирует клиент, поэтому одной ролевой
+    // проверки недостаточно: сотрудник клиники A мог бы читать и перезаписывать
+    // `seq` клиники B, ломая ей нумерацию карт и талонов (коллизии MRN и
+    // разрывы номеров). Сверяем префикс имени документа с домашней клиникой
+    // сотрудника — это делает изоляцию счётчиков такой же жёсткой, как у
+    // остальных коллекций. Кросс-клиничного доступа здесь нет ни у кого,
+    // включая платформенного админа: счётчики — операционные данные, а запись
+    // операционных данных всегда остаётся в домашней клинике. ----
     match /counters/{doc} {
-      allow read, write: if hasPerm('patients.create') || hasPerm('visits.create');
+      allow read, write: if (hasPerm('patients.create') || hasPerm('visits.create'))
+        && doc.split('__')[0] == myClinic();
     }
 
     // ---- сотрудники ----
@@ -263,7 +442,20 @@ service cloud.firestore {
             && request.resource.data.get('is_platform_admin', false)
                  == resource.data.get('is_platform_admin', false)
             && request.resource.data.get('clinic_id', '')
-                 == resource.data.get('clinic_id', ''));
+                 == resource.data.get('clinic_id', ''))
+        // Сотрудник заводит СЕБЕ факсимиле подписи и должность для бланка.
+        // Разрешение точечное: список изменяемых полей ограничен, поэтому
+        // выдать себе права, снять `disabled` или сменить клинику этим путём
+        // нельзя. Без него подпись мог бы поставить только супер-админ — то
+        // есть за врача, что для подписи бессмысленно.
+        || (isActive()
+            && request.auth.uid == uid
+            && request.resource.data.diff(resource.data).affectedKeys()
+                 .hasOnly(['signature_png', 'position', 'updated_at',
+                           'updated_by'])
+            // Документ Firestore ограничен 1 MiB; факсимиле не должно
+            // превращать профиль в файловое хранилище.
+            && request.resource.data.get('signature_png', '').size() < 262144);
       allow delete: if isPlatform()
         || (isSuper() && resource.data.clinic_id == myClinic());
     }
@@ -285,6 +477,17 @@ service cloud.firestore {
     // выбирают тип анализа); править — держатель catalog.manage (супер-админ
     // неявно), только в своей клинике.
     match /analysis_types/{id} {
+      allow read: if isActive() && (sameClinic() || isPlatform());
+      allow create: if hasPerm('catalog.manage') && createSameClinic();
+      allow update: if hasPerm('catalog.manage')
+        && sameClinic() && createSameClinic();
+      allow delete: if hasPerm('catalog.manage') && sameClinic();
+    }
+
+    // ---- справочник МКБ-10 (каталог, свой на клинику) ----
+    // Читать может любой активный сотрудник своей клиники (код диагноза нужен
+    // и в карте, и в отчётах); править — держатель catalog.manage.
+    match /icd_codes/{id} {
       allow read: if isActive() && (sameClinic() || isPlatform());
       allow create: if hasPerm('catalog.manage') && createSameClinic();
       allow update: if hasPerm('catalog.manage')
@@ -326,11 +529,15 @@ service cloud.firestore {
     }
 
     // ---- клиники (реестр тенантов) ----
-    // Читать реестр может любой активный сотрудник (напр. чтобы показать имя
-    // своей клиники); заводить/править/удалять клиники — только платформенный
-    // администратор.
+    // Читать можно ТОЛЬКО документ своей клиники (этого хватает для показа её
+    // названия/профиля/набора модулей в сайдбаре — currentClinicProvider делает
+    // точечный doc-get). Весь реестр (листинг коллекции) видит лишь
+    // платформенный администратор: раньше `allow read: if isActive()` отдавал
+    // любому активному сотруднику любой клиники названия, типы и наборы модулей
+    // ВСЕХ арендаторов — UI это скрывал, правила нет.
+    // Заводить/править/удалять клиники — только платформенный администратор.
     match /clinics/{id} {
-      allow read: if isActive();
+      allow read: if isActive() && (id == myClinic() || isPlatform());
       allow create, update, delete: if isPlatform();
     }
 

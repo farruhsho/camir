@@ -7,6 +7,7 @@ import '../../../core/utils/error_messages.dart';
 import '../../../core/utils/formatters.dart';
 import '../../../core/utils/input_formatters.dart';
 import '../../../core/widgets/async_value_widget.dart';
+import '../../../core/widgets/confirm_dialog.dart';
 import '../../../core/widgets/koz_widgets.dart';
 import '../../../core/widgets/patient_search.dart';
 import '../../auth/application/auth_controller.dart';
@@ -103,25 +104,29 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
     super.dispose();
   }
 
-  /// Определяет выбранную услугу (имя + цену) из состояния формы.
-  /// Возвращает `(null, null)`, если услуга не выбрана/не валидна.
-  (String?, num?) _resolveService(List<ServiceItem> catalog) {
+  /// Определяет выбранную услугу (id прайса + имя + цену) из состояния формы.
+  ///
+  /// id — `null` для «своей услуги» (ручной ввод): такой строке нечего
+  /// сопоставить в прайсе, и в аналитике она честно останется без ссылки.
+  /// Возвращает `(null, null, null)`, если услуга не выбрана/не валидна.
+  (String?, String?, num?) _resolveService(List<ServiceItem> catalog) {
     final id = _serviceId;
-    if (id == null) return (null, null);
+    if (id == null) return (null, null, null);
     if (id == _kCustomService) {
       final name = _customServiceName.text.trim();
       final price = num.tryParse(
         _customServicePrice.text.trim().replaceAll(',', '.'),
       );
       return (
+        null,
         name.isEmpty ? null : name,
         (price != null && price > 0) ? price : null,
       );
     }
     for (final s in catalog) {
-      if (s.id == id) return (s.name, s.price);
+      if (s.id == id) return (s.id, s.name, s.price);
     }
-    return (null, null);
+    return (null, null, null);
   }
 
   Future<void> _save() async {
@@ -138,7 +143,7 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
 
     final catalog =
         ref.read(activeServicesProvider).valueOrNull ?? const <ServiceItem>[];
-    final (serviceName, servicePrice) = _resolveService(catalog);
+    final (serviceId, serviceName, servicePrice) = _resolveService(catalog);
     if (serviceName == null || servicePrice == null) {
       setState(() => _error = 'Не удалось определить услугу');
       return;
@@ -196,6 +201,7 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
             birthYear: patient.birthYear,
             phone: patient.phone,
             referral: _referral,
+            serviceId: serviceId,
             serviceName: serviceName,
             servicePrice: servicePrice,
             note: _note.text.trim(),
@@ -282,7 +288,15 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
             mrn: v.mrn,
             visitId: v.id,
             items: [
-              PaymentItem(service: v.serviceName ?? 'Приём', price: price),
+              // service_id тянем из приёма: без него выручка по услугам
+              // считалась бы совпадением названий. У приёмов, заведённых до
+              // появления поля, его нет — такая строка честно останется без
+              // ссылки, а не подцепится к похожей позиции прайса.
+              PaymentItem(
+                serviceId: v.serviceId,
+                service: v.serviceName ?? 'Приём',
+                price: price,
+              ),
             ],
             method: method,
           );
@@ -371,6 +385,48 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
     try {
       await ref.read(visitRepositoryProvider).markDone(id);
       ref.invalidate(todayVisitsProvider);
+    } catch (e) {
+      if (mounted) _snack(friendlyError(e), error: true);
+    } finally {
+      if (mounted) setState(() => _busyId = null);
+    }
+  }
+
+  /// Закрывает приём отменой или неявкой (только до оплаты).
+  ///
+  /// Для отмены обязательна причина — иначе «отмена» становится способом тихо
+  /// убрать приём из отчётности; причина уходит в аудит вместе со статусом.
+  Future<void> _closeVisit(Visit v, {required String status}) async {
+    if (_busyId != null) return;
+    final isCancel = status == kVisitCancelled;
+    String? reason;
+    if (isCancel) {
+      reason = await showDialog<String>(
+        context: context,
+        builder: (_) => const _CancelVisitDialog(),
+      );
+      if (reason == null) return;
+    } else {
+      final ok = await confirmDialog(
+        context,
+        title: 'Отметить неявку?',
+        message:
+            'Приём №${v.queueNumber} · ${v.patientName} будет закрыт как '
+            '«Не явился». Отменить это действие нельзя.',
+        confirmLabel: 'Отметить неявку',
+      );
+      if (!ok) return;
+    }
+    if (!mounted) return;
+    setState(() => _busyId = v.id);
+    try {
+      await ref
+          .read(visitRepositoryProvider)
+          .close(v, status: status, reason: reason);
+      ref.invalidate(todayVisitsProvider);
+      if (mounted) {
+        _snack(isCancel ? 'Приём отменён' : 'Отмечена неявка');
+      }
     } catch (e) {
       if (mounted) _snack(friendlyError(e), error: true);
     } finally {
@@ -802,6 +858,12 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
                       onDone: (v.isPaid && canCreate)
                           ? () => _markDone(v.id)
                           : null,
+                      onCancel: (v.canCancel && canCreate)
+                          ? () => _closeVisit(v, status: kVisitCancelled)
+                          : null,
+                      onNoShow: (v.canCancel && canCreate)
+                          ? () => _closeVisit(v, status: kVisitNoShow)
+                          : null,
                     ),
                 ],
               );
@@ -811,7 +873,6 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
       ),
     );
   }
-
 }
 
 /// Валидатор необязательного ФИО-поля (отчество): пусто — допустимо, цифры —
@@ -844,6 +905,93 @@ class _SectionTitle extends StatelessWidget {
               color: AppColors.ink,
             ),
           ),
+        ),
+      ],
+    );
+  }
+}
+
+/// Диалог отмены приёма: причина ОБЯЗАТЕЛЬНА.
+///
+/// Возвращает текст причины либо `null`, если регистратор передумал. Причина
+/// уходит в `visits/{id}.cancel_reason` и в журнал аудита — без неё отмена
+/// превратилась бы в способ молча убрать приём из отчётности стойки.
+class _CancelVisitDialog extends StatefulWidget {
+  const _CancelVisitDialog();
+
+  @override
+  State<_CancelVisitDialog> createState() => _CancelVisitDialogState();
+}
+
+class _CancelVisitDialogState extends State<_CancelVisitDialog> {
+  final _formKey = GlobalKey<FormState>();
+  final _reason = TextEditingController();
+
+  /// Частые причины — чтобы регистратор не печатал руками и статистика отмен
+  /// собиралась по сопоставимым формулировкам.
+  static const List<String> _presets = <String>[
+    'Пациент передумал',
+    'Ошибка регистрации',
+    'Направлен в другую клинику',
+    'Перенесён на другую дату',
+  ];
+
+  @override
+  void dispose() {
+    _reason.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Отменить приём'),
+      content: SizedBox(
+        width: 360,
+        child: Form(
+          key: _formKey,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final p in _presets)
+                    ActionChip(
+                      label: Text(p),
+                      onPressed: () => setState(() => _reason.text = p),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              TextFormField(
+                controller: _reason,
+                autofocus: true,
+                maxLength: 120,
+                decoration: const InputDecoration(
+                  labelText: 'Причина отмены',
+                  isDense: true,
+                ),
+                validator: (v) =>
+                    (v == null || v.trim().isEmpty) ? 'Укажите причину' : null,
+              ),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Не отменять'),
+        ),
+        FilledButton(
+          onPressed: () {
+            if (!_formKey.currentState!.validate()) return;
+            Navigator.pop(context, _reason.text.trim());
+          },
+          child: const Text('Отменить приём'),
         ),
       ],
     );

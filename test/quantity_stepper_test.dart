@@ -19,15 +19,15 @@ class _HostState extends State<_Host> {
   late double v = widget.initial;
   @override
   Widget build(BuildContext context) => MaterialApp(
-        home: Scaffold(
-          body: QuantityStepper(
-            value: v,
-            unit: widget.unit,
-            min: widget.min,
-            onChanged: (x) => setState(() => v = x),
-          ),
-        ),
-      );
+    home: Scaffold(
+      body: QuantityStepper(
+        value: v,
+        unit: widget.unit,
+        min: widget.min,
+        onChanged: (x) => setState(() => v = x),
+      ),
+    ),
+  );
 }
 
 void main() {
@@ -55,8 +55,9 @@ void main() {
     expect(find.text('шт'), findsOneWidget); // unit appears once value != 1
   });
 
-  testWidgets('typing a value + Enter commits and the field reflects it',
-      (tester) async {
+  testWidgets('typing a value + Enter commits and the field reflects it', (
+    tester,
+  ) async {
     await tester.pumpWidget(const _Host(unit: 'шт', initial: 1));
     await tester.enterText(find.byType(TextField), '5');
     await tester.testTextInput.receiveAction(TextInputAction.done);
@@ -64,8 +65,9 @@ void main() {
     expect(find.text('5'), findsOneWidget);
   });
 
-  testWidgets('typing below min snaps back to the clamped value',
-      (tester) async {
+  testWidgets('typing below min snaps back to the clamped value', (
+    tester,
+  ) async {
     await tester.pumpWidget(const _Host(initial: 2, min: 1));
     await tester.enterText(find.byType(TextField), '0');
     await tester.testTextInput.receiveAction(TextInputAction.done);

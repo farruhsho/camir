@@ -1,0 +1,271 @@
+import '../../../core/utils/date_range.dart';
+import '../../encounters/domain/encounter.dart';
+import '../../orders/domain/lab_order.dart';
+import '../../payments/domain/cash_expense.dart';
+import '../../inventory/domain/warehouse_movement.dart';
+import '../../payments/domain/payment.dart';
+import '../../visits/domain/visit.dart';
+
+/// Строка разреза «сколько и на какую сумму».
+class ReportLine {
+  const ReportLine({
+    required this.key,
+    required this.label,
+    required this.count,
+    required this.amount,
+  });
+
+  /// Машинный ключ (id услуги, uid специалиста, статус) — для сопоставления.
+  final String key;
+
+  /// Подпись для отчёта.
+  final String label;
+
+  final int count;
+  final num amount;
+}
+
+/// Сводный отчёт за период.
+///
+/// Собирается ЧИСТОЙ функцией из уже загруженных списков: никакого Firestore,
+/// поэтому расчёт полностью тестируем. До появления периодного слоя вся
+/// система жила одним днём — единственным срезом был зашитый график выручки за
+/// 7 дней, и вопрос «сколько заработали за месяц» был неотвечаем.
+class PeriodReport {
+  const PeriodReport({
+    required this.range,
+    required this.revenue,
+    required this.refunds,
+    required this.expenses,
+    required this.paymentsCount,
+    required this.byService,
+    required this.byPerformer,
+    required this.expensesByCategory,
+    required this.visitsByStatus,
+    required this.ordersByStatus,
+    required this.encountersByDoctor,
+    required this.newPatients,
+    required this.unlinkedRevenue,
+    this.costOfGoods = 0,
+    this.uncostedWriteOffQty = 0,
+  });
+
+  final DateRange range;
+
+  /// Выручка — сумма ОПЛАЧЕННЫХ платежей периода.
+  final num revenue;
+
+  /// Возвраты, оформленные в периоде (могут относиться к платежам прошлых
+  /// периодов — деньги ушли из кассы именно сейчас).
+  final num refunds;
+
+  final num expenses;
+  final int paymentsCount;
+
+  final List<ReportLine> byService;
+  final List<ReportLine> byPerformer;
+  final List<ReportLine> expensesByCategory;
+  final List<ReportLine> visitsByStatus;
+  final List<ReportLine> ordersByStatus;
+  final List<ReportLine> encountersByDoctor;
+
+  final int newPatients;
+
+  /// Выручка по строкам чека БЕЗ `service_id`.
+  ///
+  /// Показывается отдельной строкой, а не размазывается по услугам: это честно
+  /// говорит директору, какая часть отчёта не разложена. Такие строки — это
+  /// «своя услуга» и записи, созданные до появления ссылки на прайс.
+  final num unlinkedRevenue;
+
+  /// Себестоимость израсходованного со склада — по партиям, из которых реально
+  /// списывали (FEFO).
+  ///
+  /// В [net] НЕ входит намеренно. Закупку обычно проводят и кассовым расходом
+  /// тоже; вычесть здесь ещё и себестоимость значило бы посчитать одни и те же
+  /// деньги дважды. Это отдельный показатель «во что обошёлся расходник»,
+  /// а не вторая статья затрат.
+  final num costOfGoods;
+
+  /// Количество, списанное без известной цены (партии без цены либо остаток,
+  /// накопленный до появления партий). Показывается рядом с [costOfGoods],
+  /// чтобы неполная себестоимость не выдавалась за полную.
+  final num uncostedWriteOffQty;
+
+  /// Себестоимость посчитана для всего, что списали за период.
+  bool get cogsComplete => uncostedWriteOffQty <= 0;
+
+  /// Итог: выручка − возвраты − расходы. Изъятия сюда не входят — это
+  /// перемещение денег, а не затрата. Себестоимость тоже не входит,
+  /// см. [costOfGoods].
+  num get net => revenue - refunds - expenses;
+
+  /// Средний чек по оплаченным платежам.
+  num get averageCheck => paymentsCount == 0 ? 0 : revenue / paymentsCount;
+
+  /// Доля выручки, которую удалось разложить по прайсу.
+  double get servicedShare =>
+      revenue == 0 ? 1 : (revenue - unlinkedRevenue) / revenue;
+}
+
+/// Собирает отчёт за период.
+///
+/// [payments] — платежи, СОЗДАННЫЕ в периоде; [refunds] — платежи, ВОЗВРАЩЁННЫЕ
+/// в периоде (разные выборки, см. `PaymentsRepository`).
+PeriodReport buildPeriodReport({
+  required DateRange range,
+  required List<Payment> payments,
+  required List<Payment> refunds,
+  required List<CashExpense> expenses,
+  required List<Visit> visits,
+  List<LabOrder> orders = const <LabOrder>[],
+  List<Encounter> encounters = const <Encounter>[],
+  List<WarehouseMovement> stockMovements = const <WarehouseMovement>[],
+  int newPatients = 0,
+}) {
+  final paid = payments.where((p) => !p.isRefunded).toList();
+
+  // ── Выручка по услугам ────────────────────────────────────────────────────
+  // Ключ — service_id. Строки без него сводятся в одну «не разложено»: если
+  // сгруппировать их по НАЗВАНИЮ, отчёт выглядел бы полным, хотя связь с
+  // прайсом потеряна и цифры не сойдутся с прайс-листом.
+  final services = <String, ({String label, int count, num amount})>{};
+  num unlinked = 0;
+  for (final p in paid) {
+    for (final item in p.items) {
+      final id = item.serviceId;
+      if (id == null || id.isEmpty) {
+        unlinked += item.subtotal;
+        continue;
+      }
+      final cur = services[id];
+      services[id] = (
+        label: item.service,
+        count: (cur?.count ?? 0) + item.qty,
+        amount: (cur?.amount ?? 0) + item.subtotal,
+      );
+    }
+  }
+
+  // ── Выработка по специалистам ─────────────────────────────────────────────
+  final performers = <String, ({String label, int count, num amount})>{};
+  for (final p in paid) {
+    for (final item in p.items) {
+      final id = item.performerId;
+      if (id == null || id.isEmpty) continue;
+      final cur = performers[id];
+      performers[id] = (
+        label: item.performerName ?? id,
+        count: (cur?.count ?? 0) + item.qty,
+        amount: (cur?.amount ?? 0) + item.subtotal,
+      );
+    }
+  }
+
+  // ── Расходы по статьям ────────────────────────────────────────────────────
+  final byCategory = <String, ({int count, num amount})>{};
+  for (final e in expenses) {
+    final cur = byCategory[e.category];
+    byCategory[e.category] = (
+      count: (cur?.count ?? 0) + 1,
+      amount: (cur?.amount ?? 0) + e.amount,
+    );
+  }
+
+  // ── Счётчики по статусам ──────────────────────────────────────────────────
+  Map<String, int> countBy<T>(List<T> items, String Function(T) key) {
+    final m = <String, int>{};
+    for (final i in items) {
+      final k = key(i);
+      m[k] = (m[k] ?? 0) + 1;
+    }
+    return m;
+  }
+
+  // ── Себестоимость израсходованного ────────────────────────────────────────
+  // Считаем только расход: приход — это не затрата, а перекладывание денег
+  // в товар. Сторно расхода приходит отдельным движением `in`, поэтому
+  // отменённое списание само собой перестаёт числиться в расходе.
+  num cogs = 0;
+  num uncostedQty = 0;
+  for (final m in stockMovements) {
+    if (m.isIn) continue;
+    cogs += m.cost ?? 0;
+    uncostedQty += m.uncostedQty;
+  }
+
+  final visitStatuses = countBy<Visit>(visits, (v) => v.status);
+  final orderStatuses = countBy<LabOrder>(orders, (o) => o.status);
+
+  final doctors = <String, int>{};
+  for (final e in encounters) {
+    // Считаем только ПОДПИСАННЫЕ приёмы: черновик — это ещё не работа, и
+    // включать его в выработку значит завышать показатели врача.
+    if (!e.isSigned) continue;
+    final key = e.doctorName ?? e.doctorUid ?? '—';
+    doctors[key] = (doctors[key] ?? 0) + 1;
+  }
+
+  List<ReportLine> lines(
+    Map<String, ({String label, int count, num amount})> src,
+  ) {
+    final out = [
+      for (final e in src.entries)
+        ReportLine(
+          key: e.key,
+          label: e.value.label,
+          count: e.value.count,
+          amount: e.value.amount,
+        ),
+    ];
+    // Самое денежное — сверху: отчёт читают с первой строки.
+    out.sort((a, b) => b.amount.compareTo(a.amount));
+    return out;
+  }
+
+  List<ReportLine> countLines(
+    Map<String, int> src,
+    Map<String, String> labels,
+  ) {
+    final out = [
+      for (final e in src.entries)
+        ReportLine(
+          key: e.key,
+          label: labels[e.key] ?? e.key,
+          count: e.value,
+          amount: 0,
+        ),
+    ];
+    out.sort((a, b) => b.count.compareTo(a.count));
+    return out;
+  }
+
+  return PeriodReport(
+    range: range,
+    revenue: paid.fold<num>(0, (s, p) => s + p.total),
+    refunds: refunds.fold<num>(0, (s, p) => s + p.total),
+    expenses: expenses.fold<num>(0, (s, e) => s + e.amount),
+    paymentsCount: paid.length,
+    byService: lines(services),
+    byPerformer: lines(performers),
+    expensesByCategory: [
+      for (final e in byCategory.entries)
+        ReportLine(
+          key: e.key,
+          label: e.key,
+          count: e.value.count,
+          amount: e.value.amount,
+        ),
+    ]..sort((a, b) => b.amount.compareTo(a.amount)),
+    visitsByStatus: countLines(visitStatuses, kVisitStatusLabels),
+    ordersByStatus: countLines(orderStatuses, kOrderStatusLabels),
+    encountersByDoctor: [
+      for (final e in doctors.entries)
+        ReportLine(key: e.key, label: e.key, count: e.value, amount: 0),
+    ]..sort((a, b) => b.count.compareTo(a.count)),
+    newPatients: newPatients,
+    unlinkedRevenue: unlinked,
+    costOfGoods: cogs,
+    uncostedWriteOffQty: uncostedQty,
+  );
+}

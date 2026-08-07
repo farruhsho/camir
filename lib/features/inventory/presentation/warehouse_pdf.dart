@@ -3,6 +3,8 @@ import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
 
+import '../../../core/pdf/pdf_brand.dart';
+import '../../../core/pdf/pdf_header.dart';
 import '../domain/stock_math.dart';
 import '../domain/warehouse_product.dart';
 
@@ -27,7 +29,10 @@ Future<pw.Font> _loadCyrillic() async {
 
 /// Печатает / экспортирует отчёт по складу: перечень товаров с остатком,
 /// минимумом, сроком годности и статусом (мало / истекает / истёк).
-Future<void> printWarehouseReport(List<ProductStock> items) async {
+Future<void> printWarehouseReport(
+  List<ProductStock> items, {
+  required PdfBrand brand,
+}) async {
   final font = await _loadCyrillic();
   final doc = pw.Document();
   final theme = pw.ThemeData.withFont(base: font, bold: font, italic: font);
@@ -76,7 +81,7 @@ Future<void> printWarehouseReport(List<ProductStock> items) async {
           : pw.Padding(
               padding: const pw.EdgeInsets.only(bottom: 8),
               child: pw.Text(
-                'Отчёт по складу «Цадмир»',
+                'Отчёт по складу · ${brand.title}',
                 style: pw.TextStyle(fontSize: 9, color: sub),
               ),
             ),
@@ -88,22 +93,8 @@ Future<void> printWarehouseReport(List<ProductStock> items) async {
         ),
       ),
       build: (context) => [
-        // Шапка клиники.
-        pw.Text(
-          'Медицинский центр «Цадмир»',
-          style: pw.TextStyle(
-            fontSize: 18,
-            fontWeight: pw.FontWeight.bold,
-            color: teal,
-          ),
-        ),
-        pw.SizedBox(height: 2),
-        pw.Text(
-          'Гематологический центр',
-          style: pw.TextStyle(fontSize: 11, color: sub),
-        ),
-        pw.SizedBox(height: 4),
-        pw.Divider(thickness: 1, color: teal),
+        // Шапка клиники (реквизиты активного арендатора, не хардкод).
+        pdfBrandHeader(brand),
         pw.SizedBox(height: 10),
         pw.Row(
           mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,

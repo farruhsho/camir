@@ -28,8 +28,20 @@
 ## Права (role_catalog.dart — владелец: агент A)
 Коды прав: `patients.read/create/update`, `visits.create/read/update`,
 `analyses.read/write`, `fibroscan.read/write`, `inventory.read/manage/write_off`,
-`audit.read`, `dashboard.view`. Роль **Ресепшен** уже держит их все; **Супер-админ**
-— `isSuperuser` (всё). Эти коды используются и в firestore.rules, и в навигации.
+`payments.read/create/refund`, `services.read/manage`, `audit.read`,
+`catalog.manage`, `dashboard.view`. Мастер-список — `kAssignablePermissions`.
+
+Роли:
+- **Ресепшен** — совмещённый фронт-офис: всё, КРОМЕ `dashboard.view`.
+- **Директор** — управленческий доступ read-only: `dashboard.view`, все `*.read`
+  и `audit.read`. Намеренно БЕЗ `payments.create/refund`, `analyses.write`,
+  `fibroscan.write`, `catalog.manage`, `inventory.manage` — директор смотрит
+  цифры, но не проводит деньги и не правит медзаписи и референсы.
+- **Супер-админ** — `isSuperuser` (всё).
+
+Дашборд (выручка дня, остаток в кассе, средний чек) — директорский экран:
+`dashboard.view` НЕ выдаётся стойке. Эти коды используются и в firestore.rules,
+и в навигации (`kAppDestinations`).
 
 ## Общие интерфейсы (сигнатуры фиксированы контрактом)
 

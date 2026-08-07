@@ -1,0 +1,141 @@
+import 'cash_expense.dart';
+import 'cash_shift.dart';
+import 'cash_withdrawal.dart';
+import 'payment.dart';
+
+/// Единый расчёт кассовых итогов — ОДИН источник правды для экрана кассы,
+/// дневного отчёта (PDF/Excel), сверки смены и дашборда.
+///
+/// Появился, чтобы убрать два расхождения, из-за которых директор и кассир
+/// видели разные цифры:
+///
+/// 1. **«В кассе» считался по-разному.** Экран кассы вычитал расходы, дашборд
+///    их вообще не читал (коллекция `cash_expenses` там не запрашивалась), хотя
+///    в комментарии утверждал «тот же расчёт». KPI был завышен ровно на сумму
+///    расходов дня.
+/// 2. **Безналичные операции попадали в наличный остаток.** Из ящика вычиталась
+///    вся сумма расхода, даже оплаченного картой, а в приход шли все платежи,
+///    включая карту и перевод. Кассир, пересчитавший ящик, не мог сойтись
+///    никогда.
+///
+/// Модель здесь простая и физическая: **[inDrawer] — это деньги в ящике**,
+/// поэтому в него попадают только наличные операции. Оборот же (выручка,
+/// возвраты, расходы) считается по всем способам — это разные вопросы, и они
+/// разведены по разным полям.
+///
+/// ## Привязка к смене
+///
+/// Когда смена открыта, в расчёт берутся только операции ЭТОЙ смены
+/// (`shift_id`). Иначе за один день две смены смешивались бы в один итог, а
+/// после закрытия первой остаток «схлопывался». Записи без `shift_id` —
+/// созданные до появления поля либо оформленные вне смены — относятся к текущей
+/// открытой смене, чтобы исторические данные не выпали из отчёта.
+///
+/// Класс намеренно чистый (никакого Firestore и Riverpod) и покрыт тестами.
+class CashSummary {
+  const CashSummary({
+    required this.hasOpenShift,
+    required this.opening,
+    required this.grossIncome,
+    required this.cashIncome,
+    required this.refunds,
+    required this.cashRefunds,
+    required this.withdrawals,
+    required this.expenses,
+    required this.cashExpenses,
+    required this.paymentsCount,
+  });
+
+  /// Есть ли открытая смена. Без неё [opening] равен нулю, а [inDrawer]
+  /// показывает лишь движение наличных за день, а не остаток в ящике.
+  final bool hasOpenShift;
+
+  /// Остаток наличных на начало смены.
+  final num opening;
+
+  /// Приход за период — ВСЕ способы оплаты (выручка).
+  final num grossIncome;
+
+  /// Приход наличными — только он попадает в ящик.
+  final num cashIncome;
+
+  /// Возвраты, оформленные за период (все способы).
+  final num refunds;
+
+  /// Наличная часть возвратов — только она вынимается из ящика.
+  final num cashRefunds;
+
+  /// Изъятия из кассы (инкассация, размен) — всегда наличные.
+  final num withdrawals;
+
+  /// Расходы по статьям (все способы) — влияют на прибыль.
+  final num expenses;
+
+  /// Расходы, оплаченные наличными — только они вынимаются из ящика.
+  final num cashExpenses;
+
+  /// Количество платежей, попавших в расчёт.
+  final int paymentsCount;
+
+  /// Деньги в денежном ящике: остаток на начало + наличный приход − наличные
+  /// возвраты − изъятия − наличные расходы. Именно эту сумму кассир
+  /// пересчитывает при закрытии смены.
+  num get inDrawer =>
+      opening + cashIncome - cashRefunds - withdrawals - cashExpenses;
+
+  /// Итог по деньгам за период: выручка − возвраты − расходы. Изъятия сюда не
+  /// входят — это перемещение денег, а не затрата.
+  num get net => grossIncome - refunds - expenses;
+
+  /// Средний чек (0, когда платежей не было).
+  num get averageCheck => paymentsCount == 0 ? 0 : grossIncome / paymentsCount;
+
+  /// Относится ли документ со сменой [docShiftId] к текущему расчёту.
+  ///
+  /// Смены нет → берём всё (дневной срез). Смена есть → берём её операции плюс
+  /// записи без `shift_id` (легаси и операции вне смены).
+  static bool belongsTo(String? docShiftId, String? openShiftId) =>
+      openShiftId == null || docShiftId == null || docShiftId == openShiftId;
+
+  /// Собирает сводку из уже загруженных списков.
+  ///
+  /// [payments] — платежи, созданные за период; [refunds] — платежи,
+  /// возвращённые за период (это РАЗНЫЕ выборки: платёж могли провести вчера, а
+  /// вернуть сегодня — деньги уходят из сегодняшнего ящика).
+  factory CashSummary.of({
+    CashShift? shift,
+    required List<Payment> payments,
+    required List<Payment> refunds,
+    required List<CashWithdrawal> withdrawals,
+    required List<CashExpense> expenses,
+  }) {
+    final openShift = (shift != null && shift.isOpen) ? shift : null;
+    final shiftId = openShift?.id;
+
+    final myPayments = payments
+        .where((p) => belongsTo(p.shiftId, shiftId))
+        .toList();
+    final myRefunds = refunds
+        .where((p) => belongsTo(p.shiftId, shiftId))
+        .toList();
+    final myWithdrawals = withdrawals.where(
+      (w) => belongsTo(w.shiftId, shiftId),
+    );
+    final myExpenses = expenses.where((e) => belongsTo(e.shiftId, shiftId));
+
+    return CashSummary(
+      hasOpenShift: openShift != null,
+      opening: openShift?.openingAmount ?? 0,
+      grossIncome: myPayments.fold<num>(0, (s, p) => s + p.total),
+      cashIncome: myPayments.fold<num>(0, (s, p) => s + p.cashAmount),
+      refunds: myRefunds.fold<num>(0, (s, p) => s + p.total),
+      cashRefunds: myRefunds.fold<num>(0, (s, p) => s + p.cashAmount),
+      withdrawals: myWithdrawals.fold<num>(0, (s, w) => s + w.amount),
+      expenses: myExpenses.fold<num>(0, (s, e) => s + e.amount),
+      cashExpenses: myExpenses
+          .where((e) => e.isCash)
+          .fold<num>(0, (s, e) => s + e.amount),
+      paymentsCount: myPayments.length,
+    );
+  }
+}

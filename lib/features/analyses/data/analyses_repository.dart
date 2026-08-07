@@ -4,8 +4,11 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/auth/clinic_scope.dart';
+import '../../../core/utils/date_range.dart';
+import '../../../core/constants/search.dart';
 import '../../audit/data/audit_repository.dart';
 import '../domain/analysis_record.dart';
+import '../domain/analysis_value.dart';
 
 final analysesRepositoryProvider = Provider<AnalysesRepository>(
   (ref) => AnalysesRepository(FirebaseFirestore.instance),
@@ -31,14 +34,24 @@ class AnalysesRepository {
 
   /// Список записей. [q] — опциональный поиск по ФИО/телефону/виду анализа
   /// (фильтруется на клиенте, т.к. Firestore не умеет подстроку).
+  ///
+  /// Важно: при активном поиске нельзя ограничивать выборку только свежими
+  /// [limit] записями — иначе `.contains(...)` «видит» лишь последние N анализов
+  /// и запись, сделанная раньше, не находится ВООБЩЕ и без всякого сообщения.
+  /// Поэтому под поиск берём широкий рабочий набор ([kSearchScanCeiling]),
+  /// фильтруем его и лишь потом отдаём первые [limit] совпадений — так же, как
+  /// это сделано в `PatientsRepository.list`. Практический потолок — 2000
+  /// записей; при большем объёме нужен серверный префиксный поиск
+  /// (документированный follow-up).
   Future<List<AnalysisRecord>> list({String? q, int limit = 200}) async {
+    final needle = q?.trim().toLowerCase() ?? '';
+    final fetchLimit = needle.isEmpty ? limit : kSearchScanCeiling;
     final snap = await _col
         .where('clinic_id', isEqualTo: ClinicScope.current)
         .orderBy('created_at', descending: true)
-        .limit(limit)
+        .limit(fetchLimit)
         .get();
     var records = _parseDocs(snap.docs);
-    final needle = q?.trim().toLowerCase() ?? '';
     if (needle.isNotEmpty) {
       records = records
           .where(
@@ -47,6 +60,7 @@ class AnalysesRepository {
                 (r.phone ?? '').toLowerCase().contains(needle) ||
                 r.analysisType.toLowerCase().contains(needle),
           )
+          .take(limit)
           .toList();
     }
     return records;
@@ -102,6 +116,23 @@ class AnalysesRepository {
     return records;
   }
 
+  /// Записи за период по ДАТЕ АНАЛИЗА (обе границы включительно).
+  ///
+  /// Диапазон строится по строковому полю `date` — ISO сортируется
+  /// лексикографически. Нужен составной индекс `(clinic_id, date)`, он добавлен
+  /// в firestore.indexes.json. Источник для recall-листа и журнальных отчётов
+  /// за произвольный период (прежний журнал считался по 200 свежим записям).
+  Future<List<AnalysisRecord>> listForPeriod(DateRange range) async {
+    final r = range.normalized();
+    final snap = await _col
+        .where('clinic_id', isEqualTo: ClinicScope.current)
+        .where('date', isGreaterThanOrEqualTo: r.fromIso)
+        .where('date', isLessThanOrEqualTo: r.toIso)
+        .orderBy('date', descending: true)
+        .get();
+    return _parseDocs(snap.docs);
+  }
+
   /// Создаёт запись анализа. Пустые необязательные поля не пишутся. Штампует
   /// `created_by`.
   Future<AnalysisRecord> create({
@@ -111,8 +142,13 @@ class AnalysesRepository {
     String? phone,
     required String analysisType,
     String? result,
+    List<AnalysisValue> results = const <AnalysisValue>[],
+    String? orderId,
     required String date,
   }) async {
+    // Пустые показатели панели не пишем: «результат ожидается» — это ОТСУТСТВИЕ
+    // значения, а не строка с пустыми полями.
+    final filled = results.where((v) => v.hasValue).toList();
     final ref = await _col.add(<String, dynamic>{
       // Мульти-клиничность: запись принадлежит клинике текущей сессии
       // (штампуется только при создании; на update не перезаписывается).
@@ -123,6 +159,8 @@ class AnalysesRepository {
       if (phone != null && phone.isNotEmpty) 'phone': phone,
       'analysis_type': analysisType,
       if (result != null && result.isNotEmpty) 'result': result,
+      if (filled.isNotEmpty) 'results': filled.map((v) => v.toMap()).toList(),
+      if (orderId != null && orderId.isNotEmpty) 'order_id': orderId,
       'date': date,
       'created_by': _uid,
       'created_at': FieldValue.serverTimestamp(),
@@ -144,6 +182,7 @@ class AnalysesRepository {
   Future<AnalysisRecord> update(
     String id, {
     String? result,
+    List<AnalysisValue>? results,
     String? analysisType,
     String? date,
     String? phone,
@@ -156,6 +195,13 @@ class AnalysesRepository {
     };
     // Необязательные текстовые поля: пустая строка очищает поле (пишет null).
     if (result != null) data['result'] = _clean(result);
+    if (results != null) {
+      final filled = results.where((v) => v.hasValue).toList();
+      // Пустой список стирает панель целиком (исправление ошибочного ввода).
+      data['results'] = filled.isEmpty
+          ? null
+          : filled.map((v) => v.toMap()).toList();
+    }
     if (phone != null) data['phone'] = _clean(phone);
     if (analysisType != null) data['analysis_type'] = analysisType;
     if (date != null) data['date'] = date;

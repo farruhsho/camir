@@ -33,7 +33,9 @@ Future<void> showDetailSheet(
     isScrollControlled: true,
     backgroundColor: AppColors.card,
     shape: const RoundedRectangleBorder(
-      borderRadius: BorderRadius.vertical(top: Radius.circular(AppColors.rCard)),
+      borderRadius: BorderRadius.vertical(
+        top: Radius.circular(AppColors.rCard),
+      ),
     ),
     builder: (ctx) {
       final visible = rows
@@ -121,10 +123,7 @@ Future<void> showDetailSheet(
                   ),
                 ),
               ),
-              if (extra.isNotEmpty) ...[
-                const SizedBox(height: 16),
-                ...extra,
-              ],
+              if (extra.isNotEmpty) ...[const SizedBox(height: 16), ...extra],
             ],
           ),
         ),

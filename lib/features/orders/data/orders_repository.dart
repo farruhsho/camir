@@ -1,0 +1,261 @@
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../../../core/auth/clinic_scope.dart';
+import '../../../core/utils/date_range.dart';
+import '../../audit/data/audit_repository.dart';
+import '../domain/lab_order.dart';
+
+final ordersRepositoryProvider = Provider<OrdersRepository>(
+  (ref) => OrdersRepository(FirebaseFirestore.instance),
+);
+
+/// Открытые заказы (всё, что ещё не закрыто результатом или отменой).
+///
+/// Живая подписка: рабочий список лаборатории меняется от действий кассы и
+/// врача на других рабочих местах — обновлять его вручную бессмысленно.
+final openOrdersProvider = StreamProvider<List<LabOrder>>(
+  (ref) => ref.watch(ordersRepositoryProvider).watchOpen(),
+);
+
+/// Заказы исследований в **Firestore** (коллекция `orders`).
+///
+/// Замыкает цепочку «назначил → оплатили → выполнили → выдали». Переходы
+/// статусов проверяются и здесь, и в `firestore.rules`: клиент не может быть
+/// единственным местом, где известно, что из `resulted` выхода нет.
+class OrdersRepository {
+  OrdersRepository(this._db);
+
+  final FirebaseFirestore _db;
+
+  CollectionReference<Map<String, dynamic>> get _col =>
+      _db.collection('orders');
+
+  static String? get _uid => FirebaseAuth.instance.currentUser?.uid;
+
+  static String todayIso() {
+    final n = DateTime.now();
+    return '${n.year.toString().padLeft(4, '0')}-'
+        '${n.month.toString().padLeft(2, '0')}-'
+        '${n.day.toString().padLeft(2, '0')}';
+  }
+
+  /// Назначает исследование. Возвращает созданный заказ.
+  Future<LabOrder> create({
+    required String patientId,
+    required String patientName,
+    String? mrn,
+    String? visitId,
+    required String kind,
+    String? analysisTypeId,
+    required String analysisTypeName,
+    String? serviceId,
+    String priority = kOrderRoutine,
+    String? orderedByName,
+    String? note,
+  }) async {
+    if (patientId.trim().isEmpty) {
+      // Заказ без карты нельзя ни найти в истории, ни закрыть результатом.
+      throw ArgumentError('Назначение возможно только для карты пациента');
+    }
+    final order = LabOrder(
+      id: '',
+      patientId: patientId,
+      patientName: patientName,
+      mrn: mrn,
+      visitId: visitId,
+      kind: kind,
+      analysisTypeId: analysisTypeId,
+      analysisTypeName: analysisTypeName,
+      serviceId: serviceId,
+      priority: priority,
+      status: kOrderOrdered,
+      day: todayIso(),
+      note: note,
+    );
+    final ref = await _col.add(<String, dynamic>{
+      'clinic_id': ClinicScope.current,
+      ...order.toMap(),
+      'ordered_by': _uid,
+      if (orderedByName != null && orderedByName.isNotEmpty)
+        'ordered_by_name': orderedByName,
+      'ordered_at': FieldValue.serverTimestamp(),
+    });
+    await logAudit(
+      module: 'orders',
+      entity: 'order',
+      entityId: ref.id,
+      action: 'create',
+      summary: 'Назначено: $analysisTypeName — $patientName',
+    );
+    final doc = await ref.get();
+    return LabOrder.fromMap({...?doc.data(), 'id': doc.id});
+  }
+
+  Query<Map<String, dynamic>> _openQuery() => _col
+      .where('clinic_id', isEqualTo: ClinicScope.current)
+      // Открытые статусы перечисляем явно: `whereNotIn` по двум закрытым
+      // статусам стоил бы дороже и требовал бы отдельного индекса.
+      .where(
+        'status',
+        whereIn: <String>[kOrderOrdered, kOrderPaid, kOrderInProgress],
+      );
+
+  List<LabOrder> _parse(QuerySnapshot<Map<String, dynamic>> snap) {
+    final out = <LabOrder>[];
+    for (final d in snap.docs) {
+      try {
+        out.add(LabOrder.fromMap({...d.data(), 'id': d.id}));
+      } catch (e) {
+        debugPrint('orders: пропущен документ ${d.id}: $e');
+      }
+    }
+    out.sort(compareOrdersForWorklist);
+    return out;
+  }
+
+  /// Живая подписка на открытые заказы (рабочий список).
+  Stream<List<LabOrder>> watchOpen() => _openQuery().snapshots().map(_parse);
+
+  Future<List<LabOrder>> listOpen() async => _parse(await _openQuery().get());
+
+  /// Заказы пациента — для карты и для связывания результата.
+  Future<List<LabOrder>> listForPatient(String patientId) async {
+    final snap = await _col
+        .where('clinic_id', isEqualTo: ClinicScope.current)
+        .where('patient_id', isEqualTo: patientId)
+        .get();
+    return _parse(snap);
+  }
+
+  /// Заказы за период — для отчёта «назначено / выполнено / отменено».
+  Future<List<LabOrder>> listForPeriod(DateRange range) async {
+    final r = range.normalized();
+    final snap = await _col
+        .where('clinic_id', isEqualTo: ClinicScope.current)
+        .where('day', isGreaterThanOrEqualTo: r.fromIso)
+        .where('day', isLessThanOrEqualTo: r.toIso)
+        .orderBy('day', descending: true)
+        .get();
+    return _parse(snap);
+  }
+
+  /// Переводит заказ в [next]. Проверяет маршрут ДО записи, чтобы вместо
+  /// непрозрачного permission-denied пришла понятная ошибка.
+  Future<void> _move(
+    LabOrder order,
+    String next, {
+    Map<String, dynamic> extra = const <String, dynamic>{},
+    required String summary,
+  }) async {
+    if (!order.canMoveTo(next)) {
+      throw StateError(
+        'Из статуса «${order.statusLabel}» перейти в '
+        '«${kOrderStatusLabels[next] ?? next}» нельзя.',
+      );
+    }
+    await _col.doc(order.id).update(<String, dynamic>{
+      'status': next,
+      ...extra,
+      'clinic_id': ClinicScope.current,
+      'updated_by': _uid,
+      'updated_at': FieldValue.serverTimestamp(),
+    });
+    await logAudit(
+      module: 'orders',
+      entity: 'order',
+      entityId: order.id,
+      action: 'status_change',
+      summary: summary,
+      changes: <String, dynamic>{'status': next, ...extra},
+    );
+  }
+
+  /// Отмечает заказ оплаченным и связывает с платежом.
+  Future<void> markPaid(LabOrder order, {required String paymentId}) => _move(
+    order,
+    kOrderPaid,
+    extra: <String, dynamic>{'payment_id': paymentId},
+    summary: 'Заказ оплачен: ${order.analysisTypeName}',
+  );
+
+  /// Лаборатория взяла заказ в работу.
+  Future<void> takeInWork(LabOrder order) => _move(
+    order,
+    kOrderInProgress,
+    summary: 'Взято в работу: ${order.analysisTypeName}',
+  );
+
+  /// Закрывает заказ внесённым результатом.
+  ///
+  /// [resultId] — документ `analyses/{id}` или `fibroscan/{id}`. Именно эта
+  /// связь и делает цепочку замкнутой: по заказу видно, каким документом он
+  /// закрыт, а по результату — по какому назначению он сделан.
+  Future<void> attachResult(LabOrder order, {required String resultId}) =>
+      _move(
+        order,
+        kOrderResulted,
+        extra: <String, dynamic>{'result_id': resultId},
+        summary: 'Результат внесён: ${order.analysisTypeName}',
+      );
+
+  /// Закрывает заказ результатом, пройдя недостающие шаги маршрута.
+  ///
+  /// Результат вносится из статуса «в работе», но лаборант часто вносит его
+  /// сразу, не нажимая «В работу» отдельно. Прогонять его через лишний клик
+  /// ради формальности бессмысленно, поэтому недостающий переход выполняется
+  /// здесь — маршрут при этом соблюдён, а в аудите остаются оба события.
+  Future<void> closeWithResult(
+    LabOrder order, {
+    required String resultId,
+  }) async {
+    var current = order;
+    if (current.status == kOrderOrdered || current.status == kOrderPaid) {
+      await takeInWork(current);
+      current = LabOrder.fromMap({
+        ...current.toMap(),
+        'id': current.id,
+        'status': kOrderInProgress,
+      });
+    }
+    await attachResult(current, resultId: resultId);
+  }
+
+  /// Единственный открытый заказ пациента на данный вид исследования.
+  ///
+  /// `null`, если подходящих нет ИЛИ их несколько: угадывать, какой из двух
+  /// одинаковых назначений закрыл результат, нельзя — ошибка тут молча свяжет
+  /// документ не с тем назначением.
+  Future<LabOrder?> findOpenMatch({
+    required String patientId,
+    required String analysisTypeName,
+  }) async {
+    final all = await listForPatient(patientId);
+    final matches = all
+        .where(
+          (o) =>
+              o.isOpen &&
+              o.analysisTypeName.trim().toLowerCase() ==
+                  analysisTypeName.trim().toLowerCase(),
+        )
+        .toList();
+    return matches.length == 1 ? matches.first : null;
+  }
+
+  /// Отменяет заказ. Причина обязательна — иначе отмена превращается в способ
+  /// молча убрать назначение из отчётности.
+  Future<void> cancel(LabOrder order, {required String reason}) {
+    final r = reason.trim();
+    if (r.isEmpty) {
+      throw ArgumentError.value(reason, 'reason', 'Укажите причину отмены');
+    }
+    return _move(
+      order,
+      kOrderCancelled,
+      extra: <String, dynamic>{'cancel_reason': r},
+      summary: 'Заказ отменён: ${order.analysisTypeName} · $r',
+    );
+  }
+}

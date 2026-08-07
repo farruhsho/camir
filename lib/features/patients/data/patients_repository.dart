@@ -3,6 +3,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/auth/clinic_scope.dart';
+import '../../../core/constants/search.dart';
 import '../../../core/network/page.dart';
 import '../../../core/utils/input_formatters.dart';
 import '../../audit/data/audit_repository.dart';
@@ -35,12 +36,11 @@ class PatientsRepository {
   /// Важно: при активном поиске нельзя ограничивать выборку только свежими
   /// [limit] записями — иначе `.contains(...)` «видит» лишь последних N карт и
   /// старые пациенты не находятся. Поэтому под поиск берём широкий рабочий набор
-  /// (до 2000 карт), фильтруем его и лишь потом отдаём первые [limit] совпадений.
-  /// Практический потолок — 2000 карт; при большем объёме нужен серверный
-  /// префиксный поиск (документированный follow-up).
+  /// ([kSearchScanCeiling]), фильтруем его и лишь потом отдаём первые [limit]
+  /// совпадений. Тот же приём применён в журналах анализов и фиброскана — см.
+  /// `lib/core/constants/search.dart`.
   Future<Page<Patient>> list({String? q, int limit = 200}) async {
     final needle = q?.trim().toLowerCase() ?? '';
-    const kSearchScanCeiling = 2000;
     final fetchLimit = needle.isEmpty ? limit : kSearchScanCeiling;
     final snap = await _col
         .where('clinic_id', isEqualTo: ClinicScope.current)
@@ -125,6 +125,14 @@ class PatientsRepository {
     required String lastName,
     required String firstName,
     String? middleName,
+    String? sex,
+    String? address,
+    String? pin,
+    String? email,
+    String? bloodGroup,
+    String? rhFactor,
+    String? allergies,
+    String? icdCode,
     required int birthYear,
     DateTime? birthDate,
     String? phone,
@@ -139,6 +147,15 @@ class PatientsRepository {
       'last_name': lastName.trim(),
       'first_name': firstName.trim(),
       if (_clean(middleName) != null) 'middle_name': _clean(middleName),
+      // Пол — необязательный, но от него зависят референсы анализов по полу.
+      if (_clean(sex) != null) 'sex': _clean(sex),
+      if (_clean(address) != null) 'address': _clean(address),
+      if (_clean(pin) != null) 'pin': _clean(pin),
+      if (_clean(email) != null) 'email': _clean(email),
+      if (_clean(bloodGroup) != null) 'blood_group': _clean(bloodGroup),
+      if (_clean(rhFactor) != null) 'rh_factor': _clean(rhFactor),
+      if (_clean(allergies) != null) 'allergies': _clean(allergies),
+      if (_clean(icdCode) != null) 'icd_code': _clean(icdCode),
       'birth_year': year,
       if (birthDate != null) 'birth_date': _isoDate(birthDate),
       if (_clean(phone) != null) 'phone': _clean(phone),
@@ -172,6 +189,14 @@ class PatientsRepository {
     required String lastName,
     required String firstName,
     String? middleName,
+    String? sex,
+    String? address,
+    String? pin,
+    String? email,
+    String? bloodGroup,
+    String? rhFactor,
+    String? allergies,
+    String? icdCode,
     required int birthYear,
     DateTime? birthDate,
     String? phone,
@@ -184,6 +209,14 @@ class PatientsRepository {
       'last_name': lastName.trim(),
       'first_name': firstName.trim(),
       'middle_name': _clean(middleName),
+      'sex': _clean(sex),
+      'address': _clean(address),
+      'pin': _clean(pin),
+      'email': _clean(email),
+      'blood_group': _clean(bloodGroup),
+      'rh_factor': _clean(rhFactor),
+      'allergies': _clean(allergies),
+      'icd_code': _clean(icdCode),
       'birth_year': year,
       if (birthDate != null) 'birth_date': _isoDate(birthDate),
       'phone': _clean(phone),

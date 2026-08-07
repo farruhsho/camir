@@ -21,6 +21,11 @@ abstract class AuthUser with _$AuthUser {
     // признак платформенного администратора (управление клиниками).
     String? clinicId,
     @Default(false) bool isPlatformAdmin,
+    // Реквизиты для печатных бланков: должность и факсимиле подписи (PNG в
+    // base64). Держим в сессии, чтобы печать не читала профиль отдельным
+    // запросом на каждый бланк.
+    String? position,
+    String? signaturePng,
   }) = _AuthUser;
 
   factory AuthUser.fromJson(Map<String, dynamic> json) =>

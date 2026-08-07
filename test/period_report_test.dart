@@ -1,0 +1,377 @@
+import 'package:cadmir/core/utils/date_range.dart';
+import 'package:cadmir/features/encounters/domain/encounter.dart';
+import 'package:cadmir/features/inventory/domain/warehouse_movement.dart';
+import 'package:cadmir/features/orders/domain/lab_order.dart';
+import 'package:cadmir/features/payments/domain/cash_expense.dart';
+import 'package:cadmir/features/payments/domain/payment.dart';
+import 'package:cadmir/features/reports/domain/period_report.dart';
+import 'package:cadmir/features/visits/domain/visit.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+final _range = DateRange(DateTime(2026, 8, 1), DateTime(2026, 8, 31));
+
+Payment _pay({
+  required String id,
+  required List<PaymentItem> items,
+  String status = kPayPaid,
+}) => Payment(
+  id: id,
+  patientName: 'Иванов',
+  items: items,
+  total: items.fold<num>(0, (s, i) => s + i.subtotal),
+  method: kPayCash,
+  status: status,
+  day: '2026-08-10',
+);
+
+CashExpense _exp(String category, num amount) => CashExpense(
+  id: 'e-$category-$amount',
+  amount: amount,
+  category: category,
+  method: kPayCash,
+  day: '2026-08-10',
+);
+
+Visit _visit(String status) => Visit(
+  id: 'v-$status',
+  mrn: '1',
+  patientName: 'Иванов',
+  birthYear: 1980,
+  status: status,
+  day: '2026-08-10',
+);
+
+void main() {
+  group('Итоги периода', () {
+    test('net = выручка − возвраты − расходы', () {
+      final r = buildPeriodReport(
+        range: _range,
+        payments: [
+          _pay(
+            id: 'p1',
+            items: const [PaymentItem(service: 'ОАК', price: 1000)],
+          ),
+        ],
+        refunds: [
+          _pay(
+            id: 'p0',
+            items: const [PaymentItem(service: 'АЛТ', price: 200)],
+            status: kPayRefunded,
+          ),
+        ],
+        expenses: [_exp('Аренда', 300)],
+        visits: const [],
+      );
+      expect(r.revenue, 1000);
+      expect(r.refunds, 200);
+      expect(r.expenses, 300);
+      expect(r.net, 500);
+    });
+
+    test('возвращённые платежи не считаются выручкой', () {
+      final r = buildPeriodReport(
+        range: _range,
+        payments: [
+          _pay(
+            id: 'p1',
+            items: const [PaymentItem(service: 'ОАК', price: 1000)],
+            status: kPayRefunded,
+          ),
+        ],
+        refunds: const [],
+        expenses: const [],
+        visits: const [],
+      );
+      expect(r.revenue, 0);
+      expect(r.paymentsCount, 0);
+    });
+
+    test('средний чек не делит на ноль', () {
+      final r = buildPeriodReport(
+        range: _range,
+        payments: const [],
+        refunds: const [],
+        expenses: const [],
+        visits: const [],
+      );
+      expect(r.averageCheck, 0);
+      expect(r.net, 0);
+    });
+  });
+
+  group('Выручка по услугам', () {
+    test('группируется по service_id, а не по названию', () {
+      final r = buildPeriodReport(
+        range: _range,
+        payments: [
+          _pay(
+            id: 'p1',
+            items: const [
+              PaymentItem(service: 'ОАК', price: 350, serviceId: 'svc-oak'),
+              PaymentItem(
+                service: 'ОАК (переименован)',
+                price: 350,
+                serviceId: 'svc-oak',
+              ),
+            ],
+          ),
+        ],
+        refunds: const [],
+        expenses: const [],
+        visits: const [],
+      );
+      // Переименование позиции в прайсе не должно расщеплять её на две строки.
+      expect(r.byService.length, 1);
+      expect(r.byService.single.amount, 700);
+      expect(r.byService.single.count, 2);
+    });
+
+    test(
+      'строки без service_id сводятся в «не разложено», а не по названию',
+      () {
+        // Иначе отчёт выглядел бы полным, хотя связь с прайсом потеряна и цифры
+        // не сойдутся с прайс-листом.
+        final r = buildPeriodReport(
+          range: _range,
+          payments: [
+            _pay(
+              id: 'p1',
+              items: const [
+                PaymentItem(service: 'ОАК', price: 350, serviceId: 'svc-oak'),
+                PaymentItem(service: 'Приём', price: 800),
+                PaymentItem(service: 'Своя услуга', price: 200),
+              ],
+            ),
+          ],
+          refunds: const [],
+          expenses: const [],
+          visits: const [],
+        );
+        expect(r.byService.length, 1, reason: 'только позиции с id');
+        expect(r.unlinkedRevenue, 1000);
+        expect(r.servicedShare, closeTo(350 / 1350, 0.001));
+      },
+    );
+
+    test('доля разложенного равна единице, когда выручки нет', () {
+      final r = buildPeriodReport(
+        range: _range,
+        payments: const [],
+        refunds: const [],
+        expenses: const [],
+        visits: const [],
+      );
+      expect(r.servicedShare, 1);
+    });
+
+    test('самое денежное — сверху', () {
+      final r = buildPeriodReport(
+        range: _range,
+        payments: [
+          _pay(
+            id: 'p1',
+            items: const [
+              PaymentItem(service: 'АЛТ', price: 200, serviceId: 's-alt'),
+              PaymentItem(service: 'Фиброскан', price: 2500, serviceId: 's-fs'),
+            ],
+          ),
+        ],
+        refunds: const [],
+        expenses: const [],
+        visits: const [],
+      );
+      expect(r.byService.first.label, 'Фиброскан');
+    });
+  });
+
+  group('Выработка специалистов', () {
+    test('считается по performer_id', () {
+      final r = buildPeriodReport(
+        range: _range,
+        payments: [
+          _pay(
+            id: 'p1',
+            items: const [
+              PaymentItem(
+                service: 'Фиброскан',
+                price: 2500,
+                serviceId: 's-fs',
+                performerId: 'doc-1',
+                performerName: 'Сидорова А. А.',
+              ),
+              PaymentItem(service: 'ОАК', price: 350, serviceId: 's-oak'),
+            ],
+          ),
+        ],
+        refunds: const [],
+        expenses: const [],
+        visits: const [],
+      );
+      expect(r.byPerformer.length, 1);
+      expect(r.byPerformer.single.label, 'Сидорова А. А.');
+      expect(r.byPerformer.single.amount, 2500);
+    });
+  });
+
+  group('Разрезы по статусам', () {
+    test('приёмы и назначения считаются по статусам с подписями', () {
+      final r = buildPeriodReport(
+        range: _range,
+        payments: const [],
+        refunds: const [],
+        expenses: const [],
+        visits: [
+          _visit(kVisitDone),
+          _visit(kVisitDone),
+          _visit(kVisitCancelled),
+        ],
+        orders: const [
+          LabOrder(
+            id: 'o1',
+            patientId: 'p1',
+            patientName: 'Иванов',
+            kind: kOrderKindAnalysis,
+            analysisTypeName: 'ОАК',
+            status: kOrderOrdered,
+            day: '2026-08-10',
+          ),
+        ],
+      );
+      expect(r.visitsByStatus.first.count, 2);
+      expect(r.visitsByStatus.first.label, 'Завершён');
+      expect(r.ordersByStatus.single.label, 'Назначено');
+    });
+
+    test('в выработку врача идут только ПОДПИСАННЫЕ приёмы', () {
+      // Черновик — ещё не работа; включать его значит завышать показатели.
+      final r = buildPeriodReport(
+        range: _range,
+        payments: const [],
+        refunds: const [],
+        expenses: const [],
+        visits: const [],
+        encounters: const [
+          Encounter(
+            id: 'e1',
+            patientId: 'p1',
+            patientName: 'Иванов',
+            day: '2026-08-10',
+            status: kEncounterSigned,
+            doctorName: 'Сидорова',
+          ),
+          Encounter(
+            id: 'e2',
+            patientId: 'p2',
+            patientName: 'Петров',
+            day: '2026-08-10',
+            status: kEncounterDraft,
+            doctorName: 'Сидорова',
+          ),
+        ],
+      );
+      expect(r.encountersByDoctor.single.count, 1);
+    });
+  });
+
+  group('Себестоимость израсходованного', () {
+    test('суммируется по расходам и НЕ вычитается из итога', () {
+      // Закупку обычно проводят ещё и кассовым расходом: вычесть оба значило бы
+      // посчитать одни деньги дважды.
+      final r = buildPeriodReport(
+        range: _range,
+        payments: [
+          _pay(
+            id: 'p1',
+            items: const [PaymentItem(service: 'ОАК', price: 1000)],
+          ),
+        ],
+        refunds: const [],
+        expenses: const [],
+        visits: const [],
+        stockMovements: const [
+          WarehouseMovement(
+            id: 'm1',
+            productId: 'prod-1',
+            kind: WarehouseMovement.kOut,
+            qty: 2,
+            date: '2026-08-10',
+            cost: 300,
+          ),
+        ],
+      );
+      expect(r.costOfGoods, 300);
+      expect(r.net, 1000, reason: 'себестоимость не уменьшает итог');
+      expect(r.cogsComplete, isTrue);
+    });
+
+    test('приход не считается затратой', () {
+      // Приход — не расход денег, а перекладывание их в товар.
+      final r = buildPeriodReport(
+        range: _range,
+        payments: const [],
+        refunds: const [],
+        expenses: const [],
+        visits: const [],
+        stockMovements: const [
+          WarehouseMovement(
+            id: 'm1',
+            productId: 'prod-1',
+            kind: WarehouseMovement.kIn,
+            qty: 10,
+            date: '2026-08-10',
+            cost: 12000,
+          ),
+        ],
+      );
+      expect(r.costOfGoods, 0);
+    });
+
+    test('количество без известной цены считается отдельно', () {
+      final r = buildPeriodReport(
+        range: _range,
+        payments: const [],
+        refunds: const [],
+        expenses: const [],
+        visits: const [],
+        stockMovements: const [
+          WarehouseMovement(
+            id: 'm1',
+            productId: 'prod-1',
+            kind: WarehouseMovement.kOut,
+            qty: 5,
+            date: '2026-08-10',
+            cost: 200,
+            uncostedQty: 3,
+          ),
+        ],
+      );
+      expect(r.costOfGoods, 200);
+      expect(r.uncostedWriteOffQty, 3);
+      expect(
+        r.cogsComplete,
+        isFalse,
+        reason: 'неполная с/с не выдаётся за полную',
+      );
+    });
+  });
+
+  group('Расходы по статьям', () {
+    test('суммируются и сортируются по величине', () {
+      final r = buildPeriodReport(
+        range: _range,
+        payments: const [],
+        refunds: const [],
+        expenses: [
+          _exp('Реклама', 100),
+          _exp('Аренда', 500),
+          _exp('Аренда', 300),
+        ],
+        visits: const [],
+      );
+      expect(r.expensesByCategory.first.label, 'Аренда');
+      expect(r.expensesByCategory.first.amount, 800);
+      expect(r.expensesByCategory.first.count, 2);
+      expect(r.expenses, 900);
+    });
+  });
+}

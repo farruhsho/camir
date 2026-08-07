@@ -13,21 +13,32 @@ import '../domain/staff_member.dart';
 /// Значение роли в выпадашках → человеко-читаемая подпись. Пустая строка —
 /// сотрудник без роли (нет доступа, пока супер-админ не назначит). Общий для
 /// экранов «Сотрудники» и «Сотрудники клиники» и диалога заведения.
+/// Порядок повторяет [kCadmirRoles]: сначала узкие роли под конкретное рабочее
+/// место, затем совмещённый «Ресепшен», затем управленческие.
 const Map<String, String> kRoleChoices = <String, String>{
   '': 'Без роли (нет доступа)',
+  roleRegistrar: roleRegistrar,
+  roleCashier: roleCashier,
+  roleLabTech: roleLabTech,
+  roleDoctor: roleDoctor,
+  roleNurse: roleNurse,
+  roleStorekeeper: roleStorekeeper,
   roleReception: roleReception,
+  roleDirector: roleDirector,
   roleSuperadmin: roleSuperadmin,
 };
 
-/// Полный список НАЗНАЧАЕМЫХ (операционных) permission-кодов — берём набор роли
-/// «Ресепшен» как мастер-список (см. `kRolePermissions`). Именно эти коды владелец
-/// включает/выключает в редакторе «Права».
-List<String> get kAssignablePermissions =>
-    kRolePermissions[roleReception] ?? const <String>[];
-
 /// Код права → русская подпись для редактора «Права». Покрывает ВСЕ коды из
-/// [kAssignablePermissions]; неизвестный код в UI падает обратно на сам код.
+/// `kAssignablePermissions` (lib/core/auth/role_catalog.dart); неизвестный код
+/// в UI падает обратно на сам код.
 const Map<String, String> kPermissionLabels = <String, String>{
+  'dashboard.view': 'Дашборд: просмотр',
+  'followup.view': 'Наблюдение: recall-лист',
+  'orders.read': 'Назначения: просмотр',
+  'orders.write': 'Назначения: оформление',
+  'encounters.read': 'Приёмы врача: просмотр',
+  'encounters.write': 'Приёмы врача: ведение',
+  'reports.view': 'Отчёты: просмотр',
   'patients.read': 'Пациенты: просмотр',
   'patients.create': 'Пациенты: создание',
   'patients.update': 'Пациенты: изменение',

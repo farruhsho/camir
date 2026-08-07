@@ -121,7 +121,18 @@ class ClinicsRepository {
   /// профиля (UI предупреждает об этом через confirmDialog). Если переданный
   /// [type] совпадает с текущим — подзаголовок/модули НЕ трогаем (ручные
   /// настройки модулей сохраняются).
-  Future<void> updateClinic(String id, {String? name, String? type}) async {
+  /// [address], [phone], [licenseNo] — реквизиты для шапки печатных бланков.
+  /// Пустая строка означает «очистить поле» (в Firestore пишется `null`), а
+  /// `null` — «не трогать».
+  Future<void> updateClinic(
+    String id, {
+    String? name,
+    String? type,
+    String? address,
+    String? phone,
+    String? licenseNo,
+    String? stampPng,
+  }) async {
     final data = <String, dynamic>{
       'updated_by': _auth.currentUser?.uid,
       'updated_at': FieldValue.serverTimestamp(),
@@ -134,6 +145,38 @@ class ClinicsRepository {
       data['name'] = normName;
       changes['name'] = normName;
       parts.add('название: «$normName»');
+    }
+
+    // Реквизиты бланка: пустая строка = очистить, null = не трогать.
+    //
+    // Сравниваем с текущим значением в документе: без этого КАЖДОЕ сохранение
+    // формы (она всегда передаёт содержимое полей, в т.ч. пустое) писало бы в
+    // аудит ложное «адрес: очищен» и плодило пустые записи об изменении.
+    // Штамп меняется отдельной веткой: сравнивать base64-картинку с прежним
+    // значением бессмысленно, а логировать её содержимое в аудит — тем более.
+    if (stampPng != null) {
+      final v = stampPng.trim();
+      data['stamp_png'] = v.isEmpty ? null : v;
+      changes['stamp_png'] = v.isEmpty ? 'очищен' : 'обновлён';
+      parts.add(v.isEmpty ? 'штамп: очищен' : 'штамп: обновлён');
+    }
+
+    if (address != null || phone != null || licenseNo != null) {
+      final current = (await _clinics.doc(id).get()).data() ?? const {};
+      void putRequisite(String field, String? raw, String label) {
+        if (raw == null) return;
+        final v = raw.trim();
+        final next = v.isEmpty ? null : v;
+        final was = current[field]?.toString().trim();
+        if (next == (was == null || was.isEmpty ? null : was)) return;
+        data[field] = next;
+        changes[field] = next;
+        parts.add(next == null ? '$label: очищен' : '$label: «$next»');
+      }
+
+      putRequisite('address', address, 'адрес');
+      putRequisite('phone', phone, 'телефон');
+      putRequisite('license_no', licenseNo, 'лицензия');
     }
 
     if (type != null) {

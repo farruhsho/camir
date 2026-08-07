@@ -3,24 +3,28 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/auth/clinic_scope.dart';
+import '../../../core/utils/date_range.dart';
 import '../../../core/utils/formatters.dart';
 import '../../audit/data/audit_repository.dart';
 import '../domain/payment.dart';
+import 'open_shift.dart';
 
 final paymentsRepositoryProvider = Provider<PaymentsRepository>(
   (ref) => PaymentsRepository(FirebaseFirestore.instance),
 );
 
 /// Платежи, СОЗДАННЫЕ сегодня (свежие сверху) — приход в кассу за день + список.
-final todayPaymentsProvider = FutureProvider<List<Payment>>(
-  (ref) => ref.watch(paymentsRepositoryProvider).listToday(),
+/// Живая подписка: касса и регистратура работают параллельно, и платёж,
+/// проведённый на другом рабочем месте, должен появляться сам.
+final todayPaymentsProvider = StreamProvider<List<Payment>>(
+  (ref) => ref.watch(paymentsRepositoryProvider).watchToday(),
 );
 
 /// Возвраты, оформленные СЕГОДНЯ (по `refund_day`) — расход из кассы за день.
 /// Отдельно от [todayPaymentsProvider], т.к. платёж могли создать вчера, а
 /// вернуть сегодня — деньги ушли из сегодняшней кассы.
-final todayRefundsProvider = FutureProvider<List<Payment>>(
-  (ref) => ref.watch(paymentsRepositoryProvider).refundsToday(),
+final todayRefundsProvider = StreamProvider<List<Payment>>(
+  (ref) => ref.watch(paymentsRepositoryProvider).watchRefundsToday(),
 );
 
 /// Касса «Цадмир» в **Firestore** (коллекция `payments`) — без бэкенда, клиент
@@ -89,6 +93,15 @@ class PaymentsRepository {
       effectiveMethod = nonZero.keys.first;
     }
 
+    // Платёж штампуется сменой, в которую он попал: за день с двумя сменами
+    // без этого вторая сверка подхватывала бы выручку первой.
+    final day = todayIso();
+    final shiftId = await openShiftId(
+      _db,
+      clinicId: ClinicScope.current,
+      day: day,
+    );
+
     final ref = await _col.add(<String, dynamic>{
       'clinic_id': ClinicScope.current,
       if (patientId != null && patientId.isNotEmpty) 'patient_id': patientId,
@@ -101,7 +114,8 @@ class PaymentsRepository {
       'splits': ?storedSplits,
       'status': kPayPaid,
       if (note != null && note.trim().isNotEmpty) 'note': note.trim(),
-      'day': todayIso(),
+      'day': day,
+      'shift_id': ?shiftId,
       'created_by': uid,
       'created_at': FieldValue.serverTimestamp(),
     });
@@ -118,29 +132,24 @@ class PaymentsRepository {
     return Payment.fromMap({...?doc.data(), 'id': doc.id});
   }
 
-  /// Платежи за сегодня, свежие сверху. Требует составной индекс
+  /// Запрос «платежи за сегодня» (свежие сверху). Требует составной индекс
   /// (day ASC, created_at DESC) — см. firestore.indexes.json.
-  Future<List<Payment>> listToday() async {
-    final snap = await _col
-        .where('clinic_id', isEqualTo: ClinicScope.current)
-        .where('day', isEqualTo: todayIso())
-        .orderBy('created_at', descending: true)
-        .get();
-    return snap.docs
-        .map((d) => Payment.fromMap({...d.data(), 'id': d.id}))
-        .toList();
-  }
+  Query<Map<String, dynamic>> _todayQuery() => _col
+      .where('clinic_id', isEqualTo: ClinicScope.current)
+      .where('day', isEqualTo: todayIso())
+      .orderBy('created_at', descending: true);
 
-  /// Возвраты, оформленные СЕГОДНЯ (по полю `refund_day`). Single-field запрос
-  /// (авто-индекс), сортировка на клиенте по времени возврата.
-  Future<List<Payment>> refundsToday() async {
-    final snap = await _col
-        .where('clinic_id', isEqualTo: ClinicScope.current)
-        .where('refund_day', isEqualTo: todayIso())
-        .get();
-    final items = snap.docs
-        .map((d) => Payment.fromMap({...d.data(), 'id': d.id}))
-        .toList();
+  /// Запрос «возвраты, оформленные сегодня» (по полю `refund_day`).
+  /// Single-field запрос (авто-индекс), сортировка — на клиенте.
+  Query<Map<String, dynamic>> _refundsTodayQuery() => _col
+      .where('clinic_id', isEqualTo: ClinicScope.current)
+      .where('refund_day', isEqualTo: todayIso());
+
+  static List<Payment> _parse(QuerySnapshot<Map<String, dynamic>> snap) =>
+      snap.docs.map((d) => Payment.fromMap({...d.data(), 'id': d.id})).toList();
+
+  static List<Payment> _parseRefunds(QuerySnapshot<Map<String, dynamic>> snap) {
+    final items = _parse(snap);
     items.sort((a, b) {
       final ax = a.refundedAt;
       final bx = b.refundedAt;
@@ -150,6 +159,52 @@ class PaymentsRepository {
       return bx.compareTo(ax);
     });
     return items;
+  }
+
+  /// Платежи за сегодня, свежие сверху.
+  Future<List<Payment>> listToday() async => _parse(await _todayQuery().get());
+
+  /// Живая подписка на платежи за сегодня — тот же запрос, что [listToday].
+  Stream<List<Payment>> watchToday() => _todayQuery().snapshots().map(_parse);
+
+  /// Возвраты, оформленные СЕГОДНЯ (по полю `refund_day`).
+  Future<List<Payment>> refundsToday() async =>
+      _parseRefunds(await _refundsTodayQuery().get());
+
+  /// Живая подписка на сегодняшние возвраты.
+  Stream<List<Payment>> watchRefundsToday() =>
+      _refundsTodayQuery().snapshots().map(_parseRefunds);
+
+  /// Платежи, СОЗДАННЫЕ в периоде [range] (обе границы включительно).
+  ///
+  /// Диапазон строится по строковому полю `day` — ISO-даты сортируются
+  /// лексикографически. Составной индекс `(clinic_id, day, created_at DESC)`
+  /// уже есть, поэтому новых индексов не требуется; порядок `orderBy` обязан
+  /// начинаться с поля диапазона (`day`), иначе Firestore отклонит запрос.
+  Future<List<Payment>> listForPeriod(DateRange range) async {
+    final r = range.normalized();
+    final snap = await _col
+        .where('clinic_id', isEqualTo: ClinicScope.current)
+        .where('day', isGreaterThanOrEqualTo: r.fromIso)
+        .where('day', isLessThanOrEqualTo: r.toIso)
+        .orderBy('day', descending: true)
+        .orderBy('created_at', descending: true)
+        .get();
+    return _parse(snap);
+  }
+
+  /// Возвраты, ОФОРМЛЕННЫЕ в периоде (по `refund_day`). Отдельная выборка:
+  /// платёж могли провести в прошлом месяце, а вернуть в этом — деньги ушли из
+  /// кассы текущего периода.
+  Future<List<Payment>> refundsForPeriod(DateRange range) async {
+    final r = range.normalized();
+    final snap = await _col
+        .where('clinic_id', isEqualTo: ClinicScope.current)
+        .where('refund_day', isGreaterThanOrEqualTo: r.fromIso)
+        .where('refund_day', isLessThanOrEqualTo: r.toIso)
+        .orderBy('refund_day', descending: true)
+        .get();
+    return _parseRefunds(snap);
   }
 
   /// Оформляет возврат: переводит платёж в [kPayRefunded] со временем, днём

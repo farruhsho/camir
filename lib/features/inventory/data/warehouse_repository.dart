@@ -3,7 +3,9 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/auth/clinic_scope.dart';
+import '../../../core/utils/date_range.dart';
 import '../../audit/data/audit_repository.dart';
+import '../domain/stock_batch.dart';
 import '../domain/stock_math.dart';
 import '../domain/warehouse_movement.dart';
 import '../domain/warehouse_product.dart';
@@ -32,6 +34,8 @@ class WarehouseRepository {
       _db.collection('products');
   CollectionReference<Map<String, dynamic>> get _movements =>
       _db.collection('stock_movements');
+  CollectionReference<Map<String, dynamic>> get _batches =>
+      _db.collection('stock_batches');
 
   // ── Товары ────────────────────────────────────────────────────────────────
 
@@ -171,20 +175,48 @@ class WarehouseRepository {
     return items;
   }
 
+  /// Движения за период — для отчёта о себестоимости.
+  ///
+  /// Фильтр по `date` (ISO `YYYY-MM-DD` сравнивается лексикографически), то есть
+  /// по дате ОПЕРАЦИИ, а не по времени записи: расход, оформленный задним
+  /// числом, попадёт в свой день, как и положено в учёте.
+  Future<List<WarehouseMovement>> listForPeriod(DateRange range) async {
+    final snap = await _movements
+        .where('clinic_id', isEqualTo: ClinicScope.current)
+        .where('date', isGreaterThanOrEqualTo: range.fromIso)
+        .where('date', isLessThanOrEqualTo: range.toIso)
+        .get();
+    return snap.docs.map(_movement).toList();
+  }
+
   /// Записывает движение (приход/расход) и **транзакционно** пересчитывает
   /// `products/{id}.stock`. [kind] — `in` или `out`, [qty] > 0.
   ///
+  /// Приход дополнительно заводит ПАРТИЮ (`stock_batches`) со своей ценой
+  /// [unitCost] и своим сроком годности [expiry]. Расход разбирает партии в
+  /// порядке FEFO (см. [allocateBatches]) и запоминает в движении, из каких
+  /// партий и почём он собран — так себестоимость считается по факту, а не по
+  /// средней «на глазок».
+  ///
   /// Расход, который увёл бы остаток в минус, отклоняется с ошибкой
-  /// «Недостаточно на складе (доступно N)» ([WarehouseException]) — журнал и
-  /// остаток при этом не меняются. Для старого товара без поля `stock` остаток
-  /// один раз до-считывается точечным запросом по товару (транзакция клиента не
-  /// умеет запросы, поэтому seed берём до неё).
+  /// «Недостаточно на складе (доступно N)» ([WarehouseException]) — журнал,
+  /// остаток и партии при этом не меняются. Для старого товара без поля `stock`
+  /// остаток один раз до-считывается точечным запросом по товару (транзакция
+  /// клиента не умеет запросы, поэтому seed берём до неё).
+  ///
+  /// Остаток, накопленный ДО появления партий, партиями не покрыт: он спишется
+  /// по количеству, но попадёт в `uncosted_qty` — себестоимость ему не
+  /// придумывается.
   Future<WarehouseMovement> addMovement({
     required String productId,
     required String kind,
     required num qty,
     String? reason,
     required String date,
+    num? unitCost,
+    String? expiry,
+    String? supplier,
+    String? invoice,
   }) async {
     final isIn = kind == WarehouseMovement.kIn;
     final uid = FirebaseAuth.instance.currentUser?.uid;
@@ -201,13 +233,57 @@ class WarehouseRepository {
     final hasStock = preSnap.data()?['stock'] is num;
     final num? seed = hasStock ? null : await _scopedBalance(productId);
 
+    // Расход разбирает партии. Список партий читаем ДО транзакции (запросы в
+    // транзакции клиента недоступны), но КОЛИЧЕСТВА внутри перечитываем по
+    // ссылкам — иначе параллельное списание могло бы увести партию в минус.
+    final poolRefs = isIn
+        ? const <DocumentReference<Map<String, dynamic>>>[]
+        : (await _openBatchRefs(productId));
+
+    final batchRef = isIn ? _batches.doc() : null;
+    BatchAllocation? allocation;
+
     await _db.runTransaction((txn) async {
+      // ── Сначала ВСЕ чтения: Firestore не разрешает читать после записи ──
       final snap = await txn.get(productRef);
+      final fresh = <StockBatch>[];
+      for (final ref in poolRefs) {
+        final b = await txn.get(ref);
+        if (b.exists) fresh.add(_batch(b));
+      }
+
       final data = snap.data() ?? const <String, dynamic>{};
       final current = data['stock'] is num ? data['stock'] as num : (seed ?? 0);
 
       // Чистая проверка/расчёт: бросит WarehouseException при over-withdrawal.
       final next = nextStock(current: current, isIn: isIn, qty: qty);
+      final alloc = isIn ? null : allocateBatches(fresh, qty);
+      allocation = alloc;
+
+      // ── Записи ──
+      if (isIn) {
+        txn.set(batchRef!, <String, dynamic>{
+          'clinic_id': ClinicScope.current,
+          'product_id': productId,
+          'qty': qty,
+          'remaining': qty,
+          'unit_cost': ?unitCost,
+          'expiry': ?_blankToNull(expiry),
+          'supplier': ?_blankToNull(supplier),
+          'invoice': ?_blankToNull(invoice),
+          'date': date,
+          'created_by': uid,
+          'created_at': FieldValue.serverTimestamp(),
+        });
+      } else {
+        for (final d in alloc!.draws) {
+          final b = fresh.firstWhere((x) => x.id == d.batchId);
+          txn.update(_batches.doc(d.batchId), <String, dynamic>{
+            'remaining': b.remaining - d.qty,
+            'updated_at': FieldValue.serverTimestamp(),
+          });
+        }
+      }
 
       txn.set(movementRef, <String, dynamic>{
         'clinic_id': ClinicScope.current,
@@ -216,6 +292,19 @@ class WarehouseRepository {
         'qty': qty,
         if (reason != null && reason.isNotEmpty) 'reason': reason,
         'date': date,
+        if (isIn) 'batch_id': batchRef!.id,
+        if (isIn && unitCost != null) 'unit_cost': unitCost,
+        if (!isIn) 'cost': alloc!.knownCost,
+        if (!isIn) 'uncosted_qty': alloc!.unknownCostQty,
+        if (!isIn)
+          'draws': <Map<String, dynamic>>[
+            for (final d in alloc!.draws)
+              <String, dynamic>{
+                'batch_id': d.batchId,
+                'qty': d.qty,
+                'unit_cost': ?d.unitCost,
+              },
+          ],
         'created_by': uid,
         'created_at': FieldValue.serverTimestamp(),
       });
@@ -228,6 +317,7 @@ class WarehouseRepository {
 
     final doc = await movementRef.get();
     final movement = _movement(doc);
+    final alloc = allocation;
     await logAudit(
       module: 'inventory',
       entity: 'stock_movement',
@@ -240,9 +330,42 @@ class WarehouseRepository {
         'qty': qty,
         if (reason != null && reason.isNotEmpty) 'reason': reason,
         'date': date,
+        if (isIn) 'batch_id': batchRef!.id,
+        'unit_cost': ?unitCost,
+        if (alloc != null) 'cost': alloc.knownCost,
+        if (alloc != null && !alloc.fullyCosted)
+          'uncosted_qty': alloc.unknownCostQty,
       },
     );
     return movement;
+  }
+
+  /// Ссылки на непустые партии товара.
+  ///
+  /// Нулевые остатки режем уже на клиенте: фильтр `remaining > 0` в Firestore
+  /// выкинул бы легаси-партии, у которых этого поля вовсе нет.
+  Future<List<DocumentReference<Map<String, dynamic>>>> _openBatchRefs(
+    String productId,
+  ) async {
+    final snap = await _batches
+        .where('clinic_id', isEqualTo: ClinicScope.current)
+        .where('product_id', isEqualTo: productId)
+        .get();
+    return snap.docs
+        .where((d) => ((d.data()['remaining'] as num?) ?? 0) > 0)
+        .map((d) => d.reference)
+        .toList();
+  }
+
+  /// Партии товара (включая исчерпанные — история прихода видна в карточке).
+  Future<List<StockBatch>> batches(String productId) async {
+    final snap = await _batches
+        .where('clinic_id', isEqualTo: ClinicScope.current)
+        .where('product_id', isEqualTo: productId)
+        .get();
+    return snap.docs.map(_batch).toList()
+      // Свежие приходы сверху — карточку открывают ради последней цены.
+      ..sort((a, b) => b.date.compareTo(a.date));
   }
 
   /// Сторнирует движение: **транзакционно** добавляет ОБРАТНОЕ движение
@@ -251,10 +374,15 @@ class WarehouseRepository {
   /// консистентным. Исходную запись не трогаем (журнал append-only), а связь
   /// храним в поле `reverses`.
   ///
-  /// Если сторно ушло бы в минус (например, сторнируем приход, товар которого
-  /// уже израсходован), бросает [WarehouseException] «Недостаточно на складе» —
-  /// как и обычный расход. Пишет аудит (`action: void`). Возвращает созданное
-  /// обратное движение.
+  /// Партии откатываются точно: сторно расхода возвращает количество ровно в те
+  /// партии, из которых оно было взято (по `draws`) — иначе себестоимость
+  /// «поехала» бы. Сторно прихода забирает остаток из созданной им партии и
+  /// отклоняется, если из партии уже успели списать: откатывать в этом случае
+  /// нечего, не подменять же чужую партию.
+  ///
+  /// Если сторно ушло бы в минус, бросает [WarehouseException] «Недостаточно на
+  /// складе» — как и обычный расход. Пишет аудит (`action: void`). Возвращает
+  /// созданное обратное движение.
   Future<WarehouseMovement> voidMovement(String id) async {
     final uid = FirebaseAuth.instance.currentUser?.uid;
     final origRef = _movements.doc(id);
@@ -282,8 +410,22 @@ class WarehouseRepository {
     final num? seed = hasStock ? null : await _scopedBalance(orig.productId);
     final today = _isoToday();
 
+    // Партии, которых касается откат: у прихода — созданная им, у расхода — те,
+    // из которых он списывал.
+    final touched = <String>[
+      if (orig.batchId != null) orig.batchId!,
+      for (final d in orig.draws) d.batchId,
+    ];
+
     await _db.runTransaction((txn) async {
+      // ── Сначала ВСЕ чтения ──
       final snap = await txn.get(productRef);
+      final batchDocs = <String, StockBatch>{};
+      for (final bid in touched) {
+        final b = await txn.get(_batches.doc(bid));
+        if (b.exists) batchDocs[bid] = _batch(b);
+      }
+
       final data = snap.data() ?? const <String, dynamic>{};
       final current = data['stock'] is num ? data['stock'] as num : (seed ?? 0);
 
@@ -293,6 +435,35 @@ class WarehouseRepository {
         isIn: reverseIsIn,
         qty: orig.qty,
       );
+
+      // ── Проверка по партии ДО записей ──
+      final origBatch = orig.batchId == null ? null : batchDocs[orig.batchId];
+      if (orig.isIn && origBatch != null && origBatch.remaining < orig.qty) {
+        throw WarehouseException(
+          'Из этой партии уже списано '
+          '${formatStock(origBatch.qty - origBatch.remaining)} — сторно '
+          'прихода невозможно. Оформите расход или новый приход.',
+        );
+      }
+
+      // ── Записи ──
+      if (orig.isIn) {
+        if (origBatch != null) {
+          txn.update(_batches.doc(orig.batchId!), <String, dynamic>{
+            'remaining': origBatch.remaining - orig.qty,
+            'updated_at': FieldValue.serverTimestamp(),
+          });
+        }
+      } else {
+        for (final d in orig.draws) {
+          final b = batchDocs[d.batchId];
+          if (b == null) continue; // партию удалили — возвращать некуда
+          txn.update(_batches.doc(d.batchId), <String, dynamic>{
+            'remaining': b.remaining + d.qty,
+            'updated_at': FieldValue.serverTimestamp(),
+          });
+        }
+      }
 
       txn.set(reverseRef, <String, dynamic>{
         'clinic_id': ClinicScope.current,
@@ -329,6 +500,11 @@ class WarehouseRepository {
     final doc = await reverseRef.get();
     return _movement(doc);
   }
+
+  /// Пустая строка — это «не заполнено», а не значение: такие поля в Firestore
+  /// не пишем, иначе фильтры и отчёты начнут различать `null` и `''`.
+  String? _blankToNull(String? v) =>
+      (v == null || v.trim().isEmpty) ? null : v.trim();
 
   /// Сегодняшняя дата в ISO `YYYY-MM-DD` (формат хранения `date` у движений).
   String _isoToday() {
@@ -409,6 +585,25 @@ class WarehouseRepository {
     return DateTime.tryParse(raw.trim());
   }
 
+  StockBatch _batch(DocumentSnapshot<Map<String, dynamic>> doc) {
+    final data = doc.data() ?? const <String, dynamic>{};
+    final qty = (data['qty'] as num?) ?? 0;
+    return StockBatch(
+      id: doc.id,
+      productId: (data['product_id'] as String?) ?? '',
+      qty: qty,
+      // Партия без `remaining` считается нетронутой: занулить её значило бы
+      // бесследно списать товар, который физически лежит на полке.
+      remaining: (data['remaining'] as num?) ?? qty,
+      unitCost: data['unit_cost'] as num?,
+      expiry: data['expiry'] as String?,
+      supplier: data['supplier'] as String?,
+      invoice: data['invoice'] as String?,
+      date: (data['date'] as String?) ?? '',
+      createdAt: (data['created_at'] as Timestamp?)?.toDate(),
+    );
+  }
+
   WarehouseMovement _movement(DocumentSnapshot<Map<String, dynamic>> doc) {
     final data = doc.data() ?? const <String, dynamic>{};
     return WarehouseMovement(
@@ -419,6 +614,18 @@ class WarehouseRepository {
       reason: data['reason'] as String?,
       date: (data['date'] as String?) ?? '',
       createdAt: (data['created_at'] as Timestamp?)?.toDate(),
+      batchId: data['batch_id'] as String?,
+      cost: data['cost'] as num?,
+      uncostedQty: (data['uncosted_qty'] as num?) ?? 0,
+      draws: <MovementDraw>[
+        for (final raw in (data['draws'] as List<dynamic>? ?? const []))
+          if (raw is Map)
+            MovementDraw(
+              batchId: (raw['batch_id'] as String?) ?? '',
+              qty: (raw['qty'] as num?) ?? 0,
+              unitCost: raw['unit_cost'] as num?,
+            ),
+      ],
     );
   }
 }

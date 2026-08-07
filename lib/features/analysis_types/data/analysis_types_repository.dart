@@ -6,7 +6,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/auth/clinic_scope.dart';
 import '../../analyses/domain/analysis_record.dart' show kAnalysisTypes;
 import '../../audit/data/audit_repository.dart';
+import '../domain/analysis_component.dart';
 import '../domain/analysis_type.dart';
+import '../domain/cbc_panel.dart';
 
 final analysisTypesRepositoryProvider = Provider<AnalysisTypesRepository>(
   (ref) => AnalysisTypesRepository(FirebaseFirestore.instance),
@@ -168,16 +170,36 @@ class AnalysisTypesRepository {
         'created_at': FieldValue.serverTimestamp(),
       });
     }
+    // Панели: ОАК и биохимия печени заводятся не строкой, а набором
+    // показателей с референсами по полу. Именно они дают FIB-4/APRI, графики
+    // динамики и приземление выгрузки с анализатора.
+    for (final panel in <({String name, List<AnalysisComponent> parts})>[
+      (name: 'ОАК (панель)', parts: kCbcComponents),
+      (name: 'Биохимия печени (панель)', parts: kLiverComponents),
+    ]) {
+      batch.set(_col.doc(), <String, dynamic>{
+        'clinic_id': ClinicScope.current,
+        'name': panel.name,
+        'result_type': kResultPanel,
+        'options': const <String>[],
+        'components': panel.parts.map((c) => c.toMap()).toList(),
+        'active': true,
+        'created_by': uid,
+        'created_at': FieldValue.serverTimestamp(),
+      });
+    }
+
     await batch.commit();
+    final total = kAnalysisTypes.length + 2;
     await logAudit(
       module: 'analysis_types',
       entity: 'analysis_type',
       action: 'create',
       summary:
           'Справочник видов анализов заполнен из стандартного списка '
-          '(${kAnalysisTypes.length})',
+          '($total, включая 2 панели)',
     );
-    return kAnalysisTypes.length;
+    return total;
   }
 
   // ── Внутреннее ──────────────────────────────────────────────────────────────

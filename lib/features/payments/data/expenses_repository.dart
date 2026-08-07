@@ -3,10 +3,12 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/auth/clinic_scope.dart';
+import '../../../core/utils/date_range.dart';
 import '../../../core/utils/formatters.dart';
 import '../../audit/data/audit_repository.dart';
 import '../domain/cash_expense.dart';
 import '../domain/expense_category.dart';
+import 'open_shift.dart';
 import 'payments_repository.dart';
 
 /// Встроенные статьи затрат — показываются в выпадашке всегда. UI объединяет их
@@ -26,10 +28,11 @@ final expensesRepositoryProvider = Provider<ExpensesRepository>(
   (ref) => ExpensesRepository(FirebaseFirestore.instance),
 );
 
-/// Расходы наличных, оформленные СЕГОДНЯ (по полю `day`), свежие сверху —
-/// расход из сегодняшней кассы.
-final todayExpensesProvider = FutureProvider<List<CashExpense>>(
-  (ref) => ref.watch(expensesRepositoryProvider).expensesToday(),
+/// Расходы, оформленные СЕГОДНЯ (по полю `day`), свежие сверху — расход из
+/// сегодняшней кассы. Живая подписка, как и остальные источники расчёта кассы:
+/// иначе сводка на экране собиралась бы из данных разной свежести.
+final todayExpensesProvider = StreamProvider<List<CashExpense>>(
+  (ref) => ref.watch(expensesRepositoryProvider).watchExpensesToday(),
 );
 
 /// Пользовательские статьи затрат клиники (по алфавиту). UI объединяет их с
@@ -41,9 +44,9 @@ final expenseCategoriesProvider = FutureProvider<List<ExpenseCategory>>(
 /// Расходы кассы «Цадмир» и статьи затрат в **Firestore** (коллекции
 /// `cash_expenses`, `expense_categories`). Ключи snake_case. Валюта — KGS «сом».
 /// Учёт append-only: расход править/удалять нельзя. Дневной день (`day`) берём
-/// из [PaymentsRepository.todayIso] — единый формат по всей кассе. Расход
-/// уменьшает остаток «В кассе» на всю сумму; `method` пишется только для
-/// отчётности.
+/// из [PaymentsRepository.todayIso] — единый формат по всей кассе. Остаток в
+/// денежном ящике уменьшают только НАЛИЧНЫЕ расходы (`method == cash`);
+/// безналичный расход влияет на прибыль, но не на сверку смены.
 class ExpensesRepository {
   ExpensesRepository(this._db);
 
@@ -54,14 +57,12 @@ class ExpensesRepository {
   CollectionReference<Map<String, dynamic>> get _cats =>
       _db.collection('expense_categories');
 
-  /// Расходы за сегодня (по полю `day`), свежие сверху. Запрос по
-  /// `clinic_id` + `day` (single/составной индекс), сортировка на клиенте по
-  /// времени создания (как у изъятий).
-  Future<List<CashExpense>> expensesToday() async {
-    final snap = await _expenses
-        .where('clinic_id', isEqualTo: ClinicScope.current)
-        .where('day', isEqualTo: PaymentsRepository.todayIso())
-        .get();
+  /// Запрос «расходы за сегодня» — общий для чтения и подписки.
+  Query<Map<String, dynamic>> _todayQuery() => _expenses
+      .where('clinic_id', isEqualTo: ClinicScope.current)
+      .where('day', isEqualTo: PaymentsRepository.todayIso());
+
+  static List<CashExpense> _parse(QuerySnapshot<Map<String, dynamic>> snap) {
     final items = snap.docs
         .map((d) => CashExpense.fromMap({...d.data(), 'id': d.id}))
         .toList();
@@ -76,10 +77,35 @@ class ExpensesRepository {
     return items;
   }
 
-  /// Оформляет расход наличных по статье [category]. [amount] > 0 (защита и на
-  /// уровне репозитория). [description] сохраняем только непустой. [method] —
-  /// один из [kPayMethods] (передаёт экран, по умолчанию наличные) — пишется
-  /// для отчётности, из остатка кассы вычитается вся [amount].
+  /// Расходы за сегодня (по полю `day`), свежие сверху. Сортировка на клиенте
+  /// по времени создания (как у изъятий).
+  Future<List<CashExpense>> expensesToday() async =>
+      _parse(await _todayQuery().get());
+
+  /// Живая подписка на сегодняшние расходы.
+  Stream<List<CashExpense>> watchExpensesToday() =>
+      _todayQuery().snapshots().map(_parse);
+
+  /// Расходы за период (обе границы включительно). Индекс `(clinic_id, day)`
+  /// уже есть — диапазон по строковому ISO-дню новых индексов не требует.
+  Future<List<CashExpense>> listForPeriod(DateRange range) async {
+    final r = range.normalized();
+    final snap = await _expenses
+        .where('clinic_id', isEqualTo: ClinicScope.current)
+        .where('day', isGreaterThanOrEqualTo: r.fromIso)
+        .where('day', isLessThanOrEqualTo: r.toIso)
+        .orderBy('day', descending: true)
+        .get();
+    return _parse(snap);
+  }
+
+  /// Оформляет расход по статье [category]. [amount] > 0 (защита и на уровне
+  /// репозитория). [description] сохраняем только непустой. [method] — один из
+  /// [kPayMethods] (передаёт экран, по умолчанию наличные).
+  ///
+  /// Остаток в денежном ящике уменьшает только расход, оплаченный НАЛИЧНЫМИ:
+  /// карта и перевод физически деньги из кассы не вынимают (расчёт — в
+  /// `CashSummary`). Расход штампуется `shift_id` открытой смены.
   Future<void> addExpense({
     required num amount,
     required String category,
@@ -93,13 +119,20 @@ class ExpensesRepository {
     final cat = category.trim();
     final desc = description?.trim();
     final hasDesc = desc != null && desc.isNotEmpty;
+    final day = PaymentsRepository.todayIso();
+    final shiftId = await openShiftId(
+      _db,
+      clinicId: ClinicScope.current,
+      day: day,
+    );
     final ref = await _expenses.add(<String, dynamic>{
       'clinic_id': ClinicScope.current,
       'amount': amount,
       'category': cat,
       if (hasDesc) 'description': desc,
       'method': method,
-      'day': PaymentsRepository.todayIso(),
+      'day': day,
+      'shift_id': ?shiftId,
       'created_by': uid,
       'created_at': FieldValue.serverTimestamp(),
     });

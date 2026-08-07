@@ -1,0 +1,47 @@
+name: CI
+
+# Проверяет две вещи, которые до сих пор не проверялись автоматически:
+#   1. что приложение собирается и проходит юнит-тесты;
+#   2. что ПРАВИЛА FIRESTORE ведут себя как задумано — раньше вся граница
+#      безопасности (≈380 строк firestore.rules) верифицировалась только
+#      вручную на продакшене.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  flutter:
+    name: analyze + test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - run: flutter pub get
+      # Генерация freezed/json_serializable: без неё анализ падает на
+      # отсутствующих *.g.dart / *.freezed.dart.
+      - run: dart run build_runner build --delete-conflicting-outputs
+      - run: dart format --output=none --set-exit-if-changed .
+      - run: flutter analyze
+      - run: flutter test
+
+  rules:
+    name: firestore rules
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      # Эмулятору Firestore нужна JVM.
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - run: npm install
+        working-directory: test/rules
+      - run: npm test
+        working-directory: test/rules

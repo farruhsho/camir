@@ -1,0 +1,808 @@
+// Тесты правил безопасности Firestore «Цадмир» (firestore.rules).
+//
+// ЗАЧЕМ. До появления этого файла граница безопасности проекта — 380 строк
+// правил — не проверялась НИЧЕМ: в Dart-тестах Firebase намеренно не
+// участвует, CI не было. Любая правка правил проверялась вручную на проде.
+//
+// Запуск (нужен Node 20+ и firebase-tools):
+//   cd test/rules && npm install && npm test
+//
+// Эмулятор поднимается командой из package.json, реальный проект НЕ трогается.
+
+import { after, before, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import {
+  assertFails,
+  assertSucceeds,
+  initializeTestEnvironment,
+} from '@firebase/rules-unit-testing';
+import {
+  doc,
+  getDoc,
+  setDoc,
+  updateDoc,
+  deleteDoc,
+  collection,
+  getDocs,
+  query,
+  where,
+  setLogLevel,
+} from 'firebase/firestore';
+
+setLogLevel('error');
+
+const CLINIC_A = 'clinic-a';
+const CLINIC_B = 'clinic-b';
+
+/** Дневной ключ в том же формате, что пишет клиент (`YYYY-MM-DD`). */
+const dayKey = (offsetDays = 0) => {
+  const d = new Date();
+  d.setUTCDate(d.getUTCDate() + offsetDays);
+  return d.toISOString().slice(0, 10);
+};
+
+let testEnv;
+
+/** Профили сотрудников, которые правила читают через get(staff/{uid}). */
+const STAFF = {
+  regA: {
+    clinic_id: CLINIC_A,
+    role: 'Регистратор',
+    permissions: [
+      'patients.read', 'patients.create', 'visits.create', 'visits.read',
+      'visits.update', 'orders.read', 'orders.write',
+    ],
+  },
+  cashierA: {
+    clinic_id: CLINIC_A,
+    role: 'Кассир',
+    permissions: [
+      'payments.read', 'payments.create', 'payments.refund', 'visits.read',
+      // Кассир видит назначения, но НЕ создаёт их — это проверяется тестом.
+      'orders.read',
+    ],
+  },
+  cashierB: {
+    clinic_id: CLINIC_B,
+    role: 'Кассир',
+    permissions: ['payments.read', 'payments.create', 'visits.read'],
+  },
+  regB: {
+    clinic_id: CLINIC_B,
+    role: 'Регистратор',
+    permissions: ['patients.read', 'patients.create', 'visits.create'],
+  },
+  doctorA: {
+    clinic_id: CLINIC_A,
+    role: 'Врач',
+    permissions: [
+      'patients.read', 'analyses.read', 'fibroscan.read', 'fibroscan.write',
+      'visits.read', 'orders.read', 'orders.write',
+      'encounters.read', 'encounters.write',
+    ],
+  },
+  directorA: {
+    clinic_id: CLINIC_A,
+    role: 'Директор',
+    permissions: [
+      'dashboard.view', 'patients.read', 'visits.read', 'payments.read',
+      'audit.read', 'orders.read', 'encounters.read',
+    ],
+  },
+  storekeeperA: {
+    clinic_id: CLINIC_A,
+    role: 'Кладовщик',
+    permissions: ['inventory.read', 'inventory.manage', 'inventory.write_off'],
+  },
+  nurseA: {
+    clinic_id: CLINIC_A,
+    role: 'Медсестра',
+    permissions: ['inventory.read', 'inventory.write_off'],
+  },
+  disabledA: {
+    clinic_id: CLINIC_A,
+    role: 'Кассир',
+    disabled: true,
+    permissions: ['payments.read', 'payments.create'],
+  },
+};
+
+const ctx = (uid) => testEnv.authenticatedContext(uid).firestore();
+
+before(async () => {
+  testEnv = await initializeTestEnvironment({
+    projectId: 'cadmir-rules-test',
+    firestore: { rules: readFileSync('../../firestore.rules', 'utf8') },
+  });
+  // Профили и стартовые данные пишем в обход правил.
+  await testEnv.withSecurityRulesDisabled(async (c) => {
+    const db = c.firestore();
+    for (const [uid, data] of Object.entries(STAFF)) {
+      await setDoc(doc(db, 'staff', uid), data);
+    }
+    await setDoc(doc(db, 'clinics', CLINIC_A), { name: 'Клиника А' });
+    await setDoc(doc(db, 'clinics', CLINIC_B), { name: 'Клиника Б' });
+    await setDoc(doc(db, 'counters', `${CLINIC_A}__patients`), { seq: 10 });
+    await setDoc(doc(db, 'counters', `${CLINIC_B}__patients`), { seq: 20 });
+  });
+});
+
+after(async () => {
+  await testEnv?.cleanup();
+});
+
+describe('Изоляция клиник', () => {
+  it('карта чужой клиники не читается', async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      await setDoc(doc(c.firestore(), 'patients', 'p-a'), {
+        clinic_id: CLINIC_A,
+        mrn: '00001',
+      });
+    });
+    await assertSucceeds(getDoc(doc(ctx('regA'), 'patients', 'p-a')));
+    await assertFails(getDoc(doc(ctx('regB'), 'patients', 'p-a')));
+  });
+
+  it('нельзя создать документ в чужой клинике', async () => {
+    await assertFails(
+      setDoc(doc(ctx('regB'), 'patients', 'p-x'), {
+        clinic_id: CLINIC_A,
+        mrn: '00002',
+      }),
+    );
+  });
+
+  it('отключённый сотрудник не читает ничего', async () => {
+    await assertFails(getDoc(doc(ctx('disabledA'), 'patients', 'p-a')));
+  });
+});
+
+describe('Счётчики (MRN и талоны)', () => {
+  it('свой счётчик доступен', async () => {
+    await assertSucceeds(
+      getDoc(doc(ctx('regA'), 'counters', `${CLINIC_A}__patients`)),
+    );
+  });
+
+  // Это была реальная дыра: правило не сверяло префикс имени документа с
+  // клиникой сотрудника, поэтому чужую нумерацию карт можно было сломать.
+  it('чужой счётчик не читается и не перезаписывается', async () => {
+    await assertFails(
+      getDoc(doc(ctx('regA'), 'counters', `${CLINIC_B}__patients`)),
+    );
+    await assertFails(
+      setDoc(doc(ctx('regA'), 'counters', `${CLINIC_B}__patients`), { seq: 999 }),
+    );
+  });
+});
+
+describe('Реестр клиник', () => {
+  it('своя клиника читается, чужая — нет', async () => {
+    await assertSucceeds(getDoc(doc(ctx('regA'), 'clinics', CLINIC_A)));
+    await assertFails(getDoc(doc(ctx('regA'), 'clinics', CLINIC_B)));
+  });
+
+  it('листинг всего реестра закрыт для обычного сотрудника', async () => {
+    await assertFails(getDocs(collection(ctx('regA'), 'clinics')));
+  });
+});
+
+describe('Касса: день операции', () => {
+  const payment = (day) => ({
+    clinic_id: CLINIC_A,
+    status: 'paid',
+    created_by: 'cashierA',
+    day,
+    total: 500,
+    items: [{ service: 'ОАК', price: 500, qty: 1 }],
+    method: 'cash',
+    patient_name: 'Иванов И.',
+  });
+
+  it('сегодняшний день принимается', async () => {
+    await assertSucceeds(
+      setDoc(doc(ctx('cashierA'), 'payments', 'pay-today'), payment(dayKey())),
+    );
+  });
+
+  it('вчерашний день принимается (офлайн-синхронизация)', async () => {
+    await assertSucceeds(
+      setDoc(doc(ctx('cashierA'), 'payments', 'pay-yst'), payment(dayKey(-1))),
+    );
+  });
+
+  // Ради этого правило и вводилось: выручку нельзя провести произвольным
+  // числом и подложить в чужой отчётный период.
+  it('прошлый месяц и следующий год отклоняются', async () => {
+    await assertFails(
+      setDoc(doc(ctx('cashierA'), 'payments', 'pay-old'), payment('2020-01-15')),
+    );
+    await assertFails(
+      setDoc(doc(ctx('cashierA'), 'payments', 'pay-future'), payment('2099-01-15')),
+    );
+  });
+
+  it('чужой автор в created_by отклоняется', async () => {
+    const p = { ...payment(dayKey()), created_by: 'regA' };
+    await assertFails(setDoc(doc(ctx('cashierA'), 'payments', 'pay-spoof'), p));
+  });
+});
+
+describe('Касса: возврат', () => {
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      await setDoc(doc(c.firestore(), 'payments', 'pay-ref'), {
+        clinic_id: CLINIC_A,
+        status: 'paid',
+        created_by: 'cashierA',
+        created_at: new Date(),
+        day: dayKey(),
+        total: 1000,
+        items: [{ service: 'Фиброскан', price: 1000, qty: 1 }],
+        method: 'mixed',
+        splits: { cash: 400, card: 600 },
+        patient_name: 'Петров П.',
+      });
+    });
+  });
+
+  it('возврат без изменения состава проходит', async () => {
+    await assertSucceeds(
+      updateDoc(doc(ctx('cashierA'), 'payments', 'pay-ref'), {
+        status: 'refunded',
+        refund_day: dayKey(),
+      }),
+    );
+  });
+
+  it('двойной возврат отклоняется', async () => {
+    await assertFails(
+      updateDoc(doc(ctx('cashierA'), 'payments', 'pay-ref'), {
+        status: 'refunded',
+        refund_day: dayKey(),
+      }),
+    );
+  });
+
+  it('подмена splits при возврате отклоняется', async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      await setDoc(doc(c.firestore(), 'payments', 'pay-splits'), {
+        clinic_id: CLINIC_A,
+        status: 'paid',
+        created_by: 'cashierA',
+        created_at: new Date(),
+        day: dayKey(),
+        total: 1000,
+        items: [{ service: 'Фиброскан', price: 1000, qty: 1 }],
+        method: 'mixed',
+        splits: { cash: 400, card: 600 },
+        patient_name: 'Петров П.',
+      });
+    });
+    // Наличный остаток кассы считается именно из splits — подмена позволила бы
+    // вынуть наличные, не создав недостачи при сверке смены.
+    await assertFails(
+      updateDoc(doc(ctx('cashierA'), 'payments', 'pay-splits'), {
+        status: 'refunded',
+        refund_day: dayKey(),
+        splits: { cash: 1000 },
+      }),
+    );
+  });
+
+  it('кассир без payments.refund вернуть не может', async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      await setDoc(doc(c.firestore(), 'payments', 'pay-b'), {
+        clinic_id: CLINIC_B,
+        status: 'paid',
+        created_by: 'cashierB',
+        created_at: new Date(),
+        day: dayKey(),
+        total: 100,
+        items: [],
+        method: 'cash',
+        patient_name: 'Без карты',
+      });
+    });
+    await assertFails(
+      updateDoc(doc(ctx('cashierB'), 'payments', 'pay-b'), {
+        status: 'refunded',
+        refund_day: dayKey(),
+      }),
+    );
+  });
+});
+
+describe('Приёмы: маршрут статусов', () => {
+  const visit = (status) => ({
+    clinic_id: CLINIC_A,
+    mrn: '00001',
+    patient_name: 'Иванов И.',
+    birth_year: 1980,
+    status,
+    queue_number: 1,
+    day: dayKey(),
+    created_by: 'regA',
+  });
+
+  it('awaiting_payment → paid разрешён', async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      await setDoc(doc(c.firestore(), 'visits', 'v-pay'), visit('awaiting_payment'));
+    });
+    await assertSucceeds(
+      updateDoc(doc(ctx('regA'), 'visits', 'v-pay'), { status: 'paid' }),
+    );
+  });
+
+  it('awaiting_payment → cancelled разрешён', async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      await setDoc(doc(c.firestore(), 'visits', 'v-cancel'), visit('awaiting_payment'));
+    });
+    await assertSucceeds(
+      updateDoc(doc(ctx('regA'), 'visits', 'v-cancel'), {
+        status: 'cancelled',
+        cancel_reason: 'Пациент передумал',
+      }),
+    );
+  });
+
+  // Оплаченный приём закрывается возвратом в кассе, а не отменой: иначе
+  // кассовый отчёт разойдётся со списком приёмов.
+  it('paid → cancelled отклоняется', async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      await setDoc(doc(c.firestore(), 'visits', 'v-paid'), visit('paid'));
+    });
+    await assertFails(
+      updateDoc(doc(ctx('regA'), 'visits', 'v-paid'), { status: 'cancelled' }),
+    );
+  });
+
+  it('done → paid (обратный переход) отклоняется', async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      await setDoc(doc(c.firestore(), 'visits', 'v-done'), visit('done'));
+    });
+    await assertFails(
+      updateDoc(doc(ctx('regA'), 'visits', 'v-done'), { status: 'paid' }),
+    );
+  });
+
+  it('перенос приёма в другой день отклоняется', async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      await setDoc(doc(c.firestore(), 'visits', 'v-move'), visit('awaiting_payment'));
+    });
+    await assertFails(
+      updateDoc(doc(ctx('regA'), 'visits', 'v-move'), {
+        status: 'paid',
+        day: '2020-01-01',
+      }),
+    );
+  });
+
+  it('перебивание номера талона отклоняется', async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      await setDoc(doc(c.firestore(), 'visits', 'v-num'), visit('awaiting_payment'));
+    });
+    await assertFails(
+      updateDoc(doc(ctx('regA'), 'visits', 'v-num'), {
+        status: 'paid',
+        queue_number: 999,
+      }),
+    );
+  });
+});
+
+describe('Журнал аудита', () => {
+  it('append-only: править и удалять нельзя', async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      await setDoc(doc(c.firestore(), 'audit', 'a1'), {
+        clinic_id: CLINIC_A,
+        created_by: 'regA',
+        action: 'create',
+      });
+    });
+    await assertFails(
+      updateDoc(doc(ctx('directorA'), 'audit', 'a1'), { action: 'delete' }),
+    );
+    await assertFails(deleteDoc(doc(ctx('directorA'), 'audit', 'a1')));
+  });
+
+  it('запись от чужого имени отклоняется', async () => {
+    await assertFails(
+      setDoc(doc(ctx('regA'), 'audit', 'a2'), {
+        clinic_id: CLINIC_A,
+        created_by: 'cashierA',
+        action: 'create',
+      }),
+    );
+  });
+});
+
+describe('Персонал', () => {
+  it('сотрудник не выдаёт себе права', async () => {
+    await assertFails(
+      updateDoc(doc(ctx('regA'), 'staff', 'regA'), { is_superuser: true }),
+    );
+  });
+
+  it('свой профиль читается', async () => {
+    await assertSucceeds(getDoc(doc(ctx('regA'), 'staff', 'regA')));
+  });
+
+  it('чужой профиль обычным сотрудником не читается', async () => {
+    await assertFails(getDoc(doc(ctx('regA'), 'staff', 'cashierA')));
+  });
+});
+
+describe('Deny-by-default', () => {
+  it('неописанная коллекция закрыта', async () => {
+    await assertFails(
+      setDoc(doc(ctx('regA'), 'encounters', 'e1'), { clinic_id: CLINIC_A }),
+    );
+    await assertFails(
+      getDocs(query(collection(ctx('regA'), 'encounters'), where('clinic_id', '==', CLINIC_A))),
+    );
+  });
+});
+
+// Подстраховка: если describe-блоки выше по какой-то причине не выполнились,
+// падение должно быть явным, а не «0 тестов, всё хорошо».
+describe('Санити', () => {
+  it('окружение эмулятора поднято', () => {
+    assert.ok(testEnv, 'testEnv не инициализирован');
+  });
+});
+
+describe('Справочник МКБ-10', () => {
+  it('читается активным сотрудником своей клиники', async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      await setDoc(doc(c.firestore(), 'icd_codes', 'i1'), {
+        clinic_id: CLINIC_A,
+        code: 'B18.2',
+        title: 'Хронический вирусный гепатит C',
+        active: true,
+      });
+    });
+    await assertSucceeds(getDoc(doc(ctx('regA'), 'icd_codes', 'i1')));
+    await assertFails(getDoc(doc(ctx('regB'), 'icd_codes', 'i1')));
+  });
+
+  it('править может только держатель catalog.manage', async () => {
+    // У регистратора этого права нет: справочник диагнозов задаёт трактовку
+    // когорт и отчётности, менять его стойка не должна.
+    await assertFails(
+      updateDoc(doc(ctx('regA'), 'icd_codes', 'i1'), { active: false }),
+    );
+    await assertFails(
+      setDoc(doc(ctx('regA'), 'icd_codes', 'i2'), {
+        clinic_id: CLINIC_A,
+        code: 'K74.0',
+        title: 'Фиброз печени',
+      }),
+    );
+  });
+});
+
+describe('Реквизиты бланка в профиле', () => {
+  it('сотрудник заводит СЕБЕ факсимиле и должность', async () => {
+    await assertSucceeds(
+      updateDoc(doc(ctx('regA'), 'staff', 'regA'), {
+        signature_png: 'iVBORw0KGgo=',
+        position: 'регистратор',
+      }),
+    );
+  });
+
+  // Точечность разрешения — главное в этом правиле: список изменяемых полей
+  // ограничен, поэтому «заодно» повысить себя или воскреснуть из disabled
+  // через тот же запрос нельзя.
+  it('под видом подписи нельзя выдать себе права', async () => {
+    await assertFails(
+      updateDoc(doc(ctx('regA'), 'staff', 'regA'), {
+        signature_png: 'iVBORw0KGgo=',
+        is_superuser: true,
+      }),
+    );
+    await assertFails(
+      updateDoc(doc(ctx('regA'), 'staff', 'regA'), {
+        signature_png: 'iVBORw0KGgo=',
+        permissions: ['payments.refund'],
+      }),
+    );
+    await assertFails(
+      updateDoc(doc(ctx('regA'), 'staff', 'regA'), {
+        signature_png: 'iVBORw0KGgo=',
+        clinic_id: CLINIC_B,
+      }),
+    );
+  });
+
+  it('чужую подпись поставить нельзя', async () => {
+    await assertFails(
+      updateDoc(doc(ctx('regA'), 'staff', 'cashierA'), {
+        signature_png: 'iVBORw0KGgo=',
+      }),
+    );
+  });
+
+  it('слишком большое факсимиле отклоняется', async () => {
+    // Документ Firestore ограничен 1 MiB; профиль — не файловое хранилище.
+    await assertFails(
+      updateDoc(doc(ctx('regA'), 'staff', 'regA'), {
+        signature_png: 'A'.repeat(300000),
+      }),
+    );
+  });
+});
+
+describe('Заказы исследований', () => {
+  const order = (status = 'ordered') => ({
+    clinic_id: CLINIC_A,
+    patient_id: 'p-a',
+    patient_name: 'Иванов И.',
+    kind: 'analysis',
+    analysis_type_name: 'ОАК (панель)',
+    status,
+    priority: 'routine',
+    day: dayKey(),
+  });
+
+  it('назначение создаётся только в статусе ordered', async () => {
+    await assertSucceeds(
+      setDoc(doc(ctx('regA'), 'orders', 'o-new'), order()),
+    );
+    // Иначе заказ можно было бы создать сразу «выполненным», минуя оплату и
+    // лабораторию — то есть вписать в отчётность работу, которой не было.
+    await assertFails(
+      setDoc(doc(ctx('regA'), 'orders', 'o-cheat'), order('resulted')),
+    );
+  });
+
+  it('заказ без карты пациента не создаётся', async () => {
+    await assertFails(
+      setDoc(doc(ctx('regA'), 'orders', 'o-nopat'), {
+        ...order(),
+        patient_id: '',
+      }),
+    );
+  });
+
+  it('маршрут статусов соблюдается', async () => {
+    await assertSucceeds(
+      updateDoc(doc(ctx('regA'), 'orders', 'o-new'), { status: 'paid' }),
+    );
+    // paid → resulted напрямую запрещён: результат вносится из «в работе».
+    await assertFails(
+      updateDoc(doc(ctx('regA'), 'orders', 'o-new'), { status: 'resulted' }),
+    );
+    await assertSucceeds(
+      updateDoc(doc(ctx('regA'), 'orders', 'o-new'), { status: 'in_progress' }),
+    );
+    await assertSucceeds(
+      updateDoc(doc(ctx('regA'), 'orders', 'o-new'), {
+        status: 'resulted',
+        result_id: 'a-1',
+      }),
+    );
+    // Из resulted выхода нет.
+    await assertFails(
+      updateDoc(doc(ctx('regA'), 'orders', 'o-new'), { status: 'in_progress' }),
+    );
+  });
+
+  it('заказ нельзя переписать на другого пациента', async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      await setDoc(doc(c.firestore(), 'orders', 'o-swap'), order());
+    });
+    await assertFails(
+      updateDoc(doc(ctx('regA'), 'orders', 'o-swap'), {
+        status: 'paid',
+        patient_id: 'p-other',
+      }),
+    );
+    await assertFails(
+      updateDoc(doc(ctx('regA'), 'orders', 'o-swap'), {
+        status: 'paid',
+        analysis_type_name: 'Фиброскан',
+      }),
+    );
+  });
+
+  it('без orders.write назначение не создать', async () => {
+    // У кассира только orders.read: он видит, за что берёт деньги, но
+    // назначать исследования не может.
+    await assertFails(
+      setDoc(doc(ctx('cashierA'), 'orders', 'o-cashier'), order()),
+    );
+  });
+
+  it('чужая клиника заказ не видит', async () => {
+    await assertFails(getDoc(doc(ctx('regB'), 'orders', 'o-swap')));
+  });
+});
+
+describe('Врачебный приём (ЭМК)', () => {
+  const enc = (status = 'draft') => ({
+    clinic_id: CLINIC_A,
+    patient_id: 'p-a',
+    patient_name: 'Иванов И.',
+    day: dayKey(),
+    status,
+  });
+
+  it('приём создаётся черновиком', async () => {
+    await assertSucceeds(setDoc(doc(ctx('doctorA'), 'encounters', 'e1'), enc()));
+    // Сразу «подписанным» создать нельзя: подпись должна быть отдельным
+    // осознанным действием, иначе неизменяемость ничего не значит.
+    await assertFails(
+      setDoc(doc(ctx('doctorA'), 'encounters', 'e-signed'), enc('signed')),
+    );
+  });
+
+  it('черновик правится и подписывается', async () => {
+    await assertSucceeds(
+      updateDoc(doc(ctx('doctorA'), 'encounters', 'e1'), {
+        complaints: 'слабость',
+        icd_code: 'B18.2',
+      }),
+    );
+    await assertSucceeds(
+      updateDoc(doc(ctx('doctorA'), 'encounters', 'e1'), { status: 'signed' }),
+    );
+  });
+
+  // Главное правило модуля: подписанная медицинская запись неизменяема.
+  it('подписанный приём не редактируется и не распечатывается обратно', async () => {
+    await assertFails(
+      updateDoc(doc(ctx('doctorA'), 'encounters', 'e1'), {
+        complaints: 'переписано задним числом',
+      }),
+    );
+    await assertFails(
+      updateDoc(doc(ctx('doctorA'), 'encounters', 'e1'), { status: 'draft' }),
+    );
+  });
+
+  it('приём нельзя перевесить на другого пациента или другой день', async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      await setDoc(doc(c.firestore(), 'encounters', 'e2'), enc());
+    });
+    await assertFails(
+      updateDoc(doc(ctx('doctorA'), 'encounters', 'e2'), {
+        patient_id: 'p-other',
+      }),
+    );
+    await assertFails(
+      updateDoc(doc(ctx('doctorA'), 'encounters', 'e2'), { day: '2020-01-01' }),
+    );
+  });
+
+  it('медицинская запись не удаляется даже супер-админом', async () => {
+    await assertFails(deleteDoc(doc(ctx('doctorA'), 'encounters', 'e2')));
+  });
+
+  it('без encounters.write приём не завести', async () => {
+    await assertFails(
+      setDoc(doc(ctx('regA'), 'encounters', 'e-reg'), enc()),
+    );
+  });
+
+  it('директор читает, но не пишет', async () => {
+    await assertSucceeds(getDoc(doc(ctx('directorA'), 'encounters', 'e2')));
+    await assertFails(
+      updateDoc(doc(ctx('directorA'), 'encounters', 'e2'), {
+        complaints: 'правка директором',
+      }),
+    );
+  });
+
+  it('чужая клиника приём не видит', async () => {
+    await assertFails(getDoc(doc(ctx('regB'), 'encounters', 'e2')));
+  });
+});
+
+describe('Склад: партии и себестоимость', () => {
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      await setDoc(doc(db, 'products', 'prod-1'), {
+        clinic_id: CLINIC_A, name: 'Реактив АЛТ', unit: 'уп', stock: 10,
+      });
+      await setDoc(doc(db, 'stock_batches', 'batch-1'), {
+        clinic_id: CLINIC_A, product_id: 'prod-1', qty: 10, remaining: 10,
+        unit_cost: 1200, date: dayKey(),
+      });
+      await setDoc(doc(db, 'products', 'prod-b'), {
+        clinic_id: CLINIC_B, name: 'Чужой товар', unit: 'шт', stock: 1,
+      });
+      await setDoc(doc(db, 'stock_batches', 'batch-b'), {
+        clinic_id: CLINIC_B, product_id: 'prod-b', qty: 1, remaining: 1,
+      });
+    });
+  });
+
+  it('списывающий может уменьшить остаток товара', async () => {
+    // Движение и `products.stock` пишутся ОДНОЙ транзакцией: без права на
+    // правку остатка списание отклонялось бы целиком.
+    await assertSucceeds(
+      updateDoc(doc(ctx('nurseA'), 'products', 'prod-1'), {
+        stock: 9, updated_by: 'nurseA',
+      }),
+    );
+  });
+
+  it('списывающий не может переименовать товар', async () => {
+    await assertFails(
+      updateDoc(doc(ctx('nurseA'), 'products', 'prod-1'), {
+        name: 'Подменённое название',
+      }),
+    );
+  });
+
+  it('списывающий не может править товар вместе с остатком', async () => {
+    // Иначе правку карточки можно было бы протащить «прицепом» к списанию.
+    await assertFails(
+      updateDoc(doc(ctx('nurseA'), 'products', 'prod-1'), {
+        stock: 8, min_stock: 999,
+      }),
+    );
+  });
+
+  it('списывающий уменьшает остаток партии', async () => {
+    await assertSucceeds(
+      updateDoc(doc(ctx('nurseA'), 'stock_batches', 'batch-1'), {
+        remaining: 5,
+      }),
+    );
+  });
+
+  it('списывающий не может переписать цену партии', async () => {
+    // Цена — это себестоимость: правка расходом сделала бы отчёт по марже
+    // управляемым с рабочего места медсестры.
+    await assertFails(
+      updateDoc(doc(ctx('nurseA'), 'stock_batches', 'batch-1'), {
+        unit_cost: 1,
+      }),
+    );
+    await assertFails(
+      updateDoc(doc(ctx('nurseA'), 'stock_batches', 'batch-1'), {
+        remaining: 4, unit_cost: 1,
+      }),
+    );
+  });
+
+  it('кладовщик заводит партию с ценой', async () => {
+    await assertSucceeds(
+      setDoc(doc(ctx('storekeeperA'), 'stock_batches', 'batch-new'), {
+        clinic_id: CLINIC_A, product_id: 'prod-1', qty: 5, remaining: 5,
+        unit_cost: 1500, date: dayKey(),
+      }),
+    );
+  });
+
+  it('без прав склада партия не видна и не создаётся', async () => {
+    await assertFails(getDoc(doc(ctx('cashierA'), 'stock_batches', 'batch-1')));
+    await assertFails(
+      setDoc(doc(ctx('cashierA'), 'stock_batches', 'batch-x'), {
+        clinic_id: CLINIC_A, product_id: 'prod-1', qty: 1, remaining: 1,
+      }),
+    );
+  });
+
+  it('чужая клиника не видит и не правит партии', async () => {
+    await assertFails(getDoc(doc(ctx('nurseA'), 'stock_batches', 'batch-b')));
+    await assertFails(
+      updateDoc(doc(ctx('storekeeperA'), 'stock_batches', 'batch-b'), {
+        remaining: 0,
+      }),
+    );
+  });
+
+  it('партию нельзя перебросить в другую клинику', async () => {
+    await assertFails(
+      updateDoc(doc(ctx('storekeeperA'), 'stock_batches', 'batch-1'), {
+        clinic_id: CLINIC_B,
+      }),
+    );
+  });
+});

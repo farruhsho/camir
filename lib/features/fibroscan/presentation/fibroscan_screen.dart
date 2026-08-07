@@ -1,8 +1,11 @@
 import 'dart:async';
 
+import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/pdf/document_number.dart';
+import '../../../core/pdf/pdf_brand.dart';
 import '../../../core/export/xlsx_export.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
@@ -12,6 +15,7 @@ import '../../../core/widgets/detail_sheet.dart';
 import '../../../core/widgets/koz_widgets.dart';
 import '../../fibroscan_refs/data/fibroscan_refs_repository.dart';
 import '../../fibroscan_refs/domain/fibro_ref.dart';
+import '../../auth/application/auth_controller.dart';
 import '../../patients/data/patients_repository.dart';
 import '../../patients/domain/patient.dart';
 import '../data/fibroscan_repository.dart';
@@ -299,7 +303,16 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
   /// [refs] — справочник для стадии фиброза/степени стеатоза и интерпретации.
   Future<void> _printReport(FibroscanRecord r, List<FibroRef> refs) async {
     try {
-      await printFibroscanReport(r, refs);
+      final me = ref.read(authControllerProvider).user;
+      await printFibroscanReport(
+        r,
+        refs,
+        brand: ref.read(pdfBrandProvider),
+        documentNumber: await nextDocumentNumber(FirebaseFirestore.instance),
+        specialistName: me?.fullName,
+        specialistPosition: me?.position,
+        signaturePng: me?.signaturePng,
+      );
     } catch (e) {
       if (mounted) _snack(friendlyError(e), error: true);
     }
@@ -340,6 +353,7 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
           periodLabel: period.label,
           from: from,
           to: to,
+          brand: ref.read(pdfBrandProvider),
         );
       } else {
         await _exportJournalXlsx(period, records, refs, from, to);

@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/pdf/pdf_brand.dart';
 import '../../../core/export/xlsx_export.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
+import '../../../core/utils/formatters.dart';
 import '../../../core/utils/input_formatters.dart';
 import '../../../core/widgets/async_value_widget.dart';
 import '../../../core/widgets/confirm_dialog.dart';
@@ -12,6 +14,7 @@ import '../../../core/widgets/koz_widgets.dart';
 import '../../auth/application/auth_controller.dart';
 import '../data/categories_repository.dart';
 import '../data/warehouse_repository.dart';
+import '../domain/stock_batch.dart';
 import '../domain/warehouse_movement.dart';
 import '../domain/warehouse_product.dart';
 import 'warehouse_pdf.dart';
@@ -100,7 +103,7 @@ class InventoryScreen extends ConsumerWidget {
     if (format == null || !context.mounted) return;
     try {
       if (format == ExportFormat.printPdf) {
-        await printWarehouseReport(items);
+        await printWarehouseReport(items, brand: ref.read(pdfBrandProvider));
       } else {
         // Те же колонки, что и в PDF-отчёте (warehouse_pdf.dart):
         // Товар · Категория · Ед. · Остаток · Мин. · Срок годности · Статус.
@@ -363,9 +366,22 @@ class _ProductTile extends ConsumerWidget {
     }
   }
 
-  /// Детальный просмотр товара: все поля + текущий остаток + недавние движения.
+  /// Детальный просмотр товара: все поля, текущий остаток, партии с ценами и
+  /// недавние движения.
   Future<void> _openDetail(BuildContext context, WidgetRef ref) async {
     final p = data.product;
+    // Партии тянем точечно при открытии карточки: в списке товаров они не
+    // нужны, а грузить их на каждую строку — лишние запросы.
+    List<StockBatch> batches = const <StockBatch>[];
+    try {
+      batches = await ref.read(warehouseRepositoryProvider).batches(p.id);
+    } catch (e) {
+      debugPrint('inventory: партии товара ${p.id} недоступны: $e');
+    }
+    if (!context.mounted) return;
+    final open = batches.where((b) => !b.isEmpty).toList();
+    final valuation = valuateBatches(batches);
+    final avg = averageUnitCost(batches);
     final recent =
         (ref.read(warehouseMovementsProvider).valueOrNull ??
                 const <WarehouseMovement>[])
@@ -399,6 +415,42 @@ class _ProductTile extends ConsumerWidget {
       if (p.updatedAt != null)
         DetailRow('Обновлён', _fmtDateTime(p.updatedAt!)),
       DetailRow('ID', p.id),
+      const DetailRow.section('Партии и себестоимость'),
+      if (batches.isEmpty)
+        const DetailRow('Партии', 'нет — приходы оформлены без цены и срока')
+      else ...[
+        DetailRow(
+          'Стоимость остатка',
+          formatMoney(valuation.cost.toString()),
+          strong: true,
+        ),
+        if (avg != null)
+          DetailRow(
+            'Средняя цена',
+            '${formatMoney(avg.toString())} / ${p.unit}',
+          ),
+        // Честно говорим, какая часть остатка деньгами не оценена: иначе
+        // «стоимость остатка» выглядела бы полной, хотя часть товара пришла
+        // без цены.
+        if (!valuation.complete)
+          DetailRow('Без цены', '${_trimNum(valuation.uncostedQty)} ${p.unit}'),
+        // Остаток товара может расходиться с суммой партий: то, что накопилось
+        // до появления партий, ими не покрыто.
+        if (data.stock > valuation.costedQty + valuation.uncostedQty)
+          DetailRow(
+            'Не покрыто партиями',
+            '${_trimNum(data.stock - valuation.costedQty - valuation.uncostedQty)} '
+                '${p.unit}',
+          ),
+        for (final b in open)
+          DetailRow(
+            _displayDate(b.date),
+            '${_trimNum(b.remaining)} из ${_trimNum(b.qty)} ${p.unit}'
+            '${b.unitCost != null ? '  ·  ${formatMoney(b.unitCost.toString())}/${p.unit}' : '  ·  цена не указана'}'
+            '${b.expiry != null ? '  ·  до ${_displayDate(b.expiry!)}' : ''}'
+            '${b.supplier != null ? '  ·  ${b.supplier}' : ''}',
+          ),
+      ],
       const DetailRow.section('Последние движения'),
       if (recent.isEmpty)
         const DetailRow('Движения', 'нет')
@@ -407,6 +459,8 @@ class _ProductTile extends ConsumerWidget {
           DetailRow(
             _displayDate(m.date),
             '${m.kindLabel}  ${m.isIn ? '+' : '−'}${_trimNum(m.qty)}'
+            '${m.cost != null ? '  ·  с/с ${formatMoney(m.cost.toString())}' : ''}'
+            '${!m.fullyCosted ? '  ·  ${_trimNum(m.uncostedQty)} без цены' : ''}'
             '${m.reason != null && m.reason!.isNotEmpty ? '  ·  ${m.reason}' : ''}',
           ),
     ];
@@ -1205,6 +1259,11 @@ class _MovementDialogState extends ConsumerState<_MovementDialog> {
   final _qty = TextEditingController();
   final _reason = TextEditingController();
   final _date = TextEditingController();
+  // Реквизиты партии — только у прихода: расход разбирает уже заведённые партии.
+  final _cost = TextEditingController();
+  final _expiry = TextEditingController();
+  final _supplier = TextEditingController();
+  final _invoice = TextEditingController();
   bool _saving = false;
   String? _error;
 
@@ -1218,9 +1277,17 @@ class _MovementDialogState extends ConsumerState<_MovementDialog> {
 
   @override
   void dispose() {
-    _qty.dispose();
-    _reason.dispose();
-    _date.dispose();
+    for (final c in [
+      _qty,
+      _reason,
+      _date,
+      _cost,
+      _expiry,
+      _supplier,
+      _invoice,
+    ]) {
+      c.dispose();
+    }
     super.dispose();
   }
 
@@ -1253,6 +1320,24 @@ class _MovementDialogState extends ConsumerState<_MovementDialog> {
       setState(() => _error = 'Количество должно быть больше нуля');
       return;
     }
+    // Цена вводится за ЕДИНИЦУ. Пустое поле — это «цена неизвестна», а не ноль:
+    // партия примется, но её расход попадёт в «себестоимость неизвестна».
+    num? unitCost;
+    if (_isIn && _cost.text.trim().isNotEmpty) {
+      unitCost = num.tryParse(_cost.text.trim().replaceAll(',', '.'));
+      if (unitCost == null || unitCost < 0) {
+        setState(() => _error = 'Цена закупки указана неверно');
+        return;
+      }
+    }
+    String? expiryIso;
+    if (_isIn && _expiry.text.trim().isNotEmpty) {
+      expiryIso = _isoFromDmy(_expiry.text);
+      if (expiryIso == null) {
+        setState(() => _error = 'Срок годности указан неверно (ДД.ММ.ГГГГ)');
+        return;
+      }
+    }
     setState(() {
       _saving = true;
       _error = null;
@@ -1266,6 +1351,10 @@ class _MovementDialogState extends ConsumerState<_MovementDialog> {
             qty: qty,
             reason: _reason.text.trim().isEmpty ? null : _reason.text.trim(),
             date: iso,
+            unitCost: unitCost,
+            expiry: expiryIso,
+            supplier: _isIn ? _supplier.text.trim() : null,
+            invoice: _isIn ? _invoice.text.trim() : null,
           );
       if (mounted) Navigator.of(context).pop(true);
     } catch (e) {
@@ -1310,6 +1399,73 @@ class _MovementDialogState extends ConsumerState<_MovementDialog> {
                 ),
                 validator: validatePositiveNum,
               ),
+              if (_isIn) ...[
+                const SizedBox(height: 12),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(
+                      child: TextFormField(
+                        controller: _cost,
+                        keyboardType: TextInputType.number,
+                        decoration: InputDecoration(
+                          labelText: 'Цена за ${p.unit}, сом',
+                          hintText: 'необязательно',
+                          isDense: true,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: TextFormField(
+                        controller: _expiry,
+                        keyboardType: TextInputType.number,
+                        inputFormatters: const [DateInputFormatter()],
+                        decoration: const InputDecoration(
+                          labelText: 'Годен до',
+                          hintText: 'ДД.ММ.ГГГГ',
+                          isDense: true,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextFormField(
+                        controller: _supplier,
+                        maxLength: 80,
+                        decoration: const InputDecoration(
+                          labelText: 'Поставщик',
+                          isDense: true,
+                          counterText: '',
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: TextFormField(
+                        controller: _invoice,
+                        maxLength: 40,
+                        decoration: const InputDecoration(
+                          labelText: 'Накладная №',
+                          isDense: true,
+                          counterText: '',
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 4),
+                const Text(
+                  'Цена и срок годности хранятся у партии: расход спишется '
+                  'сначала с той, что раньше истекает, и посчитает '
+                  'себестоимость по её цене.',
+                  style: TextStyle(fontSize: 11, color: AppColors.sub),
+                ),
+              ],
               const SizedBox(height: 12),
               TextFormField(
                 controller: _reason,

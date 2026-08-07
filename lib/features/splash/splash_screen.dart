@@ -14,7 +14,11 @@ class SplashScreen extends StatelessWidget {
           children: [
             const CadmirLogo(size: 64),
             const SizedBox(height: 20),
-            const SizedBox(width: 28, height: 28, child: CircularProgressIndicator(strokeWidth: 3)),
+            const SizedBox(
+              width: 28,
+              height: 28,
+              child: CircularProgressIndicator(strokeWidth: 3),
+            ),
           ],
         ),
       ),

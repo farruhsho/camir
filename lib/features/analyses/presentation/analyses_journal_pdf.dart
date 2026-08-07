@@ -3,6 +3,8 @@ import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
 
+import '../../../core/pdf/pdf_brand.dart';
+import '../../../core/pdf/pdf_header.dart';
 import '../../analysis_types/domain/analysis_type.dart';
 import '../domain/analysis_record.dart';
 import '../domain/analysis_result_view.dart';
@@ -59,6 +61,7 @@ Future<void> printAnalysesJournal({
   required List<AnalysisRecord> records,
   required List<AnalysisType> types,
   required String periodLabel,
+  required PdfBrand brand,
 }) async {
   final font = await _loadCyrillic();
   final doc = pw.Document();
@@ -93,7 +96,7 @@ Future<void> printAnalysesJournal({
         ),
       ),
       build: (context) => [
-        _header(periodLabel, records.length),
+        _header(brand, periodLabel, records.length),
         pw.SizedBox(height: 12),
         pw.TableHelper.fromTextArray(
           headers: headers,
@@ -137,25 +140,11 @@ Future<void> printAnalysesJournal({
 }
 
 /// Шапка журнала: клиника, заголовок, период и итоговое количество.
-pw.Widget _header(String periodLabel, int total) {
+pw.Widget _header(PdfBrand brand, String periodLabel, int total) {
   return pw.Column(
     crossAxisAlignment: pw.CrossAxisAlignment.stretch,
     children: [
-      pw.Text(
-        'Медицинский центр «Цадмир»',
-        style: pw.TextStyle(
-          fontSize: 18,
-          fontWeight: pw.FontWeight.bold,
-          color: PdfColor.fromInt(_teal),
-        ),
-      ),
-      pw.SizedBox(height: 2),
-      pw.Text(
-        'Гематологический центр',
-        style: pw.TextStyle(fontSize: 11, color: PdfColor.fromInt(_sub)),
-      ),
-      pw.SizedBox(height: 4),
-      pw.Divider(thickness: 1, color: PdfColor.fromInt(_teal)),
+      pdfBrandHeader(brand),
       pw.SizedBox(height: 10),
       pw.Center(
         child: pw.Text(

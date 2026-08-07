@@ -21,6 +21,10 @@ class Clinic {
     required this.type,
     required this.subtitle,
     required this.modules,
+    this.address,
+    this.phone,
+    this.licenseNo,
+    this.stampPng,
     this.active = true,
     this.createdAt,
   });
@@ -37,6 +41,19 @@ class Clinic {
 
   /// Включённые модули (ключи `kMod*`). Навигация показывает ТОЛЬКО их.
   final Set<String> modules;
+
+  /// Реквизиты для шапки печатных бланков (все необязательные). Пока их не
+  /// заполнили, бланк печатает только название и специальность — как раньше,
+  /// но уже НЕ захардкоженные.
+  final String? address;
+  final String? phone;
+
+  /// Номер лицензии на медицинскую деятельность — печатается в подвале бланка.
+  final String? licenseNo;
+
+  /// Штамп клиники: PNG в base64. Хранится прямо в документе — картинка
+  /// печати укладывается в лимит Firestore, отдельное хранилище не нужно.
+  final String? stampPng;
 
   /// Активна ли клиника. Неактивную можно временно «заморозить» без удаления
   /// (данные сохраняются, но работа в ней приостановлена).
@@ -61,6 +78,11 @@ class Clinic {
     final rawSubtitle = map['subtitle']?.toString();
     final rawModules = map['modules'];
 
+    String? str(dynamic v) {
+      final s = v?.toString().trim();
+      return (s == null || s.isEmpty) ? null : s;
+    }
+
     return Clinic(
       id: map['id']?.toString() ?? '',
       name: map['name']?.toString() ?? '',
@@ -71,6 +93,10 @@ class Clinic {
       modules: rawModules is List
           ? rawModules.map((e) => e.toString()).toSet()
           : typeInfo.modules,
+      address: str(map['address']),
+      phone: str(map['phone']),
+      licenseNo: str(map['license_no']),
+      stampPng: str(map['stamp_png']),
       // Отсутствие поля трактуем как «активна» (клиника по умолчанию, заведённая
       // при миграции, могла не получить явный флаг).
       active: map['active'] != false,

@@ -96,16 +96,28 @@ class KpiCard extends StatelessWidget {
                 ),
                 alignment: Alignment.center,
                 child: iconKey != null
-                    ? KozIcon(iconKey!,
+                    ? KozIcon(
+                        iconKey!,
                         size: 20,
-                        color: accent ? AppColors.mintLight : AppColors.tealDark)
-                    : Icon(icon,
+                        color: accent
+                            ? AppColors.mintLight
+                            : AppColors.tealDark,
+                      )
+                    : Icon(
+                        icon,
                         size: 20,
-                        color: accent ? AppColors.mintLight : AppColors.tealDark),
+                        color: accent
+                            ? AppColors.mintLight
+                            : AppColors.tealDark,
+                      ),
               ),
               const Spacer(),
               if (trend != null)
-                Pill(label: trend!, color: AppColors.green, bg: AppColors.greenBg),
+                Pill(
+                  label: trend!,
+                  color: AppColors.green,
+                  bg: AppColors.greenBg,
+                ),
             ],
           ),
           // Flexible + scale-down keeps the number/label fitting any cell height
@@ -118,16 +130,23 @@ class KpiCard extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Text(value,
-                      maxLines: 1,
-                      style: AppTypography.number(24,
-                          color: accent ? Colors.white : AppColors.ink)),
+                  Text(
+                    value,
+                    maxLines: 1,
+                    style: AppTypography.number(
+                      24,
+                      color: accent ? Colors.white : AppColors.ink,
+                    ),
+                  ),
                   const SizedBox(height: 2),
-                  Text(label,
-                      maxLines: 1,
-                      style: TextStyle(
-                          fontSize: 13,
-                          color: accent ? const Color(0xFF9FC4BC) : AppColors.sub)),
+                  Text(
+                    label,
+                    maxLines: 1,
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: accent ? const Color(0xFF9FC4BC) : AppColors.sub,
+                    ),
+                  ),
                 ],
               ),
             ),
@@ -149,7 +168,12 @@ class KpiCard extends StatelessWidget {
 
 /// Small rounded pill (trend, count).
 class Pill extends StatelessWidget {
-  const Pill({super.key, required this.label, this.color = AppColors.sub, this.bg = AppColors.line2});
+  const Pill({
+    super.key,
+    required this.label,
+    this.color = AppColors.sub,
+    this.bg = AppColors.line2,
+  });
 
   final String label;
   final Color color;
@@ -159,9 +183,18 @@ class Pill extends StatelessWidget {
   Widget build(BuildContext context) {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
-      decoration: BoxDecoration(color: bg, borderRadius: BorderRadius.circular(999)),
-      child: Text(label,
-          style: TextStyle(color: color, fontWeight: FontWeight.w700, fontSize: 12)),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(
+          color: color,
+          fontWeight: FontWeight.w700,
+          fontSize: 12,
+        ),
+      ),
     );
   }
 }
@@ -186,9 +219,14 @@ class StatusBadge extends StatelessWidget {
     };
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
-      decoration: BoxDecoration(color: bg, borderRadius: BorderRadius.circular(999)),
-      child: Text(label,
-          style: TextStyle(color: fg, fontWeight: FontWeight.w700, fontSize: 12)),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(color: fg, fontWeight: FontWeight.w700, fontSize: 12),
+      ),
     );
   }
 }
@@ -223,9 +261,10 @@ class GradientButton extends StatelessWidget {
           borderRadius: BorderRadius.circular(AppColors.rField),
           boxShadow: [
             BoxShadow(
-                color: AppColors.tealDark.withValues(alpha: 0.32),
-                blurRadius: 18,
-                offset: const Offset(0, 8)),
+              color: AppColors.tealDark.withValues(alpha: 0.32),
+              blurRadius: 18,
+              offset: const Offset(0, 8),
+            ),
           ],
         ),
         child: Material(
@@ -241,7 +280,10 @@ class GradientButton extends StatelessWidget {
                         width: 18,
                         height: 18,
                         child: CircularProgressIndicator(
-                            strokeWidth: 2, color: Colors.white))
+                          strokeWidth: 2,
+                          color: Colors.white,
+                        ),
+                      )
                     : Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
@@ -249,11 +291,14 @@ class GradientButton extends StatelessWidget {
                             Icon(icon, size: 18, color: Colors.white),
                             const SizedBox(width: 8),
                           ],
-                          Text(label,
-                              style: const TextStyle(
-                                  color: Colors.white,
-                                  fontWeight: FontWeight.w700,
-                                  fontSize: 14)),
+                          Text(
+                            label,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontWeight: FontWeight.w700,
+                              fontSize: 14,
+                            ),
+                          ),
                         ],
                       ),
               ),
@@ -267,7 +312,12 @@ class GradientButton extends StatelessWidget {
 
 /// Gradient initials avatar used across patient/staff lists.
 class InitialsAvatar extends StatelessWidget {
-  const InitialsAvatar(this.text, {super.key, this.size = 40, this.fontSize = 13.5});
+  const InitialsAvatar(
+    this.text, {
+    super.key,
+    this.size = 40,
+    this.fontSize = 13.5,
+  });
 
   final String text;
   final double size;
@@ -283,8 +333,14 @@ class InitialsAvatar extends StatelessWidget {
         borderRadius: BorderRadius.circular(size * 0.28),
       ),
       alignment: Alignment.center,
-      child: Text(text.toUpperCase(),
-          style: AppTypography.number(fontSize, weight: FontWeight.w700, color: Colors.white)),
+      child: Text(
+        text.toUpperCase(),
+        style: AppTypography.number(
+          fontSize,
+          weight: FontWeight.w700,
+          color: Colors.white,
+        ),
+      ),
     );
   }
 }

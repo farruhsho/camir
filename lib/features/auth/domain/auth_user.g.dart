@@ -23,6 +23,8 @@ _AuthUser _$AuthUserFromJson(Map<String, dynamic> json) => _AuthUser(
       const <String>[],
   clinicId: json['clinic_id'] as String?,
   isPlatformAdmin: json['is_platform_admin'] as bool? ?? false,
+  position: json['position'] as String?,
+  signaturePng: json['signature_png'] as String?,
 );
 
 Map<String, dynamic> _$AuthUserToJson(_AuthUser instance) => <String, dynamic>{
@@ -36,4 +38,6 @@ Map<String, dynamic> _$AuthUserToJson(_AuthUser instance) => <String, dynamic>{
   'roles': instance.roles,
   'clinic_id': instance.clinicId,
   'is_platform_admin': instance.isPlatformAdmin,
+  'position': instance.position,
+  'signature_png': instance.signaturePng,
 };

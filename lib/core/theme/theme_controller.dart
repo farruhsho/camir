@@ -5,15 +5,16 @@ import '../storage/ui_prefs.dart';
 
 /// App-wide theme mode. Watched by [MaterialApp.themeMode]; the shell's
 /// toggle button calls `ref.read(themeModeProvider.notifier).cycle()`.
-final themeModeProvider =
-    NotifierProvider<ThemeModeController, ThemeMode>(ThemeModeController.new);
+final themeModeProvider = NotifierProvider<ThemeModeController, ThemeMode>(
+  ThemeModeController.new,
+);
 
 /// Human-readable label for tooltips/menus.
 String themeModeLabel(ThemeMode mode) => switch (mode) {
-      ThemeMode.system => 'системная',
-      ThemeMode.light => 'светлая',
-      ThemeMode.dark => 'тёмная',
-    };
+  ThemeMode.system => 'системная',
+  ThemeMode.light => 'светлая',
+  ThemeMode.dark => 'тёмная',
+};
 
 class ThemeModeController extends Notifier<ThemeMode> {
   @override

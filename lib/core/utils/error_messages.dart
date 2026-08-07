@@ -14,7 +14,8 @@ String friendlyError(Object? error) {
   if (error is FirebaseAuthException) {
     return switch (error.code) {
       'invalid-email' => 'Некорректный email.',
-      'user-disabled' => 'Учётная запись отключена. Обратитесь к администратору.',
+      'user-disabled' =>
+        'Учётная запись отключена. Обратитесь к администратору.',
       'user-not-found' ||
       'wrong-password' ||
       'invalid-credential' => 'Неверный email или пароль.',

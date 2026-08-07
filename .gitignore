@@ -130,4 +130,10 @@ app.*.symbols
 # командой `flutterfire configure` для проекта cadmir-erp. firebase_options.dart
 # намеренно НЕ игнорируется — он нужен, чтобы приложение собиралось сразу после
 # clone (в нём нет секретов, только публичные идентификаторы проекта).
-!lib/firebase_options.dart
+!lib/firebase_options.dart
+
+# Тесты правил Firestore (Node): зависимости и артефакты эмулятора.
+test/rules/node_modules/
+test/rules/package-lock.json
+firebase-debug.log
+firestore-debug.log

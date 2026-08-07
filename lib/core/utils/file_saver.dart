@@ -1,6 +1,8 @@
 import 'dart:typed_data';
 
-import 'file_saver_io.dart' if (dart.library.js_interop) 'file_saver_web.dart' as impl;
+import 'file_saver_io.dart'
+    if (dart.library.js_interop) 'file_saver_web.dart'
+    as impl;
 
 /// Saves [bytes] as a downloadable file.
 ///

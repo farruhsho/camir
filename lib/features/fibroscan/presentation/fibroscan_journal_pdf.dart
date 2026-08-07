@@ -3,6 +3,8 @@ import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
 
+import '../../../core/pdf/pdf_brand.dart';
+import '../../../core/pdf/pdf_header.dart';
 import '../../fibroscan_refs/domain/fibro_ref.dart';
 import '../domain/fibroscan_record.dart';
 
@@ -76,6 +78,7 @@ Future<void> printFibroscanJournal({
   required String periodLabel,
   required DateTime from,
   required DateTime to,
+  required PdfBrand brand,
 }) async {
   final font = await _loadCyrillic();
   final doc = pw.Document();
@@ -122,7 +125,7 @@ Future<void> printFibroscanJournal({
           : pw.Padding(
               padding: const pw.EdgeInsets.only(bottom: 8),
               child: pw.Text(
-                'Журнал исследований фиброскана «Цадмир» · $periodText',
+                'Журнал исследований фиброскана · ${brand.title} · $periodText',
                 style: pw.TextStyle(fontSize: 9, color: sub),
               ),
             ),
@@ -134,22 +137,8 @@ Future<void> printFibroscanJournal({
         ),
       ),
       build: (context) => [
-        // Шапка клиники.
-        pw.Text(
-          'Медицинский центр «Цадмир»',
-          style: pw.TextStyle(
-            fontSize: 18,
-            fontWeight: pw.FontWeight.bold,
-            color: teal,
-          ),
-        ),
-        pw.SizedBox(height: 2),
-        pw.Text(
-          'Гематологический центр',
-          style: pw.TextStyle(fontSize: 11, color: sub),
-        ),
-        pw.SizedBox(height: 4),
-        pw.Divider(thickness: 1, color: teal),
+        // Шапка клиники (реквизиты активного арендатора, не хардкод).
+        pdfBrandHeader(brand),
         pw.SizedBox(height: 10),
         pw.Row(
           mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,

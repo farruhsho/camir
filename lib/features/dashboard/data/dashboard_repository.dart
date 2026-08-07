@@ -4,7 +4,10 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/auth/clinic_scope.dart';
 import '../../inventory/data/warehouse_repository.dart';
+import '../../payments/domain/cash_expense.dart';
 import '../../payments/domain/cash_shift.dart';
+import '../../payments/domain/cash_summary.dart';
+import '../../payments/domain/cash_withdrawal.dart';
 import '../../payments/domain/payment.dart';
 import '../../visits/domain/visit.dart';
 
@@ -52,9 +55,11 @@ class DashboardRepository {
     // Отсюда берём: график выручки за 7 дней, выручку/платежи/средний чек за
     // сегодня, валовый приход сегодня (для «в кассе») и разбивку по способам.
     num revenueToday = 0; // Σ оплаченных, созданных сегодня
-    num grossToday = 0; // Σ всех (любой статус), созданных сегодня — для кассы
     var paidCountToday = 0;
     final methodTotals = <String, num>{for (final m in kPayMethods) m: 0};
+    // Платежи, созданные сегодня (любой статус) — уходят в CashSummary, чтобы
+    // остаток в кассе считался ровно той же формулой, что на экране кассы.
+    final todayPayments = <Payment>[];
 
     // Запрос защищён try/catch: сбой (напр. индекс `(clinic_id, day)` ещё
     // строится, или транзиентная ошибка) НЕ должен ронять весь дашборд —
@@ -75,7 +80,7 @@ class DashboardRepository {
         }
         final isPaid = p.status == kPayPaid;
         if (p.day == todayIso) {
-          grossToday += p.total;
+          todayPayments.add(p);
           if (isPaid) {
             revenueToday += p.total;
             paidCountToday++;
@@ -95,7 +100,7 @@ class DashboardRepository {
     }
 
     // ── Возвраты, оформленные сегодня (по `refund_day`) ───────────────────────
-    num refundsToday = 0;
+    final todayRefunds = <Payment>[];
     try {
       final refSnap = await _db
           .collection('payments')
@@ -103,14 +108,18 @@ class DashboardRepository {
           .where('refund_day', isEqualTo: todayIso)
           .get();
       for (final doc in refSnap.docs) {
-        refundsToday += (doc.data()['total'] as num?) ?? 0;
+        try {
+          todayRefunds.add(Payment.fromMap({...doc.data(), 'id': doc.id}));
+        } catch (e) {
+          debugPrint('dashboard: пропущен возврат ${doc.id}: $e');
+        }
       }
     } catch (e) {
       debugPrint('dashboard: возвраты недоступны: $e');
     }
 
-    // ── Касса: открытая смена + изъятия за сегодня ────────────────────────────
-    num opening = 0;
+    // ── Касса: открытая смена, изъятия и расходы за сегодня ───────────────────
+    CashShift? openShift;
     try {
       final shiftSnap = await _db
           .collection('cash_shifts')
@@ -120,7 +129,7 @@ class DashboardRepository {
       for (final d in shiftSnap.docs) {
         final s = CashShift.fromMap({...d.data(), 'id': d.id});
         if (s.isOpen) {
-          opening = s.openingAmount;
+          openShift = s;
           break;
         }
       }
@@ -128,7 +137,7 @@ class DashboardRepository {
       debugPrint('dashboard: смена недоступна: $e');
     }
 
-    num withdrawalsToday = 0;
+    final todayWithdrawals = <CashWithdrawal>[];
     try {
       final wSnap = await _db
           .collection('cash_withdrawals')
@@ -136,11 +145,36 @@ class DashboardRepository {
           .where('day', isEqualTo: todayIso)
           .get();
       for (final d in wSnap.docs) {
-        withdrawalsToday += (d.data()['amount'] as num?) ?? 0;
+        todayWithdrawals.add(CashWithdrawal.fromMap({...d.data(), 'id': d.id}));
       }
     } catch (e) {
       debugPrint('dashboard: изъятия недоступны: $e');
     }
+
+    // Расходы кассы. Раньше дашборд их НЕ читал вовсе, из-за чего KPI «В кассе»
+    // был завышен ровно на сумму расходов дня и не сходился с экраном кассы.
+    final todayExpenses = <CashExpense>[];
+    try {
+      final eSnap = await _db
+          .collection('cash_expenses')
+          .where('clinic_id', isEqualTo: ClinicScope.current)
+          .where('day', isEqualTo: todayIso)
+          .get();
+      for (final d in eSnap.docs) {
+        todayExpenses.add(CashExpense.fromMap({...d.data(), 'id': d.id}));
+      }
+    } catch (e) {
+      debugPrint('dashboard: расходы недоступны: $e');
+    }
+
+    // Единая формула кассы — та же, что на экране кассы и в дневном отчёте.
+    final cash = CashSummary.of(
+      shift: openShift,
+      payments: todayPayments,
+      refunds: todayRefunds,
+      withdrawals: todayWithdrawals,
+      expenses: todayExpenses,
+    );
 
     // ── Приёмы за сегодня, по статусам ────────────────────────────────────────
     final visitsByStatus = <String, int>{};
@@ -198,17 +232,17 @@ class DashboardRepository {
       debugPrint('dashboard: склад недоступен: $e');
     }
 
-    final net = revenueToday - refundsToday;
+    final net = revenueToday - cash.refunds;
     final avgCheck = paidCountToday == 0 ? 0 : revenueToday / paidCountToday;
-    // В кассе = остаток на начало + валовый приход − возвраты − изъятия
-    // (тот же расчёт, что на экране кассы).
-    final inDrawer = opening + grossToday - refundsToday - withdrawalsToday;
 
     return DashboardData(
       revenueToday: revenueToday,
-      refundsToday: refundsToday,
+      refundsToday: cash.refunds,
       netToday: net,
-      inDrawer: inDrawer,
+      // Ровно тот же CashSummary.inDrawer, что видит кассир: остаток на начало
+      // + наличный приход − наличные возвраты − изъятия − наличные расходы.
+      inDrawer: cash.inDrawer,
+      hasOpenShift: cash.hasOpenShift,
       paymentsCountToday: paidCountToday,
       averageCheck: avgCheck,
       methodTotals: methodTotals,
@@ -283,6 +317,7 @@ class DashboardData {
     required this.refundsToday,
     required this.netToday,
     required this.inDrawer,
+    required this.hasOpenShift,
     required this.paymentsCountToday,
     required this.averageCheck,
     required this.methodTotals,
@@ -306,8 +341,15 @@ class DashboardData {
   /// Чистая выручка = выручка − возвраты.
   final num netToday;
 
-  /// Наличные в кассе сейчас (остаток на начало + приход − возвраты − изъятия).
+  /// Наличные в денежном ящике сейчас — `CashSummary.inDrawer`: остаток на
+  /// начало смены + наличный приход − наличные возвраты − изъятия − наличные
+  /// расходы. Считается ровно той же формулой, что на экране кассы.
   final num inDrawer;
+
+  /// Открыта ли сейчас кассовая смена. Без неё [inDrawer] — не остаток в ящике,
+  /// а движение наличных за день (остаток на начало неизвестен), и подпись KPI
+  /// на дашборде меняется так же, как на экране кассы.
+  final bool hasOpenShift;
 
   /// Число оплаченных платежей сегодня.
   final int paymentsCountToday;

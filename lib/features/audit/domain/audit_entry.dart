@@ -10,6 +10,10 @@ const Map<String, String> kAuditActionLabels = <String, String>{
   'void': 'Аннулирование',
   'refund': 'Возврат',
   'status_change': 'Смена статуса',
+  // Пишутся из VisitRepository.markPaid/markDone. Без этих ключей журнал
+  // показывал сырые латинские коды вместо русских подписей.
+  'mark_paid': 'Оплата приёма',
+  'mark_done': 'Завершение приёма',
   'role_change': 'Смена роли',
   'disable': 'Отключение',
   'archive': 'Архивирование',
@@ -31,6 +35,10 @@ const Map<String, String> kAuditModuleLabels = <String, String>{
   'services': 'Прайс-лист',
   'staff': 'Сотрудники',
   'catalog': 'Справочники',
+  // Пишется из ClinicsRepository — без ключа в журнале выводилось «clinics».
+  'clinics': 'Клиники',
+  'orders': 'Назначения',
+  'encounters': 'Приёмы врача',
 };
 
 /// Одна запись «Журнала изменений» из коллекции Firestore `audit`.

@@ -7,6 +7,7 @@ import '../../../core/auth/clinic_scope.dart';
 import '../../../core/auth/role_catalog.dart';
 import '../../../firebase_options.dart';
 import '../../audit/data/audit_repository.dart';
+import '../../../core/pdf/pdf_signature.dart' show kFacsimileMaxBase64;
 import '../domain/staff_member.dart';
 
 final staffRepositoryProvider = Provider<StaffRepository>(
@@ -181,6 +182,38 @@ class StaffRepository {
       action: 'update',
       summary: 'Изменены права сотрудника (${permissions.length} шт.)',
       changes: <String, dynamic>{'permissions': permissions},
+    );
+  }
+
+  /// Сохраняет факсимиле подписи и должность СОБСТВЕННОГО профиля.
+  ///
+  /// Пустая строка очищает поле. Размер ограничен на клиенте, чтобы понятная
+  /// ошибка пришла раньше отказа правил: документ Firestore не резиновый, и
+  /// профиль сотрудника — не файловое хранилище.
+  Future<void> setOwnSignature({String? signaturePng, String? position}) async {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null) throw StateError('Не выполнен вход');
+    final png = signaturePng?.trim();
+    if (png != null && png.length > kFacsimileMaxBase64) {
+      throw ArgumentError(
+        'Изображение слишком большое. Уменьшите его до '
+        '${(kFacsimileMaxBase64 / 1024).round()} КБ.',
+      );
+    }
+    await _staff.doc(uid).update(<String, dynamic>{
+      if (signaturePng != null)
+        'signature_png': (png == null || png.isEmpty) ? null : png,
+      if (position != null)
+        'position': position.trim().isEmpty ? null : position.trim(),
+      'updated_by': uid,
+      'updated_at': FieldValue.serverTimestamp(),
+    });
+    await logAudit(
+      module: 'staff',
+      entity: 'staff',
+      entityId: uid,
+      action: 'update',
+      summary: 'Обновлены реквизиты для бланков (подпись/должность)',
     );
   }
 

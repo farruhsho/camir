@@ -81,13 +81,38 @@ const kAppDestinations = <AppDestination>[
     '/patients',
     permissions: ['patients.read'],
   ),
+  // Отчёты — сводка за произвольный период (директорский экран).
+  AppDestination(
+    Icons.insights_outlined,
+    Icons.insights,
+    'Отчёты',
+    '/reports',
+    permissions: ['reports.view'],
+  ),
+  // Назначения — рабочий список исследований (назначено → оплачено → в работе).
+  AppDestination(
+    Icons.assignment_outlined,
+    Icons.assignment,
+    'Назначения',
+    '/orders',
+    permissions: ['orders.read'],
+  ),
+  // Наблюдение — кого звать на контроль (recall-лист по протоколу).
+  AppDestination(
+    Icons.event_repeat_outlined,
+    Icons.event_repeat,
+    'Наблюдение',
+    '/followup',
+    permissions: ['followup.view'],
+  ),
   // Фиброскан — эластография печени (гематологический центр «Цадмир»).
   AppDestination(
     Icons.monitor_heart_outlined,
     Icons.monitor_heart,
     'Фиброскан',
     '/fibroscan',
-    permissions: ['fibroscan.write'],
+    // read ИЛИ write: Директор смотрит журнал, но не вводит результаты.
+    permissions: ['fibroscan.read', 'fibroscan.write'],
   ),
   // Анализы — лабораторные исследования крови.
   AppDestination(
@@ -95,7 +120,8 @@ const kAppDestinations = <AppDestination>[
     Icons.bloodtype,
     'Анализы',
     '/analyses',
-    permissions: ['analyses.write'],
+    // read ИЛИ write: Директор смотрит журнал, но не вводит результаты.
+    permissions: ['analyses.read', 'analyses.write'],
   ),
   AppDestination(
     Icons.inventory_2_outlined,
@@ -126,6 +152,14 @@ const kAppDestinations = <AppDestination>[
     Icons.tune,
     'Справочник фиброскана',
     '/fibroscan-refs',
+    permissions: ['catalog.manage'],
+  ),
+  // Справочник МКБ-10 — профильные коды диагнозов клиники.
+  AppDestination(
+    Icons.medical_information_outlined,
+    Icons.medical_information,
+    'Справочник МКБ-10',
+    '/icd',
     permissions: ['catalog.manage'],
   ),
   // Сотрудники — только супер-админ. Право staff.manage нет ни у одной обычной
@@ -477,6 +511,16 @@ class _Sidebar extends ConsumerWidget {
                         ),
                       ],
                     ),
+                  ),
+                  IconButton(
+                    tooltip: 'Моя подпись',
+                    visualDensity: VisualDensity.compact,
+                    icon: const Icon(
+                      Icons.draw_outlined,
+                      size: 18,
+                      color: AppColors.sidebarSub,
+                    ),
+                    onPressed: () => context.go('/my-signature'),
                   ),
                   IconButton(
                     tooltip: 'Выйти',

@@ -113,7 +113,7 @@ class _KpiGrid extends StatelessWidget {
       KpiCard(
         icon: Icons.account_balance_wallet_outlined,
         value: _som(data.inDrawer),
-        label: 'В кассе',
+        label: data.hasOpenShift ? 'В кассе (наличные)' : 'Наличные за день',
       ),
       KpiCard(
         icon: Icons.receipt_long_outlined,
@@ -404,18 +404,13 @@ class _InventoryCard extends StatelessWidget {
                 ),
                 const SizedBox(height: 3),
                 Text(
-                  hasAlerts
-                      ? '$low мало · $expiring истекает'
-                      : 'Всё в норме',
+                  hasAlerts ? '$low мало · $expiring истекает' : 'Всё в норме',
                   style: const TextStyle(fontSize: 12.5, color: AppColors.sub),
                 ),
               ],
             ),
           ),
-          const Icon(
-            Icons.chevron_right,
-            color: AppColors.muted,
-          ),
+          const Icon(Icons.chevron_right, color: AppColors.muted),
         ],
       ),
     );

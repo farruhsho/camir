@@ -1,0 +1,368 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../../../core/theme/app_colors.dart';
+import '../../../core/utils/error_messages.dart';
+import '../../../core/widgets/confirm_dialog.dart';
+import '../../../core/widgets/koz_widgets.dart';
+import '../../auth/application/auth_controller.dart';
+import '../../icd/data/icd_repository.dart';
+import '../../icd/domain/icd_code.dart';
+import '../data/encounters_repository.dart';
+import '../domain/encounter.dart';
+
+/// Рабочее место врача: один приём.
+///
+/// Черновик правится и сохраняется сколько угодно; подпись делает запись
+/// НЕИЗМЕНЯЕМОЙ. Подписанный приём открывается только на чтение — исправить его
+/// можно лишь новым приёмом со ссылкой на этот.
+class EncounterScreen extends ConsumerStatefulWidget {
+  const EncounterScreen({super.key, required this.encounter});
+
+  final Encounter encounter;
+
+  @override
+  ConsumerState<EncounterScreen> createState() => _EncounterScreenState();
+}
+
+class _EncounterScreenState extends ConsumerState<EncounterScreen> {
+  late Encounter _enc = widget.encounter;
+
+  late final _complaints = TextEditingController(text: _enc.complaints ?? '');
+  late final _anamnesis = TextEditingController(text: _enc.anamnesis ?? '');
+  late final _exam = TextEditingController(text: _enc.exam ?? '');
+  late final _diagnosis = TextEditingController(text: _enc.diagnosisText ?? '');
+  late final _plan = TextEditingController(text: _enc.plan ?? '');
+  late final _recommendations = TextEditingController(
+    text: _enc.recommendations ?? '',
+  );
+  late String? _icd = _enc.icdCode;
+
+  bool _busy = false;
+
+  @override
+  void dispose() {
+    for (final c in [
+      _complaints,
+      _anamnesis,
+      _exam,
+      _diagnosis,
+      _plan,
+      _recommendations,
+    ]) {
+      c.dispose();
+    }
+    super.dispose();
+  }
+
+  /// Снимок текущего состояния формы — по нему считается готовность к подписи.
+  Encounter get _current => _enc.copyWith(
+    complaints: _complaints.text,
+    anamnesis: _anamnesis.text,
+    exam: _exam.text,
+    diagnosisText: _diagnosis.text,
+    icdCode: _icd ?? '',
+    plan: _plan.text,
+    recommendations: _recommendations.text,
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final readOnly = _enc.isSigned;
+
+    return Scaffold(
+      backgroundColor: AppColors.bg,
+      appBar: AppBar(
+        title: const Text('Приём врача'),
+        actions: [
+          Padding(
+            padding: const EdgeInsets.only(right: 12),
+            child: Center(
+              child: StatusBadge(_enc.statusLabel, kind: _enc.statusKind),
+            ),
+          ),
+        ],
+      ),
+      body: SafeArea(
+        child: ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 760),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    _header(),
+                    const SizedBox(height: 16),
+                    if (readOnly) ...[
+                      _signedNotice(),
+                      const SizedBox(height: 16),
+                    ],
+                    AppCard(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          _field('Жалобы', _complaints, readOnly, lines: 3),
+                          _field('Анамнез', _anamnesis, readOnly, lines: 3),
+                          _field(
+                            'Объективный осмотр',
+                            _exam,
+                            readOnly,
+                            lines: 4,
+                          ),
+                          const Divider(height: 28),
+                          _icdField(readOnly),
+                          const SizedBox(height: 12),
+                          _field(
+                            'Диагноз (уточнение)',
+                            _diagnosis,
+                            readOnly,
+                            lines: 2,
+                            hint: 'генотип, фаза, активность',
+                          ),
+                          const Divider(height: 28),
+                          _field('План', _plan, readOnly, lines: 3),
+                          _field(
+                            'Рекомендации пациенту',
+                            _recommendations,
+                            readOnly,
+                            lines: 3,
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (!readOnly) ...[const SizedBox(height: 16), _actions()],
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _header() => AppCard(
+    child: Row(
+      children: [
+        InitialsAvatar(_initials(_enc.patientName), size: 44),
+        const SizedBox(width: 12),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                _enc.patientName,
+                style: const TextStyle(
+                  fontWeight: FontWeight.w800,
+                  fontSize: 16,
+                  color: AppColors.ink,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Wrap(
+                spacing: 6,
+                runSpacing: 4,
+                children: [
+                  if (_enc.mrn != null) Pill(label: '№ ${_enc.mrn}'),
+                  Pill(label: _dmy(_enc.day)),
+                  if (_enc.doctorName != null) Pill(label: _enc.doctorName!),
+                  if (_enc.supersedesId != null)
+                    const Pill(label: 'исправляет прошлый приём'),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ],
+    ),
+  );
+
+  Widget _signedNotice() => Container(
+    padding: const EdgeInsets.all(12),
+    decoration: BoxDecoration(
+      color: AppColors.greenBg,
+      borderRadius: BorderRadius.circular(AppColors.rField),
+    ),
+    child: Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Icon(Icons.lock_outline, size: 18, color: AppColors.green),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Text(
+            'Приём подписан ${_enc.signedByName ?? ''} и больше не '
+            'редактируется. Чтобы исправить запись, откройте новый приём — '
+            'он сошлётся на этот.',
+            style: const TextStyle(fontSize: 12, color: AppColors.green),
+          ),
+        ),
+      ],
+    ),
+  );
+
+  Widget _field(
+    String label,
+    TextEditingController c,
+    bool readOnly, {
+    int lines = 2,
+    String? hint,
+  }) => Padding(
+    padding: const EdgeInsets.only(bottom: 12),
+    child: TextField(
+      controller: c,
+      readOnly: readOnly,
+      minLines: lines,
+      maxLines: lines + 4,
+      textCapitalization: TextCapitalization.sentences,
+      onChanged: (_) => setState(() {}),
+      decoration: InputDecoration(labelText: label, hintText: hint),
+    ),
+  );
+
+  Widget _icdField(bool readOnly) {
+    final codes =
+        ref.watch(activeIcdCodesProvider).valueOrNull ?? const <IcdCode>[];
+    final missing = _icd != null && !codes.any((c) => c.code == _icd);
+    return DropdownButtonFormField<String?>(
+      initialValue: _icd,
+      isExpanded: true,
+      decoration: const InputDecoration(labelText: 'Диагноз (МКБ-10)'),
+      items: [
+        const DropdownMenuItem<String?>(value: null, child: Text('Не указан')),
+        // Код, которого уже нет в активном справочнике, подмешиваем отдельно —
+        // иначе сохранение стёрло бы диагноз.
+        if (missing)
+          DropdownMenuItem<String?>(
+            value: _icd,
+            child: Text('$_icd — (нет в справочнике)'),
+          ),
+        for (final c in codes)
+          DropdownMenuItem<String?>(
+            value: c.code,
+            child: Text(c.display, overflow: TextOverflow.ellipsis),
+          ),
+      ],
+      onChanged: readOnly ? null : (v) => setState(() => _icd = v),
+    );
+  }
+
+  Widget _actions() {
+    final canSign = _current.canSign;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: OutlinedButton.icon(
+                onPressed: _busy ? null : _save,
+                icon: const Icon(Icons.save_outlined, size: 18),
+                label: const Text('Сохранить черновик'),
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: GradientButton(
+                label: 'Подписать',
+                icon: Icons.check_circle_outline,
+                onPressed: (_busy || !canSign) ? null : _sign,
+              ),
+            ),
+          ],
+        ),
+        if (!canSign) ...[
+          const SizedBox(height: 8),
+          const Text(
+            'Чтобы подписать приём, заполните осмотр и укажите диагноз — '
+            'кодом МКБ-10 или текстом.',
+            style: TextStyle(fontSize: 12, color: AppColors.sub),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Future<void> _run(Future<void> Function() action, String ok) async {
+    setState(() => _busy = true);
+    try {
+      await action();
+      ref.invalidate(patientEncountersProvider(_enc.patientId));
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(ok)));
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(friendlyError(e)),
+            backgroundColor: AppColors.red,
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _save() => _run(() async {
+    await ref
+        .read(encountersRepositoryProvider)
+        .saveDraft(
+          _enc,
+          complaints: _complaints.text,
+          anamnesis: _anamnesis.text,
+          exam: _exam.text,
+          diagnosisText: _diagnosis.text,
+          icdCode: _icd,
+          plan: _plan.text,
+          recommendations: _recommendations.text,
+        );
+    _enc = _current;
+  }, 'Черновик сохранён');
+
+  Future<void> _sign() async {
+    final ok = await confirmDialog(
+      context,
+      title: 'Подписать приём?',
+      message:
+          'После подписи запись станет неизменяемой. Исправить её можно будет '
+          'только новым приёмом со ссылкой на этот.',
+      confirmLabel: 'Подписать',
+    );
+    if (!ok || !mounted) return;
+
+    final me = ref.read(authControllerProvider).user;
+    await _run(() async {
+      final repo = ref.read(encountersRepositoryProvider);
+      // Сначала фиксируем содержимое, потом подписываем: подпись без сохранения
+      // закрепила бы то, чего врач не вносил.
+      await repo.saveDraft(
+        _enc,
+        complaints: _complaints.text,
+        anamnesis: _anamnesis.text,
+        exam: _exam.text,
+        diagnosisText: _diagnosis.text,
+        icdCode: _icd,
+        plan: _plan.text,
+        recommendations: _recommendations.text,
+      );
+      final filled = _current;
+      await repo.sign(filled, doctorName: me?.fullName);
+      _enc = filled.copyWith(status: kEncounterSigned);
+    }, 'Приём подписан');
+  }
+
+  static String _initials(String name) {
+    final parts = name.trim().split(RegExp(r'\s+')).where((p) => p.isNotEmpty);
+    if (parts.isEmpty) return '—';
+    final l = parts.toList();
+    return '${l[0][0]}${l.length > 1 ? l[1][0] : ''}'.toUpperCase();
+  }
+
+  static String _dmy(String iso) {
+    final m = RegExp(r'^(\d{4})-(\d{2})-(\d{2})').firstMatch(iso);
+    return m == null ? iso : '${m.group(3)}.${m.group(2)}.${m.group(1)}';
+  }
+}

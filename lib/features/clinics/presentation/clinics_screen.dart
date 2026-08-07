@@ -6,6 +6,7 @@ import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
 import '../../../core/widgets/async_value_widget.dart';
 import '../../../core/widgets/confirm_dialog.dart';
+import '../../../core/widgets/facsimile_picker.dart';
 import '../../../core/widgets/detail_sheet.dart';
 import '../../../core/widgets/koz_widgets.dart';
 import '../../auth/application/auth_controller.dart';
@@ -832,12 +833,26 @@ class _EditClinicDialogState extends ConsumerState<_EditClinicDialog> {
   late final TextEditingController _name = TextEditingController(
     text: widget.clinic.name,
   );
+  // Реквизиты для шапки печатных бланков (необязательные).
+  late final TextEditingController _address = TextEditingController(
+    text: widget.clinic.address ?? '',
+  );
+  late final TextEditingController _phone = TextEditingController(
+    text: widget.clinic.phone ?? '',
+  );
+  late String? _stampPng = widget.clinic.stampPng;
+  late final TextEditingController _license = TextEditingController(
+    text: widget.clinic.licenseNo ?? '',
+  );
   late String _type = widget.clinic.type;
   bool _saving = false;
 
   @override
   void dispose() {
     _name.dispose();
+    _address.dispose();
+    _phone.dispose();
+    _license.dispose();
     super.dispose();
   }
 
@@ -867,6 +882,11 @@ class _EditClinicDialogState extends ConsumerState<_EditClinicDialog> {
             // Тип передаём только при реальной смене — чтобы не сбрасывать
             // ручную настройку модулей при простом переименовании.
             type: typeChanged ? _type : null,
+            address: _address.text,
+            phone: _phone.text,
+            licenseNo: _license.text,
+            // Пустая строка = очистить, поэтому null превращаем в ''.
+            stampPng: _stampPng ?? '',
           );
       if (mounted) Navigator.pop(context, true);
     } catch (e) {
@@ -885,49 +905,103 @@ class _EditClinicDialogState extends ConsumerState<_EditClinicDialog> {
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
-      title: const Text('Клиника — название и тип'),
+      title: const Text('Клиника — реквизиты'),
+      // Форма выросла до 6 полей — прокручиваем, чтобы диалог не переполнялся
+      // на невысоких экранах и на клавиатуре мобильного.
       content: SizedBox(
         width: 380,
-        child: Form(
-          key: _formKey,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              TextFormField(
-                controller: _name,
-                autofocus: true,
-                textCapitalization: TextCapitalization.words,
-                decoration: const InputDecoration(
-                  labelText: 'Название клиники',
-                  isDense: true,
+        child: SingleChildScrollView(
+          child: Form(
+            key: _formKey,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                TextFormField(
+                  controller: _name,
+                  autofocus: true,
+                  textCapitalization: TextCapitalization.words,
+                  decoration: const InputDecoration(
+                    labelText: 'Название клиники',
+                    isDense: true,
+                  ),
+                  validator: (v) => (v == null || v.trim().isEmpty)
+                      ? 'Обязательное поле'
+                      : null,
                 ),
-                validator: (v) => (v == null || v.trim().isEmpty)
-                    ? 'Обязательное поле'
-                    : null,
-              ),
-              const SizedBox(height: 12),
-              DropdownButtonFormField<String>(
-                initialValue: _type,
-                isExpanded: true,
-                decoration: const InputDecoration(
-                  labelText: 'Тип клиники',
-                  isDense: true,
+                const SizedBox(height: 12),
+                DropdownButtonFormField<String>(
+                  initialValue: _type,
+                  isExpanded: true,
+                  decoration: const InputDecoration(
+                    labelText: 'Тип клиники',
+                    isDense: true,
+                  ),
+                  items: [
+                    for (final t in kClinicTypes)
+                      DropdownMenuItem(value: t.key, child: Text(t.label)),
+                  ],
+                  onChanged: (v) =>
+                      setState(() => _type = v ?? widget.clinic.type),
                 ),
-                items: [
-                  for (final t in kClinicTypes)
-                    DropdownMenuItem(value: t.key, child: Text(t.label)),
-                ],
-                onChanged: (v) =>
-                    setState(() => _type = v ?? widget.clinic.type),
-              ),
-              const SizedBox(height: 6),
-              const Text(
-                'Смена типа сбросит подзаголовок и модули на шаблон нового '
-                'типа.',
-                style: TextStyle(fontSize: 12, color: AppColors.sub),
-              ),
-            ],
+                const SizedBox(height: 6),
+                const Text(
+                  'Смена типа сбросит подзаголовок и модули на шаблон нового '
+                  'типа.',
+                  style: TextStyle(fontSize: 12, color: AppColors.sub),
+                ),
+                const SizedBox(height: 16),
+                const Text(
+                  'Реквизиты для печатных бланков',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: AppColors.sub,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                TextFormField(
+                  controller: _address,
+                  decoration: const InputDecoration(
+                    labelText: 'Адрес',
+                    isDense: true,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextFormField(
+                  controller: _phone,
+                  keyboardType: TextInputType.phone,
+                  decoration: const InputDecoration(
+                    labelText: 'Телефон',
+                    isDense: true,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextFormField(
+                  controller: _license,
+                  decoration: const InputDecoration(
+                    labelText: 'Номер лицензии',
+                    isDense: true,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                FacsimilePicker(
+                  label: 'Штамп клиники',
+                  hint:
+                      'PNG на прозрачном фоне, примерно 400×400. Печатается '
+                      'рядом с подписью на бланках результатов и заключений.',
+                  value: _stampPng,
+                  onChanged: (v) => setState(() => _stampPng = v),
+                  previewHeight: 64,
+                ),
+                const SizedBox(height: 12),
+                const Text(
+                  'Название, специальность и эти реквизиты печатаются в шапке '
+                  'всех бланков (результаты, заключения, журналы, отчёты).',
+                  style: TextStyle(fontSize: 12, color: AppColors.sub),
+                ),
+              ],
+            ),
           ),
         ),
       ),

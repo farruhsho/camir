@@ -49,6 +49,20 @@ class AuthController extends Notifier<AuthState> {
     _reloadClinicIdentity();
   }
 
+  /// Перечитывает профиль текущего сотрудника из Firestore.
+  ///
+  /// Нужен там, где сотрудник меняет СВОИ данные (реквизиты для бланков):
+  /// без этого печать продолжала бы брать реквизиты из сессии, загруженной при
+  /// входе. Сбой перечитывания не разлогинивает — остаётся прежний профиль.
+  Future<void> refresh() async {
+    try {
+      final user = await _repo.currentUser();
+      if (user != null) state = AuthState(AuthStatus.authenticated, user);
+    } catch (_) {
+      // Сеть/права — оставляем текущее состояние, экран покажет свою ошибку.
+    }
+  }
+
   /// Throws [AuthException] on failure (handled by the login screen).
   Future<void> login(String email, String password) async {
     final user = await _repo.login(email, password);

@@ -3,6 +3,9 @@ import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
 
+import '../../../core/pdf/pdf_brand.dart';
+import '../../../core/pdf/pdf_header.dart';
+import '../../../core/pdf/pdf_signature.dart';
 import '../../fibroscan_refs/domain/fibro_ref.dart';
 import '../domain/fibroscan_record.dart';
 
@@ -62,8 +65,13 @@ String? _bandNote(num value, List<FibroRef> refs, String kind) {
 /// стеатоза S0–S3 по CAP + клинические заметки для интерпретации).
 Future<void> printFibroscanReport(
   FibroscanRecord record,
-  List<FibroRef> refs,
-) async {
+  List<FibroRef> refs, {
+  required PdfBrand brand,
+  String? documentNumber,
+  String? specialistName,
+  String? specialistPosition,
+  String? signaturePng,
+}) async {
   final font = await _loadCyrillic();
   final doc = pw.Document();
   final theme = pw.ThemeData.withFont(base: font, bold: font, italic: font);
@@ -99,25 +107,8 @@ Future<void> printFibroscanReport(
         return pw.Column(
           crossAxisAlignment: pw.CrossAxisAlignment.stretch,
           children: [
-            // Шапка клиники.
-            pw.Text(
-              'Медицинский центр «Цадмир»',
-              style: pw.TextStyle(
-                fontSize: 18,
-                fontWeight: pw.FontWeight.bold,
-                color: PdfColor.fromInt(0xFF0B7468),
-              ),
-            ),
-            pw.SizedBox(height: 2),
-            pw.Text(
-              'Гематологический центр',
-              style: pw.TextStyle(
-                fontSize: 11,
-                color: PdfColor.fromInt(0xFF5C6F6A),
-              ),
-            ),
-            pw.SizedBox(height: 4),
-            pw.Divider(thickness: 1, color: PdfColor.fromInt(0xFF0B7468)),
+            // Шапка клиники (реквизиты активного арендатора, не хардкод).
+            pdfBrandHeader(brand),
             pw.SizedBox(height: 14),
             pw.Center(
               child: pw.Text(
@@ -206,23 +197,13 @@ Future<void> printFibroscanReport(
             ),
 
             pw.Spacer(),
-            pw.Divider(color: PdfColor.fromInt(0xFFE4EAE7)),
-            pw.SizedBox(height: 8),
-            pw.Row(
-              mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
-              children: [
-                pw.Text(
-                  'Подпись врача: ____________________',
-                  style: const pw.TextStyle(fontSize: 11),
-                ),
-                pw.Text(
-                  'Дата печати: ${_dmy(_todayIso())}',
-                  style: pw.TextStyle(
-                    fontSize: 10,
-                    color: PdfColor.fromInt(0xFF8C9C97),
-                  ),
-                ),
-              ],
+            pdfSignatureBlock(
+              brand: brand,
+              specialistName: specialistName,
+              specialistPosition: specialistPosition,
+              signaturePng: signaturePng,
+              documentNumber: documentNumber,
+              printedDateLabel: _dmy(_todayIso()),
             ),
           ],
         );

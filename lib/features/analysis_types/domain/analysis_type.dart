@@ -1,3 +1,6 @@
+import 'analysis_component.dart';
+import 'ref_rule.dart';
+
 /// Вид результата анализа.
 ///
 /// `qualitative` — качественный (выбор из [AnalysisType.options], например
@@ -7,10 +10,16 @@
 const String kResultQualitative = 'qualitative';
 const String kResultQuantitative = 'quantitative';
 
+/// Панель — набор показателей в одном бланке (ОАК, биохимия печени,
+/// коагулограмма). Значения хранятся списком, каждый со своим кодом, единицей и
+/// референсом по полу и возрасту (см. [AnalysisComponent]).
+const String kResultPanel = 'panel';
+
 /// Значение вида результата → русская подпись (для выпадашек и карточек).
 const Map<String, String> kResultTypeLabels = <String, String>{
   kResultQualitative: 'Качественный',
   kResultQuantitative: 'Количественный',
+  kResultPanel: 'Панель показателей',
 };
 
 /// Варианты качественного результата по умолчанию (подставляются при создании
@@ -37,6 +46,7 @@ class AnalysisType {
     this.unit,
     this.refLow,
     this.refHigh,
+    this.components = const <AnalysisComponent>[],
     this.active = true,
   });
 
@@ -60,6 +70,9 @@ class AnalysisType {
   final num? refLow;
   final num? refHigh;
 
+  /// Показатели панели (для [kResultPanel]); для одиночных типов — пустой.
+  final List<AnalysisComponent> components;
+
   /// Активен ли вид в справочнике (неактивные не предлагаются при вводе).
   final bool active;
 
@@ -68,6 +81,24 @@ class AnalysisType {
 
   /// Тип качественный (выбор из [options]).
   bool get isQualitative => resultType == kResultQualitative;
+
+  /// Панель из нескольких показателей.
+  bool get isPanel => resultType == kResultPanel;
+
+  /// Показатель панели по коду (или `null`).
+  AnalysisComponent? component(String code) {
+    for (final c in components) {
+      if (c.code == code) return c;
+    }
+    return null;
+  }
+
+  /// Единственное референсное правило одиночного количественного типа —
+  /// мост между старой схемой (`ref_low`/`ref_high`) и новой ([RefRule]).
+  /// Позволяет считать флаг одинаково и для панелей, и для одиночных типов.
+  RefRule? get legacyRule => (refLow == null && refHigh == null)
+      ? null
+      : RefRule(low: refLow, high: refHigh);
 
   /// Русская подпись вида результата.
   String get resultTypeLabel => kResultTypeLabels[resultType] ?? resultType;
@@ -104,10 +135,12 @@ class AnalysisType {
     // Нормализуем вид результата: неизвестное значение трактуем как
     // количественный (безопасный дефолт — просто число без вариантов).
     final rawType = map['result_type']?.toString();
-    final resultType = (rawType == kResultQualitative)
-        ? kResultQualitative
+    final resultType =
+        (rawType == kResultQualitative || rawType == kResultPanel)
+        ? rawType!
         : kResultQuantitative;
 
+    final rawComponents = map['components'];
     return AnalysisType(
       id: map['id']?.toString() ?? '',
       name: map['name']?.toString() ?? '',
@@ -116,6 +149,14 @@ class AnalysisType {
       unit: str(map['unit']),
       refLow: readNum(map['ref_low']),
       refHigh: readNum(map['ref_high']),
+      components: rawComponents is List
+          ? rawComponents
+                .whereType<Map>()
+                .map(
+                  (e) => AnalysisComponent.fromMap(e.cast<String, dynamic>()),
+                )
+                .toList()
+          : const <AnalysisComponent>[],
       active: readBool(map['active']),
     );
   }
@@ -129,6 +170,8 @@ class AnalysisType {
     if (unit != null && unit!.trim().isNotEmpty) 'unit': unit!.trim(),
     if (refLow != null) 'ref_low': refLow,
     if (refHigh != null) 'ref_high': refHigh,
+    if (components.isNotEmpty)
+      'components': components.map((c) => c.toMap()).toList(),
     'active': active,
   };
 }

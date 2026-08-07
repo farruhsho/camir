@@ -7,9 +7,14 @@ import 'payment.dart';
 ///
 /// Простой immutable-класс. Валюта — KGS «сом». Запись append-only: расход
 /// нельзя править/удалять (см. firestore.rules) — дневной отчёт кассы должен
-/// сходиться. Уменьшает остаток «В кассе» за день. В отличие от изъятия
-/// ([CashWithdrawal]) у расхода есть [category] (статья) и [method] (способ —
-/// только для отчётности; из кассы вычитается вся сумма).
+/// сходиться. В отличие от изъятия ([CashWithdrawal]) у расхода есть [category]
+/// (статья) и [method] (способ оплаты).
+///
+/// ВАЖНО про [method]: наличный остаток кассы уменьшает только расход,
+/// оплаченный НАЛИЧНЫМИ ([isCash]). Расход, проведённый картой или переводом,
+/// физически не вынимает деньги из ящика — он уменьшает прибыль, но не остаток.
+/// Раньше из кассы вычиталась вся сумма независимо от способа, и сверка смены
+/// не сходилась на величину безналичных расходов.
 class CashExpense {
   const CashExpense({
     required this.id,
@@ -18,6 +23,7 @@ class CashExpense {
     this.description,
     required this.method,
     required this.day,
+    this.shiftId,
     this.createdBy,
     this.createdAt,
   });
@@ -33,15 +39,22 @@ class CashExpense {
   /// Необязательный комментарий к расходу.
   final String? description;
 
-  /// Способ оплаты ([kPayMethods]) — только для отчётности; из остатка кассы
-  /// вычитается вся сумма независимо от способа.
+  /// Способ оплаты ([kPayMethods]). Наличный остаток уменьшают только расходы
+  /// с [kPayCash] — см. [isCash].
   final String method;
 
   /// День расхода `YYYY-MM-DD` — для дешёвого запроса «за сегодня».
   final String day;
 
+  /// Смена (`cash_shifts/{id}`), к которой отнесён расход. `null` — расход вне
+  /// открытой смены либо запись, созданная до появления поля.
+  final String? shiftId;
+
   final String? createdBy;
   final DateTime? createdAt;
+
+  /// Расход оплачен наличными — только такой уменьшает остаток в ящике.
+  bool get isCash => method == kPayCash;
 
   factory CashExpense.fromMap(Map<String, dynamic> map) {
     DateTime? ts(dynamic v) {
@@ -62,6 +75,7 @@ class CashExpense {
       description: str(map['description']),
       method: map['method']?.toString() ?? kPayCash,
       day: map['day']?.toString() ?? '',
+      shiftId: str(map['shift_id']),
       createdBy: str(map['created_by']),
       createdAt: ts(map['created_at']),
     );

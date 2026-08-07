@@ -16,6 +16,8 @@ class StaffMember {
     this.isSuperuser = false,
     this.disabled = false,
     this.permissions = const <String>[],
+    this.signaturePng,
+    this.position,
     this.createdAt,
   });
 
@@ -43,6 +45,16 @@ class StaffMember {
   /// владелец может точечно переопределить их (редактор «Права»). У супер-админа
   /// полный доступ идёт через [isSuperuser] — этот список для него не важен.
   final List<String> permissions;
+
+  /// Факсимиле подписи специалиста: PNG в base64. Печатается на бланках,
+  /// которые пациент уносит с собой. НЕ является электронной подписью — это
+  /// реквизит бумажного документа.
+  final String? signaturePng;
+
+  /// Должность для бланка («врач-гепатолог»). Роль в системе и должность в
+  /// документе — разные вещи: «Лаборант» в правах и «врач клинической
+  /// лабораторной диагностики» на заключении.
+  final String? position;
 
   final DateTime? createdAt;
 
@@ -87,6 +99,12 @@ class StaffMember {
       permissions: rawPerms is List
           ? rawPerms.map((e) => e.toString()).toList()
           : const <String>[],
+      signaturePng: (map['signature_png']?.toString().trim().isEmpty ?? true)
+          ? null
+          : map['signature_png'].toString(),
+      position: (map['position']?.toString().trim().isEmpty ?? true)
+          ? null
+          : map['position'].toString().trim(),
       createdAt: readTs(map['created_at']),
     );
   }

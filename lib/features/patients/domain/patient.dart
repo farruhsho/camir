@@ -1,6 +1,55 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 
 /// Направления пациента при регистрации (куда его дальше отправить).
+/// Пол пациента (значения поля `sex` в Firestore).
+///
+/// Нужен НЕ для анкеты: почти все лабораторные референсы (гемоглобин,
+/// гематокрит, эритроциты, ферритин, креатинин, СОЭ) различаются по полу, а
+/// индексы фиброза считаются от них. Пока пола нет, «норма/выше/ниже» в
+/// результатах анализов заведомо приблизительна.
+///
+/// Поле необязательное: у карт, заведённых раньше, его нет, и заставлять
+/// регистратуру задним числом дозаполнять картотеку нельзя.
+const String kSexMale = 'm';
+const String kSexFemale = 'f';
+
+const Map<String, String> kSexLabels = <String, String>{
+  kSexMale: 'Мужской',
+  kSexFemale: 'Женский',
+};
+
+/// Порядок для выпадашки пола.
+const List<String> kSexValues = <String>[kSexMale, kSexFemale];
+
+/// Группа крови по AB0 и резус-фактор — хранятся отдельными полями
+/// (`blood_group`, `rh_factor`), чтобы искать по группе без разбора строки.
+///
+/// Оба необязательны: у карт, заведённых раньше, их нет, а выдумывать
+/// клинические данные задним числом нельзя.
+const String kBloodO = 'O';
+const String kBloodA = 'A';
+const String kBloodB = 'B';
+const String kBloodAB = 'AB';
+
+/// Порядок для выпадашки. Подписи — с римской нумерацией, как в направлениях.
+const Map<String, String> kBloodGroupLabels = <String, String>{
+  kBloodO: 'O (I)',
+  kBloodA: 'A (II)',
+  kBloodB: 'B (III)',
+  kBloodAB: 'AB (IV)',
+};
+
+const String kRhPositive = '+';
+const String kRhNegative = '-';
+
+const Map<String, String> kRhLabels = <String, String>{
+  kRhPositive: 'Rh+ (положительный)',
+  kRhNegative: 'Rh− (отрицательный)',
+};
+
+/// Персональный номер гражданина КР — ровно 14 цифр.
+const int kPinLength = 14;
+
 const String kReferralFibroscan = 'fibroscan';
 const String kReferralAnalyses = 'analyses';
 const String kReferralConsult = 'consultation';
@@ -38,6 +87,14 @@ class Patient {
     required this.lastName,
     required this.firstName,
     this.middleName,
+    this.sex,
+    this.address,
+    this.pin,
+    this.email,
+    this.bloodGroup,
+    this.rhFactor,
+    this.allergies,
+    this.icdCode,
     int birthYear = 0,
     this.birthDate,
     this.phone,
@@ -54,6 +111,48 @@ class Patient {
   final String lastName;
   final String firstName;
   final String? middleName;
+
+  /// Пол ([kSexMale]/[kSexFemale]) либо `null` — «не указан» (старые карты).
+  final String? sex;
+
+  /// Адрес проживания — нужен для направлений, выписок и извещений.
+  final String? address;
+
+  /// Персональный номер (ПИН КР, [kPinLength] цифр). Идентификатор пациента для
+  /// государственных форм; для дедупа НЕ используется — вводится не всегда.
+  final String? pin;
+
+  final String? email;
+
+  /// Группа крови по AB0 ([kBloodGroupLabels]) и резус ([kRhLabels]).
+  final String? bloodGroup;
+  final String? rhFactor;
+
+  /// Аллергологический анамнез — свободный текст. Показывается в карте
+  /// предупреждением: это то, что обязано попасться врачу на глаза до
+  /// назначения.
+  final String? allergies;
+
+  /// Основной диагноз кодом МКБ-10 («B18.2»).
+  ///
+  /// Существует ВМЕСТЕ со свободным [disease], а не вместо него: старые карты
+  /// заполнены только текстом, и обнулять их нельзя. Именно код делает
+  /// картотеку диспансерным регистром — по нему считаются когорты («сколько
+  /// пациентов с ВГС»), чего свободная строка не позволяла в принципе.
+  final String? icdCode;
+
+  /// Группа крови одной строкой: «A (II) Rh+» либо `null`, если не заполнена.
+  String? get bloodDisplay {
+    final g = bloodGroup;
+    if (g == null) return null;
+    final label = kBloodGroupLabels[g] ?? g;
+    final rh = rhFactor;
+    if (rh == null) return label;
+    return '$label ${rh == kRhNegative ? 'Rh−' : 'Rh+'}';
+  }
+
+  /// Есть ли отмеченная аллергия (для предупреждающей плашки в карте).
+  bool get hasAllergies => (allergies ?? '').trim().isNotEmpty;
 
   /// Устаревший хранимый год рождения (`birth_year`). Используется как запасной
   /// источник для [birthYear], когда полная [birthDate] неизвестна. Не читать
@@ -127,6 +226,25 @@ class Patient {
   String? get referralLabel =>
       referral == null ? null : (kReferralLabels[referral] ?? referral);
 
+  /// Русская подпись пола («Не указан» — для карт без поля).
+  String get sexLabel => kSexLabels[sex] ?? 'Не указан';
+
+  /// Принимает значение, только если оно есть в справочнике; мусор трактуем
+  /// как «не заполнено», а не роняем разбор карты.
+  static String? _oneOf(dynamic v, Iterable<String> allowed) {
+    final s = v?.toString().trim();
+    if (s == null || s.isEmpty) return null;
+    return allowed.contains(s) ? s : null;
+  }
+
+  /// Нормализует значение пола из документа: принимаем только известные коды,
+  /// мусор трактуем как «не указан», а не роняем разбор карты.
+  static String? _readSex(dynamic v) {
+    final s = v?.toString().trim().toLowerCase();
+    if (s == null || s.isEmpty) return null;
+    return kSexValues.contains(s) ? s : null;
+  }
+
   factory Patient.fromMap(Map<String, dynamic> map) {
     DateTime? readTs(dynamic v) {
       if (v is Timestamp) return v.toDate();
@@ -168,6 +286,14 @@ class Patient {
       lastName: map['last_name']?.toString() ?? '',
       firstName: map['first_name']?.toString() ?? '',
       middleName: str(map['middle_name']),
+      sex: _readSex(map['sex']),
+      address: str(map['address']),
+      pin: str(map['pin']),
+      email: str(map['email']),
+      bloodGroup: _oneOf(map['blood_group'], kBloodGroupLabels.keys),
+      rhFactor: _oneOf(map['rh_factor'], kRhLabels.keys),
+      allergies: str(map['allergies']),
+      icdCode: str(map['icd_code']),
       birthDate: readBirthDate(map['birth_date']),
       birthYear: readYear(map['birth_year']),
       phone: str(map['phone']),
@@ -191,6 +317,14 @@ class Patient {
       'first_name': firstName,
       if (middleName != null && middleName!.isNotEmpty)
         'middle_name': middleName,
+      if (sex != null) 'sex': sex,
+      if (address != null && address!.isNotEmpty) 'address': address,
+      if (pin != null && pin!.isNotEmpty) 'pin': pin,
+      if (email != null && email!.isNotEmpty) 'email': email,
+      if (bloodGroup != null) 'blood_group': bloodGroup,
+      if (rhFactor != null) 'rh_factor': rhFactor,
+      if (allergies != null && allergies!.isNotEmpty) 'allergies': allergies,
+      if (icdCode != null && icdCode!.isNotEmpty) 'icd_code': icdCode,
       'birth_year': birthYear,
       if (d != null)
         'birth_date':

@@ -30,6 +30,10 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
+  # Русские подписи системных виджетов Material (showDatePicker и др.) —
+  # см. lib/app/app.dart, локаль зафиксирована на ru_RU.
+  flutter_localizations:
+    sdk: flutter
 
   # The following adds the Cupertino Icons font to your application.
   # Use with the CupertinoIcons class for iOS style icons.
@@ -51,6 +55,28 @@ dependencies:
   printing: ^5.13.0
   excel: ^4.0.6
   file_saver: ^0.2.14
+
+# ВРЕМЕННЫЙ ОБХОД сломанной кодогенерации.
+#
+# Симптом: `dart run build_runner build` падает с
+# «'dart compile' does not support build hooks, use 'dart build' instead».
+# Причина: `path_provider_foundation` (плагин iOS/macOS) тянет `objective_c`,
+# у которого есть нативный build hook (`hook/build.dart`), а бутстрап
+# build_runner собирается через `dart compile`, хуки не поддерживающий.
+# Тот же класс проблемы уже заставил убрать из проекта `google_fonts` —
+# см. комментарий в секции fonts ниже.
+#
+# Правильное решение — поднять Flutter SDK: build_runner 2.16, где это
+# исправлено, требует Dart >= 3.11, а в проекте сейчас 3.10.7. Это отдельное
+# решение владельца проекта, поэтому здесь только обход.
+#
+# Обход: закрепляем `path_provider_foundation` на версии до появления
+# зависимости от `objective_c`. Затрагивает ТОЛЬКО сборки iOS/macOS
+# (на web, Android и Windows этот плагин не используется), но проверить их в
+# текущем окружении нельзя — при выходе на iOS override нужно снять вместе с
+# подъёмом SDK.
+dependency_overrides:
+  path_provider_foundation: 2.4.1
 
 dev_dependencies:
   flutter_test:

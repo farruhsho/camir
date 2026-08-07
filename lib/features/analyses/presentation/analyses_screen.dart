@@ -1,8 +1,11 @@
 import 'dart:async';
 
+import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/pdf/document_number.dart';
+import '../../../core/pdf/pdf_brand.dart';
 import '../../../core/export/xlsx_export.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
@@ -13,13 +16,19 @@ import '../../../core/widgets/detail_sheet.dart';
 import '../../../core/widgets/koz_widgets.dart';
 import '../../analysis_types/data/analysis_types_repository.dart';
 import '../../analysis_types/domain/analysis_type.dart';
+import '../../auth/application/auth_controller.dart';
+import '../../orders/data/orders_repository.dart';
+import '../../orders/domain/lab_order.dart';
 import '../../patients/data/patients_repository.dart';
 import '../../patients/domain/patient.dart';
 import '../data/analyses_repository.dart';
 import '../domain/analysis_record.dart';
 import '../domain/analysis_result_view.dart';
+import '../domain/analysis_value.dart';
+import '../domain/fibrosis_index.dart';
 import 'analyses_journal_pdf.dart';
 import 'analysis_pdf.dart';
+import 'panel_result_field.dart';
 
 /// Модуль «Анализы» (лабораторные исследования — ОАК, биохимия, маркеры
 /// вирусных гепатитов, ПЦР …). Запись = пациент (ФИО, год рождения, телефон) +
@@ -55,6 +64,17 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
   String? _patientId;
   String? _analysisType;
   String? _resultOption; // выбранный вариант для качественного типа
+
+  /// Значения панели (для видов с [AnalysisType.isPanel]). Собираются виджетом
+  /// [PanelResultField] вместе с уже применённым флагом отклонения.
+  List<AnalysisValue> _panelValues = const <AnalysisValue>[];
+
+  /// Пол и возраст выбранного пациента — от них зависит референс, поэтому они
+  /// нужны В МОМЕНТ ввода, а не только в карте. При ручном вводе (без карты)
+  /// остаются null, и показатели с разными нормами по полу оценку не получают.
+  String? _patientSex;
+  int? _patientAge;
+
   bool _saving = false;
   String? _error;
 
@@ -146,6 +166,9 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
       _fullName.text = p.fullName;
       _birthYear.text = p.birthYear > 0 ? p.birthYear.toString() : '';
       _phone.text = extractUzPhoneLocal(p.phone);
+      // Пол и возраст нужны панели для выбора референса.
+      _patientSex = p.sex;
+      _patientAge = p.age;
       _found = const [];
       _searchController.clear();
     });
@@ -157,6 +180,8 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
       _fullName.clear();
       _birthYear.clear();
       _phone.clear();
+      _patientSex = null;
+      _patientAge = null;
     });
   }
 
@@ -178,7 +203,26 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
       _error = null;
     });
     try {
-      await ref
+      // Если у пациента есть ровно одно открытое назначение на этот вид
+      // исследования — результат закрывает именно его. Несколько одинаковых
+      // назначений не разрешаем автоматически: угадывать, какое из них закрыл
+      // документ, нельзя, иначе связь молча уйдёт не туда.
+      final ordersRepo = ref.read(ordersRepositoryProvider);
+      LabOrder? match;
+      if (_patientId != null && _patientId!.isNotEmpty) {
+        try {
+          match = await ordersRepo.findOpenMatch(
+            patientId: _patientId!,
+            analysisTypeName: _analysisType!,
+          );
+        } catch (e) {
+          // Назначения — не обязательный контур: ввод результата не должен
+          // падать из-за них.
+          debugPrint('analyses: поиск назначения не удался: $e');
+        }
+      }
+
+      final created = await ref
           .read(analysesRepositoryProvider)
           .create(
             patientId: _patientId,
@@ -187,12 +231,33 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
             phone: assembleUzPhone(_phone.text),
             analysisType: _analysisType!,
             result: _resultFor(selectedType),
+            results: (selectedType?.isPanel ?? false)
+                ? _panelValues
+                : const <AnalysisValue>[],
+            orderId: match?.id,
             date: iso,
           );
+
+      var closed = false;
+      if (match != null) {
+        try {
+          await ordersRepo.closeWithResult(match, resultId: created.id);
+          closed = true;
+        } catch (e) {
+          // Результат уже сохранён — терять его из-за сбоя в назначениях
+          // нельзя. Заказ останется открытым и будет виден в рабочем списке.
+          debugPrint('analyses: не удалось закрыть назначение: $e');
+        }
+      }
+
       _invalidateAfterMutation();
       if (mounted) {
         _resetForm();
-        _snack('Запись анализа сохранена');
+        _snack(
+          closed
+              ? 'Результат сохранён, назначение закрыто'
+              : 'Запись анализа сохранена',
+        );
       }
     } catch (e) {
       if (mounted) setState(() => _error = friendlyError(e));
@@ -205,6 +270,8 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
   /// вариант; иначе — текст/число из поля. Пусто → null (результат необязателен,
   /// его можно внести позже).
   String? _resultFor(AnalysisType? type) {
+    // У панели результат живёт в списке показателей, а не в строке.
+    if (type != null && type.isPanel) return null;
     if (type != null && type.isQualitative) {
       final v = _resultOption?.trim();
       return (v == null || v.isEmpty) ? null : v;
@@ -218,6 +285,9 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
       _patientId = null;
       _analysisType = null;
       _resultOption = null;
+      _panelValues = const <AnalysisValue>[];
+      _patientSex = null;
+      _patientAge = null;
       _error = null;
       _formGen++;
       _fullName.clear();
@@ -267,13 +337,42 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
         const DetailRow.section('Анализ'),
         DetailRow('Вид анализа', r.analysisType),
         DetailRow('Дата', _dmyFromIso(r.date)),
-        DetailRow(
-          'Результат',
-          hasResult ? resultWithUnit(r.result, type) : 'ожидается',
-          strong: hasResult,
-        ),
-        if (reference.isNotEmpty) DetailRow('Референс (норма)', reference),
-        if (flag.isNotEmpty) DetailRow('Заключение', flag, strong: true),
+        // Панель разворачивается построчно: показатель → значение, норма и
+        // отклонение из СНИМКА, сделанного при выпуске результата.
+        if (r.isPanel) ...[
+          for (final v in r.results)
+            DetailRow(
+              v.name,
+              [
+                v.display,
+                if (v.refLabel != null) '(норма ${v.refLabel})',
+                if (v.isAbnormal) '— ${v.flagLabel}',
+              ].join(' '),
+              strong: v.isAbnormal,
+            ),
+          if (r.abnormal.isNotEmpty)
+            DetailRow(
+              'Отклонений',
+              '${r.abnormal.length} из ${r.results.length}',
+              strong: true,
+            ),
+          if (r.hasCritical)
+            const DetailRow(
+              'Внимание',
+              'Есть критические значения — срочная консультация врача',
+              strong: true,
+            ),
+          for (final i in calcFibrosisIndexes(values: r.results, age: null))
+            DetailRow(i.name, '${i.display} — ${i.band.label}'),
+        ] else ...[
+          DetailRow(
+            'Результат',
+            hasResult ? resultWithUnit(r.result, type) : 'ожидается',
+            strong: hasResult,
+          ),
+          if (reference.isNotEmpty) DetailRow('Референс (норма)', reference),
+          if (flag.isNotEmpty) DetailRow('Заключение', flag, strong: true),
+        ],
       ],
       extra: [
         Builder(
@@ -327,7 +426,19 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
   /// Печать / экспорт бланка результата в PDF (кириллический шрифт, превью).
   Future<void> _print(AnalysisRecord r, AnalysisType? type) async {
     try {
-      await printAnalysisRecord(r, type);
+      // Номер выдаётся В МОМЕНТ печати: нумеруются выданные бланки, а не
+      // записи в журнале. Если счётчик недоступен, печать не блокируется —
+      // бланк выйдет без номера и QR.
+      final me = ref.read(authControllerProvider).user;
+      await printAnalysisRecord(
+        r,
+        type,
+        brand: ref.read(pdfBrandProvider),
+        documentNumber: await nextDocumentNumber(FirebaseFirestore.instance),
+        specialistName: me?.fullName,
+        specialistPosition: me?.position,
+        signaturePng: me?.signaturePng,
+      );
     } catch (e) {
       if (mounted) _snack(friendlyError(e), error: true);
     }
@@ -430,6 +541,7 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
           records: filtered,
           types: types,
           periodLabel: periodLabel,
+          brand: ref.read(pdfBrandProvider),
         );
       } else {
         // Те же колонки, что и в PDF-журнале (analyses_journal_pdf.dart):
@@ -746,6 +858,18 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
   /// количественный → число + единица + «живая» оценка нормы;
   /// качественный → выбор из вариантов; иначе → свободный текст.
   Widget _createResultField(AnalysisType? type) {
+    if (type != null && type.isPanel) {
+      return PanelResultField(
+        // Ключ пересоздаёт поле при смене вида анализа или пациента: иначе в
+        // сетке остались бы значения от предыдущей панели.
+        key: ValueKey('panel_${type.id}_${_patientId ?? ''}_$_formGen'),
+        type: type,
+        patientSex: _patientSex,
+        age: _patientAge,
+        onChanged: (v) => _panelValues = v,
+      );
+    }
+
     if (type != null && type.isQualitative) {
       final options = type.options.isNotEmpty
           ? type.options
