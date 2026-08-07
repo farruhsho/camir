@@ -68,7 +68,10 @@ void main() {
       expect(r.net, 500);
     });
 
-    test('возвращённые платежи не считаются выручкой', () {
+    test('приход валовый, а «оказано» считается без возвращённых', () {
+      // revenue — ВАЛОВЫЙ приход (как CashSummary.grossIncome): возвращённые
+      // платежи вычитает строка «Возвраты», ровно один раз. paidRevenue —
+      // то, что реально оказано; от него считаются разрезы по услугам.
       final r = buildPeriodReport(
         range: _range,
         payments: [
@@ -82,8 +85,10 @@ void main() {
         expenses: const [],
         visits: const [],
       );
-      expect(r.revenue, 0);
-      expect(r.paymentsCount, 0);
+      expect(r.revenue, 1000);
+      expect(r.paidRevenue, 0);
+      expect(r.paymentsCount, 1);
+      expect(r.byService, isEmpty, reason: 'возвращённая услуга не оказана');
     });
 
     test('средний чек не делит на ноль', () {
@@ -96,6 +101,75 @@ void main() {
       );
       expect(r.averageCheck, 0);
       expect(r.net, 0);
+    });
+  });
+
+  group('Возврат внутри того же периода', () {
+    test('платёж, возвращённый в том же периоде, не вычитается дважды', () {
+      // Самый частый вид возврата: пробили не ту услугу, пациент ушёл до
+      // процедуры. Деньги пришли и ушли — итог ноль, а не минус.
+      final p = _pay(
+        id: 'p1',
+        items: const [PaymentItem(service: 'ОАК', price: 1000)],
+        status: kPayRefunded,
+      );
+      final r = buildPeriodReport(
+        range: _range,
+        payments: [p], // создан в периоде
+        refunds: [p], // и возвращён в нём же — ТОТ ЖЕ id
+        expenses: const [],
+        visits: const [],
+      );
+      expect(r.refunds, 1000);
+      expect(r.net, 0, reason: 'приход 1000 − возврат 1000');
+    });
+
+    test('возврат платежа ПРОШЛОГО периода уменьшает итог', () {
+      // Деньги ушли из кассы именно сейчас, а выручку по ним записали раньше.
+      final r = buildPeriodReport(
+        range: _range,
+        payments: [
+          _pay(
+            id: 'сегодняшний',
+            items: const [PaymentItem(service: 'ОАК', price: 1000)],
+          ),
+        ],
+        refunds: [
+          _pay(
+            id: 'июльский',
+            items: const [PaymentItem(service: 'АЛТ', price: 300)],
+            status: kPayRefunded,
+          ),
+        ],
+        expenses: const [],
+        visits: const [],
+      );
+      expect(r.net, 700);
+    });
+
+    test('видимая арифметика сходится: приход − возвраты − расходы', () {
+      // Директор складывает карточки на экране глазами; если Итог не сходится
+      // с ними, он перестаёт верить отчёту целиком.
+      final p = _pay(
+        id: 'возвращённый',
+        items: const [PaymentItem(service: 'ОАК', price: 1000)],
+        status: kPayRefunded,
+      );
+      final r = buildPeriodReport(
+        range: _range,
+        payments: [
+          p,
+          _pay(
+            id: 'обычный',
+            items: const [PaymentItem(service: 'АЛТ', price: 500)],
+          ),
+        ],
+        refunds: [p],
+        expenses: [_exp('Аренда', 200)],
+        visits: const [],
+      );
+      expect(r.revenue - r.refunds - r.expenses, r.net);
+      expect(r.net, 300);
     });
   });
 

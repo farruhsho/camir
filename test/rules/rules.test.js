@@ -108,6 +108,18 @@ const STAFF = {
     is_superuser: true,
     permissions: [],
   },
+  // Владелец платформы — ЯВНЫЙ флаг. До исправления его роль исполнял любой
+  // is_superuser, и супер-админ клиники-арендатора читал данные всех клиник.
+  platform: {
+    clinic_id: CLINIC_A,
+    role: 'Владелец платформы',
+    // ОБА флага, как в проде: is_superuser даёт полноту прав (hasPerm),
+    // is_platform_admin — выход за пределы своей клиники. Арендатору
+    // выдаётся только первый.
+    is_superuser: true,
+    is_platform_admin: true,
+    permissions: [],
+  },
   disabledA: {
     clinic_id: CLINIC_A,
     role: 'Кассир',
@@ -1084,6 +1096,87 @@ describe('Фискализация: чек ККМ', () => {
       updateDoc(doc(ctx('cashierB'), 'payments', 'f-paid'), {
         fiscal_number: 'ККМ-чужой', fiscal_attached_by: 'cashierB',
       }),
+    );
+  });
+});
+
+describe('Платформенный админ ≠ супер-админ клиники', () => {
+  // Регресс на дыру, прожившую четыре волны: isPlatform() возвращал true для
+  // ЛЮБОГО is_superuser. Каждой клинике-арендатору заводится свой супер-админ
+  // (createClinicAdmin пишет ему is_platform_admin: false), поэтому арендатор
+  // получал кросс-клиничное чтение картотеки, кассы и аудита всех клиник.
+  //
+  // Тестов на этот сценарий не было вовсе: изоляция проверялась только на
+  // рядовых ролях, а единственный супер участвовал в одном ассерте про
+  // вложения. Отсюда и живучесть дефекта.
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      await setDoc(doc(db, 'patients', 'pat-b-secret'), {
+        clinic_id: CLINIC_B, last_name: 'Чужой', first_name: 'Пациент',
+      });
+      await setDoc(doc(db, 'payments', 'pay-b-secret'), {
+        clinic_id: CLINIC_B, patient_name: 'Чужой', total: 5000,
+        method: 'cash', status: 'paid', day: dayKey(), items: [],
+        created_by: 'cashierB',
+      });
+    });
+  });
+
+  it('супер клиники А НЕ читает пациента клиники Б', async () => {
+    await assertFails(getDoc(doc(ctx('root'), 'patients', 'pat-b-secret')));
+  });
+
+  it('супер клиники А НЕ читает кассу клиники Б', async () => {
+    await assertFails(getDoc(doc(ctx('root'), 'payments', 'pay-b-secret')));
+  });
+
+  it('супер клиники А НЕ читает персонал клиники Б', async () => {
+    await assertFails(getDoc(doc(ctx('root'), 'staff', 'cashierB')));
+  });
+
+  it('супер клиники А НЕ управляет реестром клиник', async () => {
+    await assertFails(
+      updateDoc(doc(ctx('root'), 'clinics', CLINIC_B), { name: 'Захвачено' }),
+    );
+    await assertFails(
+      setDoc(doc(ctx('root'), 'clinics', 'clinic-new'), { name: 'Своя' }),
+    );
+  });
+
+  it('супер клиники А НЕ переезжает в чужую клинику через свой профиль', async () => {
+    // Ключевая эскалация: сменив себе clinic_id, супер получил бы sameClinic()
+    // в чужой клинике — то есть уже ЗАПИСЬ, а не только чтение.
+    await assertFails(
+      updateDoc(doc(ctx('root'), 'staff', 'root'), { clinic_id: CLINIC_B }),
+    );
+  });
+
+  it('супер клиники А НЕ выдаёт себе платформенный флаг', async () => {
+    await assertFails(
+      updateDoc(doc(ctx('root'), 'staff', 'root'), { is_platform_admin: true }),
+    );
+  });
+
+  it('супер клиники А остаётся полновластным ВНУТРИ своей клиники', async () => {
+    // Сужение isPlatform() не должно отобрать у него собственную клинику.
+    await assertSucceeds(getDoc(doc(ctx('root'), 'staff', 'cashierA')));
+    await assertSucceeds(
+      updateDoc(doc(ctx('root'), 'staff', 'cashierA'), { role: 'Кассир' }),
+    );
+  });
+
+  it('владелец платформы читает данные любой клиники', async () => {
+    // Кросс-клиничный надзор — это то, ради чего флаг существует.
+    await assertSucceeds(
+      getDoc(doc(ctx('platform'), 'patients', 'pat-b-secret')),
+    );
+    await assertSucceeds(getDoc(doc(ctx('platform'), 'staff', 'cashierB')));
+  });
+
+  it('владелец платформы управляет реестром клиник', async () => {
+    await assertSucceeds(
+      updateDoc(doc(ctx('platform'), 'clinics', CLINIC_B), { name: 'Клиника Б' }),
     );
   });
 });

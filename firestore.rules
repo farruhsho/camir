@@ -77,9 +77,19 @@ service cloud.firestore {
     // isPlatform() в read коллекций) для надзора/аналитики; ЗАПИСЬ операционных
     // данных остаётся в ДОМАШНЕЙ клинике владельца (sameClinic на
     // create/update/delete). Управление персоналом (staff) — под isPlatform.
+    //
+    // ВАЖНО: раньше здесь стояло «ИЛИ is_superuser», и это была дыра. Каждой
+    // клинике-арендатору заводится СВОЙ супер-админ (см. createClinicAdmin,
+    // который явно пишет ему is_platform_admin: false), поэтому такой ИЛИ
+    // выдавал арендатору кросс-клиничное чтение: картотеку, приёмы, анализы,
+    // кассу и аудит ВСЕХ клиник, плюс реестр клиник и весь персонал. Строка
+    // is_platform_admin: false при этом не делала ничего.
+    //
+    // Разграничение теперь такое: is_superuser — полная власть ВНУТРИ своей
+    // клиники, is_platform_admin — власть НАД клиниками. Арендатору второй
+    // флаг не выдаётся никогда.
     function isPlatform() {
-      return isActive() && (staffData().get('is_platform_admin', false) == true
-        || staffData().get('is_superuser', false) == true);
+      return isActive() && staffData().get('is_platform_admin', false) == true;
     }
     // Существующий документ принадлежит клинике сотрудника (read/update/delete).
     // Документ без `clinic_id` (наследие до мультиарендности) не принадлежит

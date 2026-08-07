@@ -55,6 +55,9 @@ class DashboardRepository {
     // Отсюда берём: график выручки за 7 дней, выручку/платежи/средний чек за
     // сегодня, валовый приход сегодня (для «в кассе») и разбивку по способам.
     num revenueToday = 0; // Σ оплаченных, созданных сегодня
+    // Валовый приход дня — Σ ВСЕХ платежей, включая позже возвращённые.
+    // Именно из него считается чистая выручка: см. комментарий у `net` ниже.
+    num grossToday = 0;
     var paidCountToday = 0;
     final methodTotals = <String, num>{for (final m in kPayMethods) m: 0};
     // Платежи, созданные сегодня (любой статус) — уходят в CashSummary, чтобы
@@ -81,6 +84,7 @@ class DashboardRepository {
         final isPaid = p.status == kPayPaid;
         if (p.day == todayIso) {
           todayPayments.add(p);
+          grossToday += p.total;
           if (isPaid) {
             revenueToday += p.total;
             paidCountToday++;
@@ -232,12 +236,24 @@ class DashboardRepository {
       debugPrint('dashboard: склад недоступен: $e');
     }
 
-    final net = revenueToday - cash.refunds;
+    // Чистая выручка = ВАЛОВЫЙ приход дня − возвраты дня.
+    //
+    // Раньше здесь стояло `revenueToday - cash.refunds`, и возврат вычитался
+    // дважды: revenueToday накапливается только под `isPaid`, то есть
+    // возвращённый платёж уже из неё выпал. Платёж 1000, возвращённый в тот же
+    // день, показывал директору «Чистая выручка −1 000» при нуле по факту — и
+    // расходился с экраном кассы, где всё сходилось.
+    //
+    // Возвраты берём по ДНЮ, а не из `cash`: при открытой смене CashSummary
+    // сужает их до этой смены, а приход здесь считается за весь день — сводить
+    // в одной формуле два разных охвата нельзя.
+    final refundsToday = todayRefunds.fold<num>(0, (s, p) => s + p.total);
+    final net = grossToday - refundsToday;
     final avgCheck = paidCountToday == 0 ? 0 : revenueToday / paidCountToday;
 
     return DashboardData(
       revenueToday: revenueToday,
-      refundsToday: cash.refunds,
+      refundsToday: refundsToday,
       netToday: net,
       // Ровно тот же CashSummary.inDrawer, что видит кассир: остаток на начало
       // + наличный приход − наличные возвраты − изъятия − наличные расходы.

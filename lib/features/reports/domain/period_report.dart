@@ -35,6 +35,7 @@ class PeriodReport {
   const PeriodReport({
     required this.range,
     required this.revenue,
+    required this.paidRevenue,
     required this.refunds,
     required this.expenses,
     required this.paymentsCount,
@@ -52,8 +53,26 @@ class PeriodReport {
 
   final DateRange range;
 
-  /// Выручка — сумма ОПЛАЧЕННЫХ платежей периода.
+  /// Приход — сумма ВСЕХ платежей, проведённых в периоде, включая те, что
+  /// позже вернули.
+  ///
+  /// Именно валовый приход, а не «оплаченные за вычетом возвращённых». Иначе
+  /// возврат вычитался бы ДВАЖДЫ: первый раз тем, что платёж выпал из выручки,
+  /// второй — строкой «Возвраты». Ровно так и было: платёж 1000, возвращённый
+  /// в тот же день, давал итог −1000 вместо 0. Дефект прожил четыре волны,
+  /// потому что все тесты писались на возврат платежа ПРОШЛОГО периода — там
+  /// формула верна.
+  ///
+  /// Та же семантика, что у `CashSummary.grossIncome`: касса, дашборд и отчёты
+  /// обязаны считать деньги одной формулой, иначе их нельзя сверить.
   final num revenue;
+
+  /// Приход за вычетом платежей, возвращённых в этом же периоде.
+  ///
+  /// Нужен разрезам по услугам и специалистам: возвращённая услуга не должна
+  /// числиться оказанной. Из-за этого Σ по разрезам НЕ равна [revenue] — и это
+  /// правильно, а не расхождение.
+  final num paidRevenue;
 
   /// Возвраты, оформленные в периоде (могут относиться к платежам прошлых
   /// периодов — деньги ушли из кассы именно сейчас).
@@ -95,17 +114,25 @@ class PeriodReport {
   /// Себестоимость посчитана для всего, что списали за период.
   bool get cogsComplete => uncostedWriteOffQty <= 0;
 
-  /// Итог: выручка − возвраты − расходы. Изъятия сюда не входят — это
+  /// Итог: приход − возвраты − расходы. Изъятия сюда не входят — это
   /// перемещение денег, а не затрата. Себестоимость тоже не входит,
   /// см. [costOfGoods].
+  ///
+  /// Арифметика намеренно СХОДИТСЯ с тем, что видит директор на экране: он
+  /// складывает карточки глазами, и если итог с ними не бьётся, он перестаёт
+  /// верить отчёту целиком.
   num get net => revenue - refunds - expenses;
 
-  /// Средний чек по оплаченным платежам.
+  /// Средний чек по проведённым платежам.
   num get averageCheck => paymentsCount == 0 ? 0 : revenue / paymentsCount;
 
-  /// Доля выручки, которую удалось разложить по прайсу.
+  /// Доля денег, которую удалось разложить по прайсу.
+  ///
+  /// Считается от [paidRevenue], а не от [revenue]: разрезы строятся по
+  /// НЕвозвращённым платежам, и сравнивать их с валовым приходом значило бы
+  /// показывать разрыв там, где его нет.
   double get servicedShare =>
-      revenue == 0 ? 1 : (revenue - unlinkedRevenue) / revenue;
+      paidRevenue == 0 ? 1 : (paidRevenue - unlinkedRevenue) / paidRevenue;
 }
 
 /// Собирает отчёт за период.
@@ -242,10 +269,13 @@ PeriodReport buildPeriodReport({
 
   return PeriodReport(
     range: range,
-    revenue: paid.fold<num>(0, (s, p) => s + p.total),
+    // ВАЛОВЫЙ приход: без фильтра по статусу. Возвращённые платежи вычитает
+    // строка `refunds` — ровно один раз (см. док-комментарий поля).
+    revenue: payments.fold<num>(0, (s, p) => s + p.total),
+    paidRevenue: paid.fold<num>(0, (s, p) => s + p.total),
     refunds: refunds.fold<num>(0, (s, p) => s + p.total),
     expenses: expenses.fold<num>(0, (s, e) => s + e.amount),
-    paymentsCount: paid.length,
+    paymentsCount: payments.length,
     byService: lines(services),
     byPerformer: lines(performers),
     expensesByCategory: [

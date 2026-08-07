@@ -193,7 +193,11 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
               child: KpiCard(
                 icon: Icons.payments_outlined,
                 value: _som(r.revenue),
-                label: 'Выручка',
+                // «Приход», а не «Выручка»: это ВАЛОВЫЙ приход, из которого
+                // возвраты вычитает соседняя карточка. Так арифметика на
+                // экране сходится глазами — директор складывает карточки, и
+                // если итог с ними не бьётся, он перестаёт верить отчёту.
+                label: 'Приход',
                 accent: true,
               ),
             ),
@@ -368,7 +372,8 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
     // Один плоский лист «раздел · показатель · количество · сумма»: бухгалтеру
     // нужна выгрузка, которую можно свести в своей таблице, а не наша вёрстка.
     final rows = <List<Object?>>[
-      <Object?>['Итоги', 'Выручка', r.paymentsCount, r.revenue],
+      <Object?>['Итоги', 'Приход (валовый)', r.paymentsCount, r.revenue],
+      <Object?>['Итоги', 'Оказано (без возвращённых)', '', r.paidRevenue],
       <Object?>['Итоги', 'Возвраты', '', r.refunds],
       <Object?>['Итоги', 'Расходы', '', r.expenses],
       <Object?>['Итоги', 'Итог', '', r.net],
