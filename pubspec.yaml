@@ -55,6 +55,7 @@ dependencies:
   printing: ^5.13.0
   excel: ^4.0.6
   file_saver: ^0.2.14
+  firebase_storage: ^13.4.6
 
 # ВРЕМЕННЫЙ ОБХОД сломанной кодогенерации.
 #

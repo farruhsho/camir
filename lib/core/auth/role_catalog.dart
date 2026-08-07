@@ -90,6 +90,8 @@ const Map<String, List<String>> kRolePermissions = <String, List<String>>{
     'orders.write',
     'encounters.read',
     'reports.view',
+    'attachments.read',
+    'attachments.write',
     // Правка справочников (типы анализов, референсы фиброскана). Супер-админ
     // получает это право неявно через `isSuperuser` (см. AuthUser.can),
     // поэтому его в список супер-админа добавлять не нужно.
@@ -109,6 +111,7 @@ const Map<String, List<String>> kRolePermissions = <String, List<String>>{
     'orders.read',
     'encounters.read',
     'reports.view',
+    'attachments.read',
   ],
   // Стойка: заводит карты и приёмы, видит прайс, чтобы выбрать услугу.
   // БЕЗ кассы: приём оплаты — отдельная роль (разделение обязанностей).
@@ -123,6 +126,9 @@ const Map<String, List<String>> kRolePermissions = <String, List<String>>{
     // Регистратура оформляет назначение при записи пациента.
     'orders.read',
     'orders.write',
+    // Скан направления или выписки из другой клиники прикрепляет стойка.
+    'attachments.read',
+    'attachments.write',
   ],
   // Касса: проводит оплаты и возвраты, видит карты и приёмы, чтобы найти
   // плательщика. БЕЗ ввода медданных, БЕЗ правки прайса и справочников —
@@ -147,6 +153,9 @@ const Map<String, List<String>> kRolePermissions = <String, List<String>>{
     // Рабочий список лаборатории: взять в работу и закрыть результатом.
     'orders.read',
     'orders.write',
+    // Скан бланка из внешней лаборатории прикрепляется к карте.
+    'attachments.read',
+    'attachments.write',
   ],
   // Врач: ведёт пациента, делает эластометрию, читает лабораторию.
   // Правку референсных справочников намеренно НЕ даём: изменение порогов
@@ -166,6 +175,9 @@ const Map<String, List<String>> kRolePermissions = <String, List<String>>{
     // Врачебный приём: осмотр, диагноз, план. Подписанный приём неизменяем.
     'encounters.read',
     'encounters.write',
+    // Выписки, снимки и результаты сторонних исследований.
+    'attachments.read',
+    'attachments.write',
   ],
   // Процедурный кабинет: списывает расходники по выполненным процедурам.
   // Приход и номенклатуру ведёт кладовщик (inventory.manage сюда не входит).
@@ -174,6 +186,8 @@ const Map<String, List<String>> kRolePermissions = <String, List<String>>{
     'visits.read',
     'inventory.read',
     'inventory.write_off',
+    // Смотреть назначения врача в файлах можно, добавлять свои — нет.
+    'attachments.read',
   ],
   roleStorekeeper: <String>[
     'inventory.read',
@@ -218,6 +232,8 @@ const List<String> kAssignablePermissions = <String>[
   'services.manage',
   'audit.read',
   'catalog.manage',
+  'attachments.read',
+  'attachments.write',
 ];
 
 /// Permission-коды для роли. Неизвестная роль → пустой список (нет прав).

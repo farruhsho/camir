@@ -39,6 +39,8 @@ const Map<String, String> kPermissionLabels = <String, String>{
   'encounters.read': 'Приёмы врача: просмотр',
   'encounters.write': 'Приёмы врача: ведение',
   'reports.view': 'Отчёты: просмотр',
+  'attachments.read': 'Вложения: просмотр',
+  'attachments.write': 'Вложения: загрузка',
   'patients.read': 'Пациенты: просмотр',
   'patients.create': 'Пациенты: создание',
   'patients.update': 'Пациенты: изменение',

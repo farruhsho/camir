@@ -11,6 +11,7 @@ import '../../../core/widgets/detail_sheet.dart';
 import '../../../core/widgets/koz_widgets.dart';
 import '../../analyses/data/analyses_repository.dart';
 import '../../analyses/domain/analysis_record.dart';
+import '../../attachments/presentation/attachments_card.dart';
 import '../../analyses/domain/trend.dart';
 import '../../auth/application/auth_controller.dart';
 import '../../encounters/data/encounters_repository.dart';
@@ -359,6 +360,9 @@ class _PatientCardPageState extends ConsumerState<_PatientCardPage> {
             // пациент, и лишь потом разбирает отдельные записи.
             _trendSection(analyses, fibroscan),
             _encountersSection(),
+            // Файлы — до журналов исследований: выписка из другой клиники часто
+            // и есть то, ради чего карту открыли.
+            AttachmentsCard(patientId: _patient.id),
             _fibroscanSection(fibroscan),
             const SizedBox(height: 16),
             _analysesSection(analyses),

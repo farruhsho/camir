@@ -1,0 +1,104 @@
+rules_version = '2';
+
+// Правила Firebase Storage «Цадмир».
+//
+// ЗАЧЕМ ОТДЕЛЬНЫЙ ФАЙЛ. Storage — вторая граница безопасности проекта, и она
+// НЕ наследует ничего от firestore.rules. Хранилище по умолчанию открыто всем
+// аутентифицированным пользователям проекта: без этих правил сотрудник одной
+// клиники читал бы выписки и снимки пациентов любой другой.
+//
+// ПРИНЦИП. Правила Storage не видят содержимое Firestore-документа вложения, но
+// умеют читать Firestore напрямую (firestore.get). Поэтому клиника и права
+// берутся из ЖИВОГО профиля сотрудника `staff/{uid}` — того же, что использует
+// firestore.rules. Клиника при этом ещё и зашита в ПУТЬ файла, так что подмена
+// пути ничего не даёт: сравниваем одно с другим.
+//
+// ВАЖНО ПРО ОТСУТСТВУЮЩИЕ КЛЮЧИ. Обращение к несуществующему ключу карты — это
+// ошибка вычисления, а не null: `data.disabled` у профиля без этого поля
+// роняет всё правило и запирает пользователя наглухо. Ровно этот баг уже был
+// найден в firestore.rules тестами, поэтому здесь ВСЕ чтения профиля идут
+// через `.get(key, default)`.
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    // ── Профиль сотрудника ────────────────────────────────────────────────
+    function staffData() {
+      return firestore.get(
+        /databases/(default)/documents/staff/$(request.auth.uid)
+      ).data;
+    }
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function activeStaff() {
+      return signedIn()
+        && firestore.exists(
+             /databases/(default)/documents/staff/$(request.auth.uid))
+        && staffData().get('disabled', false) == false;
+    }
+
+    function isSuper() {
+      return activeStaff() && staffData().get('superuser', false) == true;
+    }
+
+    function hasPerm(p) {
+      return activeStaff()
+        && (isSuper() || staffData().get('permissions', []).hasAny([p]));
+    }
+
+    function myClinic() {
+      return staffData().get('clinic_id', '');
+    }
+
+    // ── Вложения к карте пациента ─────────────────────────────────────────
+    // Путь: clinics/{clinicId}/patients/{patientId}/{attachmentId}
+    //
+    // Имя файла в путь не входит: кириллица, пробелы и слэши в именах ломают
+    // ссылки. Человеческое имя лежит метаданными в Firestore.
+    match /clinics/{clinicId}/patients/{patientId}/{attachmentId} {
+
+      allow read: if hasPerm('attachments.read') && clinicId == myClinic();
+
+      // Загрузка. Перезапись существующего объекта тем же путём запрещена
+      // (`!exists`): id вложения генерируется клиентом заново на каждую
+      // загрузку, поэтому совпадение пути означает либо ошибку, либо попытку
+      // подменить уже показанный врачу файл.
+      allow create: if hasPerm('attachments.write')
+        && clinicId == myClinic()
+        && request.resource.size <= 20 * 1024 * 1024
+        && request.resource.contentType in [
+             'application/pdf',
+             'image/jpeg',
+             'image/png',
+             'image/heic',
+             'image/webp',
+             'application/msword',
+             'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+             'application/vnd.ms-excel',
+             'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+             'application/dicom'
+           ];
+
+      // Правка содержимого запрещена всем. Файл мог быть основанием для решения
+      // врача; подменить его задним числом значит переписать историю, не
+      // оставив следа. Ошибочное вложение скрывают флагом `deleted` в Firestore
+      // — запись и файл при этом остаются.
+      allow update: if false;
+
+      // Удаление — только супер-админу и только в своей клинике: реальная
+      // зачистка нужна при ошибочной загрузке персональных данных чужого
+      // пациента (требование о минимизации ПДн), но это ручная операция,
+      // а не рядовая кнопка «удалить» в интерфейсе.
+      allow delete: if isSuper() && clinicId == myClinic();
+    }
+
+    // ── Всё остальное ─────────────────────────────────────────────────────
+    // Deny-by-default: любой путь вне описанного выше закрыт. Без этого блока
+    // корзина осталась бы открытой на чтение и запись всем, кто вошёл в проект.
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -191,6 +191,37 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    // ---- вложения: МЕТАДАННЫЕ файлов (сами файлы — в Storage) ----
+    // Настоящая граница для содержимого файла — storage.rules; здесь стоит
+    // граница для карточки вложения. Оба файла обязаны совпадать по правам:
+    // читать метаданные без права читать файл бессмысленно, и наоборот.
+    match /attachments/{id} {
+      allow read: if hasPerm('attachments.read')
+        && (sameClinic() || isPlatform());
+      // Пациент обязателен: по нему проверяется доступ и строится путь файла.
+      // storage_path фиксируется на создании и дальше неизменен — иначе
+      // карточку можно было бы перевесить на чужой файл.
+      allow create: if hasPerm('attachments.write')
+        && request.resource.data.patient_id is string
+        && request.resource.data.patient_id != ''
+        && request.resource.data.storage_path is string
+        && request.resource.data.deleted == false
+        && createSameClinic();
+      // Единственная разрешённая правка — скрыть вложение, обязательно с
+      // причиной. Подменить файл, имя или пациента нельзя: карточка вложения
+      // такая же медицинская запись, как результат анализа.
+      allow update: if hasPerm('attachments.write')
+        && sameClinic() && createSameClinic()
+        && resource.data.get('deleted', false) == false
+        && request.resource.data.deleted == true
+        && request.resource.data.get('deleted_reason', '') != ''
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['deleted', 'deleted_reason', 'deleted_by', 'deleted_at']);
+      // Удаление закрыто даже супер-админу: запись о том, что файл был,
+      // остаётся в карте пациента навсегда.
+      allow delete: if false;
+    }
+
     // ---- заказы исследований (назначения) ----
     // Замыкают цепочку «назначил → оплатили → выполнили → выдали».
     // Правка — ТОЛЬКО смена статуса по разрешённому маршруту (паритет с

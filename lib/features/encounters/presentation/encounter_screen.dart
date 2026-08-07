@@ -5,6 +5,8 @@ import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
 import '../../../core/widgets/confirm_dialog.dart';
 import '../../../core/widgets/koz_widgets.dart';
+import '../../attachments/domain/attachment.dart';
+import '../../attachments/presentation/attachments_card.dart';
 import '../../auth/application/auth_controller.dart';
 import '../../icd/data/icd_repository.dart';
 import '../../icd/domain/icd_code.dart';
@@ -131,6 +133,17 @@ class _EncounterScreenState extends ConsumerState<EncounterScreen> {
                           ),
                         ],
                       ),
+                    ),
+                    const SizedBox(height: 16),
+                    // Файлы приёма: снимок, выписка, распечатка со стороннего
+                    // прибора. Доступны и после подписи — приложить документ к
+                    // уже подписанному приёму можно, изменить сам приём нельзя.
+                    AttachmentsCard(
+                      patientId: _enc.patientId,
+                      ownerKind: Attachment.kOwnerEncounter,
+                      ownerId: _enc.id,
+                      title: 'Файлы приёма',
+                      dense: true,
                     ),
                     if (!readOnly) ...[const SizedBox(height: 16), _actions()],
                   ],

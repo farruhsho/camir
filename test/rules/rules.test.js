@@ -80,6 +80,7 @@ const STAFF = {
       'patients.read', 'analyses.read', 'fibroscan.read', 'fibroscan.write',
       'visits.read', 'orders.read', 'orders.write',
       'encounters.read', 'encounters.write',
+      'attachments.read', 'attachments.write',
     ],
   },
   directorA: {
@@ -98,7 +99,14 @@ const STAFF = {
   nurseA: {
     clinic_id: CLINIC_A,
     role: 'Медсестра',
-    permissions: ['inventory.read', 'inventory.write_off'],
+    // Смотрит вложения, но не загружает — это проверяется тестом.
+    permissions: ['inventory.read', 'inventory.write_off', 'attachments.read'],
+  },
+  root: {
+    clinic_id: CLINIC_A,
+    role: 'Супер-админ',
+    is_superuser: true,
+    permissions: [],
   },
   disabledA: {
     clinic_id: CLINIC_A,
@@ -803,6 +811,119 @@ describe('Склад: партии и себестоимость', () => {
       updateDoc(doc(ctx('storekeeperA'), 'stock_batches', 'batch-1'), {
         clinic_id: CLINIC_B,
       }),
+    );
+  });
+});
+
+describe('Вложения: карточки файлов', () => {
+  const att = (over = {}) => ({
+    clinic_id: CLINIC_A,
+    patient_id: 'pat-1',
+    owner_kind: 'patient',
+    owner_id: 'pat-1',
+    name: 'Выписка.pdf',
+    size: 120000,
+    content_type: 'application/pdf',
+    storage_path: `clinics/${CLINIC_A}/patients/pat-1/a-new`,
+    day: dayKey(),
+    deleted: false,
+    created_by: 'doctorA',
+    ...over,
+  });
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      await setDoc(doc(db, 'attachments', 'a1'), att());
+      await setDoc(doc(db, 'attachments', 'a-hide'), att());
+      await setDoc(doc(db, 'attachments', 'a-b'), att({
+        clinic_id: CLINIC_B,
+        storage_path: `clinics/${CLINIC_B}/patients/pat-b/a-b`,
+      }));
+    });
+  });
+
+  it('врач загружает и читает вложение', async () => {
+    await assertSucceeds(getDoc(doc(ctx('doctorA'), 'attachments', 'a1')));
+    await assertSucceeds(
+      setDoc(doc(ctx('doctorA'), 'attachments', 'a-doc'), att()),
+    );
+  });
+
+  it('без attachments.write вложение не завести', async () => {
+    // Медсестра видит файлы врача, но своих не добавляет.
+    await assertSucceeds(getDoc(doc(ctx('nurseA'), 'attachments', 'a1')));
+    await assertFails(
+      setDoc(doc(ctx('nurseA'), 'attachments', 'a-nurse'), att()),
+    );
+  });
+
+  it('вложение без пациента не создаётся', async () => {
+    // Пациент — это то, по чему проверяется доступ и строится путь файла.
+    await assertFails(
+      setDoc(doc(ctx('doctorA'), 'attachments', 'a-nopat'),
+        att({ patient_id: '' })),
+    );
+  });
+
+  it('вложение нельзя создать сразу скрытым', async () => {
+    await assertFails(
+      setDoc(doc(ctx('doctorA'), 'attachments', 'a-pre'),
+        att({ deleted: true })),
+    );
+  });
+
+  it('скрыть можно только с причиной', async () => {
+    await assertFails(
+      updateDoc(doc(ctx('doctorA'), 'attachments', 'a-hide'), {
+        deleted: true,
+      }),
+    );
+    await assertSucceeds(
+      updateDoc(doc(ctx('doctorA'), 'attachments', 'a-hide'), {
+        deleted: true, deleted_reason: 'загружен по ошибке',
+      }),
+    );
+  });
+
+  it('скрытое вложение не «воскрешается»', async () => {
+    // Иначе файл можно было бы то показывать, то прятать задним числом.
+    await assertFails(
+      updateDoc(doc(ctx('doctorA'), 'attachments', 'a-hide'), {
+        deleted: false,
+      }),
+    );
+  });
+
+  it('подменить файл, имя или пациента нельзя', async () => {
+    await assertFails(
+      updateDoc(doc(ctx('doctorA'), 'attachments', 'a1'), {
+        storage_path: `clinics/${CLINIC_A}/patients/pat-2/other`,
+      }),
+    );
+    await assertFails(
+      updateDoc(doc(ctx('doctorA'), 'attachments', 'a1'), { name: 'Другое.pdf' }),
+    );
+    await assertFails(
+      updateDoc(doc(ctx('doctorA'), 'attachments', 'a1'), {
+        deleted: true, deleted_reason: 'ок', patient_id: 'pat-999',
+      }),
+    );
+  });
+
+  it('вложение не удаляется даже супер-админом', async () => {
+    // Запись о том, что файл был, остаётся в карте пациента навсегда.
+    await assertFails(deleteDoc(doc(ctx('root'), 'attachments', 'a1')));
+  });
+
+  it('чужая клиника вложение не видит', async () => {
+    await assertFails(getDoc(doc(ctx('doctorA'), 'attachments', 'a-b')));
+  });
+
+  it('вложение нельзя перебросить в другую клинику', async () => {
+    await assertFails(
+      setDoc(doc(ctx('doctorA'), 'attachments', 'a-cross'),
+        att({ clinic_id: CLINIC_B })),
     );
   });
 });
