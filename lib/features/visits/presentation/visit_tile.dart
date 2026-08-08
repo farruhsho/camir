@@ -26,6 +26,7 @@ class VisitTile extends StatelessWidget {
     this.onDone,
     this.onCancel,
     this.onNoShow,
+    this.onCall,
   });
 
   final Visit visit;
@@ -46,6 +47,9 @@ class VisitTile extends StatelessWidget {
 
   /// Отметить неявку пациента — только до оплаты.
   final VoidCallback? onNoShow;
+
+  /// Вызвать пациента в кабинет — номер загорится на табло в зале ожидания.
+  final VoidCallback? onCall;
 
   /// Открывает единый детальный просмотр «список → деталь» со ВСЕМИ полями приёма.
   void _showDetail(BuildContext context) {
@@ -210,6 +214,18 @@ class VisitTile extends StatelessWidget {
     }
     if (visit.isPaid) {
       return [
+        // Вызов — первым: пациент уже заплатил и ждёт в зале ровно одного —
+        // когда назовут его номер и скажут кабинет.
+        if (onCall != null)
+          _ActionButton(
+            label: visit.calledAt == null
+                ? 'Вызвать'
+                : 'Вызвать снова${visit.cabinetName == null ? '' : ' · ${visit.cabinetName}'}',
+            icon: Icons.campaign_outlined,
+            style: _ActionStyle.primary,
+            busy: busy,
+            onTap: onCall!,
+          ),
         if (onRoute != null)
           _ActionButton(
             label: 'Направить: ${visit.referralLabel}',

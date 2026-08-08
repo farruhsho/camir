@@ -89,6 +89,14 @@ const kAppDestinations = <AppDestination>[
     '/debts',
     permissions: ['payments.read'],
   ),
+  // Кабинеты и табло очереди для зала ожидания.
+  AppDestination(
+    Icons.meeting_room_outlined,
+    Icons.meeting_room,
+    'Кабинеты',
+    '/cabinets',
+    permissions: ['visits.read'],
+  ),
   // Выработка и процент — начисление специалистам от того, что они принесли.
   AppDestination(
     Icons.badge_outlined,

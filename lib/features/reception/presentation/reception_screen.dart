@@ -19,6 +19,8 @@ import '../../payments/data/services_repository.dart';
 import '../../payments/domain/payment.dart';
 import '../../payments/domain/service_item.dart';
 import '../../visits/data/visit_repository.dart';
+import '../../cabinets/data/cabinets_repository.dart';
+import '../../cabinets/domain/cabinet.dart';
 import '../../visits/domain/visit.dart';
 import '../../visits/presentation/visit_tile.dart';
 
@@ -379,6 +381,29 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
   }
 
   /// Завершает приём (`paid` → `done`).
+  /// Вызвать пациента: выбрать кабинет и зажечь номер на табло.
+  Future<void> _callToCabinet(Visit v) async {
+    final cabinet = await showDialog<Cabinet>(
+      context: context,
+      builder: (_) => const _CabinetPicker(),
+    );
+    if (cabinet == null || !mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      await ref.read(cabinetsRepositoryProvider).call(v, cabinet);
+      messenger.showSnackBar(
+        SnackBar(content: Text('№ ${v.queueNumber} → ${cabinet.name}')),
+      );
+    } catch (e) {
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(friendlyError(e)),
+          backgroundColor: AppColors.red,
+        ),
+      );
+    }
+  }
+
   Future<void> _markDone(String id) async {
     if (_busyId != null) return;
     setState(() => _busyId = id);
@@ -864,6 +889,7 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
                       onNoShow: (v.canCancel && canCreate)
                           ? () => _closeVisit(v, status: kVisitNoShow)
                           : null,
+                      onCall: canCreate ? () => _callToCabinet(v) : null,
                     ),
                 ],
               );
@@ -871,6 +897,62 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
           ),
         ],
       ),
+    );
+  }
+}
+
+/// Выбор кабинета для вызова.
+///
+/// Кабинет спрашиваем каждый раз, даже при повторном вызове: пациента могли
+/// перенаправить, и подставить прошлый кабинет молча значит отправить человека
+/// не туда.
+class _CabinetPicker extends ConsumerWidget {
+  const _CabinetPicker();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final cabinets = ref.watch(cabinetsProvider);
+    return AlertDialog(
+      title: const Text('В какой кабинет?'),
+      content: SizedBox(
+        width: 380,
+        child: cabinets.when(
+          loading: () => const Padding(
+            padding: EdgeInsets.symmetric(vertical: 24),
+            child: Center(child: CircularProgressIndicator()),
+          ),
+          error: (e, _) => Text(
+            friendlyError(e),
+            style: const TextStyle(color: AppColors.red),
+          ),
+          data: (items) => items.isEmpty
+              ? const Text(
+                  'Кабинеты не заведены. Добавьте их в настройках — без '
+                  'кабинета вызов бессмыслен: пациент не узнает, куда идти.',
+                  style: TextStyle(fontSize: 13, color: AppColors.sub),
+                )
+              : Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    for (final c in items)
+                      ListTile(
+                        title: Text(c.displayName),
+                        subtitle: c.specialistName == null
+                            ? null
+                            : Text(c.specialistName!),
+                        onTap: () => Navigator.pop(context, c),
+                      ),
+                  ],
+                ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Отмена'),
+        ),
+      ],
     );
   }
 }

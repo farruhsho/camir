@@ -158,6 +158,16 @@ service cloud.firestore {
     // можно было бы перенести в чужой день или перебить номер очереди.
     match /visits/{id} {
       allow read: if hasPerm('visits.read') && (sameClinic() || isPlatform());
+      // Вызов в кабинет — событие, а не смена состояния приёма: пациент может
+      // отойти, и звать придётся снова. Поэтому это ОТДЕЛЬНАЯ узкая правка, а
+      // не переход по маршруту статусов: список ключей закрыт, статус, день и
+      // номер талона ею не затрагиваются.
+      allow update: if hasPerm('visits.update')
+        && sameClinic() && createSameClinic()
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['cabinet_id', 'cabinet_name', 'called_at',
+                       'called_by', 'called_specialist'])
+        && request.resource.data.get('cabinet_id', '') != '';
       allow create: if hasPerm('visits.create') && createSameClinic();
       allow update: if hasPerm('visits.update')
         && sameClinic() && createSameClinic()
@@ -500,6 +510,20 @@ service cloud.firestore {
     // Ключи, затронутые правкой текущего документа.
     function touched() {
       return request.resource.data.diff(resource.data).affectedKeys();
+    }
+
+    // ---- кабинеты (куда вызывают пациента) ----
+    // Справочник, не медданные: читают все сотрудники клиники, ведёт тот, кто
+    // ведёт прайс и настройки.
+    match /cabinets/{id} {
+      allow read: if isActive() && (sameClinic() || isPlatform());
+      allow create: if hasPerm('services.manage')
+        && request.resource.data.name is string
+        && request.resource.data.name != ''
+        && createSameClinic();
+      allow update: if hasPerm('services.manage')
+        && sameClinic() && createSameClinic();
+      allow delete: if isSuper() && sameClinic();
     }
 
     // ---- курсы противовирусной терапии ----

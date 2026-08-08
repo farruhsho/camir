@@ -71,6 +71,9 @@ class Visit {
     this.queueNumber = 0,
     required this.day,
     this.note,
+    this.cabinetId,
+    this.cabinetName,
+    this.calledAt,
     this.doctorId,
     this.doctorName,
     this.createdBy,
@@ -119,6 +122,14 @@ class Visit {
 
   /// Заметка (напр. консультация из регистратуры).
   final String? note;
+
+  /// Кабинет, в который вызвали пациента, и момент вызова.
+  ///
+  /// `null` — ещё не вызывали. Вызов не меняет статус приёма: пациента могут
+  /// позвать, а он отойдёт, и звать придётся снова — статус тут ни при чём.
+  final String? cabinetId;
+  final String? cabinetName;
+  final DateTime? calledAt;
 
   final String? createdBy;
   final DateTime? createdAt;
@@ -227,6 +238,9 @@ class Visit {
       queueNumber: readInt(map['queue_number']),
       day: map['day']?.toString() ?? '',
       note: str(map['note']),
+      cabinetId: str(map['cabinet_id']),
+      cabinetName: str(map['cabinet_name']),
+      calledAt: readTs(map['called_at']),
       doctorId: str(map['doctor_id']),
       doctorName: str(map['doctor_name']),
       createdBy: str(map['created_by']),

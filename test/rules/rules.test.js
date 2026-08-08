@@ -1784,3 +1784,116 @@ describe('Курсы противовирусной терапии', () => {
     );
   });
 });
+
+describe('Кабинеты и вызов на табло', () => {
+  const visit = (over = {}) => ({
+    clinic_id: CLINIC_A,
+    mrn: '42',
+    patient_name: 'Иванов',
+    birth_year: 1980,
+    status: 'paid',
+    day: dayKey(),
+    queue_number: 7,
+    created_by: 'regA',
+    ...over,
+  });
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      await setDoc(doc(db, 'cabinets', 'cab-1'), {
+        clinic_id: CLINIC_A, name: 'Кабинет 3', active: true,
+      });
+      await setDoc(doc(db, 'cabinets', 'cab-b'), {
+        clinic_id: CLINIC_B, name: 'Чужой', active: true,
+      });
+      await setDoc(doc(db, 'visits', 'v-call'), visit());
+      await setDoc(doc(db, 'visits', 'v-call2'), visit());
+      await setDoc(doc(db, 'visits', 'v-call3'), visit());
+    });
+  });
+
+  it('ведущий настройки заводит кабинет', async () => {
+    await assertSucceeds(
+      setDoc(doc(ctx('receptionA'), 'cabinets', 'cab-new'), {
+        clinic_id: CLINIC_A, name: 'Процедурный', active: true,
+      }),
+    );
+  });
+
+  it('кабинет без названия не заводится', async () => {
+    await assertFails(
+      setDoc(doc(ctx('receptionA'), 'cabinets', 'cab-empty'), {
+        clinic_id: CLINIC_A, name: '', active: true,
+      }),
+    );
+  });
+
+  it('сотрудник клиники видит кабинеты', async () => {
+    await assertSucceeds(getDoc(doc(ctx('regA'), 'cabinets', 'cab-1')));
+  });
+
+  it('чужая клиника кабинет не видит', async () => {
+    await assertFails(getDoc(doc(ctx('regA'), 'cabinets', 'cab-b')));
+  });
+
+  it('регистратура вызывает пациента в кабинет', async () => {
+    await assertSucceeds(
+      updateDoc(doc(ctx('regA'), 'visits', 'v-call'), {
+        cabinet_id: 'cab-1', cabinet_name: 'Кабинет 3',
+        called_at: new Date(),
+      }),
+    );
+  });
+
+  it('повторный вызов разрешён', async () => {
+    // Пациент мог отойти — звать придётся снова, и это не «откат» приёма.
+    await assertSucceeds(
+      updateDoc(doc(ctx('regA'), 'visits', 'v-call'), {
+        cabinet_id: 'cab-1', cabinet_name: 'Кабинет 3',
+        called_at: new Date(),
+      }),
+    );
+  });
+
+  it('под видом вызова нельзя перебить номер талона', async () => {
+    // Номер талона — то, по чему пациент себя узнаёт на табло: подменив его,
+    // можно позвать чужого человека.
+    await assertFails(
+      updateDoc(doc(ctx('regA'), 'visits', 'v-call2'), {
+        cabinet_id: 'cab-1', called_at: new Date(), queue_number: 1,
+      }),
+    );
+  });
+
+  it('под видом вызова нельзя протащить ЗАПРЕЩЁННЫЙ переход', async () => {
+    // Завершить приём и записать кабинет одним действием — законно (это
+    // разрешает правило маршрута статусов). А вот «воскресить» завершённый
+    // приём нельзя ни само по себе, ни прицепом к вызову.
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      await setDoc(doc(c.firestore(), 'visits', 'v-done'),
+        visit({ status: 'done' }));
+    });
+    await assertFails(
+      updateDoc(doc(ctx('regA'), 'visits', 'v-done'), {
+        cabinet_id: 'cab-1', called_at: new Date(), status: 'paid',
+      }),
+    );
+  });
+
+  it('вызов без кабинета отклоняется', async () => {
+    await assertFails(
+      updateDoc(doc(ctx('regA'), 'visits', 'v-call3'), {
+        called_at: new Date(),
+      }),
+    );
+  });
+
+  it('без права на приёмы вызвать нельзя', async () => {
+    await assertFails(
+      updateDoc(doc(ctx('storekeeperA'), 'visits', 'v-call3'), {
+        cabinet_id: 'cab-1', called_at: new Date(),
+      }),
+    );
+  });
+});
