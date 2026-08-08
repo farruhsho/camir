@@ -6,6 +6,8 @@ import '../../analyses/data/analyses_repository.dart';
 import '../../fibroscan/data/fibroscan_repository.dart';
 import '../../fibroscan_refs/data/fibroscan_refs_repository.dart';
 import '../../fibroscan_refs/domain/fibro_ref.dart';
+import '../../therapy/data/courses_repository.dart';
+import '../../therapy/domain/treatment_course.dart';
 import '../domain/followup.dart';
 
 /// Насколько глубоко смотрим в прошлое, собирая последние наблюдения.
@@ -61,7 +63,47 @@ class FollowUpRepository {
       stageOf: refs.isEmpty ? null : (lsm) => stageForLsm(lsm, refs),
     );
 
-    return buildFollowUpTasks(observations, today: today);
+    final tasks = buildFollowUpTasks(observations, today: today);
+
+    // SVR12 приходит из КУРСОВ терапии, а не из истории анализов: его дата
+    // отсчитывается от окончания лечения. Сбой этого источника не должен
+    // ронять весь recall-лист — остальные задачи остаются на месте.
+    try {
+      final courses = await _ref
+          .read(coursesRepositoryProvider)
+          .openAndRecent();
+      final points =
+          <
+            ({
+              String patientId,
+              String patientName,
+              String? phone,
+              String dueIso,
+              String regimen,
+            })
+          >[];
+      for (final c in courses) {
+        for (final p in coursePoints(c)) {
+          if (p.kind != kPointSvr12) continue;
+          points.add((
+            patientId: c.patientId,
+            patientName: c.patientName,
+            // Телефон в курсе не денормализован: его возьмут из карты при
+            // звонке. Подставлять сюда пусто честнее, чем гадать.
+            phone: null,
+            dueIso: p.dueIso,
+            regimen: c.regimen,
+          ));
+        }
+      }
+      tasks.addAll(buildSvr12Tasks(points: points, today: today));
+    } catch (e) {
+      debugPrint('followup: курсы терапии недоступны: $e');
+    }
+
+    // Пересортировка после слияния двух источников: просроченное вперёд.
+    tasks.sort((a, b) => b.daysLate.compareTo(a.daysLate));
+    return tasks;
   }
 }
 

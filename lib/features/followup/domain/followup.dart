@@ -29,6 +29,15 @@ enum FollowUpKind {
 
   /// АФП-скрининг гепатоцеллюлярной карциномы при выраженном фиброзе.
   afpScreening,
+
+  /// SVR12 — ПЦР через 12 недель после окончания противовирусной терапии.
+  ///
+  /// Единственная точка, которая не выводится из истории анализов: она
+  /// привязана к КУРСУ терапии, а не к предыдущему исследованию. Пациент допил
+  /// таблетки, чувствует себя хорошо и перестаёт ходить — а без этого анализа
+  /// врач не имеет права назвать его излеченным, при том что лечение уже
+  /// проведено и оплачено.
+  svr12,
 }
 
 extension FollowUpKindInfo on FollowUpKind {
@@ -37,6 +46,7 @@ extension FollowUpKindInfo on FollowUpKind {
     FollowUpKind.viralLoad => 'Контроль вирусной нагрузки (ПЦР)',
     FollowUpKind.transaminases => 'Контроль АЛТ/АСТ',
     FollowUpKind.afpScreening => 'АФП-скрининг ГЦК',
+    FollowUpKind.svr12 => 'ПЦР SVR12 — подтверждение излечения',
   };
 
   /// Интервал наблюдения в месяцах.
@@ -49,6 +59,10 @@ extension FollowUpKindInfo on FollowUpKind {
     FollowUpKind.viralLoad => 6,
     FollowUpKind.transaminases => 6,
     FollowUpKind.afpScreening => 6,
+    // SVR12 не «через N месяцев после прошлого раза»: его дата берётся из
+    // курса терапии (окончание + 12 недель), а не считается от предыдущего
+    // анализа. Значение здесь техническое и в расчёте не участвует.
+    FollowUpKind.svr12 => 0,
   };
 }
 
@@ -144,6 +158,58 @@ class PatientObservations {
   final String? lastViralLoadIso;
   final String? lastTransaminaseIso;
   final String? lastAfpIso;
+}
+
+/// Строит задачи SVR12 из завершённых курсов терапии.
+///
+/// Отдельная функция, а не ветка в [buildFollowUpTasks]: остальные задачи
+/// выводятся из истории ИССЛЕДОВАНИЙ («давно не делали»), а SVR12 привязан к
+/// КУРСУ («прошло 12 недель после окончания терапии»). Смешать их в одном
+/// цикле — значит начать считать дату SVR12 от последнего ПЦР, а это уже
+/// другая, неверная дата.
+///
+/// [points] — контрольные точки курсов (см. `coursePoints`): прерванные курсы
+/// туда не попадают, потому что SVR12 для них не определён.
+List<FollowUpTask> buildSvr12Tasks({
+  required List<
+    ({
+      String patientId,
+      String patientName,
+      String? phone,
+      String dueIso,
+      String regimen,
+    })
+  >
+  points,
+  required DateTime today,
+  int horizonDays = 30,
+}) {
+  final out = <FollowUpTask>[];
+  for (final p in points) {
+    final due = DateTime.tryParse(p.dueIso);
+    if (due == null) continue;
+    final daysLate = DateTime(
+      today.year,
+      today.month,
+      today.day,
+    ).difference(DateTime(due.year, due.month, due.day)).inDays;
+    if (daysLate < -horizonDays) continue; // ещё рано звать
+    out.add(
+      FollowUpTask(
+        patientId: p.patientId,
+        patientName: p.patientName,
+        phone: p.phone,
+        kind: FollowUpKind.svr12,
+        // «Последний раз» для SVR12 — это окончание терапии: именно от него
+        // отсчитывается срок, и именно его называют пациенту.
+        lastDateIso: p.dueIso,
+        dueDateIso: p.dueIso,
+        daysLate: daysLate,
+        note: p.regimen,
+      ),
+    );
+  }
+  return out;
 }
 
 /// Строит recall-лист.

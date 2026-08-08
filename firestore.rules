@@ -502,6 +502,50 @@ service cloud.firestore {
       return request.resource.data.diff(resource.data).affectedKeys();
     }
 
+    // ---- курсы противовирусной терапии ----
+    // Курс — медицинская запись: он определяет тактику лечения и дату SVR12,
+    // по которой судят об излечении. Схему, длительность и дату начала после
+    // создания менять НЕЛЬЗЯ: сдвиг любой из них смещает контрольные точки, и
+    // пациента позовут на анализ не вовремя — то есть результат станет
+    // непригодным для суждения. Ошибку исправляют новым курсом.
+    //
+    // Правка ровно одна — смена статуса по маршруту
+    // planned → active | stopped, active → completed | stopped.
+    // Из completed и stopped выхода нет: курс это свершившийся факт лечения,
+    // повторную терапию оформляют отдельным курсом.
+    match /treatment_courses/{id} {
+      allow read: if hasPerm('patients.read') && (sameClinic() || isPlatform());
+      // Назначает врач — терапию не выписывает регистратура.
+      allow create: if hasPerm('encounters.write')
+        && request.resource.data.status == 'planned'
+        && request.resource.data.patient_id is string
+        && request.resource.data.patient_id != ''
+        && request.resource.data.weeks is int
+        && request.resource.data.weeks > 0
+        && request.resource.data.weeks <= 72
+        && request.resource.data.regimen is string
+        && request.resource.data.regimen != ''
+        && createSameClinic();
+      allow update: if hasPerm('encounters.write')
+        && sameClinic() && createSameClinic()
+        && request.resource.data.regimen == resource.data.regimen
+        && request.resource.data.weeks == resource.data.weeks
+        && request.resource.data.start_iso == resource.data.start_iso
+        && request.resource.data.patient_id == resource.data.patient_id
+        && (
+          (resource.data.status == 'planned'
+            && request.resource.data.status in ['active', 'stopped'])
+          || (resource.data.status == 'active'
+            && request.resource.data.status in ['completed', 'stopped'])
+        )
+        // Прерывание — только с причиной: оно меняет тактику лечения, и
+        // «почему» здесь важнее самого факта.
+        && (request.resource.data.status != 'stopped'
+            || request.resource.data.get('stop_reason', '').size() >= 3);
+      // Медицинская запись не удаляется даже супер-админом.
+      allow delete: if false;
+    }
+
     // ---- зарплата: начисление процента специалисту ----
     // Идентификатор документа собирается из клиники, специалиста и периода
     // (см. payoutDocId), поэтому повторное начисление за тот же месяц

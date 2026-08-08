@@ -1660,3 +1660,127 @@ describe('Зарплата: процент специалиста', () => {
     );
   });
 });
+
+describe('Курсы противовирусной терапии', () => {
+  // Курс определяет дату SVR12, по которой судят об излечении. Сдвиг схемы,
+  // длительности или даты начала смещает контрольные точки, и пациента позовут
+  // на анализ не вовремя — результат станет непригодным для суждения.
+  const course = (over = {}) => ({
+    clinic_id: CLINIC_A,
+    patient_id: 'pat-1',
+    patient_name: 'Иванов',
+    regimen: 'Софосбувир 400 мг + даклатасвир 60 мг',
+    weeks: 12,
+    start_iso: '2026-01-01',
+    status: 'planned',
+    created_by: 'doctorA',
+    ...over,
+  });
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      await setDoc(doc(db, 'treatment_courses', 'tc-planned'), course());
+      await setDoc(doc(db, 'treatment_courses', 'tc-active'),
+        course({ status: 'active' }));
+      await setDoc(doc(db, 'treatment_courses', 'tc-active2'),
+        course({ status: 'active' }));
+      await setDoc(doc(db, 'treatment_courses', 'tc-done'),
+        course({ status: 'completed' }));
+      await setDoc(doc(db, 'treatment_courses', 'tc-b'),
+        course({ clinic_id: CLINIC_B }));
+    });
+  });
+
+  it('врач назначает курс', async () => {
+    await assertSucceeds(
+      setDoc(doc(ctx('doctorA'), 'treatment_courses', 'tc-new'), course()),
+    );
+  });
+
+  it('регистратура терапию не выписывает', async () => {
+    await assertFails(
+      setDoc(doc(ctx('regA'), 'treatment_courses', 'tc-reg'),
+        course({ created_by: 'regA' })),
+    );
+  });
+
+  it('опечатка в числе недель отклоняется', async () => {
+    // 120 вместо 12 сдвинуло бы SVR12 на годы вперёд.
+    await assertFails(
+      setDoc(doc(ctx('doctorA'), 'treatment_courses', 'tc-typo'),
+        course({ weeks: 120 })),
+    );
+    await assertFails(
+      setDoc(doc(ctx('doctorA'), 'treatment_courses', 'tc-zero'),
+        course({ weeks: 0 })),
+    );
+  });
+
+  it('курс нельзя создать сразу завершённым', async () => {
+    await assertFails(
+      setDoc(doc(ctx('doctorA'), 'treatment_courses', 'tc-pre'),
+        course({ status: 'completed' })),
+    );
+  });
+
+  it('схему, длительность и дату начала переписать нельзя', async () => {
+    await assertFails(
+      updateDoc(doc(ctx('doctorA'), 'treatment_courses', 'tc-active'), {
+        status: 'completed', weeks: 24,
+      }),
+    );
+    await assertFails(
+      updateDoc(doc(ctx('doctorA'), 'treatment_courses', 'tc-active'), {
+        status: 'completed', start_iso: '2026-05-01',
+      }),
+    );
+    await assertFails(
+      updateDoc(doc(ctx('doctorA'), 'treatment_courses', 'tc-active'), {
+        status: 'completed', regimen: 'Другая схема',
+      }),
+    );
+  });
+
+  it('курс завершается из «идёт»', async () => {
+    await assertSucceeds(
+      updateDoc(doc(ctx('doctorA'), 'treatment_courses', 'tc-active'), {
+        status: 'completed',
+      }),
+    );
+  });
+
+  it('прервать можно только с причиной', async () => {
+    await assertFails(
+      updateDoc(doc(ctx('doctorA'), 'treatment_courses', 'tc-active2'), {
+        status: 'stopped',
+      }),
+    );
+    await assertSucceeds(
+      updateDoc(doc(ctx('doctorA'), 'treatment_courses', 'tc-active2'), {
+        status: 'stopped', stop_reason: 'непереносимость препарата',
+      }),
+    );
+  });
+
+  it('завершённый курс не «воскресает»', async () => {
+    // Повторную терапию оформляют новым курсом, а не правкой старого.
+    await assertFails(
+      updateDoc(doc(ctx('doctorA'), 'treatment_courses', 'tc-done'), {
+        status: 'active',
+      }),
+    );
+  });
+
+  it('курс не удаляется даже супер-админом', async () => {
+    await assertFails(
+      deleteDoc(doc(ctx('root'), 'treatment_courses', 'tc-done')),
+    );
+  });
+
+  it('чужая клиника курс не видит', async () => {
+    await assertFails(
+      getDoc(doc(ctx('doctorA'), 'treatment_courses', 'tc-b')),
+    );
+  });
+});

@@ -263,4 +263,64 @@ void main() {
       expect(obs.lastFibrosisStage, isNull);
     });
   });
+
+  group('SVR12 из курса терапии', () {
+    ({
+      String patientId,
+      String patientName,
+      String? phone,
+      String dueIso,
+      String regimen,
+    })
+    point(String dueIso) => (
+      patientId: 'p1',
+      patientName: 'Иванов',
+      phone: '+996700123456',
+      dueIso: dueIso,
+      regimen: 'Софосбувир + даклатасвир',
+    );
+
+    test('просроченный SVR12 попадает в лист', () {
+      final t = buildSvr12Tasks(
+        points: [point('2026-06-18')],
+        today: DateTime(2026, 7, 1),
+      );
+      expect(t.single.kind, FollowUpKind.svr12);
+      expect(t.single.daysLate, 13);
+      expect(t.single.isOverdue, isTrue);
+    });
+
+    test('срок в пределах горизонта — зовём заранее', () {
+      final t = buildSvr12Tasks(
+        points: [point('2026-07-10')],
+        today: DateTime(2026, 7, 1),
+      );
+      expect(t.single.daysLate, -9);
+      expect(t.single.isOverdue, isFalse);
+    });
+
+    test('слишком далёкий срок пока не тревожит', () {
+      final t = buildSvr12Tasks(
+        points: [point('2026-12-01')],
+        today: DateTime(2026, 7, 1),
+      );
+      expect(t, isEmpty);
+    });
+
+    test('схема терапии подсказывает, о чём звонок', () {
+      final t = buildSvr12Tasks(
+        points: [point('2026-06-18')],
+        today: DateTime(2026, 7, 1),
+      );
+      expect(t.single.note, contains('Софосбувир'));
+    });
+
+    test('битая дата не роняет расчёт', () {
+      final t = buildSvr12Tasks(
+        points: [point('не дата')],
+        today: DateTime(2026, 7, 1),
+      );
+      expect(t, isEmpty);
+    });
+  });
 }
