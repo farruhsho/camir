@@ -1,0 +1,142 @@
+import 'package:cadmir/core/search/patient_search_index.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  group('Нормализация', () {
+    test('ё и е — одна буква', () {
+      // Фамилию Алёшин пишут и так, и так; требовать угадать написание значит
+      // заставить регистратора завести дубль.
+      expect(normalizeForSearch('Алёшин'), 'алешин');
+      expect(normalizeForSearch('АЛЕШИН'), 'алешин');
+    });
+
+    test('дефис и лишние пробелы схлопываются', () {
+      expect(normalizeForSearch('Иванова-Петрова'), 'иванова петрова');
+      expect(normalizeForSearch('  Иван   Иванов '), 'иван иванов');
+    });
+
+    test('пустая строка остаётся пустой', () {
+      expect(normalizeForSearch('   '), '');
+      expect(searchTokens('  '), isEmpty);
+    });
+  });
+
+  group('Префиксы карты', () {
+    test('фамилия даёт префиксы от двух символов', () {
+      final p = buildPatientSearchPrefixes(fullName: 'Иванов');
+      expect(p, containsAll(<String>['ив', 'ива', 'иван', 'иванов']));
+      expect(p.contains('и'), isFalse, reason: 'один символ бесполезен');
+    });
+
+    test('каждое слово индексируется отдельно', () {
+      // Ищут и по фамилии, и по имени.
+      final p = buildPatientSearchPrefixes(fullName: 'Иванов Пётр');
+      expect(p, contains('иванов'));
+      expect(p, contains('петр'));
+    });
+
+    test('телефон индексируется по локальной части', () {
+      final p = buildPatientSearchPrefixes(
+        fullName: 'Иванов',
+        phone: '+996700123456',
+      );
+      expect(p, contains('700123456'));
+      expect(p, contains('70'));
+    });
+
+    test('по последним цифрам телефона тоже находится', () {
+      // Пациент помнит наизусть именно хвост номера.
+      final p = buildPatientSearchPrefixes(
+        fullName: 'Иванов',
+        phone: '+996700123456',
+      );
+      expect(p, contains('3456'));
+      expect(p, contains('123456'));
+    });
+
+    test('номер карты в префиксы НЕ кладётся', () {
+      // При правке карты mrn в аргументы не передаётся, и пересчёт молча
+      // выкинул бы его из индекса. Номер ищется точным запросом.
+      final p = buildPatientSearchPrefixes(fullName: 'Иванов');
+      expect(p.any((x) => RegExp(r'^\d+$').hasMatch(x)), isFalse);
+    });
+
+    test('размер массива ограничен потолком', () {
+      // Каждый элемент — отдельная запись индекса, то есть цена сохранения.
+      final p = buildPatientSearchPrefixes(
+        fullName: 'Иванов Петров Сидоров Кузнецов Смирнов Васильев Попов',
+        phone: '+996700123456',
+      );
+      expect(p.length, lessThanOrEqualTo(kMaxSearchPrefixes));
+    });
+
+    test('пустая карта даёт пустой индекс', () {
+      expect(buildPatientSearchPrefixes(fullName: ''), isEmpty);
+    });
+  });
+
+  group('Разбор запроса', () {
+    test('короткий запрос отвергается отдельно от «не найдено»', () {
+      // Это разные ответы, и путать их нельзя.
+      expect(searchNeedle('и'), isNull);
+      expect(searchNeedle(' '), isNull);
+      expect(searchNeedle('ив'), 'ив');
+    });
+
+    test('телефон в любом формате приводится к локальной части', () {
+      // Иначе «0700 12 34 56» не найдёт карту с «+996700123456».
+      expect(searchNeedle('+996700123456'), '700123456');
+      expect(searchNeedle('0700 12 34 56'), '700123456');
+      expect(searchNeedle('700123456'), '700123456');
+    });
+
+    test('хвост номера ищется как есть', () {
+      expect(searchNeedle('3456'), '3456');
+    });
+
+    test('запрос из нескольких слов сужается по первому', () {
+      // Firestore разрешает один array-contains на запрос: остальное досеет
+      // клиент внутри полной выборки по первому слову.
+      expect(searchNeedle('Иванов Иван'), 'иванов');
+      expect(needsClientRefine('Иванов Иван'), isTrue);
+      expect(needsClientRefine('Иванов'), isFalse);
+    });
+  });
+
+  group('Досеивание по всем словам', () {
+    test('карта подходит, когда совпали все слова запроса', () {
+      expect(
+        matchesAllTokens(
+          fullName: 'Иванов Иван Петрович',
+          query: 'иванов иван',
+        ),
+        isTrue,
+      );
+    });
+
+    test('карта не подходит, если одно слово не совпало', () {
+      expect(
+        matchesAllTokens(fullName: 'Иванов Пётр', query: 'иванов иван'),
+        isFalse,
+      );
+    });
+
+    test('ё в карте и е в запросе совпадают', () {
+      expect(
+        matchesAllTokens(fullName: 'Алёшин Пётр', query: 'алешин'),
+        isTrue,
+      );
+    });
+
+    test('хвост телефона совпадает', () {
+      expect(
+        matchesAllTokens(
+          fullName: 'Иванов',
+          phone: '+996700123456',
+          query: '3456',
+        ),
+        isTrue,
+      );
+    });
+  });
+}

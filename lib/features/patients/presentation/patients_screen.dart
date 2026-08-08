@@ -43,6 +43,15 @@ final patientsListProvider = FutureProvider.autoDispose<List<Patient>>((
   return page.items;
 });
 
+/// Сколько карт ещё не попало в поисковый индекс.
+///
+/// Сторож против НОВОЙ тихой лжи: после перехода на серверный поиск старые
+/// карты перестают находиться, и без этой плашки поиск выглядел бы полным,
+/// будучи слепым к части картотеки.
+final unindexedCountProvider = FutureProvider.autoDispose<int?>(
+  (ref) => ref.watch(patientsRepositoryProvider).unindexedCount(),
+);
+
 /// Ключ семейства историй пациента: id карты + ФИО (записи Фиброскана/Анализов
 /// могут быть привязаны к карте по `patient_id` либо только по совпадению ФИО).
 typedef _PatientKey = ({String id, String fullName});
@@ -130,6 +139,76 @@ class _PatientsScreenState extends ConsumerState<PatientsScreen> {
     );
   }
 
+  /// Плашка «часть карт не в поиске».
+  ///
+  /// Пока она висит, поиск сам говорит о своей неполноте. Молчать здесь нельзя:
+  /// регистратор, не нашедший карту, заведёт дубль — и не узнает, что карта
+  /// была, просто не проиндексирована.
+  Widget _reindexBanner() {
+    final n = ref.watch(unindexedCountProvider).valueOrNull;
+    if (n == null || n <= 0) return const SizedBox.shrink();
+    final canFix =
+        ref.read(authControllerProvider).user?.can('patients.update') ?? false;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+      child: Container(
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: AppColors.amberBg,
+          borderRadius: BorderRadius.circular(AppColors.rField),
+        ),
+        child: Row(
+          children: [
+            Expanded(
+              child: Text(
+                '$n карт не попали в поисковый индекс — поиск их не найдёт. '
+                'Это карты, заведённые до появления индекса.',
+                style: const TextStyle(fontSize: 12, color: AppColors.amber),
+              ),
+            ),
+            if (canFix)
+              TextButton(
+                onPressed: _reindexing ? null : _reindex,
+                child: Text(_reindexing ? 'Идёт…' : 'Переиндексировать'),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  bool _reindexing = false;
+
+  /// Переиндексация пачками, пока не кончатся непроиндексированные карты.
+  Future<void> _reindex() async {
+    setState(() => _reindexing = true);
+    final messenger = ScaffoldMessenger.of(context);
+    var total = 0;
+    try {
+      // Цикл, а не один проход: пачка ограничена, а картотека может быть
+      // больше. Останавливаемся, когда очередная пачка ничего не изменила.
+      while (true) {
+        final done = await ref.read(patientsRepositoryProvider).reindex();
+        if (done == 0) break;
+        total += done;
+      }
+      ref.invalidate(unindexedCountProvider);
+      ref.invalidate(patientsListProvider);
+      messenger.showSnackBar(
+        SnackBar(content: Text('Переиндексировано карт: $total')),
+      );
+    } catch (e) {
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(friendlyError(e)),
+          backgroundColor: AppColors.red,
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _reindexing = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final patients = ref.watch(patientsListProvider);
@@ -170,6 +249,7 @@ class _PatientsScreenState extends ConsumerState<PatientsScreen> {
               ),
             ),
             _cohortBar(),
+            _reindexBanner(),
             Expanded(
               child: AsyncValueWidget<List<Patient>>(
                 value: stable,
@@ -231,7 +311,9 @@ class _PatientsScreenState extends ConsumerState<PatientsScreen> {
           Padding(
             padding: const EdgeInsets.only(right: 8),
             child: ChoiceChip(
-              label: Text('Все · ${all.length}'),
+              // «Загружено N», а не «Все N»: экран тянет первые 300 карт, и
+              // называть это «всеми» — врать при большей картотеке.
+              label: Text('Загружено · ${all.length}'),
               selected: _cohort == null,
               onSelected: (_) => setState(() => _cohort = null),
             ),

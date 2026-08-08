@@ -1,4 +1,5 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:flutter/foundation.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -7,7 +8,28 @@ import '../../../core/constants/search.dart';
 import '../../../core/network/page.dart';
 import '../../../core/utils/input_formatters.dart';
 import '../../audit/data/audit_repository.dart';
+import '../../../core/search/patient_search_index.dart';
 import '../domain/patient.dart';
+
+/// Результат поиска по картотеке.
+class PatientSearchResult {
+  const PatientSearchResult({
+    required this.items,
+    required this.truncated,
+    required this.tooShort,
+  });
+
+  final List<Patient> items;
+
+  /// Совпадений больше, чем показано. Экран ОБЯЗАН это сказать: молчаливое
+  /// усечение — то, из-за чего заводят дубли карт.
+  final bool truncated;
+
+  /// Запрос короче минимума. Это НЕ «не найдено», и ответ должен быть другим.
+  final bool tooShort;
+
+  bool get isEmpty => items.isEmpty && !tooShort;
+}
 
 final patientsRepositoryProvider = Provider<PatientsRepository>(
   (ref) => PatientsRepository(FirebaseFirestore.instance),
@@ -39,6 +61,113 @@ class PatientsRepository {
   /// ([kSearchScanCeiling]), фильтруем его и лишь потом отдаём первые [limit]
   /// совпадений. Тот же приём применён в журналах анализов и фиброскана — см.
   /// `lib/core/constants/search.dart`.
+  /// Результат поиска вместе с признаком «показано не всё».
+  ///
+  /// Раньше `list()` резал совпадения `.take(limit)` и молчал: при двенадцати
+  /// однофамильцах регистратор видел восемь и заводил дубль. Теперь количество
+  /// сверх лимита возвращается явно, и экран обязан о нём сказать.
+  Future<PatientSearchResult> search({
+    required String query,
+    int limit = 8,
+  }) async {
+    final needle = searchNeedle(query);
+    if (needle == null) {
+      return const PatientSearchResult(
+        items: <Patient>[],
+        truncated: false,
+        tooShort: true,
+      );
+    }
+
+    // Берём на одну запись больше лимита: так видно, что совпадений больше,
+    // не платя за подсчёт всех.
+    final snap = await _col
+        .where('clinic_id', isEqualTo: ClinicScope.current)
+        .where('search_prefixes', arrayContains: needle)
+        .limit(limit + 1)
+        .get();
+
+    var items = snap.docs
+        .map((d) => Patient.fromMap({...d.data(), 'id': d.id}))
+        .toList();
+
+    // Запрос из нескольких слов Firestore сузить не может (один
+    // array-contains), поэтому второе слово применяется к полной выборке по
+    // первому.
+    if (needsClientRefine(query)) {
+      items = items
+          .where(
+            (p) => matchesAllTokens(
+              fullName: p.fullName,
+              phone: p.phone,
+              query: query,
+            ),
+          )
+          .toList();
+    }
+
+    final truncated = items.length > limit;
+    return PatientSearchResult(
+      items: truncated ? items.sublist(0, limit) : items,
+      truncated: truncated,
+      tooShort: false,
+    );
+  }
+
+  /// Сколько карт ещё не проиндексировано.
+  ///
+  /// Сторож против НОВОЙ тихой лжи: после перехода на индекс старые карты
+  /// перестают находиться, и без этой проверки поиск выглядел бы полным, будучи
+  /// слепым к половине картотеки. Возвращает `null`, если посчитать не вышло —
+  /// тогда экран молчит, а не выдумывает ноль.
+  Future<int?> unindexedCount() async {
+    try {
+      final all = await _col
+          .where('clinic_id', isEqualTo: ClinicScope.current)
+          .count()
+          .get();
+      final indexed = await _col
+          .where('clinic_id', isEqualTo: ClinicScope.current)
+          .where('search_v', isEqualTo: kSearchIndexVersion)
+          .count()
+          .get();
+      final total = all.count ?? 0;
+      final ok = indexed.count ?? 0;
+      return total - ok;
+    } catch (e) {
+      debugPrint('patients: счётчик индекса недоступен: $e');
+      return null;
+    }
+  }
+
+  /// Переиндексирует карты без индекса. Возвращает, сколько обработано.
+  ///
+  /// Пачками: у Firestore ограничение в 500 операций на батч, а картотека
+  /// может быть больше.
+  Future<int> reindex({int batchSize = 200}) async {
+    final snap = await _col
+        .where('clinic_id', isEqualTo: ClinicScope.current)
+        .limit(batchSize)
+        .get();
+    var done = 0;
+    final batch = _db.batch();
+    for (final d in snap.docs) {
+      final data = d.data();
+      if (data['search_v'] == kSearchIndexVersion) continue;
+      final p = Patient.fromMap({...data, 'id': d.id});
+      batch.update(d.reference, <String, dynamic>{
+        'search_prefixes': buildPatientSearchPrefixes(
+          fullName: p.fullName,
+          phone: p.phone,
+        ).toList(),
+        'search_v': kSearchIndexVersion,
+      });
+      done++;
+    }
+    if (done > 0) await batch.commit();
+    return done;
+  }
+
   Future<Page<Patient>> list({String? q, int limit = 200}) async {
     final needle = q?.trim().toLowerCase() ?? '';
     final fetchLimit = needle.isEmpty ? limit : kSearchScanCeiling;
@@ -160,6 +289,15 @@ class PatientsRepository {
       'birth_year': year,
       if (birthDate != null) 'birth_date': _isoDate(birthDate),
       if (_clean(phone) != null) 'phone': _clean(phone),
+      // Поисковый индекс. Пишется в ОБОИХ путях записи карты — пропуск хотя бы
+      // одного сделал бы карту невидимой для поиска молча.
+      'search_prefixes': buildPatientSearchPrefixes(
+        fullName:
+            '${lastName.trim()} ${firstName.trim()} '
+            '${_clean(middleName) ?? ''}',
+        phone: _clean(phone),
+      ).toList(),
+      'search_v': kSearchIndexVersion,
       // Согласие на сообщения: null не пишем — «не спрашивали» это
       // отсутствие поля, а не сохранённое «нет».
       'messaging_consent': ?messagingConsent,
@@ -225,6 +363,13 @@ class PatientsRepository {
       'birth_year': year,
       if (birthDate != null) 'birth_date': _isoDate(birthDate),
       'phone': _clean(phone),
+      'search_prefixes': buildPatientSearchPrefixes(
+        fullName:
+            '${lastName.trim()} ${firstName.trim()} '
+            '${_clean(middleName) ?? ''}',
+        phone: _clean(phone),
+      ).toList(),
+      'search_v': kSearchIndexVersion,
       // На правке карты согласие пишем всегда, включая явное «нет»:
       // отказ пациента — это факт, который должен сохраниться.
       'messaging_consent': messagingConsent ?? FieldValue.delete(),

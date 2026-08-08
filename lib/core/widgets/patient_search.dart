@@ -68,12 +68,17 @@ class _PatientSearchDialogState extends ConsumerState<_PatientSearchDialog> {
     }
     setState(() => _loading = true);
     try {
-      final page = await ref
+      // Серверный поиск по индексу префиксов: находит по ВСЕЙ картотеке
+      // независимо от возраста карты. Прежний `list()` тянул последние 2000
+      // карт и молча резал совпадения до восьми.
+      final res = await ref
           .read(patientsRepositoryProvider)
-          .list(q: needle, limit: 8);
+          .search(query: needle, limit: 8);
       if (mounted) {
         setState(() {
-          _results = page.items;
+          _results = res.items;
+          _truncated = res.truncated;
+          _tooShort = res.tooShort;
           _searched = true;
         });
       }
@@ -81,12 +86,46 @@ class _PatientSearchDialogState extends ConsumerState<_PatientSearchDialog> {
       if (mounted) {
         setState(() {
           _results = const <Patient>[];
+          _truncated = false;
+          _tooShort = false;
           _searched = true;
         });
       }
     } finally {
       if (mounted) setState(() => _loading = false);
     }
+  }
+
+  /// Совпадений больше, чем показано.
+  bool _truncated = false;
+
+  /// Запрос короче минимума — это НЕ «не найдено».
+  bool _tooShort = false;
+
+  /// Пояснение под списком. Показывается ТОЛЬКО когда есть что сказать: если
+  /// печатать его всегда, его перестанут читать ровно к тому моменту, когда
+  /// оно станет важным.
+  Widget _notice() {
+    if (_tooShort) {
+      return const Padding(
+        padding: EdgeInsets.only(top: 8),
+        child: Text(
+          'Введите не менее двух символов.',
+          style: TextStyle(fontSize: 12, color: AppColors.sub),
+        ),
+      );
+    }
+    if (_truncated) {
+      return const Padding(
+        padding: EdgeInsets.only(top: 8),
+        child: Text(
+          'Показаны первые 8 — совпадений больше. Уточните фамилию, добавьте '
+          'имя или введите последние цифры телефона.',
+          style: TextStyle(fontSize: 12, color: AppColors.amber),
+        ),
+      );
+    }
+    return const SizedBox.shrink();
   }
 
   @override
@@ -112,6 +151,7 @@ class _PatientSearchDialogState extends ConsumerState<_PatientSearchDialog> {
             ),
             const SizedBox(height: 8),
             Expanded(child: _body()),
+            _notice(),
           ],
         ),
       ),
