@@ -1967,3 +1967,74 @@ describe('Реестр оборудования', () => {
     );
   });
 });
+
+describe('Справочник поставщиков', () => {
+  const sup = (over = {}) => ({
+    clinic_id: CLINIC_A,
+    name: 'ОсОО МедТех',
+    archived: false,
+    created_by: 'storekeeperA',
+    ...over,
+  });
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      await setDoc(doc(db, 'suppliers', 'sup-1'), sup());
+      await setDoc(doc(db, 'suppliers', 'sup-b'), sup({ clinic_id: CLINIC_B }));
+    });
+  });
+
+  it('кладовщик заводит поставщика', async () => {
+    await assertSucceeds(
+      setDoc(doc(ctx('storekeeperA'), 'suppliers', 'sup-new'),
+        sup({ name: 'Фарм Групп' })),
+    );
+  });
+
+  it('поставщик без названия не заводится', async () => {
+    await assertFails(
+      setDoc(doc(ctx('storekeeperA'), 'suppliers', 'sup-empty'),
+        sup({ name: '' })),
+    );
+  });
+
+  it('название переписать нельзя', async () => {
+    // В партиях лежит СНИМОК названия: правка здесь создала бы расхождение
+    // между справочником и историей приходов. Ошибку исправляют архивом.
+    await assertFails(
+      updateDoc(doc(ctx('storekeeperA'), 'suppliers', 'sup-1'), {
+        name: 'Другое ОсОО',
+      }),
+    );
+  });
+
+  it('телефон и архив править можно', async () => {
+    await assertSucceeds(
+      updateDoc(doc(ctx('storekeeperA'), 'suppliers', 'sup-1'), {
+        phone: '+996700123456',
+      }),
+    );
+    await assertSucceeds(
+      updateDoc(doc(ctx('storekeeperA'), 'suppliers', 'sup-1'), {
+        archived: true,
+      }),
+    );
+  });
+
+  it('лаборант видит поставщиков, но не правит', async () => {
+    // Телефон нужен тому, кто увидел «мало на складе».
+    await assertSucceeds(getDoc(doc(ctx('nurseA'), 'suppliers', 'sup-1')));
+    await assertFails(
+      updateDoc(doc(ctx('nurseA'), 'suppliers', 'sup-1'), { phone: '000' }),
+    );
+  });
+
+  it('чужая клиника поставщика не видит и не заводит', async () => {
+    await assertFails(getDoc(doc(ctx('storekeeperA'), 'suppliers', 'sup-b')));
+    await assertFails(
+      setDoc(doc(ctx('storekeeperA'), 'suppliers', 'sup-cross'),
+        sup({ clinic_id: CLINIC_B })),
+    );
+  });
+});

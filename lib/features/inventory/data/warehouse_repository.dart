@@ -216,6 +216,7 @@ class WarehouseRepository {
     num? unitCost,
     String? expiry,
     String? supplier,
+    String? supplierId,
     String? invoice,
   }) async {
     final isIn = kind == WarehouseMovement.kIn;
@@ -270,6 +271,7 @@ class WarehouseRepository {
           'unit_cost': ?unitCost,
           'expiry': ?_blankToNull(expiry),
           'supplier': ?_blankToNull(supplier),
+          'supplier_id': ?_blankToNull(supplierId),
           'invoice': ?_blankToNull(invoice),
           'date': date,
           'created_by': uid,
@@ -598,6 +600,7 @@ class WarehouseRepository {
       unitCost: data['unit_cost'] as num?,
       expiry: data['expiry'] as String?,
       supplier: data['supplier'] as String?,
+      supplierId: data['supplier_id'] as String?,
       invoice: data['invoice'] as String?,
       date: (data['date'] as String?) ?? '',
       createdAt: (data['created_at'] as Timestamp?)?.toDate(),

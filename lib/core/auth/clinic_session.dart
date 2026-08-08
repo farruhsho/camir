@@ -8,6 +8,7 @@ import '../../features/dashboard/data/dashboard_repository.dart';
 import '../../features/fibroscan/data/fibroscan_repository.dart';
 import '../../features/fibroscan_refs/data/fibroscan_refs_repository.dart';
 import '../../features/inventory/data/categories_repository.dart';
+import '../../features/inventory/data/suppliers_repository.dart';
 import '../../features/inventory/data/warehouse_repository.dart';
 import '../../features/patients/presentation/patients_screen.dart';
 import '../../features/payments/data/cash_repository.dart';
@@ -44,6 +45,7 @@ final List<ProviderOrFamily> kClinicScopedProviders = <ProviderOrFamily>[
   warehouseStockProvider,
   warehouseMovementsProvider,
   productCategoriesProvider,
+  suppliersProvider,
   analysisTypesProvider,
   activeAnalysisTypesProvider,
   fibroRefsProvider,

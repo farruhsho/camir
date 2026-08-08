@@ -17,6 +17,7 @@ class StockBatch {
     this.unitCost,
     this.expiry,
     this.supplier,
+    this.supplierId,
     this.invoice,
     required this.date,
     this.createdAt,
@@ -42,7 +43,17 @@ class StockBatch {
   /// у партии.
   final String? expiry;
 
+  /// Название поставщика — СНИМОК на момент прихода, а не ссылка.
+  ///
+  /// Переименование поставщика в справочнике не должно задним числом
+  /// переписывать, у кого куплена мартовская партия: приход это исторический
+  /// документ. Поэтому имя дублируется рядом с [supplierId], а не берётся
+  /// join-ом.
   final String? supplier;
+
+  /// Ссылка на `suppliers/{id}`. `null` у партий, оприходованных до появления
+  /// справочника, — они продолжают читаться по одному только имени.
+  final String? supplierId;
 
   /// Номер накладной/счёта поставщика — чтобы приход можно было сверить.
   final String? invoice;
@@ -67,6 +78,7 @@ class StockBatch {
     unitCost: unitCost,
     expiry: expiry,
     supplier: supplier,
+    supplierId: supplierId,
     invoice: invoice,
     date: date,
     createdAt: createdAt,

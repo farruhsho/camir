@@ -14,7 +14,9 @@ import '../../../core/widgets/koz_widgets.dart';
 import '../../auth/application/auth_controller.dart';
 import '../data/categories_repository.dart';
 import '../data/warehouse_repository.dart';
+import '../data/suppliers_repository.dart';
 import '../domain/stock_batch.dart';
+import '../domain/supplier.dart';
 import '../domain/warehouse_movement.dart';
 import '../domain/warehouse_product.dart';
 import 'warehouse_pdf.dart';
@@ -380,6 +382,24 @@ class _ProductTile extends ConsumerWidget {
     }
     if (!context.mounted) return;
     final open = batches.where((b) => !b.isEmpty).toList();
+
+    // Телефон берём у поставщика ПОСЛЕДНЕЙ партии: у него и заказывали в
+    // прошлый раз. Легаси-партии без supplier_id телефона не дают — и это
+    // честнее, чем угадывать поставщика по совпадению названия.
+    String? supplierPhone;
+    final lastWithSupplier = batches
+        .where((b) => b.supplierId != null)
+        .firstOrNull;
+    if (lastWithSupplier != null) {
+      final suppliers =
+          ref.read(suppliersProvider).valueOrNull ?? const <Supplier>[];
+      final s = suppliers
+          .where((x) => x.id == lastWithSupplier.supplierId)
+          .firstOrNull;
+      if (s?.phone != null) {
+        supplierPhone = '${s!.name} · ${s.phone}';
+      }
+    }
     final valuation = valuateBatches(batches);
     final avg = averageUnitCost(batches);
     final recent =
@@ -415,6 +435,11 @@ class _ProductTile extends ConsumerWidget {
       if (p.updatedAt != null)
         DetailRow('Обновлён', _fmtDateTime(p.updatedAt!)),
       DetailRow('ID', p.id),
+      // Кому звонить, когда кончается. Показываем ТОЛЬКО при малом остатке:
+      // в остальное время это лишняя строка, а справочник ради экономии
+      // набора текста никто бы не завёл.
+      if (data.low && supplierPhone != null)
+        DetailRow('Заказать у', supplierPhone, strong: true),
       const DetailRow.section('Партии и себестоимость'),
       if (batches.isEmpty)
         const DetailRow('Партии', 'нет — приходы оформлены без цены и срока')
@@ -1263,6 +1288,10 @@ class _MovementDialogState extends ConsumerState<_MovementDialog> {
   final _cost = TextEditingController();
   final _expiry = TextEditingController();
   final _supplier = TextEditingController();
+
+  /// Выбранный из справочника поставщик. `null` — не выбран либо в партии
+  /// осталось легаси-название без ссылки.
+  Supplier? _supplierRef;
   final _invoice = TextEditingController();
   bool _saving = false;
   String? _error;
@@ -1354,6 +1383,7 @@ class _MovementDialogState extends ConsumerState<_MovementDialog> {
             unitCost: unitCost,
             expiry: expiryIso,
             supplier: _isIn ? _supplier.text.trim() : null,
+            supplierId: _isIn ? _supplierRef?.id : null,
             invoice: _isIn ? _invoice.text.trim() : null,
           );
       if (mounted) Navigator.of(context).pop(true);
@@ -1364,6 +1394,81 @@ class _MovementDialogState extends ConsumerState<_MovementDialog> {
           _error = friendlyError(e);
         });
       }
+    }
+  }
+
+  /// Выбор поставщика из справочника.
+  ///
+  /// Выпадашка, а не свободный ввод: набранная заново строка порождает
+  /// «ОсОО МедТех» рядом с «ОсОО Медтех», а исправить это потом нечем —
+  /// экрана правки партии не существует.
+  Widget _supplierField() {
+    final async = ref.watch(suppliersProvider);
+    final items = async.valueOrNull ?? const <Supplier>[];
+    return DropdownButtonFormField<String>(
+      initialValue: _supplierRef?.id,
+      isExpanded: true,
+      decoration: InputDecoration(
+        labelText: 'Поставщик',
+        isDense: true,
+        // Пустой справочник обязан сказать о себе, а не выглядеть как
+        // «поставщиков не бывает».
+        helperText: items.isEmpty && !async.isLoading
+            ? 'Справочник пуст — добавьте поставщика'
+            : null,
+      ),
+      items: [
+        const DropdownMenuItem<String>(value: null, child: Text('Не указан')),
+        for (final s in items)
+          DropdownMenuItem<String>(
+            value: s.id,
+            child: Text(
+              s.phone == null ? s.name : '${s.name} · ${s.phone}',
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+        const DropdownMenuItem<String>(
+          value: _newSupplierValue,
+          child: Text('+ Новый поставщик…'),
+        ),
+      ],
+      onChanged: (v) async {
+        if (v == _newSupplierValue) {
+          await _addSupplierInline();
+          return;
+        }
+        setState(() {
+          _supplierRef = v == null
+              ? null
+              : items.where((s) => s.id == v).firstOrNull;
+          _supplier.text = _supplierRef?.name ?? '';
+        });
+      },
+    );
+  }
+
+  static const String _newSupplierValue = '__new__';
+
+  Future<void> _addSupplierInline() async {
+    final result =
+        await showDialog<({String name, String phone, String contact})>(
+          context: context,
+          builder: (_) => const _SupplierDialog(),
+        );
+    if (result == null || !mounted) return;
+    try {
+      final created = await ref
+          .read(suppliersRepositoryProvider)
+          .add(name: result.name, phone: result.phone, contact: result.contact);
+      ref.invalidate(suppliersProvider);
+      await ref.read(suppliersProvider.future);
+      if (!mounted) return;
+      setState(() {
+        _supplierRef = created;
+        _supplier.text = created.name;
+      });
+    } catch (e) {
+      if (mounted) setState(() => _error = friendlyError(e));
     }
   }
 
@@ -1433,17 +1538,7 @@ class _MovementDialogState extends ConsumerState<_MovementDialog> {
                 const SizedBox(height: 12),
                 Row(
                   children: [
-                    Expanded(
-                      child: TextFormField(
-                        controller: _supplier,
-                        maxLength: 80,
-                        decoration: const InputDecoration(
-                          labelText: 'Поставщик',
-                          isDense: true,
-                          counterText: '',
-                        ),
-                      ),
-                    ),
+                    Expanded(child: _supplierField()),
                     const SizedBox(width: 12),
                     Expanded(
                       child: TextFormField(
@@ -1519,6 +1614,94 @@ class _MovementDialogState extends ConsumerState<_MovementDialog> {
                   child: CircularProgressIndicator(strokeWidth: 2),
                 )
               : Text(_isIn ? 'Оприходовать' : 'Списать'),
+        ),
+      ],
+    );
+  }
+}
+
+/// Новый поставщик: название, телефон, контактное лицо.
+///
+/// Три поля намеренно. ИНН, адрес и реквизиты — это форма для бухгалтерии,
+/// которой в системе нет; телефон же закрывает единственный сценарий, ради
+/// которого справочник и заводят: кончился реактив — кому звонить.
+class _SupplierDialog extends StatefulWidget {
+  const _SupplierDialog();
+
+  @override
+  State<_SupplierDialog> createState() => _SupplierDialogState();
+}
+
+class _SupplierDialogState extends State<_SupplierDialog> {
+  final _name = TextEditingController();
+  final _phone = TextEditingController();
+  final _contact = TextEditingController();
+
+  @override
+  void dispose() {
+    for (final c in [_name, _phone, _contact]) {
+      c.dispose();
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final error = validateSupplier(_name.text);
+    return AlertDialog(
+      title: const Text('Новый поставщик'),
+      content: SizedBox(
+        width: 400,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            TextField(
+              controller: _name,
+              autofocus: true,
+              maxLength: 80,
+              onChanged: (_) => setState(() {}),
+              decoration: const InputDecoration(
+                labelText: 'Название',
+                isDense: true,
+                counterText: '',
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _phone,
+              keyboardType: TextInputType.phone,
+              decoration: const InputDecoration(
+                labelText: 'Телефон',
+                hintText: 'по нему будут звонить при нехватке',
+                isDense: true,
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _contact,
+              decoration: const InputDecoration(
+                labelText: 'Контактное лицо',
+                isDense: true,
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Отмена'),
+        ),
+        FilledButton(
+          onPressed: error != null
+              ? null
+              : () => Navigator.pop(context, (
+                  name: _name.text.trim(),
+                  phone: _phone.text.trim(),
+                  contact: _contact.text.trim(),
+                )),
+          child: const Text('Добавить'),
         ),
       ],
     );

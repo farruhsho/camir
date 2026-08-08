@@ -512,6 +512,24 @@ service cloud.firestore {
       return request.resource.data.diff(resource.data).affectedKeys();
     }
 
+    // ---- справочник поставщиков ----
+    // Читают все с доступом к складу: телефон поставщика нужен тому, кто
+    // увидел «мало на складе». Ведёт — кладовщик.
+    match /suppliers/{id} {
+      allow read: if hasPerm('inventory.read') && (sameClinic() || isPlatform());
+      allow create: if hasPerm('inventory.manage')
+        && request.resource.data.name is string
+        && request.resource.data.name != ''
+        && createSameClinic();
+      allow update: if hasPerm('inventory.manage')
+        && sameClinic() && createSameClinic()
+        // Название неизменно: в партиях лежит его СНИМОК, и правка здесь
+        // создала бы расхождение между справочником и историей приходов.
+        // Ошибочное название убирают архивом и заводят верное.
+        && request.resource.data.name == resource.data.name;
+      allow delete: if isSuper() && sameClinic();
+    }
+
     // ---- реестр оборудования (поверка и ТО) ----
     // Ведёт тот же, кто ведёт склад: прибор — это тоже имущество клиники.
     // Читают все с доступом к складу — лаборанту нужно знать, поверен ли
