@@ -89,6 +89,14 @@ const kAppDestinations = <AppDestination>[
     '/debts',
     permissions: ['payments.read'],
   ),
+  // Оборудование — поверка и техобслуживание приборов.
+  AppDestination(
+    Icons.biotech_outlined,
+    Icons.biotech,
+    'Оборудование',
+    '/devices',
+    permissions: ['inventory.read'],
+  ),
   // Кабинеты и табло очереди для зала ожидания.
   AppDestination(
     Icons.meeting_room_outlined,

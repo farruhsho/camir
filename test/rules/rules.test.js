@@ -1897,3 +1897,73 @@ describe('Кабинеты и вызов на табло', () => {
     );
   });
 });
+
+describe('Реестр оборудования', () => {
+  const dev = (over = {}) => ({
+    clinic_id: CLINIC_A,
+    name: 'Фиброскан',
+    status: 'working',
+    created_by: 'storekeeperA',
+    ...over,
+  });
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      await setDoc(doc(db, 'devices', 'dev-1'), dev());
+      await setDoc(doc(db, 'devices', 'dev-b'), dev({ clinic_id: CLINIC_B }));
+    });
+  });
+
+  it('кладовщик заводит прибор', async () => {
+    await assertSucceeds(
+      setDoc(doc(ctx('storekeeperA'), 'devices', 'dev-new'), dev()),
+    );
+  });
+
+  it('прибор без названия не заводится', async () => {
+    await assertFails(
+      setDoc(doc(ctx('storekeeperA'), 'devices', 'dev-noname'),
+        dev({ name: '' })),
+    );
+  });
+
+  it('лаборант видит приборы, но не правит', async () => {
+    // Ему нужно знать, поверен ли анализатор, на котором он работает.
+    await assertSucceeds(getDoc(doc(ctx('nurseA'), 'devices', 'dev-1')));
+    await assertFails(
+      updateDoc(doc(ctx('nurseA'), 'devices', 'dev-1'), {
+        verified_iso: '2026-01-01',
+      }),
+    );
+  });
+
+  it('кладовщик отмечает поверку', async () => {
+    await assertSucceeds(
+      updateDoc(doc(ctx('storekeeperA'), 'devices', 'dev-1'), {
+        verified_iso: '2026-01-01', verification_months: 12,
+      }),
+    );
+  });
+
+  it('прибор не удаляется даже супер-админом', async () => {
+    // По нему есть история поверок: результаты прошлых лет должны оставаться
+    // объяснимыми.
+    await assertFails(deleteDoc(doc(ctx('root'), 'devices', 'dev-1')));
+  });
+
+  it('чужая клиника прибор не видит и не правит', async () => {
+    await assertFails(getDoc(doc(ctx('storekeeperA'), 'devices', 'dev-b')));
+    await assertFails(
+      setDoc(doc(ctx('storekeeperA'), 'devices', 'dev-cross'),
+        dev({ clinic_id: CLINIC_B })),
+    );
+  });
+
+  it('без прав склада прибор не завести', async () => {
+    await assertFails(
+      setDoc(doc(ctx('cashierA'), 'devices', 'dev-cash'),
+        dev({ created_by: 'cashierA' })),
+    );
+  });
+});

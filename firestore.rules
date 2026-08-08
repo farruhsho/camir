@@ -512,6 +512,23 @@ service cloud.firestore {
       return request.resource.data.diff(resource.data).affectedKeys();
     }
 
+    // ---- реестр оборудования (поверка и ТО) ----
+    // Ведёт тот же, кто ведёт склад: прибор — это тоже имущество клиники.
+    // Читают все с доступом к складу — лаборанту нужно знать, поверен ли
+    // анализатор, на котором он работает.
+    match /devices/{id} {
+      allow read: if hasPerm('inventory.read') && (sameClinic() || isPlatform());
+      allow create: if hasPerm('inventory.manage')
+        && request.resource.data.name is string
+        && request.resource.data.name != ''
+        && createSameClinic();
+      allow update: if hasPerm('inventory.manage')
+        && sameClinic() && createSameClinic();
+      // Прибор списывают статусом, а не удалением: по нему есть история
+      // поверок, и результаты прошлых лет должны оставаться объяснимыми.
+      allow delete: if false;
+    }
+
     // ---- кабинеты (куда вызывают пациента) ----
     // Справочник, не медданные: читают все сотрудники клиники, ведёт тот, кто
     // ведёт прайс и настройки.
