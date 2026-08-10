@@ -58,6 +58,25 @@ class CoursesRepository {
     return snap.docs.map(_map).toList();
   }
 
+  /// Сколько ИДУЩИХ курсов по каждому коду МКБ.
+  ///
+  /// Один запрос на все активные курсы и группировка на клиенте: курсов в
+  /// работе у центра единицы-десятки, и агрегация на каждый код была бы
+  /// дороже самой выборки.
+  Future<Map<String, int>> activeCountByIcd() async {
+    final snap = await _col
+        .where('clinic_id', isEqualTo: ClinicScope.current)
+        .where('status', isEqualTo: kCourseActive)
+        .get();
+    final out = <String, int>{};
+    for (final d in snap.docs) {
+      final code = (d.data()['icd_code'] as String?)?.trim();
+      if (code == null || code.isEmpty) continue;
+      out[code] = (out[code] ?? 0) + 1;
+    }
+    return out;
+  }
+
   Future<TreatmentCourse> create({
     required String patientId,
     required String patientName,

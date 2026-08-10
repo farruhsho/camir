@@ -23,6 +23,8 @@ import '../../encounters/presentation/encounter_screen.dart';
 import '../../fibroscan/data/fibroscan_repository.dart';
 import '../../fibroscan/domain/fibroscan_record.dart';
 import '../../icd/data/icd_repository.dart';
+import '../../therapy/data/courses_repository.dart';
+import '../domain/cohort.dart';
 import '../../icd/domain/icd_code.dart';
 import '../data/patients_repository.dart';
 import '../domain/patient.dart';
@@ -51,6 +53,45 @@ final patientsListProvider = FutureProvider.autoDispose<List<Patient>>((
 final unindexedCountProvider = FutureProvider.autoDispose<int?>(
   (ref) => ref.watch(patientsRepositoryProvider).unindexedCount(),
 );
+
+/// Когортный регистр: серверные счётчики по нозологиям.
+///
+/// Считается агрегациями, а не длиной загруженного списка: «12 среди первых
+/// трёхсот», выданное за «12 всего», — это цифра, на которую потом ссылаются.
+final cohortsProvider = FutureProvider.autoDispose<List<CohortLine>>((
+  ref,
+) async {
+  final codes = await ref.watch(activeIcdCodesProvider.future);
+  if (codes.isEmpty) return const <CohortLine>[];
+
+  final byIcd = await ref
+      .watch(patientsRepositoryProvider)
+      .countByIcd(codes.map((c) => c.code).toList());
+
+  // Курсы — необязательный разрез: без них регистр показывает размеры когорт,
+  // а колонка «на терапии» честно молчит вместо того, чтобы показать ноль.
+  Map<String, int>? courses;
+  try {
+    courses = await ref.watch(coursesRepositoryProvider).activeCountByIcd();
+  } catch (e) {
+    debugPrint('cohorts: курсы недоступны: $e');
+  }
+
+  return buildCohorts(
+    patientsByIcd: byIcd,
+    activeCoursesByIcd: courses,
+    titleOf: (code) {
+      final m = codes.where((c) => c.code == code);
+      return m.isEmpty ? code : m.first.title;
+    },
+  );
+});
+
+/// Пациенты выбранной когорты — серверной выборкой.
+final cohortPatientsProvider = FutureProvider.autoDispose
+    .family<List<Patient>, String>(
+      (ref, code) => ref.watch(patientsRepositoryProvider).byIcd(code),
+    );
 
 /// Ключ семейства историй пациента: id карты + ФИО (записи Фиброскана/Анализов
 /// могут быть привязаны к карте по `patient_id` либо только по совпадению ФИО).
@@ -255,9 +296,14 @@ class _PatientsScreenState extends ConsumerState<PatientsScreen> {
                 value: stable,
                 onRetry: () => ref.invalidate(patientsListProvider),
                 builder: (all) {
+                  // Когорту тянем ОТДЕЛЬНЫМ серверным запросом: фильтр по
+                  // загруженной странице показал бы часть когорты как целую.
+                  final cohortItems = _cohort == null
+                      ? null
+                      : ref.watch(cohortPatientsProvider(_cohort!)).valueOrNull;
                   final items = _cohort == null
                       ? all
-                      : all.where((p) => p.icdCode == _cohort).toList();
+                      : (cohortItems ?? const <Patient>[]);
                   if (items.isEmpty) {
                     return const Center(
                       child: Text(
@@ -285,23 +331,19 @@ class _PatientsScreenState extends ConsumerState<PatientsScreen> {
   /// выборке, с числом пациентов. Показывать все коды справочника нельзя —
   /// половина кнопок вела бы в пустой список.
   Widget _cohortBar() {
+    final cohorts = ref.watch(cohortsProvider).valueOrNull;
+    if (cohorts == null || cohorts.isEmpty) return const SizedBox.shrink();
     final all = ref.watch(patientsListProvider).valueOrNull;
-    if (all == null || all.isEmpty) return const SizedBox.shrink();
 
-    final counts = <String, int>{};
-    for (final p in all) {
-      final c = p.icdCode;
-      if (c != null && c.isNotEmpty) counts[c] = (counts[c] ?? 0) + 1;
-    }
-    if (counts.isEmpty) return const SizedBox.shrink();
-
-    final codes = ref.watch(activeIcdCodesProvider).valueOrNull;
     String titleFor(String code) {
-      final match = codes?.where((c) => c.code == code);
-      return (match == null || match.isEmpty) ? code : match.first.display;
+      final m = cohorts.where((c) => c.icdCode == code);
+      return m.isEmpty ? code : m.first.title;
     }
 
-    final ordered = counts.keys.toList()..sort();
+    final ordered = cohorts.map((c) => c.icdCode).toList();
+    final counts = <String, int>{
+      for (final c in cohorts) c.icdCode: c.patients,
+    };
     return SizedBox(
       height: 48,
       child: ListView(
@@ -312,8 +354,9 @@ class _PatientsScreenState extends ConsumerState<PatientsScreen> {
             padding: const EdgeInsets.only(right: 8),
             child: ChoiceChip(
               // «Загружено N», а не «Все N»: экран тянет первые 300 карт, и
-              // называть это «всеми» — врать при большей картотеке.
-              label: Text('Загружено · ${all.length}'),
+              // называть это «всеми» — врать при большей картотеке. Числа же
+              // у КОГОРТ ниже — серверные и полные.
+              label: Text('Загружено · ${all?.length ?? 0}'),
               selected: _cohort == null,
               onSelected: (_) => setState(() => _cohort = null),
             ),

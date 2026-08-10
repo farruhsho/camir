@@ -114,6 +114,49 @@ class PatientsRepository {
     );
   }
 
+  /// Сколько пациентов с каждым кодом МКБ.
+  ///
+  /// Считается АГРЕГАЦИЕЙ на сервере, по одному `count()` на код: длина
+  /// загруженного списка в качестве «размера когорты» — это ответ «12 среди
+  /// первых трёхсот», выданный за «12 всего». На такую цифру ссылаются в
+  /// разговоре с минздравом, и врать в ней нельзя.
+  ///
+  /// Кодов в профильном справочнике десятки, запрос на каждый — это десятки
+  /// дешёвых агрегаций раз в открытие экрана. Полный скан картотеки ради того
+  /// же результата обошёлся бы дороже и рос бы с каждой новой картой.
+  Future<Map<String, int>> countByIcd(List<String> codes) async {
+    final out = <String, int>{};
+    for (final code in codes) {
+      try {
+        final agg = await _col
+            .where('clinic_id', isEqualTo: ClinicScope.current)
+            .where('icd_code', isEqualTo: code)
+            .count()
+            .get();
+        final n = agg.count ?? 0;
+        if (n > 0) out[code] = n;
+      } catch (e) {
+        // Один недоступный код не должен обнулять весь регистр: пропускаем
+        // его, остальные считаются.
+        debugPrint('patients: счётчик когорты $code недоступен: $e');
+      }
+    }
+    return out;
+  }
+
+  /// Пациенты одной когорты — серверной выборкой, а не фильтром загруженного.
+  Future<List<Patient>> byIcd(String code, {int limit = 300}) async {
+    final snap = await _col
+        .where('clinic_id', isEqualTo: ClinicScope.current)
+        .where('icd_code', isEqualTo: code)
+        .limit(limit)
+        .get();
+    return snap.docs
+        .map((d) => Patient.fromMap({...d.data(), 'id': d.id}))
+        .toList()
+      ..sort((a, b) => a.fullName.compareTo(b.fullName));
+  }
+
   /// Сколько карт ещё не проиндексировано.
   ///
   /// Сторож против НОВОЙ тихой лжи: после перехода на индекс старые карты
