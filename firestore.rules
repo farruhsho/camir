@@ -561,6 +561,34 @@ service cloud.firestore {
       allow delete: if isSuper() && sameClinic();
     }
 
+    // ---- экстренные извещения (ф. 058/у) ----
+    // Медицинско-правовой документ: по нему судят, уложилась ли клиника в
+    // 12-часовой срок. Поэтому момент выявления и отправки неизменны, а сама
+    // запись не удаляется — иначе просрочку можно было бы стереть.
+    match /emergency_notices/{id} {
+      allow read: if hasPerm('encounters.read')
+        && (sameClinic() || isPlatform());
+      allow create: if hasPerm('encounters.write')
+        && request.resource.data.status == 'draft'
+        && request.resource.data.patient_id is string
+        && request.resource.data.patient_id != ''
+        && request.resource.data.icd_code is string
+        && request.resource.data.icd_code != ''
+        && createSameClinic();
+      // Единственная правка — отметка об отправке. Момент выявления при этом
+      // НЕ трогается: сдвинув его вперёд, можно было бы задним числом убрать
+      // нарушение срока.
+      allow update: if hasPerm('encounters.write')
+        && sameClinic() && createSameClinic()
+        && resource.data.status == 'draft'
+        && request.resource.data.status == 'sent'
+        && request.resource.data.detected_at == resource.data.detected_at
+        && request.resource.data.patient_id == resource.data.patient_id
+        && request.resource.data.icd_code == resource.data.icd_code
+        && request.resource.data.get('sent_to_name', '') != '';
+      allow delete: if false;
+    }
+
     // ---- курсы противовирусной терапии ----
     // Курс — медицинская запись: он определяет тактику лечения и дату SVR12,
     // по которой судят об излечении. Схему, длительность и дату начала после

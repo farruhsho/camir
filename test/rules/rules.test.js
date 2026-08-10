@@ -2038,3 +2038,107 @@ describe('Справочник поставщиков', () => {
     );
   });
 });
+
+describe('Экстренные извещения (ф. 058/у)', () => {
+  // По этому документу судят, уложилась ли клиника в 12-часовой срок. Поэтому
+  // момент выявления неизменен, а запись не удаляется: иначе просрочку можно
+  // было бы стереть.
+  const notice = (over = {}) => ({
+    clinic_id: CLINIC_A,
+    patient_id: 'pat-1',
+    patient_name: 'Иванов',
+    icd_code: 'B18.2',
+    diagnosis: 'Хронический гепатит C',
+    detected_at: new Date('2026-08-10T09:00:00Z'),
+    status: 'draft',
+    created_by: 'doctorA',
+    ...over,
+  });
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      await setDoc(doc(db, 'emergency_notices', 'nt-1'), notice());
+      await setDoc(doc(db, 'emergency_notices', 'nt-2'), notice());
+      await setDoc(doc(db, 'emergency_notices', 'nt-sent'),
+        notice({ status: 'sent', sent_to_name: 'ЦГСЭН' }));
+      await setDoc(doc(db, 'emergency_notices', 'nt-b'),
+        notice({ clinic_id: CLINIC_B }));
+    });
+  });
+
+  it('врач оформляет извещение', async () => {
+    await assertSucceeds(
+      setDoc(doc(ctx('doctorA'), 'emergency_notices', 'nt-new'), notice()),
+    );
+  });
+
+  it('извещение без пациента или диагноза не создаётся', async () => {
+    await assertFails(
+      setDoc(doc(ctx('doctorA'), 'emergency_notices', 'nt-nopat'),
+        notice({ patient_id: '' })),
+    );
+    await assertFails(
+      setDoc(doc(ctx('doctorA'), 'emergency_notices', 'nt-noicd'),
+        notice({ icd_code: '' })),
+    );
+  });
+
+  it('нельзя создать сразу отправленным', async () => {
+    // Иначе можно было бы «отправить» задним числом, минуя отсчёт срока.
+    await assertFails(
+      setDoc(doc(ctx('doctorA'), 'emergency_notices', 'nt-pre'),
+        notice({ status: 'sent' })),
+    );
+  });
+
+  it('момент выявления сдвинуть нельзя', async () => {
+    // Сдвинув его вперёд, можно было бы задним числом убрать нарушение срока.
+    await assertFails(
+      updateDoc(doc(ctx('doctorA'), 'emergency_notices', 'nt-1'), {
+        status: 'sent', sent_to_name: 'ЦГСЭН',
+        detected_at: new Date('2026-08-11T09:00:00Z'),
+      }),
+    );
+  });
+
+  it('отметка об отправке требует адресата', async () => {
+    await assertFails(
+      updateDoc(doc(ctx('doctorA'), 'emergency_notices', 'nt-2'), {
+        status: 'sent',
+      }),
+    );
+    await assertSucceeds(
+      updateDoc(doc(ctx('doctorA'), 'emergency_notices', 'nt-2'), {
+        status: 'sent', sent_to_name: 'ЦГСЭН Первомайского района',
+      }),
+    );
+  });
+
+  it('отправленное не возвращается в черновик', async () => {
+    await assertFails(
+      updateDoc(doc(ctx('doctorA'), 'emergency_notices', 'nt-sent'), {
+        status: 'draft',
+      }),
+    );
+  });
+
+  it('извещение не удаляется даже супер-админом', async () => {
+    await assertFails(
+      deleteDoc(doc(ctx('root'), 'emergency_notices', 'nt-sent')),
+    );
+  });
+
+  it('регистратура извещений не оформляет', async () => {
+    await assertFails(
+      setDoc(doc(ctx('regA'), 'emergency_notices', 'nt-reg'),
+        notice({ created_by: 'regA' })),
+    );
+  });
+
+  it('чужая клиника извещение не видит', async () => {
+    await assertFails(
+      getDoc(doc(ctx('doctorA'), 'emergency_notices', 'nt-b')),
+    );
+  });
+});

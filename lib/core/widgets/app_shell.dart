@@ -89,6 +89,14 @@ const kAppDestinations = <AppDestination>[
     '/debts',
     permissions: ['payments.read'],
   ),
+  // Извещения 058/у — срок подачи 12 часов, поэтому пункт на виду.
+  AppDestination(
+    Icons.report_outlined,
+    Icons.report,
+    'Извещения',
+    '/notices',
+    permissions: ['encounters.read'],
+  ),
   // Оборудование — поверка и техобслуживание приборов.
   AppDestination(
     Icons.biotech_outlined,

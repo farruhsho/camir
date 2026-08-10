@@ -9,6 +9,8 @@ import '../../attachments/domain/attachment.dart';
 import '../../attachments/presentation/attachments_card.dart';
 import '../../auth/application/auth_controller.dart';
 import '../../icd/data/icd_repository.dart';
+import '../../notices/data/notices_repository.dart';
+import '../../notices/domain/emergency_notice.dart';
 import '../../icd/domain/icd_code.dart';
 import '../data/encounters_repository.dart';
 import '../domain/encounter.dart';
@@ -101,6 +103,7 @@ class _EncounterScreenState extends ConsumerState<EncounterScreen> {
                       _signedNotice(),
                       const SizedBox(height: 16),
                     ],
+                    _noticeHint(),
                     AppCard(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -191,6 +194,88 @@ class _EncounterScreenState extends ConsumerState<EncounterScreen> {
       ],
     ),
   );
+
+  /// Напоминание об экстренном извещении.
+  ///
+  /// Показывается, когда диагноз приёма подлежит извещению. Бланк система
+  /// САМА не создаёт: «впервые выявлено» — врачебное суждение, пациент мог
+  /// быть диагностирован в другом месте, и вывод из нашей истории был бы
+  /// догадкой с юридическими последствиями. Поэтому подсказка, а не действие.
+  Widget _noticeHint() {
+    if (!isNotifiable(_icd)) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 16),
+      child: Container(
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: AppColors.amberBg,
+          borderRadius: BorderRadius.circular(AppColors.rField),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Диагноз подлежит экстренному извещению (ф. 058/у)',
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w700,
+                color: AppColors.amber,
+              ),
+            ),
+            const SizedBox(height: 4),
+            const Text(
+              'Если случай выявлен ВПЕРВЫЕ, извещение подаётся в течение 12 '
+              'часов с момента установления диагноза. Первичность определяет '
+              'врач: пациент мог быть диагностирован в другом месте.',
+              style: TextStyle(fontSize: 11.5, color: AppColors.amber),
+            ),
+            const SizedBox(height: 8),
+            OutlinedButton.icon(
+              icon: const Icon(Icons.report_outlined, size: 18),
+              label: const Text('Оформить извещение'),
+              onPressed: _createNotice,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _createNotice() async {
+    final messenger = ScaffoldMessenger.of(context);
+    final me = ref.read(authControllerProvider).user;
+    try {
+      await ref
+          .read(noticesRepositoryProvider)
+          .create(
+            patientId: _enc.patientId,
+            patientName: _enc.patientName,
+            mrn: _enc.mrn,
+            icdCode: _icd ?? '',
+            diagnosis: _diagnosis.text.trim().isEmpty
+                ? (_icd ?? '')
+                : _diagnosis.text.trim(),
+            // Момент выявления — СЕЙЧАС: врач как раз установил диагноз, и
+            // отсюда пойдёт отсчёт двенадцати часов.
+            detectedAt: DateTime.now(),
+            firstVisitIso: _enc.day,
+            doctorName: me?.fullName,
+          );
+      ref.invalidate(noticesProvider);
+      messenger.showSnackBar(
+        const SnackBar(
+          content: Text('Извещение создано — оформите и отправьте в 12 часов'),
+        ),
+      );
+    } catch (e) {
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(friendlyError(e)),
+          backgroundColor: AppColors.red,
+        ),
+      );
+    }
+  }
 
   Widget _signedNotice() => Container(
     padding: const EdgeInsets.all(12),

@@ -21,6 +21,7 @@ import '../features/orders/presentation/orders_screen.dart';
 import '../features/patients/presentation/patients_screen.dart';
 import '../features/cabinets/presentation/board_screen.dart';
 import '../features/devices/presentation/devices_screen.dart';
+import '../features/notices/presentation/notices_screen.dart';
 import '../features/cabinets/presentation/cabinets_screen.dart';
 import '../features/payments/presentation/debts_screen.dart';
 import '../features/payroll/presentation/payroll_screen.dart';
@@ -55,6 +56,7 @@ final routerProvider = Provider<GoRouter>((ref) {
           GoRoute(path: '/payments', builder: (_, _) => const PaymentsScreen()),
           GoRoute(path: '/patients', builder: (_, _) => const PatientsScreen()),
           GoRoute(path: '/cabinets', builder: (_, _) => const CabinetsScreen()),
+          GoRoute(path: '/notices', builder: (_, _) => const NoticesScreen()),
           GoRoute(path: '/devices', builder: (_, _) => const DevicesScreen()),
           GoRoute(path: '/board', builder: (_, _) => const BoardScreen()),
           GoRoute(path: '/payroll', builder: (_, _) => const PayrollScreen()),
