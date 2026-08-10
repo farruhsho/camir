@@ -6,10 +6,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/auth/clinic_scope.dart';
 import '../../../core/utils/date_range.dart';
 import '../../audit/data/audit_repository.dart';
+import '../../service_costing/data/service_materials_repository.dart';
+import '../../service_costing/domain/auto_writeoff.dart';
 import '../domain/lab_order.dart';
 
 final ordersRepositoryProvider = Provider<OrdersRepository>(
-  (ref) => OrdersRepository(FirebaseFirestore.instance),
+  (ref) => OrdersRepository(FirebaseFirestore.instance, ref),
 );
 
 /// Открытые заказы (всё, что ещё не закрыто результатом или отменой).
@@ -26,9 +28,10 @@ final openOrdersProvider = StreamProvider<List<LabOrder>>(
 /// статусов проверяются и здесь, и в `firestore.rules`: клиент не может быть
 /// единственным местом, где известно, что из `resulted` выхода нет.
 class OrdersRepository {
-  OrdersRepository(this._db);
+  OrdersRepository(this._db, this._ref);
 
   final FirebaseFirestore _db;
+  final Ref _ref;
 
   CollectionReference<Map<String, dynamic>> get _col =>
       _db.collection('orders');
@@ -207,7 +210,10 @@ class OrdersRepository {
   /// сразу, не нажимая «В работу» отдельно. Прогонять его через лишний клик
   /// ради формальности бессмысленно, поэтому недостающий переход выполняется
   /// здесь — маршрут при этом соблюдён, а в аудите остаются оба события.
-  Future<void> closeWithResult(
+  /// Закрывает заказ результатом и списывает расходники по нормам.
+  ///
+  /// Возвращает итог списания либо `null`, если списывать было нечего.
+  Future<WriteOffOutcome?> closeWithResult(
     LabOrder order, {
     required String resultId,
   }) async {
@@ -221,6 +227,34 @@ class OrdersRepository {
       });
     }
     await attachResult(current, resultId: resultId);
+
+    // Списываем расходники по нормам ПОСЛЕ того, как результат уже привязан.
+    // Порядок принципиален: сбой склада не должен отменять внесённый
+    // результат — анализ выполнен, и учёт не имеет права это зачеркнуть.
+    // Поэтому же вся операция в try/catch и её исход возвращается, а не
+    // бросается.
+    return _writeOffMaterials(current);
+  }
+
+  /// Автосписание по нормам услуги заказа.
+  ///
+  /// `null` — списывать нечего: у заказа нет ссылки на услугу прайса, а без
+  /// неё непонятно, какие нормы применять. Угадывать по названию нельзя —
+  /// переименование позиции в прайсе списало бы не то.
+  Future<WriteOffOutcome?> _writeOffMaterials(LabOrder order) async {
+    final serviceId = order.serviceId;
+    if (serviceId == null || serviceId.isEmpty) return null;
+    try {
+      return await _ref
+          .read(serviceMaterialsRepositoryProvider)
+          .writeOffFor(
+            serviceId: serviceId,
+            reason: 'По норме: ${order.analysisTypeName}',
+          );
+    } catch (e) {
+      debugPrint('orders: автосписание не выполнено: $e');
+      return null;
+    }
   }
 
   /// Единственный открытый заказ пациента на данный вид исследования.

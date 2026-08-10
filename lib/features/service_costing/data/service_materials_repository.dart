@@ -6,6 +6,9 @@ import '../../../core/auth/clinic_scope.dart';
 import '../../audit/data/audit_repository.dart';
 import '../../inventory/data/warehouse_repository.dart';
 import '../../inventory/domain/stock_batch.dart';
+import '../../../core/utils/error_messages.dart';
+import '../../inventory/domain/warehouse_movement.dart';
+import '../domain/auto_writeoff.dart';
 import '../domain/service_material.dart';
 
 final serviceMaterialsRepositoryProvider = Provider<ServiceMaterialsRepository>(
@@ -182,6 +185,65 @@ class ServiceMaterialsRepository {
       summary: 'Удалена норма: ${m.productName}',
     );
     _invalidate();
+  }
+
+  /// Списывает расходники по нормам услуги.
+  ///
+  /// НЕ БЛОКИРУЕТ медицинскую работу: каждая позиция списывается отдельно, и
+  /// нехватка одной не отменяет остальные и не отменяет уже внесённый
+  /// результат. Анализ выполнен — это факт, и учёт не имеет права его
+  /// зачеркнуть.
+  ///
+  /// Нехватка возвращается списком, а не прячется: расхождение между остатком
+  /// в системе и остатком на полке должно быть видно тому, кто его создал, в
+  /// момент создания. Молчаливый пропуск сделал бы автосписание хуже ручного —
+  /// оно бы ещё и убеждало, что всё учтено.
+  Future<WriteOffOutcome> writeOffFor({
+    required String serviceId,
+    required String reason,
+    int times = 1,
+  }) async {
+    final materials = await list();
+    final plan = planWriteOff(
+      serviceId: serviceId,
+      materials: materials,
+      times: times,
+    );
+    if (plan.isEmpty) {
+      return const WriteOffOutcome(written: [], failed: []);
+    }
+
+    final written = <WriteOffLine>[];
+    final failed = <({WriteOffLine line, String reason})>[];
+    final day = _todayIso();
+    for (final l in plan.lines) {
+      try {
+        await _ref
+            .read(warehouseRepositoryProvider)
+            .addMovement(
+              productId: l.productId,
+              kind: WarehouseMovement.kOut,
+              qty: l.qty,
+              reason: reason,
+              date: day,
+            );
+        written.add(l);
+      } catch (e) {
+        failed.add((line: l, reason: friendlyError(e)));
+      }
+    }
+    if (written.isNotEmpty) {
+      _ref.invalidate(warehouseStockProvider);
+      _ref.invalidate(warehouseMovementsProvider);
+    }
+    return WriteOffOutcome(written: written, failed: failed);
+  }
+
+  String _todayIso() {
+    final d = DateTime.now();
+    return '${d.year.toString().padLeft(4, '0')}-'
+        '${d.month.toString().padLeft(2, '0')}-'
+        '${d.day.toString().padLeft(2, '0')}';
   }
 
   /// Справочник норм читают и отчёт, и экран прайса — после правки обновляем

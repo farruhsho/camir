@@ -24,6 +24,7 @@ import '../../patients/domain/patient.dart';
 import '../data/analyses_repository.dart';
 import '../domain/analysis_record.dart';
 import '../domain/analysis_result_view.dart';
+import '../../service_costing/domain/auto_writeoff.dart';
 import '../domain/analysis_value.dart';
 import '../domain/fibrosis_index.dart';
 import 'analyses_journal_pdf.dart';
@@ -239,9 +240,13 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
           );
 
       var closed = false;
+      WriteOffOutcome? writeOff;
       if (match != null) {
         try {
-          await ordersRepo.closeWithResult(match, resultId: created.id);
+          writeOff = await ordersRepo.closeWithResult(
+            match,
+            resultId: created.id,
+          );
           closed = true;
         } catch (e) {
           // Результат уже сохранён — терять его из-за сбоя в назначениях
@@ -253,10 +258,18 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
       _invalidateAfterMutation();
       if (mounted) {
         _resetForm();
+        // О нехватке на складе говорим ОТДЕЛЬНЫМ сообщением и красным: это
+        // расхождение между остатком в системе и остатком на полке, и увидеть
+        // его должен тот, кто его создал, — а не бухгалтер через месяц.
+        final shortage = writeOff != null && !writeOff.isComplete;
         _snack(
-          closed
+          shortage
+              ? writeOff.summary
+              : closed
               ? 'Результат сохранён, назначение закрыто'
+                    '${writeOff != null && writeOff.written.isNotEmpty ? ' · ${writeOff.summary}' : ''}'
               : 'Запись анализа сохранена',
+          error: shortage,
         );
       }
     } catch (e) {
