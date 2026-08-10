@@ -8,6 +8,7 @@ import '../../../core/pdf/pdf_brand.dart';
 import '../../../core/export/xlsx_export.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
+import '../../../core/utils/server_ack.dart';
 import '../../../core/utils/formatters.dart';
 import '../../../core/utils/input_formatters.dart';
 import '../../../core/widgets/async_value_widget.dart';
@@ -1969,6 +1970,13 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
   String? _mrn;
   bool _saving = false;
 
+  /// Платёж ушёл в офлайн-очередь и сервером не подтверждён.
+  ///
+  /// Дальше кнопки проведения не включаются: документ уже создан и уйдёт сам,
+  /// а повторное нажатие спишет с пациента дважды. Это единственная надёжная
+  /// защита — идемпотентности у платежа нет, ключа для неё тоже.
+  bool _queuedOffline = false;
+
   // ── Инлайн-поиск карты по мере ввода ФИО ──────────────────────────────────
   Timer? _searchDebounce;
   List<Patient> _suggestions = const <Patient>[];
@@ -2236,6 +2244,26 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
           ),
         );
       }
+    } on WriteNotConfirmed catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _saving = false;
+        _queuedOffline = true;
+      });
+      await showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Счёт не подтверждён'),
+          content: Text(e.toString()),
+          actions: [
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Понятно'),
+            ),
+          ],
+        ),
+      );
     } catch (e) {
       if (mounted) {
         setState(() => _saving = false);
@@ -2276,6 +2304,31 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
             note: _note.text,
           );
       if (mounted) Navigator.pop(context, payment);
+    } on WriteNotConfirmed catch (e) {
+      // Диалог, а не всплывающая подсказка: сообщение длинное, важное и
+      // требует прочтения. Всплывашка уедет раньше, чем кассир поднимет глаза.
+      if (!mounted) return;
+      // Кнопка «Провести» больше не включится. Платёж уже в очереди, и
+      // повторное нажатие спишет с пациента дважды — единственный способ это
+      // исключить надёжно — не давать нажать.
+      setState(() {
+        _saving = false;
+        _queuedOffline = true;
+      });
+      await showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Платёж не подтверждён'),
+          content: Text(e.toString()),
+          actions: [
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Понятно'),
+            ),
+          ],
+        ),
+      );
     } catch (e) {
       if (mounted) {
         setState(() => _saving = false);
@@ -2488,18 +2541,24 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
         // принимается ровно в этот момент, с уже собранным составом услуг.
         if (_items.isNotEmpty)
           OutlinedButton(
-            onPressed: (_saving || _discountError != null) ? null : _invoice,
+            onPressed: (_saving || _queuedOffline || _discountError != null)
+                ? null
+                : _invoice,
             child: const Text('В долг'),
           ),
         FilledButton(
-          onPressed: (_saving || !_balanced) ? null : _save,
+          onPressed: (_saving || _queuedOffline || !_balanced) ? null : _save,
           child: _saving
               ? const SizedBox(
                   width: 18,
                   height: 18,
                   child: CircularProgressIndicator(strokeWidth: 2),
                 )
-              : Text('Провести · ${_som(_total)}'),
+              : Text(
+                  _queuedOffline
+                      ? 'Ожидает связи'
+                      : 'Провести · ${_som(_total)}',
+                ),
         ),
       ],
     );

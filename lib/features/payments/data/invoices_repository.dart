@@ -2,6 +2,7 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/utils/server_ack.dart';
 import '../../../core/auth/clinic_scope.dart';
 import '../../audit/data/audit_repository.dart';
 import '../domain/invoice.dart';
@@ -74,6 +75,9 @@ class InvoicesRepository {
       'created_by': uid,
       'created_at': FieldValue.serverTimestamp(),
     });
+    // Счёт — обязательство пациента; неподтверждённый счёт нельзя выдавать
+    // за выставленный, иначе долг разойдётся с тем, что видит пациент.
+    await awaitServerAck(ref, what: 'счёт');
     await logAudit(
       module: 'payments',
       entity: 'invoice',

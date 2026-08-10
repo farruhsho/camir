@@ -79,6 +79,7 @@ class _PatientSearchDialogState extends ConsumerState<_PatientSearchDialog> {
           _results = res.items;
           _truncated = res.truncated;
           _tooShort = res.tooShort;
+          _scanIncomplete = res.scanIncomplete;
           _searched = true;
         });
       }
@@ -88,6 +89,7 @@ class _PatientSearchDialogState extends ConsumerState<_PatientSearchDialog> {
           _results = const <Patient>[];
           _truncated = false;
           _tooShort = false;
+          _scanIncomplete = false;
           _searched = true;
         });
       }
@@ -102,6 +104,10 @@ class _PatientSearchDialogState extends ConsumerState<_PatientSearchDialog> {
   /// Запрос короче минимума — это НЕ «не найдено».
   bool _tooShort = false;
 
+  /// Проверены не все однофамильцы — совпадение могло остаться за границей
+  /// выгрузки. Пустой список при этом НЕ означает «такого пациента нет».
+  bool _scanIncomplete = false;
+
   /// Пояснение под списком. Показывается ТОЛЬКО когда есть что сказать: если
   /// печатать его всегда, его перестанут читать ровно к тому моменту, когда
   /// оно станет важным.
@@ -112,6 +118,23 @@ class _PatientSearchDialogState extends ConsumerState<_PatientSearchDialog> {
         child: Text(
           'Введите не менее двух символов.',
           style: TextStyle(fontSize: 12, color: AppColors.sub),
+        ),
+      );
+    }
+    // Идёт ПЕРВЫМ: «искали не везде» важнее, чем «показали не всё», и
+    // особенно когда список пуст — иначе пустой список читается как «такого
+    // пациента в клинике нет», и заводится дубль карты.
+    if (_scanIncomplete) {
+      return const Padding(
+        padding: EdgeInsets.only(top: 8),
+        child: Text(
+          'Однофамильцев слишком много — проверены не все. Этот список '
+          'неполный: добавьте отчество или последние цифры телефона.',
+          style: TextStyle(
+            fontSize: 12,
+            color: AppColors.red,
+            fontWeight: FontWeight.w600,
+          ),
         ),
       );
     }
@@ -171,7 +194,14 @@ class _PatientSearchDialogState extends ConsumerState<_PatientSearchDialog> {
     if (_results.isEmpty) {
       return Center(
         child: Text(
-          _searched ? 'Ничего не найдено' : 'Введите запрос для поиска',
+          // «Ничего не найдено» — утверждение о картотеке. Право его сделать
+          // есть только тогда, когда картотека действительно просмотрена.
+          !_searched
+              ? 'Введите запрос для поиска'
+              : _scanIncomplete
+              ? 'Среди проверенных совпадений нет — но проверены не все'
+              : 'Ничего не найдено',
+          textAlign: TextAlign.center,
           style: const TextStyle(color: AppColors.sub),
         ),
       );

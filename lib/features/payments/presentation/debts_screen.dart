@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
+import '../../../core/utils/server_ack.dart';
 import '../../../core/utils/formatters.dart';
 import '../../../core/widgets/async_value_widget.dart';
 import '../../../core/widgets/koz_widgets.dart';
@@ -273,6 +274,25 @@ class _DebtTile extends ConsumerWidget {
       ref.invalidate(todayPaymentsProvider);
       messenger.showSnackBar(
         SnackBar(content: Text('Принято ${_som(result.amount)}')),
+      );
+    } on WriteNotConfirmed catch (e) {
+      // Диалог, а не всплывашка: текст длинный, и главное в нём — «не
+      // проводите повторно». Всплывашка уедет раньше, чем её прочтут, и
+      // кассир нажмёт «Принять» второй раз.
+      if (!context.mounted) return;
+      await showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Оплата не подтверждена'),
+          content: Text(e.toString()),
+          actions: [
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Понятно'),
+            ),
+          ],
+        ),
       );
     } catch (e) {
       messenger.showSnackBar(

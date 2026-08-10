@@ -17,6 +17,7 @@ class PatientSearchResult {
     required this.items,
     required this.truncated,
     required this.tooShort,
+    this.scanIncomplete = false,
   });
 
   final List<Patient> items;
@@ -27,6 +28,11 @@ class PatientSearchResult {
 
   /// Запрос короче минимума. Это НЕ «не найдено», и ответ должен быть другим.
   final bool tooShort;
+
+  /// Проверены не все однофамильцы: по первому слову их больше, чем потолок
+  /// выгрузки. Отдельно от [truncated] — «показали не всё найденное» и
+  /// «искали не везде» требуют разных действий от человека.
+  final bool scanIncomplete;
 
   bool get isEmpty => items.isEmpty && !tooShort;
 }
@@ -79,38 +85,33 @@ class PatientsRepository {
       );
     }
 
-    // Берём на одну запись больше лимита: так видно, что совпадений больше,
-    // не платя за подсчёт всех.
+    // Сколько запрашивать — решает [searchFetchLimit]. Однословный запрос
+    // индекс отбирает точно, и хватает `limit + 1`. Многословный сервер сузить
+    // не может, поэтому под него берётся рабочий набор: РАНЬШЕ здесь тоже
+    // стоял `limit + 1`, и среди двадцати Ивановых запрос «Иванов Иван»
+    // разбирал девять и отвечал «не найдено», утверждая при этом, что показал
+    // всё. Регистратор заводил дубль карты.
     final snap = await _col
         .where('clinic_id', isEqualTo: ClinicScope.current)
         .where('search_prefixes', arrayContains: needle)
-        .limit(limit + 1)
+        .limit(searchFetchLimit(query, limit))
         .get();
 
-    var items = snap.docs
-        .map((d) => Patient.fromMap({...d.data(), 'id': d.id}))
-        .toList();
+    final batch = refineSearchBatch<Patient>(
+      fetched: snap.docs
+          .map((d) => Patient.fromMap({...d.data(), 'id': d.id}))
+          .toList(),
+      query: query,
+      limit: limit,
+      fullNameOf: (p) => p.fullName,
+      phoneOf: (p) => p.phone,
+    );
 
-    // Запрос из нескольких слов Firestore сузить не может (один
-    // array-contains), поэтому второе слово применяется к полной выборке по
-    // первому.
-    if (needsClientRefine(query)) {
-      items = items
-          .where(
-            (p) => matchesAllTokens(
-              fullName: p.fullName,
-              phone: p.phone,
-              query: query,
-            ),
-          )
-          .toList();
-    }
-
-    final truncated = items.length > limit;
     return PatientSearchResult(
-      items: truncated ? items.sublist(0, limit) : items,
-      truncated: truncated,
+      items: batch.items,
+      truncated: batch.truncated,
       tooShort: false,
+      scanIncomplete: batch.scanIncomplete,
     );
   }
 

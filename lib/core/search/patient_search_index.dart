@@ -20,6 +20,8 @@
 /// сравнивает число карт с числом проиндексированных.
 library;
 
+import '../constants/search.dart';
+
 /// Минимальная длина запроса.
 ///
 /// Один символ дал бы префикс, под который попадает половина картотеки: и
@@ -131,9 +133,88 @@ String? searchNeedle(String raw) {
 ///
 /// Запрос из нескольких слов сервер сузить не может (один `array-contains`),
 /// поэтому «Иванов Иван» вернёт всех Ивановых, а второе слово применяется уже
-/// к ним. Это честно: выборка по первому слову ПОЛНАЯ, сужение работает
-/// внутри неё.
+/// к ним.
+///
+/// ЗДЕСЬ РАНЬШЕ СТОЯЛО «выборка по первому слову ПОЛНАЯ». Это было неправдой.
+/// Репозиторий запрашивал `limit + 1` документов и только потом досеивал:
+/// среди двадцати Ивановых запрос «Иванов Иван» разбирал девять и, не найдя
+/// нужного, отвечал «не найдено» — с `truncated: false`, то есть утверждая,
+/// что показал всё. Регистратор заводил дубль карты.
+///
+/// Теперь под многословный запрос выгружается рабочий набор
+/// ([searchFetchLimit]), а если и он упёрся в потолок — это видно в
+/// [SearchBatch.scanIncomplete], и экран обязан сказать об этом вслух.
 bool needsClientRefine(String raw) => searchTokens(raw).length > 1;
+
+/// Сколько документов запрашивать под этот запрос.
+///
+/// Одно слово — префиксный индекс отбирает точно, хватает `limit + 1`
+/// (лишний документ показывает, что совпадений больше). Несколько слов —
+/// сервер сузить не может, поэтому берём рабочий набор: платить за него
+/// приходится только на многословных запросах.
+int searchFetchLimit(String raw, int limit) =>
+    needsClientRefine(raw) ? kSearchScanCeiling + 1 : limit + 1;
+
+/// Итог разбора выгруженной пачки.
+class SearchBatch<T> {
+  const SearchBatch({
+    required this.items,
+    required this.truncated,
+    required this.scanIncomplete,
+  });
+
+  final List<T> items;
+
+  /// Совпадений больше, чем показано.
+  final bool truncated;
+
+  /// Проверить удалось НЕ ВСЕХ кандидатов: по первому слову их больше, чем
+  /// потолок выгрузки. Совпадения могли остаться за границей набора.
+  ///
+  /// Отдельный признак, а не `truncated`: «показали не всё найденное» и
+  /// «искали не везде» — разные сообщения, и второе требует от человека
+  /// уточнить запрос, а не листать дальше.
+  final bool scanIncomplete;
+}
+
+/// Досеивает выгруженную пачку под полный запрос и честно сообщает, чего
+/// не увидел.
+///
+/// Вынесено из репозитория, чтобы поведение проверялось тестом без Firestore:
+/// именно здесь жил баг «не найдено» на многословном запросе.
+SearchBatch<T> refineSearchBatch<T>({
+  required List<T> fetched,
+  required String query,
+  required int limit,
+  required String Function(T) fullNameOf,
+  required String? Function(T) phoneOf,
+}) {
+  final fetchLimit = searchFetchLimit(query, limit);
+  // Упёрлись в потолок выгрузки — значит кандидатов по первому слову больше,
+  // чем мы разобрали. Для однословного запроса это просто «совпадений больше»
+  // (индекс отбирает точно), для многословного — непросмотренный хвост.
+  final hitCeiling = fetched.length >= fetchLimit;
+  final refine = needsClientRefine(query);
+
+  final matched = refine
+      ? fetched
+            .where(
+              (e) => matchesAllTokens(
+                fullName: fullNameOf(e),
+                phone: phoneOf(e),
+                query: query,
+              ),
+            )
+            .toList()
+      : fetched;
+
+  final truncated = matched.length > limit;
+  return SearchBatch<T>(
+    items: truncated ? matched.sublist(0, limit) : matched,
+    truncated: truncated,
+    scanIncomplete: refine && hitCeiling,
+  );
+}
 
 /// Подходит ли карта под полный запрос (для досеивания нескольких слов).
 ///

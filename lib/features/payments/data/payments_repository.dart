@@ -2,6 +2,7 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/utils/server_ack.dart';
 import '../../../core/auth/clinic_scope.dart';
 import '../../../core/utils/date_range.dart';
 import '../../../core/utils/formatters.dart';
@@ -140,6 +141,11 @@ class PaymentsRepository {
       'created_by': uid,
       'created_at': FieldValue.serverTimestamp(),
     });
+    // Firestore с офлайн-персистентностью завершает `add()` СРАЗУ, как только
+    // запись легла в локальный кэш. Без этой строки касса рапортовала бы
+    // «проведено» и печатала чек при потерянной связи, а платежа на сервере не
+    // было бы — и обнаружилось бы это при сверке смены, когда пациент ушёл.
+    await awaitServerAck(ref, what: 'платёж');
     await logAudit(
       module: 'payments',
       entity: 'payment',
@@ -256,6 +262,9 @@ class PaymentsRepository {
       // Возврат на ККМ — отдельная операция со своим чеком.
       'fiscal_refund_number': ?_trimmedOrNull(fiscalRefundNumber),
     });
+    // Возврат — те же деньги, только в другую сторону: неподтверждённый
+    // возврат так же нельзя выдавать за состоявшийся.
+    await awaitServerAck(_col.doc(id), what: 'возврат');
     await logAudit(
       module: 'payments',
       entity: 'payment',

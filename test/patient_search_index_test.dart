@@ -1,4 +1,5 @@
 import 'package:cadmir/core/search/patient_search_index.dart';
+import 'package:cadmir/core/constants/search.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -137,6 +138,86 @@ void main() {
         ),
         isTrue,
       );
+    });
+  });
+
+  group('Разбор выгруженной пачки', () {
+    // Модель карты для чистого теста: поиску нужны только ФИО и телефон.
+    ({String name, String? phone}) c(String name, [String? phone]) =>
+        (name: name, phone: phone);
+
+    SearchBatch<({String name, String? phone})> run(
+      List<({String name, String? phone})> fetched,
+      String query, {
+      int limit = 8,
+    }) => refineSearchBatch<({String name, String? phone})>(
+      fetched: fetched,
+      query: query,
+      limit: limit,
+      fullNameOf: (e) => e.name,
+      phoneOf: (e) => e.phone,
+    );
+
+    test('однословный запрос: девятый документ означает «есть ещё»', () {
+      final batch = run([for (var i = 0; i < 9; i++) c('Иванов $i')], 'иванов');
+      expect(batch.items.length, 8);
+      expect(batch.truncated, isTrue);
+      expect(batch.scanIncomplete, isFalse);
+    });
+
+    test('однословный запрос без перебора лимита ничего не скрывает', () {
+      final batch = run([c('Иванов'), c('Иванова')], 'иванов');
+      expect(batch.items.length, 2);
+      expect(batch.truncated, isFalse);
+      expect(batch.scanIncomplete, isFalse);
+    });
+
+    test('многословный запрос отбирает по всем словам', () {
+      final batch = run([
+        c('Иванов Пётр'),
+        c('Иванов Иван'),
+        c('Иванова Ирина'),
+      ], 'иванов иван');
+      expect(batch.items.map((e) => e.name), ['Иванов Иван']);
+      expect(batch.truncated, isFalse);
+      expect(batch.scanIncomplete, isFalse);
+    });
+
+    test('многословный запрос ищет за пределами восьми однофамильцев', () {
+      // ЭТО И БЫЛ БАГ. Репозиторий запрашивал `limit + 1` = 9 документов и
+      // только потом досеивал по второму слову. Нужный Иванов Иван стоял
+      // пятнадцатым — и поиск отвечал «не найдено».
+      final fetched = [
+        for (var i = 0; i < 14; i++) c('Иванов Пётр'),
+        c('Иванов Иван'),
+        for (var i = 0; i < 5; i++) c('Иванов Сергей'),
+      ];
+      final batch = run(fetched, 'иванов иван');
+      expect(batch.items.map((e) => e.name), ['Иванов Иван']);
+      expect(batch.scanIncomplete, isFalse);
+    });
+
+    test('упёрлись в потолок — говорим об этом, а не молчим', () {
+      // Однофамильцев больше, чем выгружаем. Пустой список тут НЕ значит
+      // «такого пациента нет»: именно на этом заводят дубль карты.
+      final fetched = [
+        for (var i = 0; i < kSearchScanCeiling + 1; i++) c('Иванов Пётр'),
+      ];
+      final batch = run(fetched, 'иванов иван');
+      expect(batch.items, isEmpty);
+      expect(batch.scanIncomplete, isTrue);
+      expect(
+        batch.truncated,
+        isFalse,
+        reason: '«показали не всё» и «искали не везде» — разные сообщения',
+      );
+    });
+
+    test('сколько документов запрашивать — зависит от числа слов', () {
+      expect(searchFetchLimit('иванов', 8), 9);
+      expect(searchFetchLimit('иванов иван', 8), kSearchScanCeiling + 1);
+      // Платим за широкую выгрузку только там, где сервер сузить не может.
+      expect(searchFetchLimit('  иванов  ', 8), 9);
     });
   });
 }

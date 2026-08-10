@@ -1,5 +1,7 @@
 import 'package:firebase_auth/firebase_auth.dart';
 
+import 'server_ack.dart';
+
 /// Переводит технические исключения (Firebase Auth / Firestore и пр.) в понятное
 /// пользователю русское сообщение. Единая точка: все catch-блоки экранов и
 /// [AsyncValueWidget] прогоняют ошибку через [friendlyError], чтобы сотрудник
@@ -10,6 +12,12 @@ import 'package:firebase_auth/firebase_auth.dart';
 /// проходят как есть.
 String friendlyError(Object? error) {
   if (error == null) return 'Произошла неизвестная ошибка.';
+
+  // Своё сообщение — уже написанное для кассира и уже точное. Ставим его до
+  // всех разборов кода, чтобы никакое совпадение по ключевому слову не
+  // подменило его общей фразой «нет связи»: разница между «нет связи» и «не
+  // проводите повторно» здесь стоит двойного списания.
+  if (error is WriteNotConfirmed) return error.toString();
 
   if (error is FirebaseAuthException) {
     return switch (error.code) {
