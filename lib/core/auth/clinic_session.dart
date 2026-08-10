@@ -1,6 +1,15 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../features/analyses/data/analyses_repository.dart';
+import '../../features/cabinets/data/cabinets_repository.dart';
+import '../../features/devices/data/devices_repository.dart';
+import '../../features/followup/data/followup_repository.dart';
+import '../../features/icd/data/icd_repository.dart';
+import '../../features/notices/data/notices_repository.dart';
+import '../../features/orders/data/orders_repository.dart';
+import '../../features/payments/data/invoices_repository.dart';
+import '../../features/service_costing/data/service_materials_repository.dart';
+import '../../features/therapy/data/courses_repository.dart';
 import '../../features/analysis_types/data/analysis_types_repository.dart';
 import '../../features/audit/data/audit_repository.dart';
 import '../../features/clinics/data/clinics_repository.dart';
@@ -53,6 +62,25 @@ final List<ProviderOrFamily> kClinicScopedProviders = <ProviderOrFamily>[
   auditLogProvider,
   dashboardProvider,
   patientsListProvider,
+  // Дописано после проверки: тринадцать провайдеров с данными клиники жили
+  // мимо этого списка и переживали ВЫХОД из системы. Firestore с включённой
+  // офлайн-персистентностью отдаёт их из локального кэша, не спрашивая сервер,
+  // поэтому правила безопасности здесь не спасали. Среди них — извещения ф.058
+  // (ФИО плюс подтверждённый гепатит) и recall-лист.
+  noticesProvider,
+  debtsProvider,
+  followUpTasksProvider,
+  activeCoursesProvider,
+  openOrdersProvider,
+  cabinetsProvider,
+  boardCallsProvider,
+  devicesProvider,
+  icdCodesProvider,
+  activeIcdCodesProvider,
+  serviceMaterialsProvider,
+  unitCostsProvider,
+  clinicsProvider,
+  currentClinicProvider,
 ];
 
 /// Сбрасывает все привязанные к клинике провайдеры.

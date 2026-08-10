@@ -28,6 +28,7 @@ import {
   query,
   where,
   setLogLevel,
+  serverTimestamp,
 } from 'firebase/firestore';
 
 setLogLevel('error');
@@ -111,6 +112,20 @@ const STAFF = {
     clinic_id: CLINIC_A,
     role: 'Кладовщик',
     permissions: ['inventory.read', 'inventory.manage', 'inventory.write_off'],
+  },
+  // Лаборант вносит результаты — и потому единственный, кто может их гасить.
+  labA: {
+    clinic_id: CLINIC_A,
+    role: 'Лаборант',
+    permissions: [
+      'patients.read', 'analyses.read', 'analyses.write',
+      'fibroscan.read', 'fibroscan.write', 'orders.read', 'orders.write',
+    ],
+  },
+  labB: {
+    clinic_id: CLINIC_B,
+    role: 'Лаборант',
+    permissions: ['analyses.read', 'analyses.write'],
   },
   nurseA: {
     clinic_id: CLINIC_A,
@@ -2139,6 +2154,148 @@ describe('Экстренные извещения (ф. 058/у)', () => {
   it('чужая клиника извещение не видит', async () => {
     await assertFails(
       getDoc(doc(ctx('doctorA'), 'emergency_notices', 'nt-b')),
+    );
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Результаты исследований: гашение вместо удаления.
+//
+// РАНЬШЕ здесь стоял `allow delete`, и любой, кто может вносить результаты,
+// мог стереть чужой анализ бесследно. Аудит фиксировал факт удаления, но само
+// значение — по которому считали FIB-4 и назначали противовирусный курс —
+// было не восстановить и не перепроверить.
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Гашение результатов исследований', () => {
+  const analysis = (over = {}) => ({
+    clinic_id: CLINIC_A,
+    patient_id: 'pat-1',
+    full_name: 'Иванов Иван',
+    birth_year: 1980,
+    analysis_type: 'АЛТ',
+    result: '120',
+    date: dayKey(),
+    ...over,
+  });
+  const scan = (over = {}) => ({
+    clinic_id: CLINIC_A,
+    full_name: 'Иванов Иван',
+    birth_year: 1980,
+    date: dayKey(),
+    diagnosis: 'ХГC',
+    lsm: 8.2,
+    ...over,
+  });
+  const voidPatch = (reason = 'заведено дважды') => ({
+    voided: true,
+    void_reason: reason,
+    voided_by: 'labA',
+    voided_at: serverTimestamp(),
+  });
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      for (const id of ['an-del', 'an-void', 'an-frozen', 'an-partial',
+                        'an-sneak', 'an-edit', 'an-cross']) {
+        await setDoc(doc(db, 'analyses', id), analysis());
+      }
+      await setDoc(doc(db, 'analyses', 'an-done'),
+        analysis({ voided: true, void_reason: 'дубликат' }));
+      await setDoc(doc(db, 'analyses', 'an-b'), analysis({
+        clinic_id: CLINIC_B,
+      }));
+      await setDoc(doc(db, 'fibroscan', 'fs-del'), scan());
+      await setDoc(doc(db, 'fibroscan', 'fs-void'), scan());
+      await setDoc(doc(db, 'fibroscan', 'fs-done'),
+        scan({ voided: true, void_reason: 'дубликат' }));
+    });
+  });
+
+  it('анализ нельзя удалить — даже супер-админу', async () => {
+    // Главное в этом блоке. Право вносить результаты больше не даёт права
+    // стирать их, и «полный доступ» тоже не даёт: результат исследования —
+    // медицинский факт, а не строка справочника.
+    await assertFails(deleteDoc(doc(ctx('labA'), 'analyses', 'an-del')));
+    await assertFails(deleteDoc(doc(ctx('root'), 'analyses', 'an-del')));
+    await assertFails(deleteDoc(doc(ctx('platform'), 'analyses', 'an-del')));
+  });
+
+  it('фиброскан нельзя удалить — даже супер-админу', async () => {
+    await assertFails(deleteDoc(doc(ctx('labA'), 'fibroscan', 'fs-del')));
+    await assertFails(deleteDoc(doc(ctx('root'), 'fibroscan', 'fs-del')));
+  });
+
+  it('погасить можно — с причиной и полным набором полей', async () => {
+    await assertSucceeds(
+      updateDoc(doc(ctx('labA'), 'analyses', 'an-void'), voidPatch()),
+    );
+    await assertSucceeds(
+      updateDoc(doc(ctx('labA'), 'fibroscan', 'fs-void'), voidPatch()),
+    );
+  });
+
+  it('погасить без причины нельзя', async () => {
+    await assertFails(
+      updateDoc(doc(ctx('labA'), 'analyses', 'an-partial'), {
+        voided: true, void_reason: '',
+        voided_by: 'labA', voided_at: serverTimestamp(),
+      }),
+    );
+    // И «забыл дописать остальные поля» тоже не проходит: гашение — один
+    // переход, а не набор независимых правок.
+    await assertFails(
+      updateDoc(doc(ctx('labA'), 'analyses', 'an-partial'), { voided: true }),
+    );
+  });
+
+  it('погашенная запись заморожена целиком', async () => {
+    // Иначе «погасить и переписать» стало бы обходом запрета на правку
+    // задним числом: значение подменили, а перечёркнутый вид остался.
+    await assertFails(
+      updateDoc(doc(ctx('labA'), 'analyses', 'an-done'), { result: '40' }),
+    );
+    await assertFails(
+      updateDoc(doc(ctx('labA'), 'fibroscan', 'fs-done'), { lsm: 4.0 }),
+    );
+  });
+
+  it('погашенную запись не «воскресить»', async () => {
+    await assertFails(
+      updateDoc(doc(ctx('labA'), 'analyses', 'an-done'), { voided: false }),
+    );
+  });
+
+  it('обычная правка не может протащить гашение', async () => {
+    // Под видом правки результата проставить `voided` мимо обязательной
+    // причины — самый вероятный способ обойти требование.
+    await assertFails(
+      updateDoc(doc(ctx('labA'), 'analyses', 'an-sneak'), {
+        result: '40', voided: true,
+      }),
+    );
+    // А сама по себе правка результата у живой записи по-прежнему разрешена.
+    await assertSucceeds(
+      updateDoc(doc(ctx('labA'), 'analyses', 'an-edit'), { result: '40' }),
+    );
+  });
+
+  it('чужую клинику не погасить', async () => {
+    // Настоящее направление угрозы: лаборант клиники Б гасит анализ
+    // клиники А. Обратное (свой сотрудник — свой документ) разрешено и
+    // проверено выше.
+    await assertFails(
+      updateDoc(doc(ctx('labB'), 'analyses', 'an-cross'), voidPatch()),
+    );
+    await assertFails(
+      updateDoc(doc(ctx('labA'), 'analyses', 'an-b'), voidPatch()),
+    );
+  });
+
+  it('без права записи не погасить', async () => {
+    // Директор читает анализы, но результатами не распоряжается.
+    await assertFails(
+      updateDoc(doc(ctx('directorA'), 'analyses', 'an-partial'), voidPatch()),
     );
   });
 });

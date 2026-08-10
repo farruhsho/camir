@@ -33,7 +33,11 @@ mixin _$FibroscanRecord {
 // качество серии. Необязателен.
  int? get validMeasurements;// Когда запись создана (`created_at` из Firestore). Только для отображения в
 // детальном просмотре — на запись не влияет (штампует репозиторий).
-@FibroTimestampConverter() DateTime? get createdAt;
+@FibroTimestampConverter() DateTime? get createdAt;// Запись погашена: заведена ошибочно и аннулирована с указанием причины.
+// Раньше такую запись УДАЛЯЛИ, и измерение, по которому уже выставили
+// стадию фиброза, исчезало бесследно. Теперь оно остаётся в карте —
+// перечёркнутым и с причиной, — но выбывает из расчётов и графиков.
+ bool get voided;@JsonKey(name: 'void_reason') String? get voidReason;
 /// Create a copy of FibroscanRecord
 /// with the given fields replaced by the non-null parameter values.
 @JsonKey(includeFromJson: false, includeToJson: false)
@@ -46,16 +50,16 @@ $FibroscanRecordCopyWith<FibroscanRecord> get copyWith => _$FibroscanRecordCopyW
 
 @override
 bool operator ==(Object other) {
-  return identical(this, other) || (other.runtimeType == runtimeType&&other is FibroscanRecord&&(identical(other.id, id) || other.id == id)&&(identical(other.patientId, patientId) || other.patientId == patientId)&&(identical(other.fullName, fullName) || other.fullName == fullName)&&(identical(other.birthYear, birthYear) || other.birthYear == birthYear)&&(identical(other.date, date) || other.date == date)&&(identical(other.diagnosis, diagnosis) || other.diagnosis == diagnosis)&&(identical(other.lsm, lsm) || other.lsm == lsm)&&(identical(other.cap, cap) || other.cap == cap)&&(identical(other.iqrMed, iqrMed) || other.iqrMed == iqrMed)&&(identical(other.validMeasurements, validMeasurements) || other.validMeasurements == validMeasurements)&&(identical(other.createdAt, createdAt) || other.createdAt == createdAt));
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is FibroscanRecord&&(identical(other.id, id) || other.id == id)&&(identical(other.patientId, patientId) || other.patientId == patientId)&&(identical(other.fullName, fullName) || other.fullName == fullName)&&(identical(other.birthYear, birthYear) || other.birthYear == birthYear)&&(identical(other.date, date) || other.date == date)&&(identical(other.diagnosis, diagnosis) || other.diagnosis == diagnosis)&&(identical(other.lsm, lsm) || other.lsm == lsm)&&(identical(other.cap, cap) || other.cap == cap)&&(identical(other.iqrMed, iqrMed) || other.iqrMed == iqrMed)&&(identical(other.validMeasurements, validMeasurements) || other.validMeasurements == validMeasurements)&&(identical(other.createdAt, createdAt) || other.createdAt == createdAt)&&(identical(other.voided, voided) || other.voided == voided)&&(identical(other.voidReason, voidReason) || other.voidReason == voidReason));
 }
 
 @JsonKey(includeFromJson: false, includeToJson: false)
 @override
-int get hashCode => Object.hash(runtimeType,id,patientId,fullName,birthYear,date,diagnosis,lsm,cap,iqrMed,validMeasurements,createdAt);
+int get hashCode => Object.hash(runtimeType,id,patientId,fullName,birthYear,date,diagnosis,lsm,cap,iqrMed,validMeasurements,createdAt,voided,voidReason);
 
 @override
 String toString() {
-  return 'FibroscanRecord(id: $id, patientId: $patientId, fullName: $fullName, birthYear: $birthYear, date: $date, diagnosis: $diagnosis, lsm: $lsm, cap: $cap, iqrMed: $iqrMed, validMeasurements: $validMeasurements, createdAt: $createdAt)';
+  return 'FibroscanRecord(id: $id, patientId: $patientId, fullName: $fullName, birthYear: $birthYear, date: $date, diagnosis: $diagnosis, lsm: $lsm, cap: $cap, iqrMed: $iqrMed, validMeasurements: $validMeasurements, createdAt: $createdAt, voided: $voided, voidReason: $voidReason)';
 }
 
 
@@ -66,7 +70,7 @@ abstract mixin class $FibroscanRecordCopyWith<$Res>  {
   factory $FibroscanRecordCopyWith(FibroscanRecord value, $Res Function(FibroscanRecord) _then) = _$FibroscanRecordCopyWithImpl;
 @useResult
 $Res call({
- String id, String? patientId, String fullName, int birthYear, String date, String diagnosis, num? lsm, num? cap, num? iqrMed, int? validMeasurements,@FibroTimestampConverter() DateTime? createdAt
+ String id, String? patientId, String fullName, int birthYear, String date, String diagnosis, num? lsm, num? cap, num? iqrMed, int? validMeasurements,@FibroTimestampConverter() DateTime? createdAt, bool voided,@JsonKey(name: 'void_reason') String? voidReason
 });
 
 
@@ -83,7 +87,7 @@ class _$FibroscanRecordCopyWithImpl<$Res>
 
 /// Create a copy of FibroscanRecord
 /// with the given fields replaced by the non-null parameter values.
-@pragma('vm:prefer-inline') @override $Res call({Object? id = null,Object? patientId = freezed,Object? fullName = null,Object? birthYear = null,Object? date = null,Object? diagnosis = null,Object? lsm = freezed,Object? cap = freezed,Object? iqrMed = freezed,Object? validMeasurements = freezed,Object? createdAt = freezed,}) {
+@pragma('vm:prefer-inline') @override $Res call({Object? id = null,Object? patientId = freezed,Object? fullName = null,Object? birthYear = null,Object? date = null,Object? diagnosis = null,Object? lsm = freezed,Object? cap = freezed,Object? iqrMed = freezed,Object? validMeasurements = freezed,Object? createdAt = freezed,Object? voided = null,Object? voidReason = freezed,}) {
   return _then(_self.copyWith(
 id: null == id ? _self.id : id // ignore: cast_nullable_to_non_nullable
 as String,patientId: freezed == patientId ? _self.patientId : patientId // ignore: cast_nullable_to_non_nullable
@@ -96,7 +100,9 @@ as num?,cap: freezed == cap ? _self.cap : cap // ignore: cast_nullable_to_non_nu
 as num?,iqrMed: freezed == iqrMed ? _self.iqrMed : iqrMed // ignore: cast_nullable_to_non_nullable
 as num?,validMeasurements: freezed == validMeasurements ? _self.validMeasurements : validMeasurements // ignore: cast_nullable_to_non_nullable
 as int?,createdAt: freezed == createdAt ? _self.createdAt : createdAt // ignore: cast_nullable_to_non_nullable
-as DateTime?,
+as DateTime?,voided: null == voided ? _self.voided : voided // ignore: cast_nullable_to_non_nullable
+as bool,voidReason: freezed == voidReason ? _self.voidReason : voidReason // ignore: cast_nullable_to_non_nullable
+as String?,
   ));
 }
 
@@ -181,10 +187,10 @@ return $default(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeWhen<TResult extends Object?>(TResult Function( String id,  String? patientId,  String fullName,  int birthYear,  String date,  String diagnosis,  num? lsm,  num? cap,  num? iqrMed,  int? validMeasurements, @FibroTimestampConverter()  DateTime? createdAt)?  $default,{required TResult orElse(),}) {final _that = this;
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>(TResult Function( String id,  String? patientId,  String fullName,  int birthYear,  String date,  String diagnosis,  num? lsm,  num? cap,  num? iqrMed,  int? validMeasurements, @FibroTimestampConverter()  DateTime? createdAt,  bool voided, @JsonKey(name: 'void_reason')  String? voidReason)?  $default,{required TResult orElse(),}) {final _that = this;
 switch (_that) {
 case _FibroscanRecord() when $default != null:
-return $default(_that.id,_that.patientId,_that.fullName,_that.birthYear,_that.date,_that.diagnosis,_that.lsm,_that.cap,_that.iqrMed,_that.validMeasurements,_that.createdAt);case _:
+return $default(_that.id,_that.patientId,_that.fullName,_that.birthYear,_that.date,_that.diagnosis,_that.lsm,_that.cap,_that.iqrMed,_that.validMeasurements,_that.createdAt,_that.voided,_that.voidReason);case _:
   return orElse();
 
 }
@@ -202,10 +208,10 @@ return $default(_that.id,_that.patientId,_that.fullName,_that.birthYear,_that.da
 /// }
 /// ```
 
-@optionalTypeArgs TResult when<TResult extends Object?>(TResult Function( String id,  String? patientId,  String fullName,  int birthYear,  String date,  String diagnosis,  num? lsm,  num? cap,  num? iqrMed,  int? validMeasurements, @FibroTimestampConverter()  DateTime? createdAt)  $default,) {final _that = this;
+@optionalTypeArgs TResult when<TResult extends Object?>(TResult Function( String id,  String? patientId,  String fullName,  int birthYear,  String date,  String diagnosis,  num? lsm,  num? cap,  num? iqrMed,  int? validMeasurements, @FibroTimestampConverter()  DateTime? createdAt,  bool voided, @JsonKey(name: 'void_reason')  String? voidReason)  $default,) {final _that = this;
 switch (_that) {
 case _FibroscanRecord():
-return $default(_that.id,_that.patientId,_that.fullName,_that.birthYear,_that.date,_that.diagnosis,_that.lsm,_that.cap,_that.iqrMed,_that.validMeasurements,_that.createdAt);case _:
+return $default(_that.id,_that.patientId,_that.fullName,_that.birthYear,_that.date,_that.diagnosis,_that.lsm,_that.cap,_that.iqrMed,_that.validMeasurements,_that.createdAt,_that.voided,_that.voidReason);case _:
   throw StateError('Unexpected subclass');
 
 }
@@ -222,10 +228,10 @@ return $default(_that.id,_that.patientId,_that.fullName,_that.birthYear,_that.da
 /// }
 /// ```
 
-@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>(TResult? Function( String id,  String? patientId,  String fullName,  int birthYear,  String date,  String diagnosis,  num? lsm,  num? cap,  num? iqrMed,  int? validMeasurements, @FibroTimestampConverter()  DateTime? createdAt)?  $default,) {final _that = this;
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>(TResult? Function( String id,  String? patientId,  String fullName,  int birthYear,  String date,  String diagnosis,  num? lsm,  num? cap,  num? iqrMed,  int? validMeasurements, @FibroTimestampConverter()  DateTime? createdAt,  bool voided, @JsonKey(name: 'void_reason')  String? voidReason)?  $default,) {final _that = this;
 switch (_that) {
 case _FibroscanRecord() when $default != null:
-return $default(_that.id,_that.patientId,_that.fullName,_that.birthYear,_that.date,_that.diagnosis,_that.lsm,_that.cap,_that.iqrMed,_that.validMeasurements,_that.createdAt);case _:
+return $default(_that.id,_that.patientId,_that.fullName,_that.birthYear,_that.date,_that.diagnosis,_that.lsm,_that.cap,_that.iqrMed,_that.validMeasurements,_that.createdAt,_that.voided,_that.voidReason);case _:
   return null;
 
 }
@@ -236,8 +242,8 @@ return $default(_that.id,_that.patientId,_that.fullName,_that.birthYear,_that.da
 /// @nodoc
 @JsonSerializable()
 
-class _FibroscanRecord implements FibroscanRecord {
-  const _FibroscanRecord({required this.id, this.patientId, required this.fullName, required this.birthYear, required this.date, required this.diagnosis, this.lsm, this.cap, this.iqrMed, this.validMeasurements, @FibroTimestampConverter() this.createdAt});
+class _FibroscanRecord extends FibroscanRecord {
+  const _FibroscanRecord({required this.id, this.patientId, required this.fullName, required this.birthYear, required this.date, required this.diagnosis, this.lsm, this.cap, this.iqrMed, this.validMeasurements, @FibroTimestampConverter() this.createdAt, this.voided = false, @JsonKey(name: 'void_reason') this.voidReason}): super._();
   factory _FibroscanRecord.fromJson(Map<String, dynamic> json) => _$FibroscanRecordFromJson(json);
 
 @override final  String id;
@@ -269,6 +275,12 @@ class _FibroscanRecord implements FibroscanRecord {
 // Когда запись создана (`created_at` из Firestore). Только для отображения в
 // детальном просмотре — на запись не влияет (штампует репозиторий).
 @override@FibroTimestampConverter() final  DateTime? createdAt;
+// Запись погашена: заведена ошибочно и аннулирована с указанием причины.
+// Раньше такую запись УДАЛЯЛИ, и измерение, по которому уже выставили
+// стадию фиброза, исчезало бесследно. Теперь оно остаётся в карте —
+// перечёркнутым и с причиной, — но выбывает из расчётов и графиков.
+@override@JsonKey() final  bool voided;
+@override@JsonKey(name: 'void_reason') final  String? voidReason;
 
 /// Create a copy of FibroscanRecord
 /// with the given fields replaced by the non-null parameter values.
@@ -283,16 +295,16 @@ Map<String, dynamic> toJson() {
 
 @override
 bool operator ==(Object other) {
-  return identical(this, other) || (other.runtimeType == runtimeType&&other is _FibroscanRecord&&(identical(other.id, id) || other.id == id)&&(identical(other.patientId, patientId) || other.patientId == patientId)&&(identical(other.fullName, fullName) || other.fullName == fullName)&&(identical(other.birthYear, birthYear) || other.birthYear == birthYear)&&(identical(other.date, date) || other.date == date)&&(identical(other.diagnosis, diagnosis) || other.diagnosis == diagnosis)&&(identical(other.lsm, lsm) || other.lsm == lsm)&&(identical(other.cap, cap) || other.cap == cap)&&(identical(other.iqrMed, iqrMed) || other.iqrMed == iqrMed)&&(identical(other.validMeasurements, validMeasurements) || other.validMeasurements == validMeasurements)&&(identical(other.createdAt, createdAt) || other.createdAt == createdAt));
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is _FibroscanRecord&&(identical(other.id, id) || other.id == id)&&(identical(other.patientId, patientId) || other.patientId == patientId)&&(identical(other.fullName, fullName) || other.fullName == fullName)&&(identical(other.birthYear, birthYear) || other.birthYear == birthYear)&&(identical(other.date, date) || other.date == date)&&(identical(other.diagnosis, diagnosis) || other.diagnosis == diagnosis)&&(identical(other.lsm, lsm) || other.lsm == lsm)&&(identical(other.cap, cap) || other.cap == cap)&&(identical(other.iqrMed, iqrMed) || other.iqrMed == iqrMed)&&(identical(other.validMeasurements, validMeasurements) || other.validMeasurements == validMeasurements)&&(identical(other.createdAt, createdAt) || other.createdAt == createdAt)&&(identical(other.voided, voided) || other.voided == voided)&&(identical(other.voidReason, voidReason) || other.voidReason == voidReason));
 }
 
 @JsonKey(includeFromJson: false, includeToJson: false)
 @override
-int get hashCode => Object.hash(runtimeType,id,patientId,fullName,birthYear,date,diagnosis,lsm,cap,iqrMed,validMeasurements,createdAt);
+int get hashCode => Object.hash(runtimeType,id,patientId,fullName,birthYear,date,diagnosis,lsm,cap,iqrMed,validMeasurements,createdAt,voided,voidReason);
 
 @override
 String toString() {
-  return 'FibroscanRecord(id: $id, patientId: $patientId, fullName: $fullName, birthYear: $birthYear, date: $date, diagnosis: $diagnosis, lsm: $lsm, cap: $cap, iqrMed: $iqrMed, validMeasurements: $validMeasurements, createdAt: $createdAt)';
+  return 'FibroscanRecord(id: $id, patientId: $patientId, fullName: $fullName, birthYear: $birthYear, date: $date, diagnosis: $diagnosis, lsm: $lsm, cap: $cap, iqrMed: $iqrMed, validMeasurements: $validMeasurements, createdAt: $createdAt, voided: $voided, voidReason: $voidReason)';
 }
 
 
@@ -303,7 +315,7 @@ abstract mixin class _$FibroscanRecordCopyWith<$Res> implements $FibroscanRecord
   factory _$FibroscanRecordCopyWith(_FibroscanRecord value, $Res Function(_FibroscanRecord) _then) = __$FibroscanRecordCopyWithImpl;
 @override @useResult
 $Res call({
- String id, String? patientId, String fullName, int birthYear, String date, String diagnosis, num? lsm, num? cap, num? iqrMed, int? validMeasurements,@FibroTimestampConverter() DateTime? createdAt
+ String id, String? patientId, String fullName, int birthYear, String date, String diagnosis, num? lsm, num? cap, num? iqrMed, int? validMeasurements,@FibroTimestampConverter() DateTime? createdAt, bool voided,@JsonKey(name: 'void_reason') String? voidReason
 });
 
 
@@ -320,7 +332,7 @@ class __$FibroscanRecordCopyWithImpl<$Res>
 
 /// Create a copy of FibroscanRecord
 /// with the given fields replaced by the non-null parameter values.
-@override @pragma('vm:prefer-inline') $Res call({Object? id = null,Object? patientId = freezed,Object? fullName = null,Object? birthYear = null,Object? date = null,Object? diagnosis = null,Object? lsm = freezed,Object? cap = freezed,Object? iqrMed = freezed,Object? validMeasurements = freezed,Object? createdAt = freezed,}) {
+@override @pragma('vm:prefer-inline') $Res call({Object? id = null,Object? patientId = freezed,Object? fullName = null,Object? birthYear = null,Object? date = null,Object? diagnosis = null,Object? lsm = freezed,Object? cap = freezed,Object? iqrMed = freezed,Object? validMeasurements = freezed,Object? createdAt = freezed,Object? voided = null,Object? voidReason = freezed,}) {
   return _then(_FibroscanRecord(
 id: null == id ? _self.id : id // ignore: cast_nullable_to_non_nullable
 as String,patientId: freezed == patientId ? _self.patientId : patientId // ignore: cast_nullable_to_non_nullable
@@ -333,7 +345,9 @@ as num?,cap: freezed == cap ? _self.cap : cap // ignore: cast_nullable_to_non_nu
 as num?,iqrMed: freezed == iqrMed ? _self.iqrMed : iqrMed // ignore: cast_nullable_to_non_nullable
 as num?,validMeasurements: freezed == validMeasurements ? _self.validMeasurements : validMeasurements // ignore: cast_nullable_to_non_nullable
 as int?,createdAt: freezed == createdAt ? _self.createdAt : createdAt // ignore: cast_nullable_to_non_nullable
-as DateTime?,
+as DateTime?,voided: null == voided ? _self.voided : voided // ignore: cast_nullable_to_non_nullable
+as bool,voidReason: freezed == voidReason ? _self.voidReason : voidReason // ignore: cast_nullable_to_non_nullable
+as String?,
   ));
 }
 

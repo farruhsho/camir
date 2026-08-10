@@ -123,6 +123,10 @@ List<TrendSeries> buildTrendSeries({
   }
 
   for (final r in analyses) {
+    // Погашенная запись в график не идёт. Она заведена по ошибке, и точка на
+    // кривой АЛТ, за которой стоит чужой или задвоенный результат, опаснее
+    // отсутствия точки: по динамике решают, работает ли терапия.
+    if (r.voided) continue;
     if (r.isPanel) {
       for (final v in r.results) {
         final val = v.value;
@@ -140,6 +144,7 @@ List<TrendSeries> buildTrendSeries({
   }
 
   for (final f in fibroscans) {
+    if (f.voided) continue;
     if (f.lsm != null) {
       add(kTrendLsm, 'Жёсткость печени (LSM)', 'кПа', f.date, f.lsm!);
     }

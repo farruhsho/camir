@@ -10,8 +10,8 @@ import '../../../core/export/xlsx_export.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
 import '../../../core/utils/input_formatters.dart';
+import '../../../core/widgets/reason_dialog.dart';
 import '../../../core/widgets/async_value_widget.dart';
-import '../../../core/widgets/confirm_dialog.dart';
 import '../../../core/widgets/detail_sheet.dart';
 import '../../../core/widgets/koz_widgets.dart';
 import '../../analysis_types/data/analysis_types_repository.dart';
@@ -327,10 +327,10 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
     );
   }
 
-  // ── Детальный просмотр / редактирование / удаление ────────────────────────
+  // ── Детальный просмотр / редактирование / гашение ─────────────────────────
 
   /// Открывает единый детальный просмотр записи (все поля + референс + оценка).
-  /// Внизу — действия «Печать/Экспорт», «Изменить», «Удалить».
+  /// Внизу — действия «Печать/Экспорт», «Изменить», «Погасить».
   Future<void> _openDetail(AnalysisRecord r, AnalysisType? type) async {
     final flag = resultFlag(r.result, type);
     final reference = referenceRange(type);
@@ -339,6 +339,17 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
       context,
       title: r.analysisType,
       rows: [
+        // Первой строкой, до всего остального: погашенный результат нельзя
+        // читать как действующий, и узнать об этом надо ДО того, как глаз
+        // зацепится за цифру.
+        if (r.voided) ...[
+          const DetailRow.section('Запись погашена'),
+          DetailRow('Причина', r.voidReason ?? 'не указана', strong: true),
+          const DetailRow(
+            'Учёт',
+            'Не участвует в расчётах и графиках динамики',
+          ),
+        ],
         const DetailRow.section('Пациент'),
         DetailRow('ФИО', r.fullName, strong: true),
         DetailRow(
@@ -400,35 +411,37 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
                   _print(r, type);
                 },
               ),
-              const SizedBox(height: 10),
-              Row(
-                children: [
-                  Expanded(
-                    child: OutlinedButton.icon(
-                      icon: const Icon(Icons.edit_outlined, size: 18),
-                      label: const Text('Изменить'),
-                      onPressed: () {
-                        Navigator.of(sheetCtx).pop();
-                        _openEdit(r);
-                      },
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: OutlinedButton.icon(
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: AppColors.red,
+              if (!r.voided) ...[
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        icon: const Icon(Icons.edit_outlined, size: 18),
+                        label: const Text('Изменить'),
+                        onPressed: () {
+                          Navigator.of(sheetCtx).pop();
+                          _openEdit(r);
+                        },
                       ),
-                      icon: const Icon(Icons.delete_outline, size: 18),
-                      label: const Text('Удалить'),
-                      onPressed: () {
-                        Navigator.of(sheetCtx).pop();
-                        _confirmDelete(r);
-                      },
                     ),
-                  ),
-                ],
-              ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: AppColors.red,
+                        ),
+                        icon: const Icon(Icons.block_outlined, size: 18),
+                        label: const Text('Погасить'),
+                        onPressed: () {
+                          Navigator.of(sheetCtx).pop();
+                          _confirmVoid(r);
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+              ],
             ],
           ),
         ),
@@ -574,12 +587,19 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
               ? resultWithUnit(r.result, type)
               : 'ожидается';
           final flag = resultFlag(r.result, type);
+          final withFlag = flag.isEmpty ? resultText : '$resultText ($flag)';
           rows.add(<Object?>[
             _dmyFromIso(r.date),
             r.fullName,
             r.birthYear,
             r.analysisType,
-            flag.isEmpty ? resultText : '$resultText ($flag)',
+            // Выгрузка уходит из системы и живёт своей жизнью, поэтому пометка
+            // едет вместе со значением: файл, где погашенный результат
+            // выглядит как действующий, опаснее отсутствия файла.
+            r.voided
+                ? '$withFlag — ПОГАШЕНО'
+                      '${r.voidReason != null ? ': ${r.voidReason}' : ''}'
+                : withFlag,
           ]);
         }
         await exportRowsToXlsx(
@@ -607,19 +627,28 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
     }
   }
 
-  /// Удаление записи с подтверждением (действие необратимо).
-  Future<void> _confirmDelete(AnalysisRecord r) async {
-    final ok = await confirmDialog(
+  /// Гашение ошибочной записи. Причина обязательна и уходит в аудит.
+  ///
+  /// Не удаление: результат анализа — медицинский факт, на который могли
+  /// опереться при назначении лечения. Он остаётся видимым и перечёркнутым, а
+  /// из расчётов (FIB-4, динамика) выбывает.
+  Future<void> _confirmVoid(AnalysisRecord r) async {
+    final reason = await askReason(
       context,
-      title: 'Удалить запись?',
+      title: 'Погасить запись?',
       message:
-          'Анализ «${r.analysisType}» — ${r.fullName}. Действие необратимо.',
+          'Анализ «${r.analysisType}» — ${r.fullName}. Запись останется в '
+          'карте перечёркнутой, но перестанет учитываться в расчётах и '
+          'графиках. Причина попадёт в журнал.',
+      confirmText: 'Погасить',
     );
-    if (!ok) return;
+    if (reason == null || !mounted) return;
     try {
-      await ref.read(analysesRepositoryProvider).delete(r.id);
+      await ref
+          .read(analysesRepositoryProvider)
+          .voidRecord(r.id, reason: reason);
       _invalidateAfterMutation();
-      if (mounted) _snack('Запись удалена');
+      if (mounted) _snack('Запись погашена');
     } catch (e) {
       if (mounted) _snack(friendlyError(e), error: true);
     }
@@ -1034,12 +1063,27 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
                     Expanded(
                       child: Text(
                         r.fullName,
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontWeight: FontWeight.w700,
-                          color: AppColors.ink,
+                          color: r.voided ? AppColors.sub : AppColors.ink,
+                          // Перечёркнутое имя видно боковым зрением при
+                          // пролистывании — раньше такой записи в журнале не
+                          // было вовсе, и теперь она не должна затеряться
+                          // среди действующих.
+                          decoration: r.voided
+                              ? TextDecoration.lineThrough
+                              : null,
                         ),
                       ),
                     ),
+                    if (r.voided) ...[
+                      const Pill(
+                        label: 'погашено',
+                        color: AppColors.red,
+                        bg: AppColors.redBg,
+                      ),
+                      const SizedBox(width: 6),
+                    ],
                     Pill(
                       label: _dmyFromIso(r.date),
                       color: AppColors.tealDark,
@@ -1049,6 +1093,17 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
                     _tileMenu(r, type),
                   ],
                 ),
+                if (r.voided)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Text(
+                      'Причина: ${r.voidReason ?? 'не указана'}',
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        color: AppColors.red,
+                      ),
+                    ),
+                  ),
                 const SizedBox(height: 4),
                 Text(
                   [
@@ -1087,7 +1142,7 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
     );
   }
 
-  /// Меню действий записи (три точки): «Изменить» / «Печать» / «Удалить».
+  /// Меню действий записи (три точки): «Изменить» / «Печать» / «Погасить».
   Widget _tileMenu(AnalysisRecord r, AnalysisType? type) {
     return PopupMenuButton<String>(
       tooltip: 'Действия',
@@ -1096,19 +1151,22 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
       onSelected: (v) {
         if (v == 'edit') _openEdit(r);
         if (v == 'print') _print(r, type);
-        if (v == 'delete') _confirmDelete(r);
+        if (v == 'void') _confirmVoid(r);
       },
-      itemBuilder: (_) => const [
-        PopupMenuItem(
-          value: 'edit',
-          child: ListTile(
-            dense: true,
-            contentPadding: EdgeInsets.zero,
-            leading: Icon(Icons.edit_outlined),
-            title: Text('Изменить'),
+      // У погашенной записи остаётся только печать: править и гасить повторно
+      // правила не дадут, и предлагать это — врать кнопкой.
+      itemBuilder: (_) => [
+        if (!r.voided)
+          const PopupMenuItem(
+            value: 'edit',
+            child: ListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              leading: Icon(Icons.edit_outlined),
+              title: Text('Изменить'),
+            ),
           ),
-        ),
-        PopupMenuItem(
+        const PopupMenuItem(
           value: 'print',
           child: ListTile(
             dense: true,
@@ -1117,15 +1175,16 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
             title: Text('Печать'),
           ),
         ),
-        PopupMenuItem(
-          value: 'delete',
-          child: ListTile(
-            dense: true,
-            contentPadding: EdgeInsets.zero,
-            leading: Icon(Icons.delete_outline, color: AppColors.red),
-            title: Text('Удалить', style: TextStyle(color: AppColors.red)),
+        if (!r.voided)
+          const PopupMenuItem(
+            value: 'void',
+            child: ListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              leading: Icon(Icons.block_outlined, color: AppColors.red),
+              title: Text('Погасить', style: TextStyle(color: AppColors.red)),
+            ),
           ),
-        ),
       ],
     );
   }

@@ -19,6 +19,8 @@ _FibroscanRecord _$FibroscanRecordFromJson(Map<String, dynamic> json) =>
       iqrMed: json['iqr_med'] as num?,
       validMeasurements: (json['valid_measurements'] as num?)?.toInt(),
       createdAt: const FibroTimestampConverter().fromJson(json['created_at']),
+      voided: json['voided'] as bool? ?? false,
+      voidReason: json['void_reason'] as String?,
     );
 
 Map<String, dynamic> _$FibroscanRecordToJson(_FibroscanRecord instance) =>
@@ -34,4 +36,6 @@ Map<String, dynamic> _$FibroscanRecordToJson(_FibroscanRecord instance) =>
       'iqr_med': instance.iqrMed,
       'valid_measurements': instance.validMeasurements,
       'created_at': const FibroTimestampConverter().toJson(instance.createdAt),
+      'voided': instance.voided,
+      'void_reason': instance.voidReason,
     };

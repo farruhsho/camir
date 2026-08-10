@@ -50,6 +50,11 @@ String _num(num v) =>
 /// Ячейка LSM: «8.2 · F2» (значение кПа + стадия фиброза) или «—», если не
 /// измерялось. Стадия — через [stageForLsm] по справочнику [refs].
 String _lsmCell(FibroscanRecord r, List<FibroRef> refs) {
+  // Погашенная запись не выдаёт стадию: бумага уходит из системы, и «F2»
+  // рядом с аннулированным измерением там уже никто не оспорит.
+  if (r.voided) {
+    return 'ПОГАШЕНО${r.voidReason != null ? ': ${r.voidReason}' : ''}';
+  }
   final lsm = r.lsm;
   if (lsm == null) return '—';
   final stage = stageForLsm(lsm, refs);
@@ -59,6 +64,7 @@ String _lsmCell(FibroscanRecord r, List<FibroRef> refs) {
 /// Ячейка CAP: «250 · S1» (значение дБ/м + степень стеатоза) или «—». Степень —
 /// через [gradeForCap] по справочнику [refs].
 String _capCell(FibroscanRecord r, List<FibroRef> refs) {
+  if (r.voided) return '—';
   final cap = r.cap;
   if (cap == null) return '—';
   final grade = gradeForCap(cap, refs);

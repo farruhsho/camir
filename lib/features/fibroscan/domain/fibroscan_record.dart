@@ -42,10 +42,24 @@ abstract class FibroscanRecord with _$FibroscanRecord {
     // Когда запись создана (`created_at` из Firestore). Только для отображения в
     // детальном просмотре — на запись не влияет (штампует репозиторий).
     @FibroTimestampConverter() DateTime? createdAt,
+    // Запись погашена: заведена ошибочно и аннулирована с указанием причины.
+    // Раньше такую запись УДАЛЯЛИ, и измерение, по которому уже выставили
+    // стадию фиброза, исчезало бесследно. Теперь оно остаётся в карте —
+    // перечёркнутым и с причиной, — но выбывает из расчётов и графиков.
+    @Default(false) bool voided,
+    @JsonKey(name: 'void_reason') String? voidReason,
   }) = _FibroscanRecord;
+
+  const FibroscanRecord._();
 
   factory FibroscanRecord.fromJson(Map<String, dynamic> json) =>
       _$FibroscanRecordFromJson(json);
+
+  /// Годна ли запись для расчёта стадии, графиков и когорт.
+  ///
+  /// Отдельный признак, а не «есть LSM»: у погашенной записи измерение как раз
+  /// ЕСТЬ — именно поэтому её нельзя молча оставить в выборке.
+  bool get isUsable => !voided;
 }
 
 /// Конвертер Firestore `Timestamp` ⇄ [DateTime] для полей-штампов времени.

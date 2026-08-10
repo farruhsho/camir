@@ -221,12 +221,33 @@ class AnalysesRepository {
     return record;
   }
 
-  /// Удаляет запись анализа (например заведена по ошибке). Перед удалением
-  /// читает документ, чтобы записать осмысленную строку в журнал аудита.
-  Future<void> delete(String id) async {
+  /// Гасит ошибочно заведённую запись анализа.
+  ///
+  /// НЕ УДАЛЯЕТ. Раньше здесь стоял `delete()`, и результат, по которому уже
+  /// могли посчитать FIB-4 и назначить противовирусный курс, исчезал
+  /// бесследно: в аудите оставалась строка «удалён анализ», но само значение
+  /// было не восстановить и не перепроверить. Запись остаётся в карте —
+  /// перечёркнутой, с причиной и автором, — но выбывает из расчётов и графиков
+  /// (см. `AnalysisRecord.isUsable`).
+  ///
+  /// Удаление закрыто и правилами Firestore (`allow delete: if false`), так
+  /// что обойти это мимо репозитория нельзя.
+  Future<void> voidRecord(String id, {required String reason}) async {
+    final text = reason.trim();
+    if (text.isEmpty) {
+      throw ArgumentError('Причина гашения обязательна.');
+    }
     final snap = await _col.doc(id).get();
     final data = snap.data();
-    await _col.doc(id).delete();
+    if (data?['voided'] == true) {
+      throw StateError('Запись уже погашена.');
+    }
+    await _col.doc(id).update(<String, dynamic>{
+      'voided': true,
+      'void_reason': text,
+      'voided_by': FirebaseAuth.instance.currentUser?.uid,
+      'voided_at': FieldValue.serverTimestamp(),
+    });
     final type = data?['analysis_type']?.toString() ?? '';
     final name = data?['full_name']?.toString() ?? '';
     final label = [type, name].where((s) => s.isNotEmpty).join(' — ');
@@ -234,10 +255,11 @@ class AnalysesRepository {
       module: 'analyses',
       entity: 'analysis',
       entityId: id,
-      action: 'delete',
+      action: 'void',
       summary: label.isEmpty
-          ? 'Удалена запись анализа'
-          : 'Удалён анализ «$label»',
+          ? 'Погашена запись анализа: $text'
+          : 'Погашен анализ «$label»: $text',
+      changes: <String, dynamic>{'void_reason': text},
     );
   }
 

@@ -10,6 +10,7 @@ import '../../../core/export/xlsx_export.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
 import '../../../core/utils/input_formatters.dart';
+import '../../../core/widgets/reason_dialog.dart';
 import '../../../core/widgets/async_value_widget.dart';
 import '../../../core/widgets/detail_sheet.dart';
 import '../../../core/widgets/koz_widgets.dart';
@@ -255,42 +256,34 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
     });
   }
 
-  Future<void> _confirmDelete(FibroscanRecord r) async {
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Удалить запись?'),
-        content: Text(
-          '${r.fullName} · ${_displayDate(r.date)} · ${r.diagnosis}\n\n'
-          'Действие нельзя отменить.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Отмена'),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: Theme.of(ctx).colorScheme.error,
-            ),
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Удалить'),
-          ),
-        ],
-      ),
+  /// Гашение ошибочной записи. Причина обязательна и уходит в аудит.
+  ///
+  /// Не удаление: измерение, по которому уже выставили стадию фиброза,
+  /// остаётся в карте перечёркнутым, но выбывает из графиков динамики.
+  Future<void> _confirmVoid(FibroscanRecord r) async {
+    final reason = await askReason(
+      context,
+      title: 'Погасить запись?',
+      message:
+          '${r.fullName} · ${_displayDate(r.date)} · ${r.diagnosis}. Запись '
+          'останется в журнале перечёркнутой, но перестанет учитываться в '
+          'графиках динамики. Причина попадёт в журнал.',
+      confirmText: 'Погасить',
     );
-    if (ok != true) return;
+    if (reason == null || !mounted) return;
     try {
       await ref
           .read(fibroscanRepositoryProvider)
-          .delete(
+          .voidRecord(
             r.id,
+            reason: reason,
             summary: '${r.fullName} · ${_displayDate(r.date)} · ${r.diagnosis}',
           );
       if (!mounted) return;
-      // Если удалили запись, которую сейчас редактируем, — выходим из правки.
+      // Если погасили запись, которую сейчас редактируем, — выходим из правки:
+      // погашенная запись заморожена, сохранить её правила не дадут.
       if (_editingId == r.id) _cancelEdit();
-      _snack('Запись удалена');
+      _snack('Запись погашена');
       ref.invalidate(fibroscanListProvider);
     } catch (e) {
       if (mounted) _snack(friendlyError(e), error: true);
@@ -376,6 +369,9 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
   ) async {
     // Ячейка LSM: «8.2 · F2» (значение + стадия) или «—», если не измерялось.
     String lsmCell(FibroscanRecord r) {
+      // У погашенной записи стадию не выводим: «F2» рядом с аннулированным
+      // измерением читается как действующий диагноз.
+      if (r.voided) return 'погашено';
       final lsm = r.lsm;
       if (lsm == null) return '—';
       final stage = stageForLsm(lsm, refs);
@@ -384,6 +380,7 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
 
     // Ячейка CAP: «250 · S1» (значение + степень) или «—».
     String capCell(FibroscanRecord r) {
+      if (r.voided) return 'погашено';
       final cap = r.cap;
       if (cap == null) return '—';
       final grade = gradeForCap(cap, refs);
@@ -989,10 +986,12 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
                 onSelected: (v) {
                   if (v == 'print') _printReport(r, refs);
                   if (v == 'edit') _startEdit(r);
-                  if (v == 'delete') _confirmDelete(r);
+                  if (v == 'void') _confirmVoid(r);
                 },
-                itemBuilder: (_) => const [
-                  PopupMenuItem(
+                // У погашенной записи остаётся только печать: править и гасить
+                // повторно правила не дадут, и предлагать это — врать кнопкой.
+                itemBuilder: (_) => [
+                  const PopupMenuItem(
                     value: 'print',
                     child: ListTile(
                       dense: true,
@@ -1001,24 +1000,26 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
                       title: Text('Печать заключения'),
                     ),
                   ),
-                  PopupMenuItem(
-                    value: 'edit',
-                    child: ListTile(
-                      dense: true,
-                      contentPadding: EdgeInsets.zero,
-                      leading: Icon(Icons.edit_outlined, size: 20),
-                      title: Text('Изменить'),
+                  if (!r.voided) ...[
+                    const PopupMenuItem(
+                      value: 'edit',
+                      child: ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        leading: Icon(Icons.edit_outlined, size: 20),
+                        title: Text('Изменить'),
+                      ),
                     ),
-                  ),
-                  PopupMenuItem(
-                    value: 'delete',
-                    child: ListTile(
-                      dense: true,
-                      contentPadding: EdgeInsets.zero,
-                      leading: Icon(Icons.delete_outline, size: 20),
-                      title: Text('Удалить'),
+                    const PopupMenuItem(
+                      value: 'void',
+                      child: ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        leading: Icon(Icons.block_outlined, size: 20),
+                        title: Text('Погасить'),
+                      ),
                     ),
-                  ),
+                  ],
                 ],
               ),
             ],

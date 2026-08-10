@@ -275,15 +275,42 @@ service cloud.firestore {
       allow delete: if isSuper() && sameClinic();
     }
 
+    // Ключи мягкого гашения результата исследования. Гасят одним переходом:
+    // все четыре поля пишутся вместе, поэтому здесь и hasOnly, и hasAll.
+    function voidKeys() {
+      return ['voided', 'void_reason', 'voided_by', 'voided_at'];
+    }
+    function isVoiding() {
+      return resource.data.get('voided', false) == false
+        && request.resource.data.voided == true
+        && request.resource.data.get('void_reason', '') != ''
+        && touched().hasOnly(voidKeys())
+        && touched().hasAll(voidKeys());
+    }
+    // Погашенная запись заморожена целиком: иначе «аннулировать и переписать»
+    // стало бы обходом запрета на правку задним числом.
+    function notVoided() {
+      return resource.data.get('voided', false) == false;
+    }
+
     // ---- анализы ----
     match /analyses/{id} {
       allow read: if hasPerm('analyses.read') && (sameClinic() || isPlatform());
       allow create: if hasPerm('analyses.write') && createSameClinic();
+      // Обычная правка — только живой записи и не трогая поля гашения:
+      // проставить `voided` мимо обязательной причины нельзя.
       allow update: if hasPerm('analyses.write')
-        && sameClinic() && createSameClinic();
-      // Кто может править журнал — может и удалить ошибочную запись (UI и
-      // правила согласованы; правка уже позволяет менять любое поле).
-      allow delete: if hasPerm('analyses.write') && sameClinic();
+        && sameClinic() && createSameClinic()
+        && notVoided()
+        && !touched().hasAny(voidKeys());
+      // Гашение вместо удаления. РАНЬШЕ ЗДЕСЬ БЫЛО `allow delete`, и любой, кто
+      // может вносить результаты, мог стереть чужой анализ бесследно: строка
+      // аудита оставалась, но само значение — по которому считали FIB-4 и
+      // назначали терапию — исчезало без возможности восстановить.
+      allow update: if hasPerm('analyses.write')
+        && sameClinic() && createSameClinic()
+        && isVoiding();
+      allow delete: if false;
     }
 
     // ---- фиброскан ----
@@ -291,8 +318,13 @@ service cloud.firestore {
       allow read: if hasPerm('fibroscan.read') && (sameClinic() || isPlatform());
       allow create: if hasPerm('fibroscan.write') && createSameClinic();
       allow update: if hasPerm('fibroscan.write')
-        && sameClinic() && createSameClinic();
-      allow delete: if hasPerm('fibroscan.write') && sameClinic();
+        && sameClinic() && createSameClinic()
+        && notVoided()
+        && !touched().hasAny(voidKeys());
+      allow update: if hasPerm('fibroscan.write')
+        && sameClinic() && createSameClinic()
+        && isVoiding();
+      allow delete: if false;
     }
 
     // ---- склад: номенклатура ----

@@ -72,7 +72,11 @@ Future<void> printAnalysesJournal({
   for (final r in records) {
     final type = findAnalysisType(types, r.analysisType);
     final hasResult = (r.result ?? '').trim().isNotEmpty;
-    final resultText = hasResult ? resultWithUnit(r.result, type) : 'ожидается';
+    final resultText = r.voided
+        ? 'ПОГАШЕНО${r.voidReason != null ? ': ${r.voidReason}' : ''}'
+        : hasResult
+        ? resultWithUnit(r.result, type)
+        : 'ожидается';
     final flag = resultFlag(r.result, type);
     data.add(<String>[
       _dmy(r.date),

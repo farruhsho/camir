@@ -32,6 +32,8 @@ class AnalysisRecord {
     this.results = const <AnalysisValue>[],
     this.orderId,
     required this.date,
+    this.voided = false,
+    this.voidReason,
   });
 
   final String id;
@@ -59,6 +61,23 @@ class AnalysisRecord {
 
   final String date;
 
+  /// Запись погашена: заведена ошибочно и аннулирована с указанием причины.
+  ///
+  /// Раньше такую запись УДАЛЯЛИ, и значение, по которому уже могли посчитать
+  /// FIB-4 и назначить терапию, исчезало бесследно. Теперь оно остаётся в
+  /// карте — видимым, перечёркнутым и с причиной, — но выбывает из всех
+  /// расчётов: см. [isUsable].
+  final bool voided;
+
+  /// Почему погашена. Обязательна при гашении (проверяют и правила Firestore).
+  final String? voidReason;
+
+  /// Годна ли запись для клинических расчётов и графиков динамики.
+  ///
+  /// Отдельный признак, а не `hasResult`: результат у погашенной записи как
+  /// раз ЕСТЬ — именно поэтому её нельзя молча оставить в выборке.
+  bool get isUsable => !voided && hasResult;
+
   /// Запись — панель (есть хотя бы один показатель).
   bool get isPanel => results.isNotEmpty;
 
@@ -85,6 +104,8 @@ class AnalysisRecord {
     List<AnalysisValue>? results,
     String? orderId,
     String? date,
+    bool? voided,
+    String? voidReason,
   }) => AnalysisRecord(
     id: id ?? this.id,
     patientId: patientId ?? this.patientId,
@@ -96,6 +117,8 @@ class AnalysisRecord {
     results: results ?? this.results,
     orderId: orderId ?? this.orderId,
     date: date ?? this.date,
+    voided: voided ?? this.voided,
+    voidReason: voidReason ?? this.voidReason,
   );
 
   /// Разбор документа Firestore.
@@ -124,6 +147,10 @@ class AnalysisRecord {
           ? null
           : (json['order_id'] as String).trim(),
       date: json['date'] as String,
+      voided: json['voided'] == true,
+      voidReason: (json['void_reason'] as String?)?.trim().isEmpty ?? true
+          ? null
+          : (json['void_reason'] as String).trim(),
     );
   }
 
@@ -138,6 +165,8 @@ class AnalysisRecord {
     if (results.isNotEmpty) 'results': results.map((v) => v.toMap()).toList(),
     if (orderId != null) 'order_id': orderId,
     'date': date,
+    if (voided) 'voided': true,
+    if (voidReason != null) 'void_reason': voidReason,
   };
 }
 

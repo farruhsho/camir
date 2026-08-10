@@ -222,16 +222,37 @@ class FibroscanRepository {
     return FibroscanRecord.fromJson({...?doc.data(), 'id': doc.id});
   }
 
-  /// Удаляет ошибочно созданную запись исследования. [summary] — человеко-
+  /// Гасит ошибочно созданную запись исследования. [summary] — человеко-
   /// читаемое описание для журнала аудита.
-  Future<void> delete(String id, {String? summary}) async {
-    await _col.doc(id).delete();
+  ///
+  /// НЕ УДАЛЯЕТ: измерение, по которому уже выставили стадию фиброза, остаётся
+  /// в карте перечёркнутым и с причиной. Удаление закрыто правилами Firestore.
+  Future<void> voidRecord(
+    String id, {
+    required String reason,
+    String? summary,
+  }) async {
+    final text = reason.trim();
+    if (text.isEmpty) {
+      throw ArgumentError('Причина гашения обязательна.');
+    }
+    final snap = await _col.doc(id).get();
+    if (snap.data()?['voided'] == true) {
+      throw StateError('Запись уже погашена.');
+    }
+    await _col.doc(id).update(<String, dynamic>{
+      'voided': true,
+      'void_reason': text,
+      'voided_by': FirebaseAuth.instance.currentUser?.uid,
+      'voided_at': FieldValue.serverTimestamp(),
+    });
     await logAudit(
       module: 'fibroscan',
       entity: 'fibroscan_record',
       entityId: id,
-      action: 'delete',
-      summary: summary ?? 'Удалена запись фиброскана',
+      action: 'void',
+      summary: '${summary ?? 'Запись фиброскана'} — погашена: $text',
+      changes: <String, dynamic>{'void_reason': text},
     );
   }
 
