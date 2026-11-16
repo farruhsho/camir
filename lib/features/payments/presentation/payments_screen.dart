@@ -22,6 +22,8 @@ import '../data/cash_repository.dart';
 import '../data/expenses_repository.dart';
 import '../data/invoices_repository.dart';
 import '../data/payments_repository.dart';
+import '../../staff/data/staff_repository.dart';
+import '../../staff/domain/staff_member.dart';
 import '../data/services_repository.dart';
 import '../domain/cash_expense.dart';
 import '../domain/cash_shift.dart';
@@ -1970,6 +1972,18 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
   String? _mrn;
   bool _saving = false;
 
+  /// Кто оказал услуги этого чека.
+  ///
+  /// Один исполнитель на весь чек, а не на каждую позицию: модель поддерживает
+  /// и построчно, но в центре такого размера один специалист на квитанцию —
+  /// обычный случай, и спрашивать по строке значило бы тормозить кассу ради
+  /// редкого.
+  ///
+  /// Необязательно: касса не останавливается из-за невыбранного специалиста.
+  /// Но выручка без исполнителя видна отдельной строкой на экране
+  /// «Выработка» — она не растворяется в нуле.
+  String? _performerId;
+
   /// Платёж ушёл в офлайн-очередь и сервером не подтверждён.
   ///
   /// Дальше кнопки проведения не включаются: документ уже создан и уйдёт сам,
@@ -2233,6 +2247,9 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
             discountReason: _discountReason.text,
             note: _note.text,
           );
+      // Счёт исполнителя не несёт намеренно: выработка считается по
+      // ПРОВЕДЁННЫМ платежам, а счёт — ещё не деньги. Исполнитель попадёт в
+      // учёт при фактической оплате счёта.
       ref.invalidate(debtsProvider);
       if (mounted) {
         Navigator.of(context).pop();
@@ -2291,13 +2308,34 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
     }
     setState(() => _saving = true);
     try {
+      final specialists =
+          ref.read(specialistsProvider).valueOrNull ?? const <StaffMember>[];
+      final performerName = _performerId == null
+          ? null
+          : specialists
+                .where((sp) => sp.uid == _performerId)
+                .map((sp) => sp.fullName)
+                .firstOrNull;
+      // Исполнитель проставляется всем позициям чека: это вход расчёта
+      // выработки, и без него услуга попадает в «выручку без исполнителя».
+      final items = _performerId == null
+          ? _items
+          : _items
+                .map(
+                  (i) => i.copyWith(
+                    performerId: _performerId,
+                    performerName: performerName,
+                  ),
+                )
+                .toList();
+
       final payment = await ref
           .read(paymentsRepositoryProvider)
           .create(
             patientId: _patientId,
             patientName: _name.text,
             mrn: _mrn,
-            items: _items,
+            items: items,
             discountReason: _discountReason.text,
             method: method,
             splits: splits,
@@ -2520,6 +2558,39 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
               const SizedBox(height: 10),
               _distributionLine(),
               const SizedBox(height: 12),
+              Consumer(
+                builder: (_, cRef, _) {
+                  final specialists =
+                      cRef.watch(specialistsProvider).valueOrNull ??
+                      const <StaffMember>[];
+                  if (specialists.isEmpty) return const SizedBox.shrink();
+                  return Padding(
+                    padding: const EdgeInsets.only(bottom: 12),
+                    child: DropdownButtonFormField<String?>(
+                      initialValue: _performerId,
+                      isExpanded: true,
+                      decoration: const InputDecoration(
+                        labelText: 'Кто оказал услуги',
+                        helperText:
+                            'Нужно для выработки и процента специалиста',
+                        isDense: true,
+                      ),
+                      items: [
+                        const DropdownMenuItem<String?>(
+                          value: null,
+                          child: Text('не указан'),
+                        ),
+                        for (final sp in specialists)
+                          DropdownMenuItem<String?>(
+                            value: sp.uid,
+                            child: Text('${sp.fullName} · ${sp.role}'),
+                          ),
+                      ],
+                      onChanged: (x) => setState(() => _performerId = x),
+                    ),
+                  );
+                },
+              ),
               TextField(
                 controller: _note,
                 decoration: const InputDecoration(

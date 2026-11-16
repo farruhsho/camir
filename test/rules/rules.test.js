@@ -2544,3 +2544,47 @@ describe('Кассу нельзя стереть', () => {
     );
   });
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Управленческое чтение состава клиники.
+//
+// Экран «Выработка» читает ставки из staff, а правило пускало только
+// супер-админа: у директора запрос падал целиком, и экран не открывался.
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Директор читает состав своей клиники', () => {
+  it('директор видит сотрудника своей клиники', async () => {
+    await assertSucceeds(getDoc(doc(ctx('directorA'), 'staff', 'doctorA')));
+  });
+
+  it('директор НЕ видит сотрудника чужой клиники', async () => {
+    await assertFails(getDoc(doc(ctx('directorA'), 'staff', 'cashierB')));
+  });
+
+  it('директор не может ни завести сотрудника, ни правкой выдать себе права', async () => {
+    // Чтение открыто, запись — нет: иначе управленческий доступ стал бы
+    // способом самоэскалации.
+    await assertFails(
+      setDoc(doc(ctx('directorA'), 'staff', 'new-uid'), {
+        clinic_id: CLINIC_A, role: 'Врач', permissions: [],
+      }),
+    );
+    await assertFails(
+      updateDoc(doc(ctx('directorA'), 'staff', 'directorA'), {
+        is_superuser: true,
+      }),
+    );
+    await assertFails(
+      updateDoc(doc(ctx('directorA'), 'staff', 'doctorA'), {
+        salary_percent: 90,
+      }),
+    );
+  });
+
+  it('без dashboard.view состав клиники по-прежнему закрыт', async () => {
+    // Послабление адресное: оно для управленческих экранов, а не для всех.
+    await assertFails(getDoc(doc(ctx('cashierA'), 'staff', 'doctorA')));
+    await assertFails(getDoc(doc(ctx('labA'), 'staff', 'doctorA')));
+    // Свой профиль каждый читает всегда — на этом держится вход в систему.
+    await assertSucceeds(getDoc(doc(ctx('cashierA'), 'staff', 'cashierA')));
+  });
+});

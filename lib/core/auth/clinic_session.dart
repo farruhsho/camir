@@ -81,6 +81,10 @@ final List<ProviderOrFamily> kClinicScopedProviders = <ProviderOrFamily>[
   unitCostsProvider,
   clinicsProvider,
   currentClinicProvider,
+  // Список специалистов для выбора исполнителя при оплате. Поймано сторожем
+  // (test/clinic_scope_guard_test.dart) в тот же день, когда провайдер
+  // появился, — ровно для этого он и написан.
+  specialistsProvider,
 ];
 
 /// Сбрасывает все привязанные к клинике провайдеры.

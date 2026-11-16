@@ -16,6 +16,8 @@ import '../../patients/data/patients_repository.dart';
 import '../../patients/domain/patient.dart';
 import '../../patients/presentation/birth_date_field.dart';
 import '../../payments/data/payments_repository.dart';
+import '../../staff/data/staff_repository.dart';
+import '../../staff/domain/staff_member.dart';
 import '../../payments/data/services_repository.dart';
 import '../../payments/domain/payment.dart';
 import '../../payments/domain/service_item.dart';
@@ -322,8 +324,8 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
       _snack('У приёма не указана цена услуги', error: true);
       return;
     }
-    final method = await _askPaymentMethod(v);
-    if (method == null || !mounted) return;
+    final choice = await _askPaymentMethod(v);
+    if (choice == null || !mounted) return;
 
     setState(() => _busyId = v.id);
     try {
@@ -343,9 +345,13 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
                 serviceId: v.serviceId,
                 service: v.serviceName ?? 'Приём',
                 price: price,
+                // Исполнитель — вход расчёта выработки. Без него услуга
+                // попадает в «выручку без исполнителя», а не теряется.
+                performerId: choice.performerId,
+                performerName: choice.performerName,
               ),
             ],
-            method: method,
+            method: choice.method,
           );
       await ref.read(visitRepositoryProvider).markPaid(v.id);
       ref.invalidate(todayVisitsProvider);
@@ -388,10 +394,24 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
 
   /// Небольшой диалог выбора способа оплаты + подтверждения. Возвращает выбранный
   /// метод ([kPayMethods]) или `null` при отмене.
-  Future<String?> _askPaymentMethod(Visit v) {
+  /// Оплата приёма: способ и ИСПОЛНИТЕЛЬ.
+  ///
+  /// Исполнитель спрашивается здесь, потому что раньше его не записывал никто:
+  /// `PaymentItem.performerId` читался расчётом выработки, но не заполнялся, а
+  /// `doctor_id` у приёма тоже нигде не писался — цепочка была разорвана от
+  /// начала до конца, и процент врачу считать было нечем.
+  ///
+  /// Поле необязательное: касса не должна останавливаться из-за того, что
+  /// специалист не выбран. Но выручка без исполнителя потом видна отдельной
+  /// строкой на экране «Выработка» — она не растворяется в нуле.
+  Future<_PayChoice?> _askPaymentMethod(Visit v) {
     var method = kPayCash;
+    // Предзаполняем врачом приёма, если он известен.
+    String? performerId = (v.doctorId?.isNotEmpty ?? false) ? v.doctorId : null;
+    final specialists =
+        ref.read(specialistsProvider).valueOrNull ?? const <StaffMember>[];
     final sum = formatMoney((v.servicePrice ?? 0).toString());
-    return showDialog<String>(
+    return showDialog<_PayChoice>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setLocal) => AlertDialog(
@@ -429,6 +449,30 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
                 ],
                 onChanged: (x) => setLocal(() => method = x ?? kPayCash),
               ),
+              if (specialists.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                DropdownButtonFormField<String?>(
+                  initialValue: performerId,
+                  isExpanded: true,
+                  decoration: const InputDecoration(
+                    labelText: 'Кто оказал услугу',
+                    helperText: 'Нужно для выработки и процента специалиста',
+                    isDense: true,
+                  ),
+                  items: [
+                    const DropdownMenuItem<String?>(
+                      value: null,
+                      child: Text('не указан'),
+                    ),
+                    for (final sp in specialists)
+                      DropdownMenuItem<String?>(
+                        value: sp.uid,
+                        child: Text('${sp.fullName} · ${sp.role}'),
+                      ),
+                  ],
+                  onChanged: (x) => setLocal(() => performerId = x),
+                ),
+              ],
             ],
           ),
           actions: [
@@ -437,7 +481,21 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
               child: const Text('Отмена'),
             ),
             FilledButton(
-              onPressed: () => Navigator.pop(ctx, method),
+              onPressed: () => Navigator.pop(
+                ctx,
+                _PayChoice(
+                  method: method,
+                  performerId: performerId,
+                  performerName: performerId == null
+                      ? null
+                      : specialists
+                            .firstWhere(
+                              (sp) => sp.uid == performerId,
+                              orElse: () => specialists.first,
+                            )
+                            .fullName,
+                ),
+              ),
               child: Text('Оплатить · $sum'),
             ),
           ],
@@ -1171,4 +1229,24 @@ class _DuplicateChoice {
 
   /// Выбранная карта, либо `null` — «завести новую».
   final Patient? patient;
+}
+
+/// Ответ диалога оплаты приёма: способ плюс исполнитель.
+///
+/// Отдельный тип, а не строка со способом: исполнитель нужен расчёту
+/// выработки, и протаскивать его вторым возвращаемым значением через
+/// `showDialog` иначе нечем.
+class _PayChoice {
+  const _PayChoice({
+    required this.method,
+    required this.performerId,
+    required this.performerName,
+  });
+
+  final String method;
+
+  /// `null` — специалист не выбран. Касса из-за этого не останавливается, но
+  /// выручка попадёт в строку «без исполнителя» на экране «Выработка».
+  final String? performerId;
+  final String? performerName;
 }

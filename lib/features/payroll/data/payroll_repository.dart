@@ -28,6 +28,8 @@ class PayrollPeriod {
     required this.earnings,
     required this.runs,
     this.truncated = false,
+    this.unassignedRevenue = 0,
+    this.unassignedChecks = 0,
   });
 
   final DateRange range;
@@ -43,6 +45,18 @@ class PayrollPeriod {
 
   /// Специалисты без ставки — их выработка видна, а начисление нет.
   int get withoutRate => earnings.where((e) => !e.hasRate).length;
+
+  /// Выручка периода, у позиций которой НЕ УКАЗАН исполнитель.
+  ///
+  /// Это не «ноль выработки», а «неизвестно, кто оказал». Разница
+  /// принципиальная: пустой экран читался как «специалисты ничего не
+  /// принесли», тогда как цепочка исполнителя была просто не подключена —
+  /// `performer_id` не записывался ниоткуда. Теперь непривязанная выручка
+  /// названа суммой, и видно, сколько учёта потеряно.
+  final num unassignedRevenue;
+
+  /// Сколько чеков без исполнителя.
+  final int unassignedChecks;
 
   /// Платежей в периоде больше, чем удалось прочитать: выработка ЗАНИЖЕНА.
   ///
@@ -81,6 +95,24 @@ class PayrollRepository {
       rateOf: (id) => rates[id],
     );
 
+    // Выручка, у которой исполнитель не указан. Считается по тем же правилам,
+    // что и выработка (возвращённые чеки не участвуют), чтобы суммы можно было
+    // сложить и сверить с отчётом.
+    num unassigned = 0;
+    var unassignedChecks = 0;
+    for (final p in payments) {
+      if (p.isRefunded) continue;
+      var any = false;
+      for (final i in p.items) {
+        final id = i.performerId;
+        if (id == null || id.isEmpty) {
+          unassigned += i.subtotal;
+          any = true;
+        }
+      }
+      if (any) unassignedChecks++;
+    }
+
     final snap = await _runs
         .where('clinic_id', isEqualTo: ClinicScope.current)
         .where('from_iso', isEqualTo: range.fromIso)
@@ -96,6 +128,8 @@ class PayrollRepository {
       earnings: earnings,
       runs: runs,
       truncated: truncated,
+      unassignedRevenue: unassigned,
+      unassignedChecks: unassignedChecks,
     );
   }
 

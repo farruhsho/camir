@@ -79,19 +79,81 @@ class _PayrollScreenState extends ConsumerState<PayrollScreen> {
                     children: [
                       _monthBar(p),
                       const SizedBox(height: 16),
+                      // Неполнота данных — ДО цифр: по этому экрану
+                      // необратимо начисляют деньги.
+                      if (p.truncated)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 12),
+                          child: Container(
+                            padding: const EdgeInsets.all(12),
+                            decoration: BoxDecoration(
+                              color: AppColors.redBg,
+                              borderRadius: BorderRadius.circular(
+                                AppColors.rField,
+                              ),
+                            ),
+                            child: const Text(
+                              'Платежей за период больше, чем удалось '
+                              'прочитать — выработка ЗАНИЖЕНА. Начисление '
+                              'заблокировано: сузьте период и начислите '
+                              'по частям.',
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                                color: AppColors.red,
+                              ),
+                            ),
+                          ),
+                        ),
                       if (p.earnings.isEmpty)
-                        const Padding(
-                          padding: EdgeInsets.symmetric(vertical: 40),
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 40),
                           child: Center(
                             child: Text(
-                              'За период нет услуг с указанным исполнителем.',
-                              style: TextStyle(color: AppColors.sub),
+                              // Пустой экран читался как «специалисты ничего
+                              // не принесли». На деле исполнитель просто не
+                              // указан — это другое, и сумма называется.
+                              p.unassignedRevenue > 0
+                                  ? 'Ни у одной услуги периода не указан '
+                                        'исполнитель. Выручка за период — '
+                                        '${_som(p.unassignedRevenue)} '
+                                        '(чеков: ${p.unassignedChecks}), но '
+                                        'кому её зачесть, система не знает. '
+                                        'Специалист выбирается при оплате.'
+                                  : 'За период нет услуг с указанным '
+                                        'исполнителем.',
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(color: AppColors.sub),
                             ),
                           ),
                         )
                       else
                         for (final e in p.earnings)
                           _row(e, p.runs[e.performerId]),
+                      if (p.unassignedRevenue > 0 && p.earnings.isNotEmpty)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 12),
+                          child: Container(
+                            padding: const EdgeInsets.all(12),
+                            decoration: BoxDecoration(
+                              color: AppColors.amberBg,
+                              borderRadius: BorderRadius.circular(
+                                AppColors.rField,
+                              ),
+                            ),
+                            child: Text(
+                              'Без исполнителя: '
+                              '${_som(p.unassignedRevenue)} в '
+                              '${p.unassignedChecks} чеках. Эта выручка '
+                              'никому не зачтена — при оплате специалист не '
+                              'был выбран, и суммы выше её НЕ включают.',
+                              style: const TextStyle(
+                                fontSize: 12,
+                                color: AppColors.amber,
+                              ),
+                            ),
+                          ),
+                        ),
                       if (p.withoutRate > 0) ...[
                         const SizedBox(height: 12),
                         Container(
@@ -260,7 +322,17 @@ class _PayrollScreenState extends ConsumerState<PayrollScreen> {
     try {
       await ref
           .read(payrollRepositoryProvider)
-          .accrueAndPay(earnings: e, range: _range, method: kPayCash);
+          .accrueAndPay(
+            earnings: e,
+            range: _range,
+            method: kPayCash,
+            // Признак неполноты передаём явно: репозиторий откажет в
+            // начислении, а не предупредит. Выплата необратима — она сразу
+            // пишет расход кассы, и доплатить разницу потом никто не вспомнит.
+            truncated:
+                ref.read(payrollProvider(_range)).valueOrNull?.truncated ??
+                false,
+          );
       ref.invalidate(payrollProvider(_range));
       messenger.showSnackBar(
         SnackBar(content: Text('Начислено ${_som(amount)}')),
