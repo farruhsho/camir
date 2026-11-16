@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/pdf/pdf_brand.dart';
 import '../../../core/export/xlsx_export.dart';
 import '../../../core/theme/app_colors.dart';
+import '../../../core/utils/error_reporter.dart';
 import '../../../core/utils/error_messages.dart';
 import '../../../core/utils/formatters.dart';
 import '../../../core/utils/input_formatters.dart';
@@ -402,12 +403,22 @@ class _ProductTile extends ConsumerWidget {
     }
     final valuation = valuateBatches(batches);
     final avg = averageUnitCost(batches);
-    final recent =
-        (ref.read(warehouseMovementsProvider).valueOrNull ??
-                const <WarehouseMovement>[])
-            .where((m) => m.productId == p.id)
-            .take(12)
-            .toList();
+    // Движения ЭТОГО товара запрашиваются отдельно, а не выбираются из общего
+    // журнала: тот загружает последние 300 записей по всей клинике, и у
+    // редкого расходника карточка писала «Движения — нет» там, где операции
+    // были.
+    List<WarehouseMovement> recent;
+    var movementsFailed = false;
+    try {
+      recent = await ref
+          .read(warehouseRepositoryProvider)
+          .movements(productId: p.id, limit: 12);
+    } catch (e) {
+      recent = const <WarehouseMovement>[];
+      movementsFailed = true;
+      await reportError(e, module: 'inventory', operation: 'product_movements');
+    }
+    if (!context.mounted) return;
 
     final rows = <DetailRow>[
       const DetailRow.section('Товар'),
@@ -477,7 +488,14 @@ class _ProductTile extends ConsumerWidget {
           ),
       ],
       const DetailRow.section('Последние движения'),
-      if (recent.isEmpty)
+      if (movementsFailed)
+        // «Нет» — утверждение о складе. Право его сделать есть только тогда,
+        // когда журнал действительно прочитан.
+        const DetailRow(
+          'Движения',
+          'не удалось прочитать — это НЕ значит, что их не было',
+        )
+      else if (recent.isEmpty)
         const DetailRow('Движения', 'нет')
       else
         for (final m in recent)

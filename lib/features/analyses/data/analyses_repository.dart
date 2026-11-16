@@ -9,6 +9,7 @@ import '../../../core/constants/search.dart';
 import '../../audit/data/audit_repository.dart';
 import '../domain/analysis_record.dart';
 import '../domain/analysis_value.dart';
+import '../../../core/constants/period_scan.dart';
 
 final analysesRepositoryProvider = Provider<AnalysesRepository>(
   (ref) => AnalysesRepository(FirebaseFirestore.instance),
@@ -122,13 +123,17 @@ class AnalysesRepository {
   /// лексикографически. Нужен составной индекс `(clinic_id, date)`, он добавлен
   /// в firestore.indexes.json. Источник для recall-листа и журнальных отчётов
   /// за произвольный период (прежний журнал считался по 200 свежим записям).
-  Future<List<AnalysisRecord>> listForPeriod(DateRange range) async {
+  Future<List<AnalysisRecord>> listForPeriod(
+    DateRange range, {
+    int limit = kPeriodScanCeiling,
+  }) async {
     final r = range.normalized();
     final snap = await _col
         .where('clinic_id', isEqualTo: ClinicScope.current)
         .where('date', isGreaterThanOrEqualTo: r.fromIso)
         .where('date', isLessThanOrEqualTo: r.toIso)
         .orderBy('date', descending: true)
+        .limit(limit)
         .get();
     return _parseDocs(snap.docs);
   }

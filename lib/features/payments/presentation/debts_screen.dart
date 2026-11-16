@@ -42,6 +42,11 @@ class DebtsScreen extends ConsumerWidget {
       );
     }
     final canTake = user?.can('payments.create') ?? false;
+    // Аннулирование долга — не то же, что приём оплаты. Экономически это
+    // скидка сто процентов, и право для этого в проекте уже есть. Пока обе
+    // кнопки стояли под одним флагом, любой кассир мог списать
+    // задолженность пациента.
+    final canForgive = user?.can('payments.discount') ?? false;
     final debts = ref.watch(debtsProvider);
 
     return Scaffold(
@@ -107,7 +112,11 @@ class DebtsScreen extends ConsumerWidget {
                         ),
                         const SizedBox(height: 12),
                         for (final b in items)
-                          _DebtTile(balance: b, canTake: canTake),
+                          _DebtTile(
+                            balance: b,
+                            canTake: canTake,
+                            canForgive: canForgive,
+                          ),
                       ],
                     ),
                   ),
@@ -122,10 +131,18 @@ class DebtsScreen extends ConsumerWidget {
 }
 
 class _DebtTile extends ConsumerWidget {
-  const _DebtTile({required this.balance, required this.canTake});
+  const _DebtTile({
+    required this.balance,
+    required this.canTake,
+    required this.canForgive,
+  });
 
   final InvoiceBalance balance;
   final bool canTake;
+
+  /// Право списать долг. Отдельно от [canTake]: принять деньги и простить
+  /// их — разные решения, и второе ближе к скидке, чем к оплате.
+  final bool canForgive;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -210,7 +227,7 @@ class _DebtTile extends ConsumerWidget {
               Row(
                 mainAxisAlignment: MainAxisAlignment.end,
                 children: [
-                  if (balance.untouched)
+                  if (balance.untouched && canForgive)
                     TextButton(
                       onPressed: () => _cancel(context, ref),
                       style: TextButton.styleFrom(

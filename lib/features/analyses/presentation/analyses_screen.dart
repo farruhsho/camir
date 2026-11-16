@@ -30,6 +30,8 @@ import '../domain/fibrosis_index.dart';
 import 'analyses_journal_pdf.dart';
 import 'analysis_pdf.dart';
 import 'panel_result_field.dart';
+import '../../../core/constants/period_scan.dart';
+import '../../../core/utils/date_range.dart';
 
 /// Модуль «Анализы» (лабораторные исследования — ОАК, биохимия, маркеры
 /// вирусных гепатитов, ПЦР …). Запись = пациент (ФИО, год рождения, телефон) +
@@ -489,7 +491,15 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
         r,
         type,
         brand: ref.read(pdfBrandProvider),
-        documentNumber: await nextDocumentNumber(FirebaseFirestore.instance),
+        // Номер не только присваивается, но и РЕГИСТРИРУЕТСЯ: иначе
+        // предъявленный бланк не с чем сверить.
+        documentNumber: await issueDocumentNumber(
+          FirebaseFirestore.instance,
+          kind: 'analysis_result',
+          entity: 'analysis',
+          entityId: r.id,
+          patientName: r.fullName,
+        ),
         specialistName: me?.fullName,
         specialistPosition: me?.position,
         signaturePng: me?.signaturePng,
@@ -506,11 +516,6 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
   Future<void> _openJournalExport(
     AsyncValue<List<AnalysisRecord>> records,
   ) async {
-    final loaded = records.valueOrNull;
-    if (loaded == null) {
-      _snack('Записи ещё загружаются, попробуйте ещё раз');
-      return;
-    }
     final choice = await showModalBottomSheet<_JournalPeriod>(
       context: context,
       builder: (sheetCtx) => SafeArea(
@@ -551,40 +556,53 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
       ),
     );
     if (choice == null || !mounted) return;
-    await _generateJournal(choice, loaded);
+    await _generateJournal(choice);
   }
 
-  /// Фильтрует записи по дате анализа за выбранный период и строит PDF-журнал.
-  Future<void> _generateJournal(
-    _JournalPeriod period,
-    List<AnalysisRecord> all,
-  ) async {
+  /// Собирает журнал анализов за период и строит PDF или выгрузку.
+  ///
+  /// Записи запрашиваются С СЕРВЕРА за выбранный период. РАНЬШЕ журнал
+  /// строился из уже загруженного списка экрана — а это `list()` с лимитом
+  /// 200 свежих записей, профильтрованный по дате. За тридцать дней работы
+  /// лаборатории двухсот записей не хватает и близко, но шапка бланка всё
+  /// равно печатала «Всего записей: N» и выдавала часть за журнал периода.
+  /// Серверная выборка `listForPeriod` при этом существовала и не вызывалась.
+  Future<void> _generateJournal(_JournalPeriod period) async {
     final types =
         ref.read(analysisTypesProvider).valueOrNull ?? const <AnalysisType>[];
     final now = DateTime.now();
-    final fromIso = _isoDate(now.subtract(Duration(days: period.days - 1)));
+    final from = now.subtract(Duration(days: period.days - 1));
+    final fromIso = _isoDate(from);
     final toIso = _isoDate(now);
 
-    // Дата анализа хранится строкой ISO `YYYY-MM-DD` (сортируется/сравнивается
-    // лексикографически = хронологически). Свежие сверху.
-    final filtered =
-        all
-            .where(
-              (r) =>
-                  r.date.compareTo(fromIso) >= 0 &&
-                  r.date.compareTo(toIso) <= 0,
-            )
-            .toList()
-          ..sort((a, b) => b.date.compareTo(a.date));
+    List<AnalysisRecord> filtered;
+    try {
+      filtered = await ref
+          .read(analysesRepositoryProvider)
+          .listForPeriod(DateRange(from, now));
+    } catch (e) {
+      if (mounted) _snack(friendlyError(e), error: true);
+      return;
+    }
+    if (!mounted) return;
+    filtered.sort((a, b) => b.date.compareTo(a.date));
+
+    // Упор в потолок означает, что записей в периоде больше, чем выгружено.
+    // Журнал тогда НЕПОЛНЫЙ, и об этом сказано в шапке бланка и в заголовке
+    // выгрузки: бумага уходит из системы и сверяется уже без экрана.
+    final truncated = filtered.length >= kPeriodScanCeiling;
 
     if (filtered.isEmpty) {
       _snack('За выбранный период записей нет');
       return;
     }
 
-    final periodLabel = period == _JournalPeriod.today
+    final basePeriodLabel = period == _JournalPeriod.today
         ? 'за ${_dmyFromIso(toIso)}'
         : 'за период ${_dmyFromIso(fromIso)} – ${_dmyFromIso(toIso)}';
+    final periodLabel = truncated
+        ? '$basePeriodLabel — ДАННЫЕ НЕПОЛНЫЕ (показаны не все записи)'
+        : basePeriodLabel;
 
     // Пользователь выбирает: печать (PDF → принтер) или выгрузка в Excel.
     final format = await pickExportFormat(context);

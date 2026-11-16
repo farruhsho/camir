@@ -4,6 +4,7 @@ import '../../../core/auth/clinic_session.dart';
 import '../../clinics/data/clinics_repository.dart';
 import '../data/auth_repository.dart';
 import '../domain/auth_user.dart';
+import '../../../core/utils/cache_reset.dart';
 
 enum AuthStatus { unknown, authenticated, unauthenticated }
 
@@ -75,6 +76,19 @@ class AuthController extends Notifier<AuthState> {
     await _repo.logout();
     state = const AuthState(AuthStatus.unauthenticated);
     _resetSessionScope();
+    // Инвалидация провайдеров убирает данные ИЗ ПАМЯТИ, но не с диска.
+    // Офлайн-персистентность включена без ограничения размера, поэтому каждый
+    // прочитанный за смену документ — карты, платежи, результаты — остаётся
+    // лежать в IndexedDB (веб) или SQLite (десктоп) после выхода. На общем
+    // рабочем месте в регистратуре это картотека клиники на чужом компьютере.
+    //
+    // Стереть кэш ПРЯМО СЕЙЧАС нельзя: `clearPersistence()` работает только
+    // до первого обращения к Firestore либо после `terminate()`, а
+    // терминированный экземпляр — синглтон, и следующий вход после него
+    // просто не состоялся бы. Поэтому ставим отметку, а чистит её старт
+    // приложения (`main.dart`) — до того, как кто-либо успеет что-то
+    // прочитать.
+    await markCacheClearPending();
   }
 
   /// Сброс всего, что закешировано под прежнюю сессию.

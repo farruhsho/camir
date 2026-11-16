@@ -1535,13 +1535,17 @@ describe('Касса: счета и задолженность', () => {
   });
 
   it('аннулировать можно только с причиной', async () => {
+    // Роль с правом скидки: само ПРАВО на списание проверяется отдельным
+    // блоком ниже, здесь проверяется только обязательность причины. Раньше
+    // тест был написан на `cashierA` и тем самым закреплял модель, в которой
+    // долг списывает любой, кто принимает оплату.
     await assertFails(
-      updateDoc(doc(ctx('cashierA'), 'invoices', 'inv-2'), {
+      updateDoc(doc(ctx('cashierDiscountA'), 'invoices', 'inv-2'), {
         status: 'cancelled',
       }),
     );
     await assertSucceeds(
-      updateDoc(doc(ctx('cashierA'), 'invoices', 'inv-2'), {
+      updateDoc(doc(ctx('cashierDiscountA'), 'invoices', 'inv-2'), {
         status: 'cancelled', cancel_reason: 'ошибка оформления',
       }),
     );
@@ -2641,6 +2645,129 @@ describe('Курс терапии закрыт медицинским право
         weeks: 12,
         start_iso: dayKey(),
         status: 'planned',
+      }),
+    );
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Журнал выдачи печатных бланков.
+//
+// Номер присваивался и печатался, но запись о выдаче не создавалась: сверить
+// предъявленный бланк было НЕ С ЧЕМ — ровно то, ради чего нумерация и
+// заводилась.
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Журнал выдачи бланков', () => {
+  const issue = (over = {}) => ({
+    clinic_id: CLINIC_A,
+    number: '2026-000042',
+    kind: 'analysis_result',
+    entity: 'analysis',
+    entity_id: 'an-1',
+    patient_name: 'Иванов Иван',
+    issued_by: 'labA',
+    issued_at: serverTimestamp(),
+    ...over,
+  });
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      await setDoc(doc(c.firestore(), 'document_issues', 'di-a'), issue());
+    });
+  });
+
+  it('тот, кто печатает, регистрирует выдачу', async () => {
+    await assertSucceeds(
+      setDoc(doc(ctx('labA'), 'document_issues', 'di-lab'), issue()),
+    );
+    await assertSucceeds(
+      setDoc(doc(ctx('doctorA'), 'document_issues', 'di-doc'),
+        issue({ issued_by: 'doctorA', kind: 'fibroscan_conclusion' })),
+    );
+  });
+
+  it('чужим именем и без номера не зарегистрировать', async () => {
+    await assertFails(
+      setDoc(doc(ctx('labA'), 'document_issues', 'di-fake'),
+        issue({ issued_by: 'doctorA' })),
+    );
+    await assertFails(
+      setDoc(doc(ctx('labA'), 'document_issues', 'di-empty'),
+        issue({ number: '' })),
+    );
+  });
+
+  it('журнал выдачи нельзя переписать или стереть', async () => {
+    // Журнал, который можно поправить, не подтверждает подлинность ничего.
+    await assertFails(
+      updateDoc(doc(ctx('root'), 'document_issues', 'di-a'), {
+        number: '2026-999999',
+      }),
+    );
+    await assertFails(
+      deleteDoc(doc(ctx('root'), 'document_issues', 'di-a')),
+    );
+  });
+
+  it('кассиру журнал выдачи не нужен и не доступен', async () => {
+    await assertFails(getDoc(doc(ctx('cashierA'), 'document_issues', 'di-a')));
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Списание долга — не то же, что приём оплаты.
+//
+// Аннулирование счёта шло под `payments.create`, то есть любой кассир мог
+// снять задолженность пациента тем же правом, которым принимает деньги.
+// Экономически это скидка сто процентов, и отдельное право для этого уже есть.
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Аннулирование счёта под отдельным правом', () => {
+  const invoice = (over = {}) => ({
+    clinic_id: CLINIC_A,
+    patient_name: 'Иванов Иван',
+    items: [{ service: 'Консультация', price: 500, qty: 1 }],
+    total: 500,
+    status: 'open',
+    day: dayKey(),
+    created_by: 'cashierA',
+    ...over,
+  });
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      await setDoc(doc(db, 'invoices', 'inv-cancel'), invoice());
+      await setDoc(doc(db, 'invoices', 'inv-cancel2'), invoice());
+      await setDoc(doc(db, 'invoices', 'inv-pay'), invoice());
+    });
+  });
+
+  it('кассир БЕЗ права скидки долг не списывает', async () => {
+    await assertFails(
+      updateDoc(doc(ctx('cashierA'), 'invoices', 'inv-cancel'), {
+        ...invoice(), status: 'cancelled', cancel_reason: 'договорились',
+      }),
+    );
+  });
+
+  it('кассир с правом скидки — списывает, но только с причиной', async () => {
+    await assertFails(
+      updateDoc(doc(ctx('cashierDiscountA'), 'invoices', 'inv-cancel'), {
+        ...invoice(), status: 'cancelled',
+      }),
+    );
+    await assertSucceeds(
+      updateDoc(doc(ctx('cashierDiscountA'), 'invoices', 'inv-cancel2'), {
+        ...invoice(), status: 'cancelled', cancel_reason: 'безнадёжный долг',
+      }),
+    );
+  });
+
+  it('принять оплату по счёту кассир по-прежнему может', async () => {
+    // Обратная сторона: разделение не должно лишить кассу основной работы.
+    await assertSucceeds(
+      updateDoc(doc(ctx('cashierA'), 'invoices', 'inv-pay'), {
+        ...invoice(), status: 'paid',
       }),
     );
   });

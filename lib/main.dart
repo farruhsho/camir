@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'app/app.dart';
+import 'core/utils/cache_reset.dart';
 import 'firebase_options.dart';
 
 Future<void> main() async {
@@ -25,6 +26,13 @@ Future<void> main() async {
       persistenceEnabled: true,
       cacheSizeBytes: Settings.CACHE_SIZE_UNLIMITED,
     );
+    // ОЧИСТКА КЭША ПОСЛЕ ВЫХОДА — здесь и только здесь. `clearPersistence()`
+    // работает до первого обращения к Firestore, а выход такой возможности не
+    // имеет: терминировать синглтон значило бы сломать следующий вход.
+    // Поэтому выход ставит отметку, а стирает её этот вызов — раньше, чем
+    // кто-либо успеет прочитать карточку пациента прежней смены с чужого
+    // рабочего места.
+    await clearCacheIfPending();
   } catch (e) {
     debugPrint('Firebase init skipped: $e');
   }

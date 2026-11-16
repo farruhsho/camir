@@ -158,22 +158,31 @@ class WarehouseRepository {
 
   // ── Движения ──────────────────────────────────────────────────────────────
 
-  /// Журнал движений (свежие сверху, по `created_at`). [productId] фильтрует по
-  /// товару на клиенте — так не нужен составной индекс Firestore.
+  /// Журнал движений (свежие сверху, по `created_at`).
+  ///
+  /// [productId] фильтрует НА СЕРВЕРЕ. Раньше фильтр применялся на клиенте к
+  /// последним [limit] движениям ПО ВСЕЙ КЛИНИКЕ — «так не нужен составной
+  /// индекс», как объяснял прежний комментарий. Цена этой экономии: у товара,
+  /// по которому не было операций в последних трёхстах записях склада,
+  /// карточка писала «Движения — нет». Для расходника, которым пользуются
+  /// редко, это обычное дело, и кладовщик видел пустую историю там, где
+  /// операции были. Составной индекс добавлен в firestore.indexes.json.
   Future<List<WarehouseMovement>> movements({
     String? productId,
     int limit = 300,
   }) async {
-    final snap = await _movements
-        .where('clinic_id', isEqualTo: ClinicScope.current)
+    Query<Map<String, dynamic>> q = _movements.where(
+      'clinic_id',
+      isEqualTo: ClinicScope.current,
+    );
+    if (productId != null && productId.isNotEmpty) {
+      q = q.where('product_id', isEqualTo: productId);
+    }
+    final snap = await q
         .orderBy('created_at', descending: true)
         .limit(limit)
         .get();
-    var items = snap.docs.map(_movement).toList();
-    if (productId != null && productId.isNotEmpty) {
-      items = items.where((m) => m.productId == productId).toList();
-    }
-    return items;
+    return snap.docs.map(_movement).toList();
   }
 
   /// Движения за период — для отчёта о себестоимости.
