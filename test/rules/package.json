@@ -5,7 +5,7 @@
   "description": "Тесты правил безопасности Firestore «Цадмир» на локальном эмуляторе",
   "type": "module",
   "scripts": {
-    "test": "firebase emulators:exec --only firestore --project cadmir-rules-test \"node --test rules.test.js\""
+    "test": "firebase emulators:exec --only firestore,storage --project cadmir-rules-test \"node --test rules.test.js storage.test.js\""
   },
   "devDependencies": {
     "@firebase/rules-unit-testing": "^4.0.1",

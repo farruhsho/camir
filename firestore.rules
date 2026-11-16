@@ -205,7 +205,25 @@ service cloud.firestore {
         && resource.data.status == 'draft'
         && request.resource.data.status in ['draft', 'signed']
         && request.resource.data.patient_id == resource.data.patient_id
-        && request.resource.data.day == resource.data.day;
+        && request.resource.data.day == resource.data.day
+        // Автор создания не переписывается: подписанный приём становится
+        // НЕИЗМЕНЯЕМЫМ, и подменить в нём автора — значит приписать запись
+        // чужому врачу без возможности это оспорить.
+        && request.resource.data.get('created_by', '')
+             == resource.data.get('created_by', '')
+        // ПОДПИСЬ ПРИНАДЛЕЖИТ ТОМУ, КТО ПОДПИСЫВАЕТ. Переход в `signed`
+        // раньше не требовал ни этого, ни чего-либо ещё: врач с правом записи
+        // мог подписать чужой черновик своим именем — или чужим. Для
+        // медицинской записи, которую после подписи уже не изменить, это
+        // означает документ с подписью человека, который его не видел.
+        //
+        // Тот же инвариант в проекте проверяется явно у платежей
+        // (`created_by == request.auth.uid` на создании) — приёмы из этого
+        // правила выпадали.
+        && (request.resource.data.status != 'signed'
+            || (request.resource.data.get('signed_by', '')
+                  == request.auth.uid
+                && request.resource.data.get('signed_by_name', '') != ''));
       // Удаление закрыто даже супер-админу: медицинская запись не удаляется,
       // черновик просто остаётся черновиком.
       allow delete: if false;

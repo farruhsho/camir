@@ -131,12 +131,22 @@ class EncountersRepository {
         'Приём нельзя подписать: заполните осмотр и укажите диагноз.',
       );
     }
+    // Имя подписавшего ОБЯЗАТЕЛЬНО: подписанный приём неизменяем, и документ
+    // с подписью «неизвестно кто» не годится ни как основание для лечения, ни
+    // как доказательство. Правила Firestore требуют того же, но узнать об этом
+    // из понятной фразы лучше, чем из permission-denied.
+    final name = doctorName?.trim() ?? '';
+    if (name.isEmpty) {
+      throw StateError(
+        'В профиле врача не указано ФИО — подписать приём нельзя. '
+        'ФИО заполняется в разделе «Сотрудники».',
+      );
+    }
     await _col.doc(encounter.id).update(<String, dynamic>{
       'status': kEncounterSigned,
       'signed_at': FieldValue.serverTimestamp(),
       'signed_by': _uid,
-      if (doctorName != null && doctorName.isNotEmpty)
-        'signed_by_name': doctorName,
+      'signed_by_name': name,
       'clinic_id': ClinicScope.current,
       'updated_by': _uid,
       'updated_at': FieldValue.serverTimestamp(),

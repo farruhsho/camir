@@ -167,6 +167,21 @@ class _DebtTile extends ConsumerWidget {
                           color: AppColors.ink,
                         ),
                       ),
+                      if (balance.reopenedByRefund) ...[
+                        const SizedBox(height: 2),
+                        // Без этой строки кассир видит «оплаченный» счёт в
+                        // списке долгов, решает, что система сбоит, и
+                        // принимает оплату второй раз.
+                        const Text(
+                          'Счёт был закрыт оплатой, но платёж вернули — '
+                          'услуга снова не оплачена',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: AppColors.amber,
+                          ),
+                        ),
+                      ],
                       const SizedBox(height: 2),
                       Text(
                         inv.itemsSummary,

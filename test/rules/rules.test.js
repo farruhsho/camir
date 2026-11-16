@@ -697,8 +697,17 @@ describe('Врачебный приём (ЭМК)', () => {
         icd_code: 'B18.2',
       }),
     );
+    // Подпись несёт подписавшего: его uid и ФИО. Раньше тест подписывал
+    // одним полем `status`, и тем самым закреплял модель, в которой
+    // неизменяемая медицинская запись может быть подписана кем угодно и без
+    // имени.
     await assertSucceeds(
-      updateDoc(doc(ctx('doctorA'), 'encounters', 'e1'), { status: 'signed' }),
+      updateDoc(doc(ctx('doctorA'), 'encounters', 'e1'), {
+        status: 'signed',
+        signed_by: 'doctorA',
+        signed_by_name: 'Иванов И.И.',
+        signed_at: serverTimestamp(),
+      }),
     );
   });
 
@@ -2745,7 +2754,7 @@ describe('Аннулирование счёта под отдельным пра
   it('кассир БЕЗ права скидки долг не списывает', async () => {
     await assertFails(
       updateDoc(doc(ctx('cashierA'), 'invoices', 'inv-cancel'), {
-        ...invoice(), status: 'cancelled', cancel_reason: 'договорились',
+        status: 'cancelled', cancel_reason: 'договорились',
       }),
     );
   });
@@ -2753,21 +2762,112 @@ describe('Аннулирование счёта под отдельным пра
   it('кассир с правом скидки — списывает, но только с причиной', async () => {
     await assertFails(
       updateDoc(doc(ctx('cashierDiscountA'), 'invoices', 'inv-cancel'), {
-        ...invoice(), status: 'cancelled',
+        status: 'cancelled',
       }),
     );
     await assertSucceeds(
       updateDoc(doc(ctx('cashierDiscountA'), 'invoices', 'inv-cancel2'), {
-        ...invoice(), status: 'cancelled', cancel_reason: 'безнадёжный долг',
+        status: 'cancelled', cancel_reason: 'безнадёжный долг',
       }),
     );
   });
 
   it('принять оплату по счёту кассир по-прежнему может', async () => {
     // Обратная сторона: разделение не должно лишить кассу основной работы.
+    // Пишем ровно то, что пишет клиент (`settleIfPaid` меняет только
+    // статус): лишние поля в update — это уже другая операция, и проверять
+    // надо настоящую.
     await assertSucceeds(
       updateDoc(doc(ctx('cashierA'), 'invoices', 'inv-pay'), {
-        ...invoice(), status: 'paid',
+        status: 'paid',
+      }),
+    );
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Подпись врачебного приёма принадлежит тому, кто подписывает.
+//
+// Переход draft → signed не требовал ни привязки подписи к вошедшему, ни
+// неизменности автора. Врач с правом записи мог подписать чужой черновик
+// чужим именем — а подписанный приём уже НЕИЗМЕНЯЕМ.
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Подпись приёма привязана к подписавшему', () => {
+  const enc = (over = {}) => ({
+    clinic_id: CLINIC_A,
+    patient_id: 'pat-1',
+    patient_name: 'Иванов Иван',
+    day: dayKey(),
+    status: 'draft',
+    complaints: 'жалобы',
+    diagnosis: 'B18.2',
+    created_by: 'doctorA',
+    ...over,
+  });
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      for (const id of ['e-sign', 'e-other', 'e-noname', 'e-author']) {
+        await setDoc(doc(db, 'encounters', id), enc());
+      }
+    });
+  });
+
+  it('врач подписывает своим именем', async () => {
+    await assertSucceeds(
+      updateDoc(doc(ctx('doctorA'), 'encounters', 'e-sign'), {
+        ...enc(),
+        status: 'signed',
+        signed_by: 'doctorA',
+        signed_by_name: 'Иванов И.И.',
+        signed_at: serverTimestamp(),
+      }),
+    );
+  });
+
+  it('подписать чужим uid нельзя', async () => {
+    await assertFails(
+      updateDoc(doc(ctx('doctorA'), 'encounters', 'e-other'), {
+        ...enc(),
+        status: 'signed',
+        signed_by: 'receptionA',
+        signed_by_name: 'Петров П.П.',
+        signed_at: serverTimestamp(),
+      }),
+    );
+  });
+
+  it('подпись без имени не принимается', async () => {
+    // Документ с подписью «неизвестно кто» не годится ни как основание для
+    // лечения, ни как доказательство.
+    await assertFails(
+      updateDoc(doc(ctx('doctorA'), 'encounters', 'e-noname'), {
+        ...enc(),
+        status: 'signed',
+        signed_by: 'doctorA',
+        signed_at: serverTimestamp(),
+      }),
+    );
+  });
+
+  it('автора создания при подписи не переписать', async () => {
+    await assertFails(
+      updateDoc(doc(ctx('doctorA'), 'encounters', 'e-author'), {
+        ...enc({ created_by: 'receptionA' }),
+        status: 'signed',
+        signed_by: 'doctorA',
+        signed_by_name: 'Иванов И.И.',
+        signed_at: serverTimestamp(),
+      }),
+    );
+  });
+
+  it('правка черновика по-прежнему работает', async () => {
+    // Обратная сторона: требование подписи не должно мешать вести черновик.
+    await assertSucceeds(
+      updateDoc(doc(ctx('doctorA'), 'encounters', 'e-author'), {
+        ...enc(), complaints: 'уточнённые жалобы',
       }),
     );
   });

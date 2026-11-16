@@ -175,4 +175,67 @@ void main() {
       );
     });
   });
+
+  group('Возврат платежа возвращает долг', () {
+    test('счёт, закрытый оплатой, после возврата снова долг', () {
+      // РАНЬШЕ долг определялся статусом счёта: `settleIfPaid` ставил `paid`,
+      // счёт уходил из списка НАВСЕГДА, и возврат платежа его не возвращал.
+      // Деньги пациенту вернули, услуга осталась неоплаченной, обязательство
+      // исчезло из учёта бесследно.
+      final balances = balancesOf(
+        [_inv(total: 5000, status: kInvoicePaid)],
+        [_pay(invoiceId: 'i1', total: 5000, status: kPayRefunded)],
+      );
+      final b = balances.single;
+      expect(b.paid, 0, reason: 'возвращённый платёж не считается оплатой');
+      expect(b.due, 5000);
+      expect(b.isSettled, isFalse);
+
+      final debts = outstandingDebts(balances);
+      expect(debts.length, 1);
+      expect(totalDebt(balances), 5000);
+    });
+
+    test('такой счёт помечен, чтобы кассир не принял оплату дважды', () {
+      final b = balancesOf(
+        [_inv(total: 5000, status: kInvoicePaid)],
+        [_pay(invoiceId: 'i1', total: 5000, status: kPayRefunded)],
+      ).single;
+      expect(b.reopenedByRefund, isTrue);
+    });
+
+    test('честно оплаченный счёт в долгах не появляется', () {
+      // Обратная сторона: условие по арифметике не должно вернуть в список
+      // всё, что когда-либо было оплачено.
+      final balances = balancesOf(
+        [_inv(total: 5000, status: kInvoicePaid)],
+        [_pay(invoiceId: 'i1', total: 5000)],
+      );
+      expect(outstandingDebts(balances), isEmpty);
+      expect(totalDebt(balances), 0);
+      expect(balances.single.reopenedByRefund, isFalse);
+    });
+
+    test('аннулированный счёт долгом не становится никогда', () {
+      // Даже с нулевой оплатой: аннулирование — это решение не брать деньги.
+      final balances = balancesOf([
+        _inv(total: 5000, status: kInvoiceCancelled),
+      ], const []);
+      expect(outstandingDebts(balances), isEmpty);
+      expect(totalDebt(balances), 0);
+    });
+
+    test('частичный возврат оставляет частичный долг', () {
+      final balances = balancesOf(
+        [_inv(total: 5000, status: kInvoicePaid)],
+        [
+          _pay(id: 'p1', invoiceId: 'i1', total: 3000),
+          _pay(id: 'p2', invoiceId: 'i1', total: 2000, status: kPayRefunded),
+        ],
+      );
+      expect(balances.single.paid, 3000);
+      expect(balances.single.due, 2000);
+      expect(outstandingDebts(balances).single.due, 2000);
+    });
+  });
 }
