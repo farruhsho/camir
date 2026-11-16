@@ -59,7 +59,7 @@ const STAFF = {
     clinic_id: CLINIC_A,
     role: 'Кассир',
     permissions: [
-      'payments.read', 'payments.create', 'payments.refund', 'visits.read',
+      'payments.read', 'payments.create', 'payments.refund', 'visits.read', 'visits.update',
       // Кассир видит назначения, но НЕ создаёт их — это проверяется тестом.
       // Скидку он тоже не даёт: это отдельное право (разделение обязанностей).
       'orders.read',
@@ -2297,5 +2297,175 @@ describe('Гашение результатов исследований', () =>
     await assertFails(
       updateDoc(doc(ctx('directorA'), 'analyses', 'an-partial'), voidPatch()),
     );
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Маршрут «приём → оплата» при РАЗДЕЛЁННЫХ ролях.
+//
+// Регистратор заводит приём, кассир берёт деньги. Пока у кассира не было
+// visits.update, платёж проходил, а приём навсегда оставался «ожидает
+// оплаты»: пациента не звали дальше, и очередь не разбиралась.
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Приём и оплата при разделённых ролях', () => {
+  const visit = (over = {}) => ({
+    clinic_id: CLINIC_A,
+    patient_id: 'pat-1',
+    patient_name: 'Иванов Иван',
+    mrn: 'A-000001',
+    queue_number: 1,
+    status: 'awaiting_payment',
+    day: dayKey(),
+    created_by: 'regA',
+    ...over,
+  });
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      await setDoc(doc(db, 'visits', 'v-pay'), visit());
+      await setDoc(doc(db, 'visits', 'v-done'), visit({ status: 'paid' }));
+      await setDoc(doc(db, 'visits', 'v-reg'), visit());
+    });
+  });
+
+  it('кассир переводит приём в «оплачен»', async () => {
+    await assertSucceeds(
+      updateDoc(doc(ctx('cashierA'), 'visits', 'v-pay'), {
+        ...visit(), status: 'paid',
+      }),
+    );
+  });
+
+  it('кассир закрывает оплаченный приём', async () => {
+    await assertSucceeds(
+      updateDoc(doc(ctx('cashierA'), 'visits', 'v-done'), {
+        ...visit({ status: 'paid' }), status: 'done',
+      }),
+    );
+  });
+
+  it('кассир не заводит приёмы — разделение ролей сохраняется', async () => {
+    await assertFails(
+      setDoc(doc(ctx('cashierA'), 'visits', 'v-new'), visit()),
+    );
+  });
+
+  it('регистратор не проводит платежи', async () => {
+    await assertFails(
+      setDoc(doc(ctx('regA'), 'payments', 'p-reg'), {
+        clinic_id: CLINIC_A, patient_name: 'Иванов', total: 500,
+        method: 'cash', status: 'paid', day: dayKey(),
+      }),
+    );
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Счётчик номеров печатных бланков.
+//
+// Бланк результата печатают лаборант и врач, а counters были под правом
+// patients.create/visits.create — его есть только у регистратуры. Счётчик
+// отказывал, клиент это глотал, и бланк выходил без номера и без QR, причём
+// никому об этом не сообщалось.
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Счётчик номеров бланков', () => {
+  const docsCounter = `${CLINIC_A}__docs-2026`;
+
+  it('лаборант присваивает номер бланку', async () => {
+    await assertSucceeds(
+      setDoc(doc(ctx('labA'), 'counters', docsCounter), { seq: 1 }),
+    );
+  });
+
+  it('врач присваивает номер бланку', async () => {
+    await assertSucceeds(
+      setDoc(doc(ctx('doctorA'), 'counters', docsCounter), { seq: 2 }),
+    );
+  });
+
+  it('регистратура по-прежнему нумерует карты и талоны', async () => {
+    await assertSucceeds(
+      setDoc(doc(ctx('regA'), 'counters', `${CLINIC_A}__patients`), { seq: 5 }),
+    );
+  });
+
+  it('счётчик бланков чужой клиники недоступен', async () => {
+    await assertFails(
+      setDoc(doc(ctx('labA'), 'counters', `${CLINIC_B}__docs-2026`), { seq: 1 }),
+    );
+  });
+
+  it('послабление касается ТОЛЬКО счётчика бланков', async () => {
+    // Врач нумерует бланки, но не выдаёт номера карт: иначе правка правила
+    // тихо раздала бы регистратурные полномочия всей клинике.
+    await assertFails(
+      setDoc(doc(ctx('doctorA'), 'counters', `${CLINIC_A}__patients`),
+        { seq: 9 }),
+    );
+    await assertFails(
+      setDoc(doc(ctx('doctorA'), 'counters', `${CLINIC_A}__docs`), { seq: 9 }),
+    );
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Отчёты об ошибках клиента.
+//
+// Больше сотни catch-блоков заканчивались debugPrint — в релизной веб-сборке
+// это ровно ничего. Клиника звонила «не работает», а посмотреть было некуда.
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Отчёты об ошибках клиента', () => {
+  const report = (over = {}) => ({
+    clinic_id: CLINIC_A,
+    module: 'dashboard',
+    operation: 'payments_range',
+    message: 'permission-denied',
+    uid: 'labA',
+    created_at: serverTimestamp(),
+    ...over,
+  });
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      await setDoc(doc(c.firestore(), 'client_errors', 'e-a'), report());
+    });
+  });
+
+  it('любой сотрудник может сообщить об ошибке', async () => {
+    // Ошибка случается там, где прав может уже не хватать. Требовать для
+    // ОТЧЁТА отдельное право значило бы терять ровно те случаи, ради которых
+    // коллекция и заведена.
+    await assertSucceeds(
+      setDoc(doc(ctx('labA'), 'client_errors', 'e-lab'), report()),
+    );
+    await assertSucceeds(
+      setDoc(doc(ctx('nurseA'), 'client_errors', 'e-nurse'),
+        report({ uid: 'nurseA', module: 'inventory' })),
+    );
+  });
+
+  it('чужим именем и в чужую клинику не отчитаться', async () => {
+    await assertFails(
+      setDoc(doc(ctx('labA'), 'client_errors', 'e-fake'),
+        report({ uid: 'root' })),
+    );
+    await assertFails(
+      setDoc(doc(ctx('labA'), 'client_errors', 'e-cross'),
+        report({ clinic_id: CLINIC_B })),
+    );
+  });
+
+  it('журнал сбоев читает супер-админ, но не рядовой сотрудник', async () => {
+    await assertSucceeds(getDoc(doc(ctx('root'), 'client_errors', 'e-a')));
+    await assertFails(getDoc(doc(ctx('labA'), 'client_errors', 'e-a')));
+  });
+
+  it('журнал сбоев нельзя подчистить', async () => {
+    // Журнал, который можно переписать или стереть, — не журнал.
+    await assertFails(
+      updateDoc(doc(ctx('root'), 'client_errors', 'e-a'), { message: 'ok' }),
+    );
+    await assertFails(deleteDoc(doc(ctx('root'), 'client_errors', 'e-a')));
   });
 });

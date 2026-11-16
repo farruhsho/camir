@@ -3,6 +3,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/auth/clinic_scope.dart';
+import '../../../core/utils/error_reporter.dart';
 import '../../inventory/data/warehouse_repository.dart';
 import '../../payments/domain/cash_expense.dart';
 import '../../payments/domain/cash_shift.dart';
@@ -37,7 +38,17 @@ class DashboardRepository {
   /// Сколько дней показывает график выручки (включая сегодня).
   static const int kRevenueWindowDays = 7;
 
+  /// Названия разделов дашборда — ключи для [DashboardData.failedSections].
+  static const String sRevenue = 'revenue';
+  static const String sCash = 'cash';
+  static const String sVisits = 'visits';
+  static const String sInventory = 'inventory';
+  static const String sCounts = 'counts';
+
   Future<DashboardData> load() async {
+    // Сюда падают разделы, которые не прочитались. Ноль вместо неизвестности
+    // — это цифра, по которой директор делает вывод «день пустой».
+    final failed = <String>{};
     final now = DateTime.now();
     final todayStart = DateTime(now.year, now.month, now.day);
     final todayIso = _iso(todayStart);
@@ -100,7 +111,8 @@ class DashboardRepository {
         }
       }
     } catch (e) {
-      debugPrint('dashboard: платежи за период недоступны: $e');
+      failed.add(sRevenue);
+      await reportError(e, module: 'dashboard', operation: 'payments_range');
     }
 
     // ── Возвраты, оформленные сегодня (по `refund_day`) ───────────────────────
@@ -119,7 +131,8 @@ class DashboardRepository {
         }
       }
     } catch (e) {
-      debugPrint('dashboard: возвраты недоступны: $e');
+      failed.add(sRevenue);
+      await reportError(e, module: 'dashboard', operation: 'refunds');
     }
 
     // ── Касса: открытая смена, изъятия и расходы за сегодня ───────────────────
@@ -138,7 +151,8 @@ class DashboardRepository {
         }
       }
     } catch (e) {
-      debugPrint('dashboard: смена недоступна: $e');
+      failed.add(sCash);
+      await reportError(e, module: 'dashboard', operation: 'shift');
     }
 
     final todayWithdrawals = <CashWithdrawal>[];
@@ -152,7 +166,8 @@ class DashboardRepository {
         todayWithdrawals.add(CashWithdrawal.fromMap({...d.data(), 'id': d.id}));
       }
     } catch (e) {
-      debugPrint('dashboard: изъятия недоступны: $e');
+      failed.add(sCash);
+      await reportError(e, module: 'dashboard', operation: 'withdrawals');
     }
 
     // Расходы кассы. Раньше дашборд их НЕ читал вовсе, из-за чего KPI «В кассе»
@@ -168,7 +183,8 @@ class DashboardRepository {
         todayExpenses.add(CashExpense.fromMap({...d.data(), 'id': d.id}));
       }
     } catch (e) {
-      debugPrint('dashboard: расходы недоступны: $e');
+      failed.add(sCash);
+      await reportError(e, module: 'dashboard', operation: 'expenses');
     }
 
     // Единая формула кассы — та же, что на экране кассы и в дневном отчёте.
@@ -195,7 +211,8 @@ class DashboardRepository {
         visitsCount++;
       }
     } catch (e) {
-      debugPrint('dashboard: приёмы недоступны: $e');
+      failed.add(sVisits);
+      await reportError(e, module: 'dashboard', operation: 'visits');
     }
 
     // ── Счётчики (count() агрегация; фолбэк — ограниченное чтение) ─────────────
@@ -233,7 +250,8 @@ class DashboardRepository {
         if (s.product.expired || s.product.expiringSoon) inventoryExpiry++;
       }
     } catch (e) {
-      debugPrint('dashboard: склад недоступен: $e');
+      failed.add(sInventory);
+      await reportError(e, module: 'dashboard', operation: 'inventory');
     }
 
     // Чистая выручка = ВАЛОВЫЙ приход дня − возвраты дня.
@@ -250,6 +268,13 @@ class DashboardRepository {
     final refundsToday = todayRefunds.fold<num>(0, (s, p) => s + p.total);
     final net = grossToday - refundsToday;
     final avgCheck = paidCountToday == 0 ? 0 : revenueToday / paidCountToday;
+
+    if (newPatientsToday == null ||
+        totalPatients == null ||
+        analysesToday == null ||
+        fibroscanToday == null) {
+      failed.add(sCounts);
+    }
 
     return DashboardData(
       revenueToday: revenueToday,
@@ -274,26 +299,44 @@ class DashboardRepository {
       visitsByStatus: visitsByStatus,
       inventoryLowCount: inventoryLow,
       inventoryExpiryCount: inventoryExpiry,
+      failedSections: failed,
     );
   }
 
   /// Дешёвый `count()`; при недоступности агрегации — ограниченное чтение
-  /// (потолок 1000), чтобы карточка не падала. [q] — коллекция или запрос.
-  Future<int> _safeCount(Query<Map<String, dynamic>> q) async {
+  /// (потолок 1000). [q] — коллекция или запрос.
+  ///
+  /// Возвращает `null`, когда честного числа НЕТ: агрегация недоступна и
+  /// чтение тоже, либо чтение упёрлось в потолок и «1000» на деле означает
+  /// «тысяча и сколько-то ещё». Раньше в обоих случаях возвращался 0 и
+  /// 1000 соответственно, и карточка «Всего пациентов» показывала цифру,
+  /// на которую ссылались в разговоре с минздравом.
+  Future<int?> _safeCount(Query<Map<String, dynamic>> q) async {
     try {
       final agg = await q.count().get();
       return agg.count ?? 0;
     } catch (e) {
       debugPrint('dashboard: count() фолбэк на чтение: $e');
       try {
-        final snap = await q.limit(1000).get();
+        final snap = await q.limit(kCountFallbackCeiling).get();
+        if (snap.docs.length >= kCountFallbackCeiling) {
+          await reportError(
+            e,
+            module: 'dashboard',
+            operation: 'count_fallback_ceiling',
+          );
+          return null;
+        }
         return snap.docs.length;
       } catch (e2) {
-        debugPrint('dashboard: ограниченный подсчёт не удался: $e2');
-        return 0;
+        await reportError(e2, module: 'dashboard', operation: 'count_fallback');
+        return null;
       }
     }
   }
+
+  /// Потолок запасного подсчёта чтением.
+  static const int kCountFallbackCeiling = 1000;
 
   /// Дата → ISO `YYYY-MM-DD` (формат хранения `day` по всей кассе/складу).
   static String _iso(DateTime d) =>
@@ -346,7 +389,19 @@ class DashboardData {
     required this.visitsByStatus,
     required this.inventoryLowCount,
     required this.inventoryExpiryCount,
+    this.failedSections = const <String>{},
   });
+
+  /// Разделы, которые загрузить НЕ УДАЛОСЬ.
+  ///
+  /// Раньше сбой запроса деградировал в нули, и директор видел «Выручка
+  /// сегодня: 0 сом» там, где на самом деле было «неизвестно». По такой цифре
+  /// принимают решения — и делают вывод, что день пустой, когда он просто не
+  /// прочитался. Экран обязан показать по этим разделам «нет данных», а не
+  /// число.
+  final Set<String> failedSections;
+
+  bool failed(String section) => failedSections.contains(section);
 
   /// Выручка сегодня (Σ оплаченных платежей, созданных сегодня).
   final num revenueToday;
@@ -379,10 +434,10 @@ class DashboardData {
   /// Выручка по дням за последние 7 дней (для графика, слева направо).
   final List<DayRevenue> last7;
 
-  final int newPatientsToday;
-  final int totalPatients;
-  final int analysesToday;
-  final int fibroscanToday;
+  final int? newPatientsToday;
+  final int? totalPatients;
+  final int? analysesToday;
+  final int? fibroscanToday;
 
   /// Всего приёмов сегодня.
   final int visitsCountToday;

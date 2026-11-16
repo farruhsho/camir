@@ -1,7 +1,7 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:flutter/foundation.dart';
 
 import '../auth/clinic_scope.dart';
+import '../utils/error_reporter.dart';
 
 /// Сквозной номер печатного бланка.
 ///
@@ -37,7 +37,7 @@ Future<String?> nextDocumentNumber(
   } catch (e) {
     // Печать важнее нумерации: если счётчик недоступен (нет прав, нет сети),
     // бланк всё равно должен выйти — просто без номера и QR.
-    debugPrint('document number: счётчик недоступен: $e');
+    await reportError(e, module: 'print', operation: 'document_number');
     return null;
   }
 }

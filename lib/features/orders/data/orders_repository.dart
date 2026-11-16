@@ -1,6 +1,6 @@
+import 'dart:async';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/auth/clinic_scope.dart';
@@ -9,6 +9,7 @@ import '../../audit/data/audit_repository.dart';
 import '../../service_costing/data/service_materials_repository.dart';
 import '../../service_costing/domain/auto_writeoff.dart';
 import '../domain/lab_order.dart';
+import '../../../core/utils/error_reporter.dart';
 
 final ordersRepositoryProvider = Provider<OrdersRepository>(
   (ref) => OrdersRepository(FirebaseFirestore.instance, ref),
@@ -112,7 +113,7 @@ class OrdersRepository {
       try {
         out.add(LabOrder.fromMap({...d.data(), 'id': d.id}));
       } catch (e) {
-        debugPrint('orders: пропущен документ ${d.id}: $e');
+        unawaited(reportError(e, module: 'orders', operation: 'parse_order'));
       }
     }
     out.sort(compareOrdersForWorklist);
@@ -252,7 +253,9 @@ class OrdersRepository {
             reason: 'По норме: ${order.analysisTypeName}',
           );
     } catch (e) {
-      debugPrint('orders: автосписание не выполнено: $e');
+      // Списание не прошло, а результат уже выдан: остаток на складе
+      // разойдётся с реальностью, и узнать об этом можно только отсюда.
+      await reportError(e, module: 'orders', operation: 'auto_writeoff');
       return null;
     }
   }

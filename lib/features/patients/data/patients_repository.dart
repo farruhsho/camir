@@ -1,5 +1,4 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:flutter/foundation.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -10,6 +9,7 @@ import '../../../core/utils/input_formatters.dart';
 import '../../audit/data/audit_repository.dart';
 import '../../../core/search/patient_search_index.dart';
 import '../domain/patient.dart';
+import '../../../core/utils/error_reporter.dart';
 
 /// Результат поиска по картотеке.
 class PatientSearchResult {
@@ -139,7 +139,7 @@ class PatientsRepository {
       } catch (e) {
         // Один недоступный код не должен обнулять весь регистр: пропускаем
         // его, остальные считаются.
-        debugPrint('patients: счётчик когорты $code недоступен: $e');
+        await reportError(e, module: 'patients', operation: 'cohort_count');
       }
     }
     return out;
@@ -179,7 +179,7 @@ class PatientsRepository {
       final ok = indexed.count ?? 0;
       return total - ok;
     } catch (e) {
-      debugPrint('patients: счётчик индекса недоступен: $e');
+      await reportError(e, module: 'patients', operation: 'index_count');
       return null;
     }
   }

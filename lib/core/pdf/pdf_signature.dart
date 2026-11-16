@@ -112,14 +112,25 @@ pw.Widget pdfSignatureBlock({
           pw.Column(
             crossAxisAlignment: pw.CrossAxisAlignment.end,
             children: [
-              if (documentNumber != null)
-                pw.Text(
-                  'Бланк № $documentNumber',
-                  style: pw.TextStyle(
-                    fontSize: 10,
-                    fontWeight: pw.FontWeight.bold,
-                  ),
+              // Номер печатается ВСЕГДА — либо сам номер, либо признание, что
+              // его присвоить не удалось. Просто убрать строку значило бы
+              // выдать бланк, по которому не видно, что нумерация вообще
+              // должна быть: держащий лист в руках решил бы, что эта форма не
+              // нумеруется, и сослаться на документ стало бы нечем.
+              pw.Text(
+                documentNumber != null
+                    ? 'Бланк № $documentNumber'
+                    : 'Бланк № не присвоен',
+                style: pw.TextStyle(
+                  fontSize: 10,
+                  fontWeight: documentNumber != null
+                      ? pw.FontWeight.bold
+                      : pw.FontWeight.normal,
+                  color: documentNumber != null
+                      ? PdfColors.black
+                      : PdfColors.red900,
                 ),
+              ),
               pw.Text(
                 'Дата печати: $printedDateLabel',
                 style: pw.TextStyle(

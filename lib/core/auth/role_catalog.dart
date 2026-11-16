@@ -141,6 +141,10 @@ const Map<String, List<String>> kRolePermissions = <String, List<String>>{
     'services.read',
     'patients.read',
     'visits.read',
+    // Оплата приёма — ОДНА операция: провести платёж и перевести приём в
+    // «оплачен». Без visits.update кассир проводил платёж, а приём навсегда
+    // оставался «ожидает оплаты» — и пациента не звали дальше.
+    'visits.update',
     // Кассир видит назначения, чтобы понимать, за что берёт деньги.
     'orders.read',
   ],

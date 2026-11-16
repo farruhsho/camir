@@ -70,6 +70,10 @@ class DashboardScreen extends ConsumerWidget {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
+                      if (d.failedSections.isNotEmpty) ...[
+                        _FailedBanner(sections: d.failedSections),
+                        const SizedBox(height: 12),
+                      ],
                       _KpiGrid(data: d),
                       const SizedBox(height: 16),
                       _RevenueChartCard(days: d.last7),
@@ -101,12 +105,21 @@ class _KpiGrid extends StatelessWidget {
 
   final DashboardData data;
 
+  /// Число, которого не удалось узнать, показывается прочерком.
+  ///
+  /// Ноль вместо неизвестности — это цифра, по которой директор делает вывод
+  /// «сегодня никто не приходил». Прочерк такого вывода не позволяет.
+  static String _count(int? v) => v == null ? '—' : formatInt(v);
+
+  /// Значение раздела, который не загрузился.
+  String _money(num v, String section) => data.failed(section) ? '—' : _som(v);
+
   @override
   Widget build(BuildContext context) {
     final cards = <Widget>[
       KpiCard(
         icon: Icons.payments_outlined,
-        value: _som(data.revenueToday),
+        value: _money(data.revenueToday, DashboardRepository.sRevenue),
         label: 'Выручка сегодня',
         accent: true,
       ),
@@ -127,23 +140,25 @@ class _KpiGrid extends StatelessWidget {
       ),
       KpiCard(
         icon: Icons.person_add_alt_1_outlined,
-        value: formatInt(data.newPatientsToday),
+        value: _count(data.newPatientsToday),
         label: 'Новых пациентов',
-        trend: '∑ ${formatInt(data.totalPatients)}',
+        trend: '∑ ${_count(data.totalPatients)}',
       ),
       KpiCard(
         icon: Icons.event_available_outlined,
-        value: formatInt(data.visitsCountToday),
+        value: data.failed(DashboardRepository.sVisits)
+            ? '—'
+            : formatInt(data.visitsCountToday),
         label: 'Приёмов',
       ),
       KpiCard(
         icon: Icons.bloodtype_outlined,
-        value: formatInt(data.analysesToday),
+        value: _count(data.analysesToday),
         label: 'Анализов',
       ),
       KpiCard(
         icon: Icons.monitor_heart_outlined,
-        value: formatInt(data.fibroscanToday),
+        value: _count(data.fibroscanToday),
         label: 'Фибросканов',
       ),
     ];
@@ -430,4 +445,45 @@ class _CardTitle extends StatelessWidget {
       color: AppColors.ink,
     ),
   );
+}
+
+/// Полоса «часть данных не загрузилась».
+///
+/// Прочерки вместо цифр сами по себе непонятны — их принимают за «ещё
+/// грузится» и ждут. Здесь сказано прямо, чего не хватает и что делать: иначе
+/// директор сверяет выручку по экрану, на котором её просто не прочитали.
+class _FailedBanner extends StatelessWidget {
+  const _FailedBanner({required this.sections});
+
+  final Set<String> sections;
+
+  static const Map<String, String> _labels = <String, String>{
+    DashboardRepository.sRevenue: 'выручка и возвраты',
+    DashboardRepository.sCash: 'касса',
+    DashboardRepository.sVisits: 'приёмы',
+    DashboardRepository.sInventory: 'склад',
+    DashboardRepository.sCounts: 'счётчики пациентов и исследований',
+  };
+
+  @override
+  Widget build(BuildContext context) {
+    final named = sections.map((s) => _labels[s] ?? s).join(', ');
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: AppColors.redBg,
+        borderRadius: BorderRadius.circular(AppColors.rField),
+      ),
+      child: Text(
+        'Не загрузилось: $named. Показатели по этим разделам помечены '
+        'прочерком — это НЕ ноль. Обновите страницу; если прочерки остались, '
+        'сообщите администратору.',
+        style: const TextStyle(
+          fontSize: 12.5,
+          fontWeight: FontWeight.w600,
+          color: AppColors.red,
+        ),
+      ),
+    );
+  }
 }

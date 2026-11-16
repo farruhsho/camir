@@ -1,4 +1,3 @@
-import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/utils/date_range.dart';
@@ -9,6 +8,7 @@ import '../../fibroscan_refs/domain/fibro_ref.dart';
 import '../../therapy/data/courses_repository.dart';
 import '../../therapy/domain/treatment_course.dart';
 import '../domain/followup.dart';
+import '../../../core/utils/error_reporter.dart';
 
 /// Насколько глубоко смотрим в прошлое, собирая последние наблюдения.
 ///
@@ -54,7 +54,7 @@ class FollowUpRepository {
     try {
       refs = await _ref.read(fibroscanRefsRepositoryProvider).list();
     } catch (e) {
-      debugPrint('followup: справочник референсов недоступен: $e');
+      await reportError(e, module: 'followup', operation: 'fibro_refs');
     }
 
     final observations = collectObservations(
@@ -98,7 +98,7 @@ class FollowUpRepository {
       }
       tasks.addAll(buildSvr12Tasks(points: points, today: today));
     } catch (e) {
-      debugPrint('followup: курсы терапии недоступны: $e');
+      await reportError(e, module: 'followup', operation: 'courses');
     }
 
     // Пересортировка после слияния двух источников: просроченное вперёд.

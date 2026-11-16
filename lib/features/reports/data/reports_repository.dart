@@ -1,4 +1,3 @@
-import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/utils/date_range.dart';
@@ -15,6 +14,7 @@ import '../../payments/data/payments_repository.dart';
 import '../../visits/data/visit_repository.dart';
 import '../../visits/domain/visit.dart';
 import '../domain/period_report.dart';
+import '../../../core/utils/error_reporter.dart';
 
 final reportsRepositoryProvider = Provider<ReportsRepository>(
   (ref) => ReportsRepository(ref),
@@ -80,7 +80,7 @@ class ReportsRepository {
           .read(serviceMaterialsRepositoryProvider)
           .unitCosts();
     } catch (e) {
-      debugPrint('reports: цены партий недоступны: $e');
+      await reportError(e, module: 'reports', operation: 'unit_costs');
     }
 
     return buildPeriodReport(
@@ -103,7 +103,7 @@ class ReportsRepository {
     try {
       return await load();
     } catch (e) {
-      debugPrint('reports: раздел «$what» недоступен: $e');
+      await reportError(e, module: 'reports', operation: 'section_$what');
       return <T>[];
     }
   }

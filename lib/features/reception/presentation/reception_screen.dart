@@ -508,12 +508,26 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
   Widget build(BuildContext context) {
     final user = ref.watch(authControllerProvider).user;
     final canCreate = user?.can('visits.create') ?? false;
-    final canPay = user?.can('payments.create') ?? false;
+    // Оплата приёма — это платёж И перевод приёма в «оплачен». Проверять
+    // только payments.create значило бы показать кнопку тому, у кого вторая
+    // половина операции упадёт на правилах уже после списания денег.
+    final canPay =
+        (user?.can('payments.create') ?? false) &&
+        (user?.can('visits.update') ?? false);
+    // Закрыть, отменить, отметить неявку, позвать в кабинет — правки приёма,
+    // а не заведение нового. Раньше все они висели на visits.create, и кассир
+    // не мог закрыть приём, который сам же оплатил.
+    final canUpdate = user?.can('visits.update') ?? false;
     final queue = ref.watch(todayVisitsProvider);
     final wide = MediaQuery.sizeOf(context).width >= 1000;
 
     final form = _formCard(canCreate);
-    final list = _queueCard(queue, canCreate: canCreate, canPay: canPay);
+    final list = _queueCard(
+      queue,
+      canCreate: canCreate,
+      canPay: canPay,
+      canUpdate: canUpdate,
+    );
 
     return Scaffold(
       backgroundColor: AppColors.bg,
@@ -832,6 +846,7 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
     AsyncValue<List<Visit>> queue, {
     required bool canCreate,
     required bool canPay,
+    required bool canUpdate,
   }) {
     return AppCard(
       child: Column(
@@ -880,16 +895,16 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
                       // Кнопки «Направить» больше нет: после оплаты переход
                       // на профильный экран выполняется автоматически (см. _pay).
                       onRoute: null,
-                      onDone: (v.isPaid && canCreate)
+                      onDone: (v.isPaid && canUpdate)
                           ? () => _markDone(v.id)
                           : null,
-                      onCancel: (v.canCancel && canCreate)
+                      onCancel: (v.canCancel && canUpdate)
                           ? () => _closeVisit(v, status: kVisitCancelled)
                           : null,
-                      onNoShow: (v.canCancel && canCreate)
+                      onNoShow: (v.canCancel && canUpdate)
                           ? () => _closeVisit(v, status: kVisitNoShow)
                           : null,
-                      onCall: canCreate ? () => _callToCabinet(v) : null,
+                      onCall: canUpdate ? () => _callToCabinet(v) : null,
                     ),
                 ],
               );
