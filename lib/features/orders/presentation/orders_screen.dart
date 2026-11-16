@@ -76,7 +76,7 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
               // Печатаем то, что сейчас на экране (с учётом фильтра): у
               // пациента обычно 2–4 пробирки, и печать по одной гарантирует
               // путаницу, какая наклейка к какой.
-              final visible = orders.valueOrNull ?? const <LabOrder>[];
+              final visible = orders.valueOrNull?.orders ?? const <LabOrder>[];
               final items = _status == null
                   ? visible
                   : visible.where((o) => o.status == _status).toList();
@@ -95,10 +95,11 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
         ],
       ),
       body: SafeArea(
-        child: AsyncValueWidget<List<LabOrder>>(
+        child: AsyncValueWidget<OrdersWorklist>(
           value: orders,
           onRetry: () => ref.invalidate(openOrdersProvider),
-          builder: (all) {
+          builder: (worklist) {
+            final all = worklist.orders;
             final counts = <String, int>{};
             for (final o in all) {
               counts[o.status] = (counts[o.status] ?? 0) + 1;
@@ -110,6 +111,30 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
             return ListView(
               padding: const EdgeInsets.fromLTRB(16, 16, 16, 32),
               children: [
+                // Упор в потолок — ДО списка. Пустое место внизу читается как
+                // «вся работа кончилась», а открытых назначений может быть
+                // больше: они копятся, когда пациент не дошёл или заказ
+                // бросили.
+                if (worklist.truncated)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 12),
+                    child: Container(
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: AppColors.amberBg,
+                        borderRadius: BorderRadius.circular(AppColors.rField),
+                      ),
+                      child: Text(
+                        'Показаны ${all.length} самых свежих назначений — '
+                        'открытых больше. Старые висящие заказы стоит '
+                        'закрыть или отменить, иначе список будет расти.',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: AppColors.amber,
+                        ),
+                      ),
+                    ),
+                  ),
                 Center(
                   child: ConstrainedBox(
                     constraints: const BoxConstraints(maxWidth: 900),

@@ -112,11 +112,24 @@ class ExpensesRepository {
   /// Остаток в денежном ящике уменьшает только расход, оплаченный НАЛИЧНЫМИ:
   /// карта и перевод физически деньги из кассы не вынимают (расчёт — в
   /// `CashSummary`). Расход штампуется `shift_id` открытой смены.
+  static String? _blankToNull(String? v) {
+    final t = v?.trim();
+    return (t == null || t.isEmpty) ? null : t;
+  }
+
   Future<void> addExpense({
     required num amount,
     required String category,
     String? description,
     required String method,
+
+    /// Начисление, выплатой по которому является этот расход.
+    ///
+    /// Нужно ПРАВИЛАМ: выплатной расход разрешён держателю `dashboard.view`
+    /// (директору, который начислил) только по ссылке на существующее
+    /// начисление и ровно на его сумму. Для обычных хозяйственных расходов
+    /// остаётся `null`.
+    String? payrollRunId,
   }) async {
     if (amount <= 0) {
       throw ArgumentError.value(amount, 'amount', 'Сумма должна быть больше 0');
@@ -139,6 +152,7 @@ class ExpensesRepository {
       'method': method,
       'day': day,
       'shift_id': ?shiftId,
+      'payroll_run_id': ?_blankToNull(payrollRunId),
       'created_by': uid,
       'created_at': FieldValue.serverTimestamp(),
     });

@@ -278,6 +278,7 @@ class DashboardRepository {
 
     return DashboardData(
       revenueToday: revenueToday,
+      grossToday: grossToday,
       refundsToday: refundsToday,
       netToday: net,
       // Ровно тот же CashSummary.inDrawer, что видит кассир: остаток на начало
@@ -373,6 +374,7 @@ class DayRevenue {
 class DashboardData {
   const DashboardData({
     required this.revenueToday,
+    required this.grossToday,
     required this.refundsToday,
     required this.netToday,
     required this.inDrawer,
@@ -403,8 +405,19 @@ class DashboardData {
 
   bool failed(String section) => failedSections.contains(section);
 
-  /// Выручка сегодня (Σ оплаченных платежей, созданных сегодня).
+  /// Σ ОПЛАЧЕННЫХ платежей, созданных сегодня (возвращённые исключены).
+  ///
+  /// Оставлено для среднего чека: он считается по тем чекам, что остались
+  /// действующими. На KPI «Приход сегодня» идёт [grossToday] — та же величина,
+  /// что у кассира и в отчёте за период.
   final num revenueToday;
+
+  /// Валовый приход дня — Σ ВСЕХ платежей, включая позже возвращённые.
+  ///
+  /// Та же семантика, что у `CashSummary.grossIncome` и `PeriodReport.revenue`.
+  /// Касса, дашборд и отчёты обязаны считать деньги одной формулой, иначе их
+  /// нельзя сверить — а сверяют их каждый день.
+  final num grossToday;
 
   /// Возвраты, оформленные сегодня (по `refund_day`).
   final num refundsToday;

@@ -13,16 +13,21 @@ import '../domain/cash_shift.dart';
 ///
 /// Запрос идёт по `clinic_id` + `day` (составной индекс уже есть), выбор
 /// открытой — на клиенте: смен за день единицы, обычно одна.
+/// [fromServer] заставляет прочитать МИНУЯ локальный кэш. Нужно на повторе
+/// после отказа правил: правила требуют, чтобы `shift_id` указывал на открытую
+/// смену, и если отказ случился именно из-за закрытия смены, кэш по-прежнему
+/// показывал бы её открытой — повтор ушёл бы в тот же отказ по кругу.
 Future<String?> openShiftId(
   FirebaseFirestore db, {
   required String? clinicId,
   required String day,
+  bool fromServer = false,
 }) async {
   final snap = await db
       .collection('cash_shifts')
       .where('clinic_id', isEqualTo: clinicId)
       .where('day', isEqualTo: day)
-      .get();
+      .get(fromServer ? const GetOptions(source: Source.server) : null);
   for (final d in snap.docs) {
     if (d.data()['status'] == kShiftOpen) return d.id;
   }

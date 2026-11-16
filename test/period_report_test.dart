@@ -3,6 +3,7 @@ import 'package:cadmir/features/encounters/domain/encounter.dart';
 import 'package:cadmir/features/inventory/domain/warehouse_movement.dart';
 import 'package:cadmir/features/orders/domain/lab_order.dart';
 import 'package:cadmir/features/payments/domain/cash_expense.dart';
+import 'package:cadmir/features/payments/domain/invoice.dart';
 import 'package:cadmir/features/payments/domain/payment.dart';
 import 'package:cadmir/features/reports/domain/period_report.dart';
 import 'package:cadmir/features/visits/domain/visit.dart';
@@ -500,6 +501,97 @@ void main() {
       expect(r.truncated('платежи'), isTrue);
       expect(r.failed('платежи'), isFalse);
       expect(r.isComplete, isFalse);
+    });
+  });
+
+  group('Скидки за период — из двух источников', () {
+    Invoice inv({
+      String id = 'i1',
+      num price = 10000,
+      num discount = 3000,
+      String status = kInvoiceOpen,
+      String day = '2026-08-10',
+    }) => Invoice(
+      id: id,
+      patientName: 'Иванов',
+      items: [
+        PaymentItem(service: 'Курс ПВТ', price: price, discount: discount),
+      ],
+      total: price - discount,
+      status: status,
+      day: day,
+    );
+
+    test('скидка при выставлении счёта попадает в отчёт', () {
+      // САМЫЙ ЧАСТЫЙ СЛУЧАЙ, когда скидку вообще дают: курс ПВТ со скидкой и
+      // рассрочкой. В отчёте его не было вовсе — строка «Скидки за период»
+      // показывала только то, что раздали прямой оплатой в кассе.
+      final r = buildPeriodReport(
+        range: _range,
+        payments: const [],
+        refunds: const [],
+        expenses: const [],
+        visits: const [],
+        invoices: [inv()],
+      );
+      expect(r.discounts, 3000);
+      expect(r.discountsOnInvoices, 3000);
+      expect(r.discountedChecks, 1);
+    });
+
+    test('скидки чеков и счетов складываются, но не двоятся', () {
+      // Платёж в погашение счёта несёт строку «Оплата по счёту» БЕЗ скидки —
+      // скидка уже учтена в самом счёте, поэтому двойного счёта нет.
+      final r = buildPeriodReport(
+        range: _range,
+        payments: [
+          _pay(
+            id: 'p-direct',
+            items: const [
+              PaymentItem(service: 'Консультация', price: 1000, discount: 200),
+            ],
+          ),
+          _pay(
+            id: 'p-by-invoice',
+            items: const [PaymentItem(service: 'Оплата по счёту', price: 7000)],
+          ),
+        ],
+        refunds: const [],
+        expenses: const [],
+        visits: const [],
+        invoices: [inv()],
+      );
+      expect(r.discounts, 3200);
+      expect(r.discountsOnInvoices, 3000);
+      expect(r.discountedChecks, 2);
+    });
+
+    test('аннулированный счёт скидкой не считается', () {
+      // Услуга не выставлена вовсе — скидка по ней не состоялась.
+      final r = buildPeriodReport(
+        range: _range,
+        payments: const [],
+        refunds: const [],
+        expenses: const [],
+        visits: const [],
+        invoices: [inv(status: kInvoiceCancelled)],
+      );
+      expect(r.discounts, 0);
+      expect(r.discountsOnInvoices, 0);
+      expect(r.discountedChecks, 0);
+    });
+
+    test('счёт без скидки в разрез не попадает', () {
+      final r = buildPeriodReport(
+        range: _range,
+        payments: const [],
+        refunds: const [],
+        expenses: const [],
+        visits: const [],
+        invoices: [inv(discount: 0)],
+      );
+      expect(r.discounts, 0);
+      expect(r.discountedChecks, 0);
     });
   });
 }

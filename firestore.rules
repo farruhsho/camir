@@ -712,7 +712,30 @@ service cloud.firestore {
     match /payroll_runs/{id} {
       allow read: if hasPerm('payments.read') && (sameClinic() || isPlatform());
       // Начисляет тот, кто видит деньги целиком, — право дашборда директора.
+      //
+      // ТРЕБОВАТЬ ЗДЕСЬ ЕЩЁ И `payments.create` НЕЛЬЗЯ, хотя соблазн есть:
+      // начисление — ДВЕ записи (этот документ и расход кассы), и вторая
+      // закрыта правом кассы. Но ни одна роль не несёт обоих прав сразу —
+      // у директора `dashboard.view` без кассы, у ресепшена и кассира
+      // наоборот, — поэтому такое требование не починило бы разрыв, а
+      // закрыло бы начисление вообще всем, кроме супер-админа. Разрыв
+      // лечится с другой стороны: см. `payrollPayout()` в cash_expenses, где
+      // ВЫПЛАТНОЙ расход разрешён держателю `dashboard.view` — узко, по
+      // ссылке на существующее начисление и ровно на его сумму.
       allow create: if hasPerm('dashboard.view')
+        // ИДЕМПОТЕНТНОСТЬ — в имени документа, и правило её ПРОВЕРЯЕТ.
+        //
+        // `payoutDocId` складывает клинику, исполнителя и период: второй раз
+        // такой документ Firestore создать не даст. Но правила имя не
+        // сверяли, и достаточно было передать другое — чтобы начислить тому же
+        // врачу за тот же месяц второй раз, а выплата уходит реальными
+        // деньгами сразу.
+        // Формат ровно как в `payoutDocId`:
+        // клиника__исполнитель__ОТ_ДО (между датами ОДИН подчёркивающий).
+        && id == request.resource.data.clinic_id
+             + '__' + request.resource.data.performer_id
+             + '__' + request.resource.data.get('from_iso', '')
+             + '_' + request.resource.data.get('to_iso', '')
         && request.resource.data.created_by == request.auth.uid
         && request.resource.data.amount is number
         && request.resource.data.amount > 0
@@ -857,7 +880,38 @@ service cloud.firestore {
       allow read: if hasPerm('payments.read') && (sameClinic() || isPlatform());
       // Оформляет кассир; фиксируем автора и день. Правка запрещена
       // (append-only), удалить ошибочную запись может только супер-админ.
-      allow create: if hasPerm('payments.create')
+      // Выплата процента специалисту — расход кассы, который заводит ТОТ ЖЕ,
+      // кто начислил.
+      //
+      // Без этой ветки начисление разрывалось пополам: директор (право
+      // `dashboard.view`) создавал документ начисления, а на расходе кассы
+      // получал отказ — и оставался с суммой, навсегда висящей как
+      // «начислено, не выплачено»: повторить нельзя (идентификатор занят),
+      // закрыть нечем. Он при этом уже подтвердил диалог «сумма уйдёт
+      // расходом из кассы, переиграть будет нельзя».
+      //
+      // Послабление УЗКОЕ, и каждое условие здесь не формальность:
+      //  * статья расхода — ровно выплатная, другие сюда не попадут;
+      //  * расход ссылается на СУЩЕСТВУЮЩЕЕ начисление своей клиники, то есть
+      //    произвольный расход этим правом не завести;
+      //  * сумма совпадает с суммой начисления — иначе через выплату можно
+      //    было бы вынуть из кассы больше, чем начислено;
+      //  * начисление ещё не оплачено (`paid_at` отсутствует) — вторая
+      //    выплата по тому же начислению не пройдёт.
+      function payrollPayout() {
+        let runId = request.resource.data.get('payroll_run_id', '');
+        return hasPerm('dashboard.view')
+          && runId != ''
+          && exists(/databases/$(database)/documents/payroll_runs/$(runId))
+          && get(/databases/$(database)/documents/payroll_runs/$(runId))
+               .data.clinic_id == myClinic()
+          && get(/databases/$(database)/documents/payroll_runs/$(runId))
+               .data.amount == request.resource.data.amount
+          && !('paid_at' in get(
+               /databases/$(database)/documents/payroll_runs/$(runId)).data)
+          && request.resource.data.category == 'Зарплата (процент)';
+      }
+      allow create: if (hasPerm('payments.create') || payrollPayout())
         && request.resource.data.created_by == request.auth.uid
         && isCurrentDay(request.resource.data.get('day', ''))
         && createSameClinic();
@@ -877,7 +931,38 @@ service cloud.firestore {
     // супер-админ.
     match /cash_expenses/{id} {
       allow read: if hasPerm('payments.read') && (sameClinic() || isPlatform());
-      allow create: if hasPerm('payments.create')
+      // Выплата процента специалисту — расход кассы, который заводит ТОТ ЖЕ,
+      // кто начислил.
+      //
+      // Без этой ветки начисление разрывалось пополам: директор (право
+      // `dashboard.view`) создавал документ начисления, а на расходе кассы
+      // получал отказ — и оставался с суммой, навсегда висящей как
+      // «начислено, не выплачено»: повторить нельзя (идентификатор занят),
+      // закрыть нечем. Он при этом уже подтвердил диалог «сумма уйдёт
+      // расходом из кассы, переиграть будет нельзя».
+      //
+      // Послабление УЗКОЕ, и каждое условие здесь не формальность:
+      //  * статья расхода — ровно выплатная, другие сюда не попадут;
+      //  * расход ссылается на СУЩЕСТВУЮЩЕЕ начисление своей клиники, то есть
+      //    произвольный расход этим правом не завести;
+      //  * сумма совпадает с суммой начисления — иначе через выплату можно
+      //    было бы вынуть из кассы больше, чем начислено;
+      //  * начисление ещё не оплачено (`paid_at` отсутствует) — вторая
+      //    выплата по тому же начислению не пройдёт.
+      function payrollPayout() {
+        let runId = request.resource.data.get('payroll_run_id', '');
+        return hasPerm('dashboard.view')
+          && runId != ''
+          && exists(/databases/$(database)/documents/payroll_runs/$(runId))
+          && get(/databases/$(database)/documents/payroll_runs/$(runId))
+               .data.clinic_id == myClinic()
+          && get(/databases/$(database)/documents/payroll_runs/$(runId))
+               .data.amount == request.resource.data.amount
+          && !('paid_at' in get(
+               /databases/$(database)/documents/payroll_runs/$(runId)).data)
+          && request.resource.data.category == 'Зарплата (процент)';
+      }
+      allow create: if (hasPerm('payments.create') || payrollPayout())
         && request.resource.data.created_by == request.auth.uid
         && isCurrentDay(request.resource.data.get('day', ''))
         && createSameClinic();

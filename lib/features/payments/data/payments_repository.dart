@@ -111,13 +111,18 @@ class PaymentsRepository {
     // без этого вторая сверка подхватывала бы выручку первой.
     final discountTotal = items.fold<num>(0, (acc, i) => acc + i.discount);
     final day = todayIso();
-    final shiftId = await openShiftId(
+    // Смена читается ДО записи, и за это время её могут закрыть: правила
+    // требуют, чтобы `shift_id` указывал на ОТКРЫТУЮ смену, иначе отказ.
+    // Кассир, принимающий деньги ровно в пересменку, получал при этом
+    // «недостаточно прав» — прав у него достаточно, просто смена уже другая.
+    // Поэтому ниже один повтор с перечитанной сменой (см. _shiftRaceRetry).
+    var shiftId = await openShiftId(
       _db,
       clinicId: ClinicScope.current,
       day: day,
     );
 
-    final ref = await _col.add(<String, dynamic>{
+    Map<String, dynamic> payload() => <String, dynamic>{
       'clinic_id': ClinicScope.current,
       if (patientId != null && patientId.isNotEmpty) 'patient_id': patientId,
       'patient_name': name,
@@ -141,7 +146,29 @@ class PaymentsRepository {
       'shift_id': ?shiftId,
       'created_by': uid,
       'created_at': FieldValue.serverTimestamp(),
-    });
+    };
+
+    DocumentReference<Map<String, dynamic>> ref;
+    try {
+      ref = await _col.add(payload());
+    } on FirebaseException catch (e) {
+      if (e.code != 'permission-denied') rethrow;
+      // Единственная штатная причина отказа здесь — смена закрылась между
+      // чтением и записью. Перечитываем С СЕРВЕРА (кэш показал бы прежнюю,
+      // уже закрытую) и повторяем ОДИН раз: платёж принадлежит той смене,
+      // которая открыта сейчас. Если смены нет вовсе, он пишется без неё —
+      // правила это разрешают, а сводка относит такие записи к текущему
+      // срезу.
+      final fresh = await openShiftId(
+        _db,
+        clinicId: ClinicScope.current,
+        day: day,
+        fromServer: true,
+      );
+      if (fresh == shiftId) rethrow;
+      shiftId = fresh;
+      ref = await _col.add(payload());
+    }
     // Firestore с офлайн-персистентностью завершает `add()` СРАЗУ, как только
     // запись легла в локальный кэш. Без этой строки касса рапортовала бы
     // «проведено» и печатала чек при потерянной связи, а платежа на сервере не

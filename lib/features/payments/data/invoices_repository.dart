@@ -8,6 +8,8 @@ import '../../audit/data/audit_repository.dart';
 import '../domain/invoice.dart';
 import '../domain/payment.dart';
 import 'payments_repository.dart';
+import '../../../core/constants/period_scan.dart';
+import '../../../core/utils/date_range.dart';
 
 final invoicesRepositoryProvider = Provider<InvoicesRepository>(
   (ref) => InvoicesRepository(FirebaseFirestore.instance),
@@ -118,6 +120,28 @@ class InvoicesRepository {
     final invoice = Invoice.fromMap({...?doc.data(), 'id': doc.id});
     final payments = await _paymentsFor(<String>[invoiceId]);
     return balancesOf(<Invoice>[invoice], payments).single;
+  }
+
+  /// Счета, ВЫСТАВЛЕННЫЕ за период. Нужны отчёту ради скидок: скидку чаще
+  /// всего дают при выставлении счёта с рассрочкой, и без этой выборки строка
+  /// «Скидки за период» молчала о самом частом случае.
+  ///
+  /// По `day` — дню выставления, а не оплаты: скидка состоялась тогда, когда её
+  /// дали, независимо от того, когда по счёту заплатят.
+  Future<List<Invoice>> listForPeriod(
+    DateRange range, {
+    int limit = kPeriodScanCeiling,
+  }) async {
+    final r = range.normalized();
+    final snap = await _col
+        .where('clinic_id', isEqualTo: ClinicScope.current)
+        .where('day', isGreaterThanOrEqualTo: r.fromIso)
+        .where('day', isLessThanOrEqualTo: r.toIso)
+        .limit(limit)
+        .get();
+    return snap.docs
+        .map((d) => Invoice.fromMap({...d.data(), 'id': d.id}))
+        .toList();
   }
 
   /// Счета пациента (в т.ч. закрытые) — история расчётов в карте.

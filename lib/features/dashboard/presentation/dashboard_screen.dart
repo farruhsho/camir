@@ -119,8 +119,14 @@ class _KpiGrid extends StatelessWidget {
     final cards = <Widget>[
       KpiCard(
         icon: Icons.payments_outlined,
-        value: _money(data.revenueToday, DashboardRepository.sRevenue),
-        label: 'Выручка сегодня',
+        // ПРИХОД, а не «оплаченное»: ровно то же, что видит кассир на своём
+        // экране и что стоит в отчёте за период строкой «Приход». Раньше здесь
+        // показывалась сумма только неотменённых платежей, а «Чистая выручка»
+        // ниже считалась от ВАЛОВОГО прихода минус возвраты — две разные базы
+        // рядом. Директор видел «3 000», кассир за тот же день «8 000», и
+        // сверить их было нельзя.
+        value: _money(data.grossToday, DashboardRepository.sRevenue),
+        label: 'Приход сегодня',
         accent: true,
       ),
       KpiCard(

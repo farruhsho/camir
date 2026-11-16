@@ -3001,3 +3001,130 @@ describe('Автор в журнале изменений не подделыв�
     );
   });
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Начисление процента специалисту.
+//
+// Две проблемы сразу. Начисление — ДВЕ записи (документ начисления и расход
+// кассы), а проверялось право только на первую: руководитель подтверждал
+// «сумма уйдёт расходом из кассы», получал отказ на втором шаге и оставался с
+// начислением, которое нельзя ни повторить (идентификатор занят), ни закрыть.
+// И идемпотентность держалась на имени документа, которого правила НЕ
+// проверяли: достаточно было передать другое имя, чтобы начислить тому же
+// врачу за тот же месяц второй раз — а выплата уходит реальными деньгами.
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Начисление процента: выплата доходит до кассы', () => {
+  const FROM = '2026-08-01';
+  const TO = '2026-08-31';
+  const docId = (performer) => `${CLINIC_A}__${performer}__${FROM}_${TO}`;
+  const run = (over = {}) => ({
+    clinic_id: CLINIC_A,
+    performer_id: 'doctorA',
+    performer_name: 'Иванов И.И.',
+    from_iso: FROM,
+    to_iso: TO,
+    revenue: 50000,
+    percent: 20,
+    amount: 10000,
+    created_by: 'directorA',
+    created_at: serverTimestamp(),
+    ...over,
+  });
+  const payout = (over = {}) => ({
+    clinic_id: CLINIC_A,
+    amount: 10000,
+    category: 'Зарплата (процент)',
+    method: 'cash',
+    day: dayKey(),
+    payroll_run_id: docId('doctorA'),
+    created_by: 'directorA',
+    created_at: serverTimestamp(),
+    ...over,
+  });
+
+  it('директор начисляет — имя документа обязано совпадать', async () => {
+    // Идемпотентность держалась на имени документа, а правила его НЕ
+    // проверяли: достаточно было передать другое имя, чтобы начислить тому же
+    // врачу за тот же месяц второй раз — выплата уходит реальными деньгами.
+    //
+    // Берём СВОЕГО специалиста: начисление на doctorA за этот период уже
+    // создано соседним блоком, и повторное создание упало бы по другой
+    // причине — что проверяется отдельным тестом ниже.
+    const r = run({ performer_id: 'nurseA', performer_name: 'Петрова А.' });
+    await assertFails(
+      setDoc(doc(ctx('directorA'), 'payroll_runs', 'что-угодно'), r),
+    );
+    await assertFails(
+      setDoc(doc(ctx('directorA'), 'payroll_runs', docId('nurseA') + '-2'), r),
+    );
+    // Подмена врача в теле при чужом имени документа тоже не проходит.
+    await assertFails(
+      setDoc(doc(ctx('directorA'), 'payroll_runs', docId('nurseA')), run()),
+    );
+    await assertSucceeds(
+      setDoc(doc(ctx('directorA'), 'payroll_runs', docId('nurseA')), r),
+    );
+  });
+
+  it('директор проводит ВЫПЛАТУ расходом кассы', async () => {
+    // Главное в этом блоке. Раньше директор создавал начисление и получал
+    // отказ на расходе кассы (у него нет `payments.create`), оставаясь с
+    // суммой, навсегда висящей как «начислено, не выплачено»: повторить
+    // нельзя — идентификатор занят, закрыть нечем.
+    await assertSucceeds(
+      setDoc(doc(ctx('directorA'), 'cash_expenses', 'ex-payout'), payout()),
+    );
+  });
+
+  it('послаблением нельзя завести обычный расход', async () => {
+    // Директор по-прежнему не кассир: хозяйственный расход ему недоступен.
+    await assertFails(
+      setDoc(doc(ctx('directorA'), 'cash_expenses', 'ex-rent'), payout({
+        category: 'Аренда',
+        payroll_run_id: '',
+      })),
+    );
+    await assertFails(
+      setDoc(doc(ctx('directorA'), 'cash_expenses', 'ex-nolink'), payout({
+        payroll_run_id: '',
+      })),
+    );
+    // И не по чужому/несуществующему начислению.
+    await assertFails(
+      setDoc(doc(ctx('directorA'), 'cash_expenses', 'ex-ghost'), payout({
+        payroll_run_id: `${CLINIC_A}__nobody__${FROM}_${TO}`,
+      })),
+    );
+  });
+
+  it('через выплату нельзя вынуть больше начисленного', async () => {
+    await assertFails(
+      setDoc(doc(ctx('directorA'), 'cash_expenses', 'ex-inflated'), payout({
+        amount: 99999,
+      })),
+    );
+  });
+
+  it('кассир проводит свои расходы как раньше', async () => {
+    // Обратная сторона: послабление не должно подменить обычный путь.
+    await assertSucceeds(
+      setDoc(doc(ctx('cashierA'), 'cash_expenses', 'ex-normal'), {
+        clinic_id: CLINIC_A,
+        amount: 500,
+        category: 'Хозтовары',
+        method: 'cash',
+        day: dayKey(),
+        created_by: 'cashierA',
+        created_at: serverTimestamp(),
+      }),
+    );
+  });
+
+  it('повторное начисление за тот же период не создаётся', async () => {
+    await assertFails(
+      setDoc(doc(ctx('directorA'), 'payroll_runs', docId('doctorA')), run({
+        amount: 99999,
+      })),
+    );
+  });
+});

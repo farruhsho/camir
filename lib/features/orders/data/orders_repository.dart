@@ -21,7 +21,7 @@ final ordersRepositoryProvider = Provider<OrdersRepository>(
 ///
 /// Живая подписка: рабочий список лаборатории меняется от действий кассы и
 /// врача на других рабочих местах — обновлять его вручную бессмысленно.
-final openOrdersProvider = StreamProvider<List<LabOrder>>(
+final openOrdersProvider = StreamProvider<OrdersWorklist>(
   (ref) => ref.watch(ordersRepositoryProvider).watchOpen(),
 );
 
@@ -100,6 +100,15 @@ class OrdersRepository {
     return LabOrder.fromMap({...?doc.data(), 'id': doc.id});
   }
 
+  /// Потолок рабочего списка.
+  ///
+  /// Подписка была БЕЗ лимита: открытые назначения копятся (пациент не дошёл,
+  /// заказ бросили), и через полгода лаборант получал в поток сотни мёртвых
+  /// записей, а сегодняшние пробирки уезжали вниз за ними. Экран обязан
+  /// сказать, если упёрся в потолок, — молчаливое усечение читается как
+  /// «вот вся работа».
+  static const int kWorklistCeiling = 300;
+
   Query<Map<String, dynamic>> _openQuery() => _col
       .where('clinic_id', isEqualTo: ClinicScope.current)
       // Открытые статусы перечисляем явно: `whereNotIn` по двум закрытым
@@ -107,7 +116,12 @@ class OrdersRepository {
       .where(
         'status',
         whereIn: <String>[kOrderOrdered, kOrderPaid, kOrderInProgress],
-      );
+      )
+      // Свежие сверху: при упоре в потолок отрезается ХВОСТ — самые старые
+      // брошенные назначения, а не сегодняшняя работа. Клиент затем
+      // пересортировывает список по правилам рабочего списка.
+      .orderBy('created_at', descending: true)
+      .limit(kWorklistCeiling);
 
   List<LabOrder> _parse(QuerySnapshot<Map<String, dynamic>> snap) {
     final out = <LabOrder>[];
@@ -122,10 +136,19 @@ class OrdersRepository {
     return out;
   }
 
-  /// Живая подписка на открытые заказы (рабочий список).
-  Stream<List<LabOrder>> watchOpen() => _openQuery().snapshots().map(_parse);
+  /// Живая подписка на открытые заказы (рабочий список) вместе с признаком
+  /// усечения: упор в потолок означает, что открытых назначений больше, и
+  /// пустое место внизу списка — не конец работы.
+  Stream<OrdersWorklist> watchOpen() => _openQuery().snapshots().map(
+    (snap) => OrdersWorklist(
+      orders: _parse(snap),
+      truncated: snap.docs.length >= kWorklistCeiling,
+    ),
+  );
 
   Future<List<LabOrder>> listOpen() async => _parse(await _openQuery().get());
+
+  /// Рабочий список с признаком неполноты.
 
   /// Заказы пациента — для карты и для связывания результата.
   Future<List<LabOrder>> listForPatient(String patientId) async {
@@ -327,4 +350,14 @@ class OrdersRepository {
       summary: 'Заказ отменён: ${order.analysisTypeName} · $r',
     );
   }
+}
+
+/// Рабочий список лаборатории вместе с признаком усечения.
+class OrdersWorklist {
+  const OrdersWorklist({required this.orders, required this.truncated});
+
+  final List<LabOrder> orders;
+
+  /// Открытых назначений больше, чем поместилось в выборку.
+  final bool truncated;
 }

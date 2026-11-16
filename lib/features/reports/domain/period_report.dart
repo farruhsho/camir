@@ -3,6 +3,7 @@ import '../../encounters/domain/encounter.dart';
 import '../../orders/domain/lab_order.dart';
 import '../../payments/domain/cash_expense.dart';
 import '../../inventory/domain/warehouse_movement.dart';
+import '../../payments/domain/invoice.dart';
 import '../../payments/domain/payment.dart';
 import '../../service_costing/domain/service_material.dart';
 import '../../visits/domain/visit.dart';
@@ -53,9 +54,17 @@ class PeriodReport {
     this.margins = const <ServiceMargin>[],
     this.discounts = 0,
     this.discountedChecks = 0,
+    this.discountsOnInvoices = 0,
     this.failedSections = const <String>{},
     this.truncatedSections = const <String>{},
   });
+
+  /// Сколько из [discounts] дано при выставлении СЧЕТОВ, а не прямой оплатой.
+  ///
+  /// Разрез нужен в разговоре о скидках: рассрочка со скидкой и скидка в кассе
+  /// — разные решения, и смешивать их в одной цифре значит не дать директору
+  /// увидеть, где именно уходит маржа.
+  final num discountsOnInvoices;
 
   /// Разделы, которые загрузить НЕ УДАЛОСЬ (нет прав, сбой запроса).
   ///
@@ -205,8 +214,15 @@ PeriodReport buildPeriodReport({
   int newPatients = 0,
   Set<String> failedSections = const <String>{},
   Set<String> truncatedSections = const <String>{},
+
+  /// Счета периода. Нужны ради СКИДОК: скидку чаще всего дают как раз при
+  /// выставлении счёта с рассрочкой (курс ПВТ на несколько месяцев), и в
+  /// отчёте её не было вовсе — строка «Скидки за период» показывала только то,
+  /// что раздали прямой оплатой.
+  List<Invoice> invoices = const <Invoice>[],
 }) {
   final paid = payments.where((p) => !p.isRefunded).toList();
+  final liveInvoices = invoices.where((i) => !i.isCancelled).toList();
 
   // ── Выручка по услугам ────────────────────────────────────────────────────
   // Ключ — service_id. Строки без него сводятся в одну «не разложено»: если
@@ -377,8 +393,22 @@ PeriodReport buildPeriodReport({
     // По ВСЕМ платежам периода, а не только по неотменённым: скидку дали и
     // тогда, когда чек потом вернули, — и в разговоре «сколько раздали» это
     // считается.
-    discounts: payments.fold<num>(0, (s, p) => s + p.discountTotal),
-    discountedChecks: payments.where((p) => p.hasDiscount).length,
+    // Скидки — из ДВУХ источников: прямые чеки и выставленные счета.
+    // Двойного счёта нет: платёж, созданный в погашение счёта, несёт одну
+    // строку «Оплата по счёту» без скидки — скидка уже учтена в самом счёте.
+    //
+    // Аннулированные счета исключены: услуга не выставлена вовсе, и скидка по
+    // ней не состоялась.
+    discounts:
+        payments.fold<num>(0, (s, p) => s + p.discountTotal) +
+        liveInvoices.fold<num>(0, (s, i) => s + i.discountTotal),
+    discountedChecks:
+        payments.where((p) => p.hasDiscount).length +
+        liveInvoices.where((i) => i.discountTotal > 0).length,
+    discountsOnInvoices: liveInvoices.fold<num>(
+      0,
+      (s, i) => s + i.discountTotal,
+    ),
     failedSections: failedSections,
     truncatedSections: truncatedSections,
   );

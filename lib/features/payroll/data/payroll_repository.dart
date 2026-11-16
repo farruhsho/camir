@@ -206,6 +206,10 @@ class PayrollRepository {
                 'Процент: ${earnings.performerName} · ${range.label} · '
                 '${earnings.percent}%',
             method: method,
+            // Ссылка на начисление — вход проверки в правилах: по ней
+            // выплатной расход разрешён тому, кто начислил, и ровно на
+            // начисленную сумму.
+            payrollRunId: id,
           );
       await ref.update(<String, dynamic>{
         'paid_at': FieldValue.serverTimestamp(),
