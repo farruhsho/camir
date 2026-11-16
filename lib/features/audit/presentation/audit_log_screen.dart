@@ -53,10 +53,11 @@ class AuditLogScreen extends ConsumerWidget {
         ],
       ),
       body: SafeArea(
-        child: AsyncValueWidget<List<AuditEntry>>(
+        child: AsyncValueWidget<AuditPage>(
           value: log,
           onRetry: () => ref.invalidate(auditLogProvider),
-          builder: (items) {
+          builder: (page) {
+            final items = page.entries;
             if (items.isEmpty) {
               return const Center(
                 child: Padding(
@@ -75,9 +76,38 @@ class AuditLogScreen extends ConsumerWidget {
                   onRefresh: () async => ref.invalidate(auditLogProvider),
                   child: ListView.separated(
                     padding: const EdgeInsets.all(16),
-                    itemCount: items.length,
+                    // Плашка об усечении — ПЕРВОЙ строкой списка, а не снизу:
+                    // прокрутив до конца и не найдя записи, директор заключал,
+                    // что операции не было. Узнать о неполноте надо до того,
+                    // как он начнёт искать.
+                    itemCount: items.length + (page.truncated ? 1 : 0),
                     separatorBuilder: (_, _) => const SizedBox(height: 10),
-                    itemBuilder: (context, i) => _AuditRow(entry: items[i]),
+                    itemBuilder: (context, i) {
+                      if (page.truncated && i == 0) {
+                        return Container(
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: AppColors.amberBg,
+                            borderRadius: BorderRadius.circular(
+                              AppColors.rField,
+                            ),
+                          ),
+                          child: Text(
+                            'Показаны последние ${items.length} записей — в '
+                            'журнале есть и более старые. Если нужной операции '
+                            'здесь нет, это НЕ значит, что её не было: '
+                            'обратитесь к администратору за выгрузкой за '
+                            'нужный период.',
+                            style: const TextStyle(
+                              fontSize: 12,
+                              color: AppColors.amber,
+                            ),
+                          ),
+                        );
+                      }
+                      final entry = items[page.truncated ? i - 1 : i];
+                      return _AuditRow(entry: entry);
+                    },
                   ),
                 ),
               ),

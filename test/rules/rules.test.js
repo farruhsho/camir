@@ -120,6 +120,10 @@ const STAFF = {
     permissions: [
       'patients.read', 'analyses.read', 'analyses.write',
       'fibroscan.read', 'fibroscan.write', 'orders.read', 'orders.write',
+      // Склад: читать и списывать — лаборатория расходует реагенты, и
+      // автосписание по нормам услуги без этих прав падало каждый раз.
+      // Набор должен совпадать с lib/core/auth/role_catalog.dart.
+      'inventory.read', 'inventory.write_off',
     ],
   },
   labB: {
@@ -738,7 +742,13 @@ describe('Врачебный приём (ЭМК)', () => {
   });
 
   it('медицинская запись не удаляется даже супер-админом', async () => {
+    // НАЗВАНИЕ ОБЕЩАЛО БОЛЬШЕ УТВЕРЖДЕНИЯ: проверялся врач, а не супер-админ.
+    // Если запрет когда-нибудь смягчат до isSuper() — а именно так выглядят
+    // delete-правила половины остальных коллекций, — тест бы этого не заметил
+    // и продолжил зеленеть под тем же именем.
     await assertFails(deleteDoc(doc(ctx('doctorA'), 'encounters', 'e2')));
+    await assertFails(deleteDoc(doc(ctx('root'), 'encounters', 'e2')));
+    await assertFails(deleteDoc(doc(ctx('platform'), 'encounters', 'e2')));
   });
 
   it('без encounters.write приём не завести', async () => {
@@ -1957,11 +1967,37 @@ describe('Реестр оборудования', () => {
   });
 
   it('лаборант видит приборы, но не правит', async () => {
-    // Ему нужно знать, поверен ли анализатор, на котором он работает.
-    await assertSucceeds(getDoc(doc(ctx('nurseA'), 'devices', 'dev-1')));
+    // ТЕСТ ПОДСТАВЛЯЛ МЕДСЕСТРУ и потому ничего не говорил о лаборанте — а
+    // именно лаборанту нужно знать, поверен ли анализатор, на котором он
+    // прямо сейчас считает АЛТ и АСТ. У настоящего лаборанта этого доступа не
+    // было: `inventory.read` в роли отсутствовал, и экрана «Оборудование» он
+    // не видел. Право добавлено вместе с `inventory.write_off` (лаборатория
+    // расходует реагенты), и теперь тест проверяет того, о ком говорит.
+    await assertSucceeds(getDoc(doc(ctx('labA'), 'devices', 'dev-1')));
     await assertFails(
-      updateDoc(doc(ctx('nurseA'), 'devices', 'dev-1'), {
+      updateDoc(doc(ctx('labA'), 'devices', 'dev-1'), {
         verified_iso: '2026-01-01',
+      }),
+    );
+    // Медсестра тоже видит — это отдельное утверждение, и оно сохранено.
+    await assertSucceeds(getDoc(doc(ctx('nurseA'), 'devices', 'dev-1')));
+  });
+
+  it('лаборант списывает расходники, но номенклатуру не ведёт', async () => {
+    // Автосписание по нормам услуги срабатывает при закрытии анализа. Без
+    // права списания оно падало на правилах КАЖДЫЙ РАЗ: остаток на складе
+    // расходился с реальностью всю смену, а лаборант об этом не узнавал —
+    // экран рапортовал об успехе.
+    await assertSucceeds(
+      updateDoc(doc(ctx('labA'), 'products', 'prod-1'), {
+        stock: 7,
+        updated_by: 'labA',
+        updated_at: serverTimestamp(),
+      }),
+    );
+    await assertFails(
+      updateDoc(doc(ctx('labA'), 'products', 'prod-1'), {
+        name: 'Переименован',
       }),
     );
   });

@@ -310,17 +310,55 @@ class _PatientsScreenState extends ConsumerState<PatientsScreen> {
                 builder: (all) {
                   // Когорту тянем ОТДЕЛЬНЫМ серверным запросом: фильтр по
                   // загруженной странице показал бы часть когорты как целую.
-                  final cohortItems = _cohort == null
+                  // Состояние когорты берём ЦЕЛИКОМ, а не через valueOrNull:
+                  // пока запрос идёт (или если он упал), `valueOrNull` даёт
+                  // null, из null получался пустой список, и экран писал
+                  // «Пациенты не найдены» под чипом «B18.2 · 143». Врач делал
+                  // вывод, что регистр пуст или сломан, и вёл учёт хронических
+                  // гепатитов мимо системы.
+                  final cohortAsync = _cohort == null
                       ? null
-                      : ref.watch(cohortPatientsProvider(_cohort!)).valueOrNull;
+                      : ref.watch(cohortPatientsProvider(_cohort!));
+                  if (cohortAsync != null) {
+                    if (cohortAsync.isLoading) {
+                      return const Center(child: CircularProgressIndicator());
+                    }
+                    if (cohortAsync.hasError) {
+                      return Center(
+                        child: Padding(
+                          padding: const EdgeInsets.all(24),
+                          child: Column(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Text(
+                                'Когорту не удалось загрузить: '
+                                '${friendlyError(cohortAsync.error)}',
+                                textAlign: TextAlign.center,
+                                style: const TextStyle(color: AppColors.red),
+                              ),
+                              const SizedBox(height: 12),
+                              OutlinedButton(
+                                onPressed: () => ref.invalidate(
+                                  cohortPatientsProvider(_cohort!),
+                                ),
+                                child: const Text('Повторить'),
+                              ),
+                            ],
+                          ),
+                        ),
+                      );
+                    }
+                  }
                   final items = _cohort == null
                       ? all
-                      : (cohortItems ?? const <Patient>[]);
+                      : (cohortAsync?.valueOrNull ?? const <Patient>[]);
                   if (items.isEmpty) {
-                    return const Center(
+                    return Center(
                       child: Text(
-                        'Пациенты не найдены',
-                        style: TextStyle(color: AppColors.sub),
+                        _cohort == null
+                            ? 'Пациенты не найдены'
+                            : 'В этой когорте пациентов нет',
+                        style: const TextStyle(color: AppColors.sub),
                       ),
                     );
                   }

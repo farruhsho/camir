@@ -11,6 +11,7 @@ import '../../service_costing/domain/auto_writeoff.dart';
 import '../domain/lab_order.dart';
 import '../../../core/utils/error_reporter.dart';
 import '../../../core/constants/period_scan.dart';
+import '../../../core/utils/error_messages.dart';
 
 final ordersRepositoryProvider = Provider<OrdersRepository>(
   (ref) => OrdersRepository(FirebaseFirestore.instance, ref),
@@ -259,9 +260,16 @@ class OrdersRepository {
           );
     } catch (e) {
       // Списание не прошло, а результат уже выдан: остаток на складе
-      // разойдётся с реальностью, и узнать об этом можно только отсюда.
+      // разойдётся с реальностью. РАНЬШЕ здесь возвращался `null` — то же
+      // самое, что «норм расхода не задано», — и отказ по правам проходил как
+      // «нечего списывать»: экран рапортовал об успехе. Теперь сбой назван и
+      // доходит до оператора словами.
       await reportError(e, module: 'orders', operation: 'auto_writeoff');
-      return null;
+      return WriteOffOutcome(
+        written: const <WriteOffLine>[],
+        failed: const <({WriteOffLine line, String reason})>[],
+        error: friendlyError(e),
+      );
     }
   }
 

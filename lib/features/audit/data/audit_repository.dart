@@ -14,9 +14,24 @@ final auditRepositoryProvider = Provider<AuditRepository>(
 /// keep-alive (top-level, НЕ autoDispose) — журнал читают из нескольких мест,
 /// незачем перечитывать при каждом входе на экран. Обновление — через
 /// `ref.invalidate(auditLogProvider)` (кнопка «Обновить» на экране).
-final auditLogProvider = FutureProvider<List<AuditEntry>>(
+final auditLogProvider = FutureProvider<AuditPage>(
   (ref) => ref.watch(auditRepositoryProvider).recent(),
 );
+
+/// Страница журнала вместе с признаком «показаны не все».
+///
+/// Молчание об усечении — это утверждение «больше записей нет». Директор
+/// разбирается по журналу, кто неделю назад погасил результат или аннулировал
+/// счёт; прокрутив до конца и не найдя записи, он заключал, что операции не
+/// было. На деле она просто не поместилась в последние триста.
+class AuditPage {
+  const AuditPage({required this.entries, required this.truncated});
+
+  final List<AuditEntry> entries;
+
+  /// Записей в журнале больше, чем загружено.
+  final bool truncated;
+}
 
 /// Доступ к журналу аудита в **Firestore** (коллекция `audit`) — только чтение
 /// последних записей. Запись выполняется top-level функцией [logAudit] (журнал
@@ -29,15 +44,25 @@ class AuditRepository {
   CollectionReference<Map<String, dynamic>> get _col => _db.collection('audit');
 
   /// Последние [limit] записей журнала, свежие сверху (по `created_at`).
-  Future<List<AuditEntry>> recent({int limit = 300}) async {
+  ///
+  /// Берём на одну больше запрошенного, чтобы знать, есть ли ещё. Директор
+  /// разбирается по этому журналу, кто неделю назад погасил результат или
+  /// аннулировал счёт: прокрутив до конца и не найдя записи, он заключал, что
+  /// операции не было — а она просто не поместилась в последние триста.
+  Future<AuditPage> recent({int limit = 300}) async {
     final snap = await _col
         .where('clinic_id', isEqualTo: ClinicScope.current)
         .orderBy('created_at', descending: true)
-        .limit(limit)
+        .limit(limit + 1)
         .get();
-    return snap.docs
-        .map((d) => AuditEntry.fromMap({...d.data(), 'id': d.id}))
-        .toList();
+    final truncated = snap.docs.length > limit;
+    final docs = truncated ? snap.docs.sublist(0, limit) : snap.docs;
+    return AuditPage(
+      entries: docs
+          .map((d) => AuditEntry.fromMap({...d.data(), 'id': d.id}))
+          .toList(),
+      truncated: truncated,
+    );
   }
 }
 

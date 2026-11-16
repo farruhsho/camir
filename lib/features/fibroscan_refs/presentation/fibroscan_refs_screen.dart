@@ -22,7 +22,13 @@ class FibroscanRefsScreen extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final user = ref.watch(authControllerProvider).user;
     final canManage = user?.can('catalog.manage') ?? false;
-    if (!canManage) {
+    // СМОТРЕТЬ пороги может тот, кто по ним работает. Экран был закрыт правом
+    // ПРАВКИ целиком, и врач, подписывающий заключение «F3», не мог увидеть
+    // таблицу, по которой этот F3 получился: правила чтение разрешали, а
+    // интерфейс — нет. Для документа, по которому назначают противовирусную
+    // терапию, это непроверяемая цифра.
+    final canView = canManage || (user?.can('fibroscan.read') ?? false);
+    if (!canView) {
       return Scaffold(
         backgroundColor: AppColors.bg,
         appBar: AppBar(title: const Text('Референсы фиброскана')),
@@ -44,11 +50,15 @@ class FibroscanRefsScreen extends ConsumerWidget {
       appBar: AppBar(
         title: const Text('Референсы фиброскана'),
         actions: [
-          IconButton(
-            tooltip: 'Сбросить к стандартным',
-            icon: const Icon(Icons.restart_alt, size: 20),
-            onPressed: () => _resetDefaults(context, ref),
-          ),
+          // Правка — только держателю `catalog.manage`. Остальные смотрят:
+          // врач должен видеть порог, по которому ему назвали стадию, но
+          // менять его — решение клиники, а не читателя заключения.
+          if (canManage)
+            IconButton(
+              tooltip: 'Сбросить к стандартным',
+              icon: const Icon(Icons.restart_alt, size: 20),
+              onPressed: () => _resetDefaults(context, ref),
+            ),
           IconButton(
             tooltip: 'Обновить',
             icon: const Icon(Icons.refresh, size: 20),
@@ -56,11 +66,13 @@ class FibroscanRefsScreen extends ConsumerWidget {
           ),
         ],
       ),
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: () => _edit(context, ref, null),
-        icon: const Icon(Icons.add),
-        label: const Text('Диапазон'),
-      ),
+      floatingActionButton: canManage
+          ? FloatingActionButton.extended(
+              onPressed: () => _edit(context, ref, null),
+              icon: const Icon(Icons.add),
+              label: const Text('Диапазон'),
+            )
+          : null,
       body: SafeArea(
         child: AsyncValueWidget<List<FibroRef>>(
           value: refs,
@@ -87,6 +99,7 @@ class FibroscanRefsScreen extends ConsumerWidget {
                           title: 'Фиброз · LSM (kPa)',
                           hint: 'Стадии F0–F4 по жёсткости печени',
                           bands: fibrosis,
+                          canManage: canManage,
                         ),
                         const SizedBox(height: 18),
                         _section(
@@ -97,6 +110,7 @@ class FibroscanRefsScreen extends ConsumerWidget {
                               'Степени S0–S3 по контролируемому '
                               'параметру затухания',
                           bands: steatosis,
+                          canManage: canManage,
                         ),
                       ],
                     ),
@@ -116,6 +130,7 @@ class FibroscanRefsScreen extends ConsumerWidget {
     required String title,
     required String hint,
     required List<FibroRef> bands,
+    required bool canManage,
   }) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -148,8 +163,8 @@ class FibroscanRefsScreen extends ConsumerWidget {
               padding: const EdgeInsets.only(bottom: 10),
               child: _BandCard(
                 band: b,
-                onTap: () => _edit(context, ref, b),
-                onDelete: () => _delete(context, ref, b),
+                onTap: canManage ? () => _edit(context, ref, b) : null,
+                onDelete: canManage ? () => _delete(context, ref, b) : null,
               ),
             ),
       ],
@@ -228,8 +243,12 @@ class _BandCard extends StatelessWidget {
   });
 
   final FibroRef band;
-  final VoidCallback onTap;
-  final VoidCallback onDelete;
+
+  /// `null` — у смотрящего нет права правки. Карточка тогда не нажимается, а
+  /// кнопка удаления не показывается: неактивная кнопка выглядит поломкой,
+  /// отсутствующая — отсутствием полномочия.
+  final VoidCallback? onTap;
+  final VoidCallback? onDelete;
 
   @override
   Widget build(BuildContext context) {
@@ -268,12 +287,15 @@ class _BandCard extends StatelessWidget {
               ],
             ),
           ),
-          IconButton(
-            tooltip: 'Удалить',
-            icon: const Icon(Icons.delete_outline, size: 20),
-            color: AppColors.red,
-            onPressed: onDelete,
-          ),
+          // Нет права — нет кнопки. Неактивная кнопка «Удалить» читается как
+          // поломка, отсутствующая — как отсутствие полномочия.
+          if (onDelete != null)
+            IconButton(
+              tooltip: 'Удалить',
+              icon: const Icon(Icons.delete_outline, size: 20),
+              color: AppColors.red,
+              onPressed: onDelete,
+            ),
         ],
       ),
     );
