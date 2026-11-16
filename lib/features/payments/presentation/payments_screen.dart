@@ -273,19 +273,45 @@ class PaymentsScreen extends ConsumerWidget {
     }
   }
 
-  /// Текущая сводка кассы из уже загруженных провайдеров экрана. Один вход для
-  /// закрытия смены и для дневного отчёта — чтобы обе операции считали ровно то
-  /// же, что показано на экране.
-  static CashSummary _currentSummary(WidgetRef ref) => CashSummary.of(
-    shift: ref.read(currentShiftProvider).valueOrNull,
-    payments: ref.read(todayPaymentsProvider).valueOrNull ?? const <Payment>[],
-    refunds: ref.read(todayRefundsProvider).valueOrNull ?? const <Payment>[],
-    withdrawals:
-        ref.read(todayWithdrawalsProvider).valueOrNull ??
-        const <CashWithdrawal>[],
-    expenses:
-        ref.read(todayExpensesProvider).valueOrNull ?? const <CashExpense>[],
-  );
+  /// Текущая сводка кассы плюс перечень источников, которые НЕ ЗАГРУЗИЛИСЬ.
+  ///
+  /// Один вход для закрытия смены и для дневного отчёта — чтобы обе операции
+  /// считали ровно то же, что показано на экране.
+  ///
+  /// ЗАЧЕМ ВТОРОЕ ЗНАЧЕНИЕ. Раньше каждый источник брался как
+  /// `valueOrNull ?? const []`, то есть ошибка потока и ещё не доставленная
+  /// первая выдача были НЕОТЛИЧИМЫ от «движений не было». Это число уходило в
+  /// `expected_amount` и `difference` закрываемой смены — то есть ложная
+  /// недостача, записанная в базу навсегда и предъявленная кассиру. Теперь
+  /// недостающие источники названы, и закрытие смены на них отказывает.
+  static ({CashSummary summary, List<String> missing}) _currentSummary(
+    WidgetRef ref,
+  ) {
+    final payments = ref.read(todayPaymentsProvider);
+    final refunds = ref.read(todayRefundsProvider);
+    final withdrawals = ref.read(todayWithdrawalsProvider);
+    final expenses = ref.read(todayExpensesProvider);
+    final shift = ref.read(currentShiftProvider);
+
+    final missing = <String>[
+      if (!shift.hasValue) 'смена',
+      if (!payments.hasValue) 'платежи',
+      if (!refunds.hasValue) 'возвраты',
+      if (!withdrawals.hasValue) 'изъятия',
+      if (!expenses.hasValue) 'расходы',
+    ];
+
+    return (
+      summary: CashSummary.of(
+        shift: shift.valueOrNull,
+        payments: payments.valueOrNull ?? const <Payment>[],
+        refunds: refunds.valueOrNull ?? const <Payment>[],
+        withdrawals: withdrawals.valueOrNull ?? const <CashWithdrawal>[],
+        expenses: expenses.valueOrNull ?? const <CashExpense>[],
+      ),
+      missing: missing,
+    );
+  }
 
   /// Закрыть смену: показать ожидаемую сумму, ввести факт, показать разницу.
   ///
@@ -314,7 +340,23 @@ class PaymentsScreen extends ConsumerWidget {
     );
     if (result == null) return;
     final counted = result.counted;
-    final fresh = _currentSummary(ref);
+    final current = _currentSummary(ref);
+    // Отказ, а не предупреждение. Ожидаемая сумма и разница пишутся в документ
+    // смены необратимо, и недостача, посчитанная по неполным данным, станет
+    // претензией к кассиру, которую нечем будет оспорить.
+    if (current.missing.isNotEmpty) {
+      if (context.mounted) {
+        _snack(
+          context,
+          'Не загрузились данные кассы: ${current.missing.join(', ')}. '
+          'Закрывать смену нельзя — ожидаемая сумма вышла бы неполной, а '
+          'разница записалась бы как недостача. Обновите экран.',
+          error: true,
+        );
+      }
+      return;
+    }
+    final fresh = current.summary;
     // Смену могли закрыть на другом рабочем месте, пока был открыт диалог.
     if (!fresh.hasOpenShift) {
       if (context.mounted) {
@@ -413,19 +455,23 @@ class PaymentsScreen extends ConsumerWidget {
   /// Дневной отчёт кассы: выбор формата (Печать PDF / Excel) и выгрузка.
   /// Данные берутся из уже загруженных провайдеров экрана (за сегодня).
   Future<void> _exportCashReport(BuildContext context, WidgetRef ref) async {
+    // Платежи нужны только для разрыва фискализации — он считается по
+    // ОТКРЫТОЙ смене и сужается внутри findFiscalGaps. Денежные разбивки
+    // отчёта приходят из сводки, чтобы охват был один.
     final payments =
         ref.read(todayPaymentsProvider).valueOrNull ?? const <Payment>[];
-    final expenses =
-        ref.read(todayExpensesProvider).valueOrNull ?? const <CashExpense>[];
 
     // Тот же CashSummary, что и на экране — отчёт не может разойтись с тем,
     // что кассир видит перед собой.
-    final summary = _currentSummary(ref);
+    final current = _currentSummary(ref);
+    final summary = current.summary;
 
-    // Приход по способам оплаты (смешанный платёж разносится по частям).
+    // Разбивки берутся ИЗ СВОДКИ, а не считаются здесь заново. Раньше они
+    // собирались по ВСЕМ платежам дня, а итоги рядом приходили из сводки,
+    // сужённой до открытой смены: строки отчёта не складывались в показанный
+    // остаток, и сверить кассу по такой бумаге было нельзя.
     final incomeByMethod = <String, num>{
-      for (final m in kPayMethods)
-        m: payments.fold<num>(0, (s, p) => s + (p.methodBreakdown()[m] ?? 0)),
+      for (final m in kPayMethods) m: summary.incomeByMethod[m] ?? 0,
     };
     // Разрыв фискализации по ОТКРЫТОЙ смене. Если смены нет, разрыв не
     // считаем: приписать платежи несуществующей смене нельзя, а показать
@@ -435,12 +481,7 @@ class PaymentsScreen extends ConsumerWidget {
         ? const FiscalGap(missing: [], missingRefunds: [], checkedCount: 0)
         : findFiscalGaps(payments, shiftId: openShift.id);
 
-    // Расходы по категориям (Σ по каждой).
-    final expensesByCategory = <String, num>{};
-    for (final e in expenses) {
-      expensesByCategory[e.category] =
-          (expensesByCategory[e.category] ?? 0) + e.amount;
-    }
+    final expensesByCategory = summary.expensesByCategory;
 
     final iso = PaymentsRepository.todayIso();
     final dateLabel = _dmyIso(iso);
@@ -457,6 +498,14 @@ class PaymentsScreen extends ConsumerWidget {
           expensesByCategory: expensesByCategory,
           inDrawer: summary.inDrawer,
           grossIncome: summary.grossIncome,
+          opening: summary.opening,
+          cashIncome: summary.cashIncome,
+          cashRefunds: summary.cashRefunds,
+          cashExpenses: summary.cashExpenses,
+          hasOpenShift: summary.hasOpenShift,
+          // Неполнота едет В БУМАГУ: отчёт уходит из системы и сверяется уже
+          // без экрана с предупреждением.
+          missingSources: current.missing,
           brand: ref.read(pdfBrandProvider),
         );
       } else {

@@ -30,11 +30,12 @@ CashExpense _expense({
   required String id,
   required num amount,
   String method = kPayCash,
+  String category = 'Аренда',
   String? shiftId,
 }) => CashExpense(
   id: id,
   amount: amount,
-  category: 'Аренда',
+  category: category,
   method: method,
   day: _day,
   shiftId: shiftId,
@@ -209,6 +210,117 @@ void main() {
       );
       expect(s.averageCheck, 0);
       expect(s.inDrawer, 0);
+    });
+  });
+
+  group('Разбивки в том же охвате, что и итоги', () {
+    // РАНЬШЕ разбивки считались экраном и печатным отчётом по ВСЕМ платежам
+    // дня, а итоги рядом приходили из сводки, сужённой до открытой смены. Две
+    // разные выборки стояли в одной таблице со знаками «−» и выделенным
+    // итогом: строки не складывались, и сверить кассу по отчёту было нельзя.
+    final shift = _shift(id: 'sh-2');
+
+    test('приход по способам сужается до открытой смены', () {
+      final sum = CashSummary.of(
+        shift: shift,
+        payments: [
+          _pay(id: 'p-prev', total: 700, shiftId: 'sh-1'),
+          _pay(id: 'p-mine', total: 300, shiftId: 'sh-2'),
+        ],
+        refunds: const [],
+        withdrawals: const [],
+        expenses: const [],
+      );
+      expect(sum.grossIncome, 300, reason: 'выручка чужой смены не моя');
+      expect(sum.incomeByMethod[kPayCash], 300);
+      // Сумма разбивки обязана совпадать с приходом — иначе таблица врёт.
+      expect(
+        sum.incomeByMethod.values.fold<num>(0, (a, b) => a + b),
+        sum.grossIncome,
+      );
+    });
+
+    test('смешанный платёж разносится по частям и сходится с приходом', () {
+      final sum = CashSummary.of(
+        shift: null,
+        payments: [
+          _pay(
+            id: 'p1',
+            total: 1000,
+            method: kPayMixed,
+            splits: <String, num>{kPayCash: 400, kPayCard: 600},
+          ),
+        ],
+        refunds: const [],
+        withdrawals: const [],
+        expenses: const [],
+      );
+      expect(sum.incomeByMethod[kPayCash], 400);
+      expect(sum.incomeByMethod[kPayCard], 600);
+      expect(
+        sum.incomeByMethod.values.fold<num>(0, (a, b) => a + b),
+        sum.grossIncome,
+      );
+    });
+
+    test('расходы по статьям сужаются так же, как их итог', () {
+      final sum = CashSummary.of(
+        shift: shift,
+        payments: const [],
+        refunds: const [],
+        withdrawals: const [],
+        expenses: [
+          _expense(
+            id: 'e1',
+            amount: 100,
+            category: 'Хозтовары',
+            shiftId: 'sh-2',
+          ),
+          _expense(
+            id: 'e2',
+            amount: 50,
+            category: 'хозтовары',
+            shiftId: 'sh-2',
+          ),
+          _expense(id: 'e3', amount: 999, category: 'Прочее', shiftId: 'sh-1'),
+        ],
+      );
+      // Регистр не должен плодить две строки об одной статье.
+      expect(sum.expensesByCategory.length, 1);
+      expect(sum.expensesByCategory.values.first, 150);
+      expect(
+        sum.expensesByCategory.values.fold<num>(0, (a, b) => a + b),
+        sum.expenses,
+        reason: 'итог расходов и разбивка считаются по одной выборке',
+      );
+    });
+
+    test('наличная цепочка ящика сходится в inDrawer', () {
+      // Именно эта арифметика печатается в отчёте отдельной таблицей: все
+      // слагаемые наличные, поэтому итог получается их сложением, а не
+      // смешением способов оплаты.
+      final sum = CashSummary.of(
+        shift: shift,
+        payments: [
+          _pay(id: 'p1', total: 500),
+          _pay(id: 'p2', total: 800, method: kPayCard),
+        ],
+        refunds: [_pay(id: 'r1', total: 100)],
+        withdrawals: [_withdrawal(id: 'w1', amount: 200, shiftId: 'sh-2')],
+        expenses: [_expense(id: 'e1', amount: 50, shiftId: 'sh-2')],
+      );
+      expect(
+        sum.opening +
+            sum.cashIncome -
+            sum.cashRefunds -
+            sum.withdrawals -
+            sum.cashExpenses,
+        sum.inDrawer,
+      );
+      // Карта в ящик не попадает, но в оборот попадает — это и есть причина,
+      // по которой одна таблица на то и другое не годилась.
+      expect(sum.cashIncome, 500);
+      expect(sum.grossIncome, 1300);
     });
   });
 }

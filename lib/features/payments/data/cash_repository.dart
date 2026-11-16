@@ -11,6 +11,7 @@ import '../domain/fiscal.dart';
 import '../domain/cash_withdrawal.dart';
 import 'open_shift.dart';
 import 'payments_repository.dart';
+import '../../../core/utils/server_ack.dart';
 
 final cashRepositoryProvider = Provider<CashRepository>(
   (ref) => CashRepository(FirebaseFirestore.instance),
@@ -58,8 +59,20 @@ class CashRepository {
 
   /// Открытая смена за сегодня или null. Запрос по `clinic_id` + `day`, выбор
   /// открытой — на клиенте (за день их единицы, обычно одна).
-  Future<CashShift?> currentShift() async =>
-      _openShift(await _shiftsTodayQuery().get());
+  /// Открытая смена сегодня.
+  ///
+  /// [fromServer] заставляет прочитать С СЕРВЕРА, минуя локальный кэш. Нужно
+  /// там, где от ответа зависит РЕШЕНИЕ о записи: при включённой
+  /// офлайн-персистентности обычный запрос молча отдаёт кэш, и проверка
+  /// «смена уже открыта» на устройстве без связи проходила, хотя коллега смену
+  /// уже открыл. Для показа на экране кэш, наоборот, уместен — он не врёт, он
+  /// просто чуть устарел.
+  Future<CashShift?> currentShift({bool fromServer = false}) async =>
+      _openShift(
+        await _shiftsTodayQuery().get(
+          fromServer ? const GetOptions(source: Source.server) : null,
+        ),
+      );
 
   /// Живая подписка на открытую смену.
   Stream<CashShift?> watchCurrentShift() =>
@@ -95,7 +108,12 @@ class CashRepository {
   /// Защита от повторного открытия: если открытая смена уже есть — бросает
   /// (экран этого не допускает, но защищаемся и на уровне репозитория).
   Future<CashShift> openShift(num openingAmount) async {
-    final existing = await currentShift();
+    // Проверка «смена уже открыта» читается С СЕРВЕРА, а не из кэша. При
+    // включённой офлайн-персистентности обычный запрос молча отдаёт локальную
+    // копию, поэтому кассир без связи не видел смену, открытую коллегой, и
+    // открывал вторую: дальше платежи расходились по двум сменам, и ни одна
+    // сверка не сходилась.
+    final existing = await currentShift(fromServer: true);
     if (existing != null) {
       throw StateError('Смена уже открыта');
     }
@@ -108,6 +126,10 @@ class CashRepository {
       'opened_by': uid,
       'opened_at': FieldValue.serverTimestamp(),
     });
+    // Открытие смены — основание для всей дневной сверки. Неподтверждённая
+    // смена существует только на этом устройстве, и платежи, которые к ней
+    // привяжутся, на сервере окажутся без смены.
+    await awaitServerAck(ref, what: 'открытие смены');
     await logAudit(
       module: 'payments',
       entity: 'cash_shift',
@@ -158,6 +180,10 @@ class CashRepository {
       if (fiscalGapCount > 0) 'fiscal_gap_count': fiscalGapCount,
       if (fiscalGapCount > 0) 'fiscal_gap_reason': fiscalGapReason!.trim(),
     });
+    // Закрытие фиксирует недостачу или излишек. Неподтверждённое закрытие
+    // оставляет смену открытой на сервере, а кассир уже ушёл, посчитав день
+    // закрытым.
+    await awaitServerAck(_shifts.doc(shiftId), what: 'закрытие смены');
     final diffLabel = difference == 0
         ? 'касса сходится'
         : difference > 0
@@ -261,6 +287,9 @@ class CashRepository {
       'created_by': uid,
       'created_at': FieldValue.serverTimestamp(),
     });
+    // Изъятие — наличные, физически вынутые из ящика. Неподтверждённое
+    // изъятие даст недостачу при сверке: деньги ушли, записи на сервере нет.
+    await awaitServerAck(ref, what: 'изъятие');
     await logAudit(
       module: 'payments',
       entity: 'cash_withdrawal',

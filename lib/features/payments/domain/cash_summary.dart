@@ -44,6 +44,8 @@ class CashSummary {
     required this.expenses,
     required this.cashExpenses,
     required this.paymentsCount,
+    this.incomeByMethod = const <String, num>{},
+    this.expensesByCategory = const <String, num>{},
   });
 
   /// Есть ли открытая смена. Без неё [opening] равен нулю, а [inDrawer]
@@ -86,6 +88,12 @@ class CashSummary {
   /// Итог по деньгам за период: выручка − возвраты − расходы. Изъятия сюда не
   /// входят — это перемещение денег, а не затрата.
   num get net => grossIncome - refunds - expenses;
+
+  /// Приход по способам оплаты — в ТОМ ЖЕ охвате, что и [grossIncome].
+  final Map<String, num> incomeByMethod;
+
+  /// Расходы по статьям — в том же охвате, что и [expenses].
+  final Map<String, num> expensesByCategory;
 
   /// Средний чек (0, когда платежей не было).
   num get averageCheck => paymentsCount == 0 ? 0 : grossIncome / paymentsCount;
@@ -136,6 +144,44 @@ class CashSummary {
           .where((e) => e.isCash)
           .fold<num>(0, (s, e) => s + e.amount),
       paymentsCount: myPayments.length,
+      // Разбивки считаются ЗДЕСЬ, из того же сужения по смене, что и итоги.
+      // Раньше экран и печатный отчёт собирали их сами по ВСЕМ платежам дня,
+      // а итоги рядом приходили из сводки, сужённой до открытой смены. Две
+      // разные выборки стояли в одной таблице со знаками «−» и выделенным
+      // итогом: строки не складывались в показанный остаток, и сверить кассу
+      // по такому отчёту было нельзя.
+      incomeByMethod: _byMethod(myPayments),
+      expensesByCategory: _byCategory(myExpenses.toList()),
     );
+  }
+
+  /// Приход по способам оплаты. Смешанный платёж разносится по частям, иначе
+  /// сумма разбивки не совпала бы с приходом.
+  static Map<String, num> _byMethod(List<Payment> payments) {
+    final out = <String, num>{};
+    for (final p in payments) {
+      for (final m in kPayMethods) {
+        final part = p.methodBreakdown()[m] ?? 0;
+        if (part != 0) out[m] = (out[m] ?? 0) + part;
+      }
+    }
+    return out;
+  }
+
+  /// Расходы по статьям. Название статьи нормализуется к нижнему регистру для
+  /// группировки, но на экран идёт как введено — иначе «Хозтовары» и
+  /// «хозтовары» встали бы двумя строками.
+  static Map<String, num> _byCategory(List<CashExpense> expenses) {
+    final out = <String, num>{};
+    final shown = <String, String>{};
+    for (final e in expenses) {
+      final key = e.category.trim().toLowerCase();
+      if (key.isEmpty) continue;
+      shown.putIfAbsent(key, () => e.category.trim());
+      out[key] = (out[key] ?? 0) + e.amount;
+    }
+    return <String, num>{
+      for (final entry in out.entries) shown[entry.key]!: entry.value,
+    };
   }
 }

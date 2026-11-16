@@ -57,6 +57,19 @@ String _som(num v) => formatMoney(v.toString());
 /// по способам оплаты (ключи [kPayMethods]); [refunds] / [withdrawals] — суммы
 /// возвратов и изъятий за день; [expensesByCategory] — расходы по категориям;
 /// [grossIncome] — валовый приход за день; [inDrawer] — остаток «В кассе».
+/// Печатный отчёт кассы за день (или за открытую смену).
+///
+/// ПОЧЕМУ ДВЕ ТАБЛИЦЫ, А НЕ ОДНА. Раньше итоги стояли одной таблицей:
+/// «Приход − Возвраты − Изъятия − Расходы» со знаками минус и выделенной
+/// строкой «В кассе». Выглядело как вычитание, но не было им: первые четыре
+/// строки — оборот по ВСЕМ способам оплаты, а «В кассе» — только наличные
+/// плюс остаток на начало смены. Строки не складывались в показанный итог, и
+/// кассир, сверяющий ящик по такой бумаге, получал необъяснимое расхождение.
+///
+/// Теперь отдельно оборот (все способы) и отдельно наличный ящик, где
+/// арифметика действительно закрывается:
+/// `остаток на начало + наличный приход − наличные возвраты − изъятия
+/// − наличные расходы = в кассе`.
 Future<void> printCashDayReport({
   required String dateLabel,
   required Map<String, num> incomeByMethod,
@@ -65,6 +78,12 @@ Future<void> printCashDayReport({
   required Map<String, num> expensesByCategory,
   required num inDrawer,
   required num grossIncome,
+  required num opening,
+  required num cashIncome,
+  required num cashRefunds,
+  required num cashExpenses,
+  required bool hasOpenShift,
+  required List<String> missingSources,
   required PdfBrand brand,
 }) async {
   final font = await _loadCyrillic();
@@ -89,14 +108,44 @@ Future<void> printCashDayReport({
           pw.Divider(color: PdfColor.fromInt(_line), height: 14),
           _kvRow('Приход всего', _som(grossIncome), bold: true),
           pw.SizedBox(height: 20),
-          _sectionTitle('Итоги дня'),
+          if (missingSources.isNotEmpty) ...[
+            pw.Container(
+              padding: const pw.EdgeInsets.all(8),
+              decoration: pw.BoxDecoration(
+                color: PdfColor.fromInt(0xFFFDECEC),
+                borderRadius: pw.BorderRadius.circular(4),
+              ),
+              child: pw.Text(
+                'ДАННЫЕ НЕПОЛНЫЕ: не загрузились '
+                '${missingSources.join(', ')}. Суммы ниже занижены — по этой '
+                'бумаге кассу сверять нельзя.',
+                style: pw.TextStyle(
+                  fontSize: 10,
+                  fontWeight: pw.FontWeight.bold,
+                  color: PdfColor.fromInt(0xFF9A1414),
+                ),
+              ),
+            ),
+            pw.SizedBox(height: 14),
+          ],
+          _sectionTitle('Оборот (все способы оплаты)'),
           pw.SizedBox(height: 6),
-          _summaryTable(
+          _turnoverTable(
             grossIncome: grossIncome,
             refunds: refunds,
-            withdrawals: withdrawals,
             expenses: expensesTotal,
+          ),
+          pw.SizedBox(height: 20),
+          _sectionTitle('Наличные в ящике'),
+          pw.SizedBox(height: 6),
+          _drawerTable(
+            opening: opening,
+            cashIncome: cashIncome,
+            cashRefunds: cashRefunds,
+            withdrawals: withdrawals,
+            cashExpenses: cashExpenses,
             inDrawer: inDrawer,
+            hasOpenShift: hasOpenShift,
           ),
           if (expensesByCategory.isNotEmpty) ...[
             pw.SizedBox(height: 20),
@@ -181,13 +230,58 @@ pw.Widget _kvRow(String label, String value, {bool bold = false}) {
 
 /// Итоговая таблица дня: Приход / Возвраты / Изъятия / Расходы / В кассе.
 /// «В кассе» выделено бирюзовым фоном и жирным.
-pw.Widget _summaryTable({
+/// Оборот за период по ВСЕМ способам оплаты. Денежного остатка не выводит —
+/// он считается только по наличным и живёт в [_drawerTable].
+pw.Widget _turnoverTable({
   required num grossIncome,
   required num refunds,
-  required num withdrawals,
   required num expenses,
+}) => _table(<({String label, String value, bool highlight})>[
+  (label: 'Приход', value: _som(grossIncome), highlight: false),
+  (label: 'Возвраты', value: '− ${_som(refunds)}', highlight: false),
+  (label: 'Расходы', value: '− ${_som(expenses)}', highlight: false),
+  (
+    label: 'Оборот за вычетом возвратов и расходов',
+    value: _som(grossIncome - refunds - expenses),
+    highlight: true,
+  ),
+]);
+
+/// Наличный ящик. Эта цепочка СХОДИТСЯ: каждая строка — наличные, и итог
+/// получается их сложением, а не смешением способов оплаты.
+pw.Widget _drawerTable({
+  required num opening,
+  required num cashIncome,
+  required num cashRefunds,
+  required num withdrawals,
+  required num cashExpenses,
   required num inDrawer,
-}) {
+  required bool hasOpenShift,
+}) => _table(<({String label, String value, bool highlight})>[
+  if (hasOpenShift)
+    (label: 'Остаток на начало смены', value: _som(opening), highlight: false),
+  (label: 'Приход наличными', value: _som(cashIncome), highlight: false),
+  (
+    label: 'Возвраты наличными',
+    value: '− ${_som(cashRefunds)}',
+    highlight: false,
+  ),
+  (label: 'Изъятия', value: '− ${_som(withdrawals)}', highlight: false),
+  (
+    label: 'Расходы наличными',
+    value: '− ${_som(cashExpenses)}',
+    highlight: false,
+  ),
+  (
+    // Без открытой смены остатка на начало нет, и это НЕ остаток в ящике, а
+    // движение наличных за день: та же оговорка, что на экране кассы.
+    label: hasOpenShift ? 'В кассе' : 'Движение наличных за день',
+    value: _som(inDrawer),
+    highlight: true,
+  ),
+]);
+
+pw.Widget _table(List<({String label, String value, bool highlight})> rows) {
   pw.TableRow row(String label, String value, {bool highlight = false}) {
     final style = pw.TextStyle(
       fontSize: 11,
@@ -216,11 +310,7 @@ pw.Widget _summaryTable({
     border: pw.TableBorder.all(color: PdfColor.fromInt(_line), width: .5),
     columnWidths: const {0: pw.FlexColumnWidth(3), 1: pw.FlexColumnWidth(2)},
     children: [
-      row('Приход', _som(grossIncome)),
-      row('Возвраты', '− ${_som(refunds)}'),
-      row('Изъятия', '− ${_som(withdrawals)}'),
-      row('Расходы', '− ${_som(expenses)}'),
-      row('В кассе', _som(inDrawer), highlight: true),
+      for (final r in rows) row(r.label, r.value, highlight: r.highlight),
     ],
   );
 }

@@ -11,6 +11,7 @@ import '../domain/expense_category.dart';
 import 'open_shift.dart';
 import 'payments_repository.dart';
 import '../../../core/constants/period_scan.dart';
+import '../../../core/utils/server_ack.dart';
 
 /// Встроенные статьи затрат — показываются в выпадашке всегда. UI объединяет их
 /// с пользовательскими статьями из [ExpensesRepository.categories] (без
@@ -141,6 +142,9 @@ class ExpensesRepository {
       'created_by': uid,
       'created_at': FieldValue.serverTimestamp(),
     });
+    // Расход наличными уменьшает ящик так же, как изъятие: неподтверждённая
+    // запись превратится в недостачу при сверке смены.
+    await awaitServerAck(ref, what: 'расход');
     await logAudit(
       module: 'payments',
       entity: 'cash_expense',
