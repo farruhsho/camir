@@ -2398,8 +2398,37 @@ describe('Счётчик номеров бланков', () => {
   });
 
   it('регистратура по-прежнему нумерует карты и талоны', async () => {
+    // Счётчик карт клиники А засеян значением 10 (общая фикстура файла), и
+    // клиент крутит его транзакцией: читает текущее и пишет +1.
     await assertSucceeds(
-      setDoc(doc(ctx('regA'), 'counters', `${CLINIC_A}__patients`), { seq: 5 }),
+      setDoc(doc(ctx('regA'), 'counters', `${CLINIC_A}__patients`), {
+        seq: 11,
+      }),
+    );
+  });
+
+  it('счётчик нельзя обнулить, откатить, перепрыгнуть или удалить', async () => {
+    // РАНЬШЕ здесь стоял `allow write`, то есть регистратор (или ошибка
+    // клиента) мог поставить счётчик карт в ноль — и новые пациенты начали бы
+    // получать номера, уже выданные раньше. Поиск по номеру карты отдавал бы
+    // двух разных людей, а в бумажном журнале номер указывал бы на обоих.
+    const c = `${CLINIC_A}__patients`; // после предыдущего теста здесь 11
+    await assertFails(setDoc(doc(ctx('regA'), 'counters', c), { seq: 0 }));
+    await assertFails(setDoc(doc(ctx('regA'), 'counters', c), { seq: 5 }));
+    // Прыжок через диапазон тоже запрещён: пропуск в нумерации требует
+    // объяснения так же, как повтор.
+    await assertFails(setDoc(doc(ctx('regA'), 'counters', c), { seq: 99 }));
+    await assertFails(deleteDoc(doc(ctx('regA'), 'counters', c)));
+    // А законный следующий шаг работает.
+    await assertSucceeds(setDoc(doc(ctx('regA'), 'counters', c), { seq: 12 }));
+  });
+
+  it('новый счётчик начинается с единицы, а не с произвольного числа', async () => {
+    await assertFails(
+      setDoc(doc(ctx('regA'), 'counters', `${CLINIC_A}__visits`), { seq: 500 }),
+    );
+    await assertSucceeds(
+      setDoc(doc(ctx('regA'), 'counters', `${CLINIC_A}__visits`), { seq: 1 }),
     );
   });
 
@@ -2414,10 +2443,10 @@ describe('Счётчик номеров бланков', () => {
     // тихо раздала бы регистратурные полномочия всей клинике.
     await assertFails(
       setDoc(doc(ctx('doctorA'), 'counters', `${CLINIC_A}__patients`),
-        { seq: 9 }),
+        { seq: 13 }),
     );
     await assertFails(
-      setDoc(doc(ctx('doctorA'), 'counters', `${CLINIC_A}__docs`), { seq: 9 }),
+      setDoc(doc(ctx('doctorA'), 'counters', `${CLINIC_A}__docs`), { seq: 1 }),
     );
   });
 });
@@ -2869,6 +2898,70 @@ describe('Подпись приёма привязана к подписавше
       updateDoc(doc(ctx('doctorA'), 'encounters', 'e-author'), {
         ...enc(), complaints: 'уточнённые жалобы',
       }),
+    );
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Графа «Кто» в журнале изменений.
+//
+// `created_by` был привязан к вошедшему, а читаемое человеком
+// `created_by_name` приходило свободным текстом от самого автора записи:
+// директор, разбирающий недостачу, мог прочитать там имя другого сотрудника.
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Автор в журнале изменений не подделывается', () => {
+  const entry = (over = {}) => ({
+    clinic_id: CLINIC_A,
+    module: 'payments',
+    entity: 'payment',
+    entity_id: 'p-1',
+    action: 'create',
+    summary: 'Проведён платёж',
+    created_by: 'cashierA',
+    created_at: serverTimestamp(),
+    ...over,
+  });
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      // Профилю нужно ФИО: именно с ним правило сверяет графу «Кто».
+      await setDoc(doc(c.firestore(), 'staff', 'cashierA'), {
+        ...STAFF.cashierA,
+        full_name: 'Петрова Анна',
+      });
+    });
+  });
+
+  it('своим именем — можно', async () => {
+    await assertSucceeds(
+      setDoc(doc(ctx('cashierA'), 'audit', 'au-own'),
+        entry({ created_by_name: 'Петрова Анна' })),
+    );
+  });
+
+  it('ЧУЖИМ именем — нельзя', async () => {
+    await assertFails(
+      setDoc(doc(ctx('cashierA'), 'audit', 'au-fake'),
+        entry({ created_by_name: 'Иванов Иван' })),
+    );
+  });
+
+  it('без имени и под своим uid — можно', async () => {
+    // Профиль без заполненного ФИО встречается, и клиент тогда пишет uid.
+    // Врать можно только чужим именем, а не отсутствием своего.
+    await assertSucceeds(
+      setDoc(doc(ctx('cashierA'), 'audit', 'au-noname'), entry()),
+    );
+    await assertSucceeds(
+      setDoc(doc(ctx('cashierA'), 'audit', 'au-uid'),
+        entry({ created_by_name: 'cashierA' })),
+    );
+  });
+
+  it('чужим uid запись не создать', async () => {
+    await assertFails(
+      setDoc(doc(ctx('cashierA'), 'audit', 'au-uid2'),
+        entry({ created_by: 'root' })),
     );
   });
 });

@@ -906,10 +906,37 @@ service cloud.firestore {
     // остальных коллекций. Кросс-клиничного доступа здесь нет ни у кого,
     // включая платформенного админа: счётчики — операционные данные, а запись
     // операционных данных всегда остаётся в домашней клинике. ----
+    // Счётчик двигается ТОЛЬКО ВПЕРЁД и ровно на единицу.
+    //
+    // Раньше здесь стоял `allow read, write`, то есть регистратор (или ошибка
+    // клиента, или скрипт) мог поставить `counters/{клиника}__patients` в ноль
+    // либо удалить документ — и новые пациенты начали бы получать номера карт,
+    // уже выданные раньше. Поиск по номеру карты отдавал бы двух разных людей,
+    // а в бумажном журнале номер указывает на обоих. То же с талонами и
+    // номерами бланков.
+    //
+    // Единица, а не «больше» — чтобы нельзя было одним прыжком пропустить
+    // диапазон номеров: пропуск в нумерации тоже требует объяснения, как и
+    // повтор.
+    function counterStep() {
+      return request.resource.data.seq is int
+        && request.resource.data.seq
+             == resource.data.get('seq', 0) + 1;
+    }
+    function counterStart() {
+      return request.resource.data.seq is int
+        && request.resource.data.seq == 1;
+    }
     match /counters/{doc} {
       // Счётчики карт (`__patients`) и талонов (`__visits`) — регистратура.
-      allow read, write: if (hasPerm('patients.create') || hasPerm('visits.create'))
+      allow read: if (hasPerm('patients.create') || hasPerm('visits.create'))
         && doc.split('__')[0] == myClinic();
+      allow create: if (hasPerm('patients.create') || hasPerm('visits.create'))
+        && doc.split('__')[0] == myClinic()
+        && counterStart();
+      allow update: if (hasPerm('patients.create') || hasPerm('visits.create'))
+        && doc.split('__')[0] == myClinic()
+        && counterStep();
       // Счётчик номеров печатных БЛАНКОВ (`__docs-ГГГГ`).
       //
       // Раньше он был под тем же правилом, и получалось так: бланк результата
@@ -918,11 +945,25 @@ service cloud.firestore {
       // важнее нумерации) — и бланк выходил БЕЗ номера и без QR, причём никто
       // об этом не узнавал. Номер и заводился ради того, чтобы на выданный
       // документ можно было сослаться и проверить его подлинность.
-      allow read, write: if doc.split('__')[0] == myClinic()
+      allow read: if doc.split('__')[0] == myClinic()
         && doc.split('__')[1].matches('docs-[0-9]{4}')
         && (hasPerm('analyses.read')
             || hasPerm('fibroscan.read')
             || hasPerm('encounters.read'));
+      allow create: if doc.split('__')[0] == myClinic()
+        && doc.split('__')[1].matches('docs-[0-9]{4}')
+        && (hasPerm('analyses.read')
+            || hasPerm('fibroscan.read')
+            || hasPerm('encounters.read'))
+        && counterStart();
+      allow update: if doc.split('__')[0] == myClinic()
+        && doc.split('__')[1].matches('docs-[0-9]{4}')
+        && (hasPerm('analyses.read')
+            || hasPerm('fibroscan.read')
+            || hasPerm('encounters.read'))
+        && counterStep();
+      // Удаление счётчика обнулило бы нумерацию так же, как запись нуля.
+      allow delete: if false;
     }
 
     // ---- журнал выдачи печатных бланков ----
@@ -1030,8 +1071,25 @@ service cloud.firestore {
     // клинику; читать — держатель audit.read/супер-админ в рамках своей
     // клиники; редактировать/удалять нельзя (append-only журнал).
     match /audit/{doc} {
+      // Имя автора сверяется с ЖИВЫМ профилем, а не принимается на слово.
+      //
+      // `created_by` и так был привязан к вошедшему, но графа «Кто», которую
+      // читает человек, — это `created_by_name`, и она приходила свободным
+      // текстом от самого автора записи. Директор, разбирающий недостачу по
+      // «Журналу изменений» (единственному месту, где видно, кто что сделал),
+      // мог прочитать там имя другого сотрудника — и запись при этом выглядела
+      // бы подлинной. Для журнала, которому верят при разборе денег, это
+      // обесценивает его целиком.
+      //
+      // Пустое имя допускается: профиль без заполненного ФИО встречается, и
+      // тогда клиент пишет uid. Врать можно только ЧУЖИМ именем.
       allow create: if isActive()
         && request.resource.data.created_by == request.auth.uid
+        && (request.resource.data.get('created_by_name', '') == ''
+            || request.resource.data.get('created_by_name', '')
+                 == staffData().get('full_name', '')
+            || request.resource.data.get('created_by_name', '')
+                 == request.auth.uid)
         && createSameClinic();
       allow read: if (hasPerm('audit.read') || isSuper()) && (sameClinic() || isPlatform());
       allow update, delete: if false;
