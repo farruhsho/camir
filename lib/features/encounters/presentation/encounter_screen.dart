@@ -241,9 +241,73 @@ class _EncounterScreenState extends ConsumerState<EncounterScreen> {
     );
   }
 
+  /// Оформляет извещение ф.058/у.
+  ///
+  /// Момент УСТАНОВЛЕНИЯ ДИАГНОЗА спрашивается, а не берётся как «сейчас».
+  /// От него отсчитываются двенадцать часов на подачу, и нажатие кнопки с
+  /// этим моментом не совпадает: извещение оформляют и спустя часы, и на
+  /// приёме вчерашнего дня. Подстановка «сейчас» обнуляла отсчёт и ПРЯТАЛА
+  /// уже начавшуюся просрочку — то есть делала ровно то, против чего эта
+  /// форма и существует.
+  ///
+  /// По умолчанию предлагается момент ПОДПИСАНИЯ приёма: именно тогда диагноз
+  /// зафиксирован в медицинской записи. Если приём не подписан — «сейчас», но
+  /// врач видит поле и может исправить.
+  /// Спрашивает момент установления диагноза: дату и час.
+  ///
+  /// Будущее не принимается: срок подачи, отсчитанный от будущего, не
+  /// наступает никогда — такой записью просрочку можно было бы отменить.
+  Future<DateTime?> _askDetectedAt(DateTime initial) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final date = await showDatePicker(
+      context: context,
+      initialDate: initial,
+      firstDate: initial.subtract(const Duration(days: 30)),
+      lastDate: DateTime.now(),
+      helpText: 'Когда установлен диагноз',
+      cancelText: 'Отмена',
+      confirmText: 'Далее',
+    );
+    if (date == null || !mounted) return null;
+
+    final time = await showTimePicker(
+      context: context,
+      initialTime: TimeOfDay.fromDateTime(initial),
+      helpText: 'Час установления диагноза',
+      cancelText: 'Отмена',
+      confirmText: 'Готово',
+    );
+    if (time == null || !mounted) return null;
+
+    final picked = DateTime(
+      date.year,
+      date.month,
+      date.day,
+      time.hour,
+      time.minute,
+    );
+    if (picked.isAfter(DateTime.now())) {
+      messenger.showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Момент установления диагноза не может быть в будущем: срок '
+            'подачи тогда не наступит никогда.',
+          ),
+          backgroundColor: AppColors.red,
+        ),
+      );
+      return null;
+    }
+    return picked;
+  }
+
   Future<void> _createNotice() async {
     final messenger = ScaffoldMessenger.of(context);
     final me = ref.read(authControllerProvider).user;
+
+    final detectedAt = await _askDetectedAt(_enc.signedAt ?? DateTime.now());
+    if (detectedAt == null || !mounted) return;
+
     try {
       await ref
           .read(noticesRepositoryProvider)
@@ -255,9 +319,7 @@ class _EncounterScreenState extends ConsumerState<EncounterScreen> {
             diagnosis: _diagnosis.text.trim().isEmpty
                 ? (_icd ?? '')
                 : _diagnosis.text.trim(),
-            // Момент выявления — СЕЙЧАС: врач как раз установил диагноз, и
-            // отсюда пойдёт отсчёт двенадцати часов.
-            detectedAt: DateTime.now(),
+            detectedAt: detectedAt,
             firstVisitIso: _enc.day,
             doctorName: me?.fullName,
           );

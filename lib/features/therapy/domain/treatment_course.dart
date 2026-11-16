@@ -67,6 +67,7 @@ class TreatmentCourse {
     this.stopReason,
     this.note,
     this.createdAt,
+    this.actualEndIso,
   });
 
   final String id;
@@ -104,21 +105,44 @@ class TreatmentCourse {
   final String? note;
   final DateTime? createdAt;
 
+  /// ФАКТИЧЕСКАЯ дата окончания терапии (`YYYY-MM-DD`), если курс закрыт.
+  ///
+  /// `null` у активных курсов и у закрытых до появления поля — тогда в расчёт
+  /// идёт плановая дата, и расхождение остаётся неизвестным, а не выдумывается.
+  final String? actualEndIso;
+
   String get statusLabel => kCourseStatusLabels[status] ?? status;
 
   bool get isActive => status == kCourseActive;
   bool get isCompleted => status == kCourseCompleted;
   bool get isStopped => status == kCourseStopped;
 
-  /// Расчётная дата окончания терапии (EOT).
-  String get endIso => _addDays(startIso, weeks * 7);
+  /// ПЛАНОВАЯ дата окончания терапии (EOT) — от даты старта и числа недель.
+  String get plannedEndIso => _addDays(startIso, weeks * 7);
+
+  /// Дата окончания терапии, по которой считают SVR12.
+  ///
+  /// Фактическая, если курс закрыли и дата зафиксирована; иначе плановая.
+  ///
+  /// ЗАЧЕМ ФАКТИЧЕСКАЯ. Раньше была только плановая, и SVR12 всегда
+  /// отсчитывался от неё. Курс редко заканчивается ровно в срок: препарат не
+  /// пришёл, пациент пропустил приём, схему продлили. Отсчёт от плановой даты
+  /// назначает контрольный ПЦР раньше, чем пройдут двенадцать недель от
+  /// реального окончания, — и такой анализ для суждения об излечении
+  /// НЕПРИГОДЕН. Пациента при этом объявят вылеченным или нет по негодной
+  /// пробе.
+  String get endIso => actualEndIso ?? plannedEndIso;
 
   /// Дата контроля SVR12 — через 12 недель ПОСЛЕ окончания терапии.
   ///
-  /// Считается от расчётного окончания, а не от начала: это разные даты, и
-  /// ошибка здесь означает анализ, сданный не вовремя, то есть непригодный для
-  /// суждения об излечении.
+  /// Считается от окончания, а не от начала: это разные даты, и ошибка здесь
+  /// означает анализ, сданный не вовремя, то есть непригодный для суждения об
+  /// излечении.
   String get svr12Iso => _addDays(endIso, 12 * 7);
+
+  /// Расходится ли фактическое окончание с плановым — на экране это стоит
+  /// показать: по разнице видно, насколько курс сдвинулся.
+  bool get endShifted => actualEndIso != null && actualEndIso != plannedEndIso;
 
   bool canMoveTo(String next) => canTransitionCourse(status, next);
 }

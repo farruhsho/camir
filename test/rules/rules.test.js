@@ -2588,3 +2588,60 @@ describe('Директор читает состав своей клиники',
     await assertSucceeds(getDoc(doc(ctx('cashierA'), 'staff', 'cashierA')));
   });
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Курс терапии — медицинская часть карты.
+//
+// Чтение стояло под `patients.read`, то есть диагноз, генотип и схему лечения
+// видели кассир, регистратор, медсестра и лаборант. Это право заведено, чтобы
+// найти карту и сверить ФИО, а не для истории лечения.
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Курс терапии закрыт медицинским правом', () => {
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      await setDoc(doc(c.firestore(), 'treatment_courses', 'tc-a'), {
+        clinic_id: CLINIC_A,
+        patient_id: 'pat-1',
+        patient_name: 'Иванов Иван',
+        regimen: 'СОФ/ВЕЛ',
+        weeks: 12,
+        start_iso: dayKey(),
+        status: 'active',
+        icd_code: 'B18.2',
+        genotype: '1b',
+      });
+    });
+  });
+
+  it('врач и директор курс читают', async () => {
+    await assertSucceeds(
+      getDoc(doc(ctx('doctorA'), 'treatment_courses', 'tc-a')),
+    );
+    await assertSucceeds(
+      getDoc(doc(ctx('directorA'), 'treatment_courses', 'tc-a')),
+    );
+  });
+
+  it('кассир, регистратор, медсестра и лаборант — нет', async () => {
+    // У всех четверых есть patients.read, и под ним они видели схему лечения.
+    for (const who of ['cashierA', 'regA', 'nurseA', 'labA']) {
+      await assertFails(
+        getDoc(doc(ctx(who), 'treatment_courses', 'tc-a')),
+      );
+    }
+  });
+
+  it('чужая клиника закрыта и для врача', async () => {
+    await assertFails(
+      setDoc(doc(ctx('doctorA'), 'treatment_courses', 'tc-b'), {
+        clinic_id: CLINIC_B,
+        patient_id: 'pat-b',
+        patient_name: 'Петров',
+        regimen: 'СОФ/ВЕЛ',
+        weeks: 12,
+        start_iso: dayKey(),
+        status: 'planned',
+      }),
+    );
+  });
+});

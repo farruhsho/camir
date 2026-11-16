@@ -139,6 +139,11 @@ class CoursesRepository {
     TreatmentCourse course,
     String next, {
     String? stopReason,
+
+    /// Фактическая дата окончания (`YYYY-MM-DD`). Не задана — берётся
+    /// сегодняшняя: курс закрывают в тот же день, когда он закончился, а
+    /// подставить плановую дату значило бы вернуть исходный дефект.
+    String? actualEndIso,
   }) async {
     if (!course.canMoveTo(next)) {
       throw CourseException(
@@ -153,6 +158,18 @@ class CoursesRepository {
     await _col.doc(course.id).update(<String, dynamic>{
       'status': next,
       if (next == kCourseStopped) 'stop_reason': stopReason!.trim(),
+      // ФАКТИЧЕСКАЯ дата окончания терапии. От неё отсчитывается SVR12, и
+      // раньше её не сохраняли вовсе: контроль назначался от ПЛАНОВОЙ даты.
+      // Курс редко заканчивается ровно в срок — препарат не пришёл, пациент
+      // пропустил приём, схему продлили, — и отсчёт от плана назначал ПЦР
+      // раньше, чем пройдут двенадцать недель от реального окончания. Такая
+      // проба для суждения об излечении непригодна, а пациента по ней
+      // объявляют вылеченным или нет.
+      //
+      // Для прерванного курса дата тоже нужна: прерывание — это и есть
+      // окончание терапии, и контроль считают от него.
+      if (next == kCourseCompleted || next == kCourseStopped)
+        'actual_end_iso': _blankToNull(actualEndIso) ?? _todayIso(),
       'updated_by': FirebaseAuth.instance.currentUser?.uid,
       'updated_at': FieldValue.serverTimestamp(),
     });
@@ -188,8 +205,17 @@ class CoursesRepository {
       doctorName: d['doctor_name'] as String?,
       stopReason: d['stop_reason'] as String?,
       note: d['note'] as String?,
+      actualEndIso: _blankToNull(d['actual_end_iso'] as String?),
       createdAt: (d['created_at'] as Timestamp?)?.toDate(),
     );
+  }
+
+  /// Сегодняшняя дата в ISO — день закрытия курса по умолчанию.
+  static String _todayIso() {
+    final n = DateTime.now();
+    return '${n.year.toString().padLeft(4, '0')}-'
+        '${n.month.toString().padLeft(2, '0')}-'
+        '${n.day.toString().padLeft(2, '0')}';
   }
 
   static String? _blankToNull(String? v) {

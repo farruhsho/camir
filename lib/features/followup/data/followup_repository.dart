@@ -33,7 +33,7 @@ class FollowUpRepository {
 
   final Ref _ref;
 
-  Future<List<FollowUpTask>> tasks({DateTime? now}) async {
+  Future<FollowUpList> tasks({DateTime? now}) async {
     final today = now ?? DateTime.now();
     final range = DateRange(
       DateTime(today.year, today.month - kFollowUpLookbackMonths, today.day),
@@ -50,10 +50,17 @@ class FollowUpRepository {
     // Справочник референсов нужен, чтобы определить стадию фиброза: от неё
     // зависит показание к АФП-скринингу. Если он недоступен, стадию НЕ
     // выдумываем — просто не будет задач на скрининг.
+    // Источники, которые не прочитались. Пустой recall-лист и recall-лист,
+    // собранный не из всех источников, выглядят одинаково — и читаются как
+    // «все контроли в срок». Для списка, по которому ВОЗВРАЩАЮТ пациентов на
+    // контрольный ПЦР и АФП-скрининг, это худший из возможных ответов.
+    final failed = <String>[];
+
     List<FibroRef> refs = const <FibroRef>[];
     try {
       refs = await _ref.read(fibroscanRefsRepositoryProvider).list();
     } catch (e) {
+      failed.add('справочник стадий фиброза');
       await reportError(e, module: 'followup', operation: 'fibro_refs');
     }
 
@@ -98,18 +105,37 @@ class FollowUpRepository {
       }
       tasks.addAll(buildSvr12Tasks(points: points, today: today));
     } catch (e) {
+      failed.add('курсы терапии (контроль SVR12)');
       await reportError(e, module: 'followup', operation: 'courses');
     }
 
     // Пересортировка после слияния двух источников: просроченное вперёд.
     tasks.sort((a, b) => b.daysLate.compareTo(a.daysLate));
-    return tasks;
+    return FollowUpList(tasks: tasks, failedSources: failed);
   }
+}
+
+/// Recall-лист вместе с перечнем источников, которые НЕ прочитались.
+///
+/// Раньше метод отдавал просто список задач, и упавший источник молча исчезал
+/// из него: без справочника стадий не появлялись задачи на АФП-скрининг, без
+/// курсов — контроль SVR12. Экран при этом говорил «все контроли в срок».
+/// Пациент, которого не вернули на контрольный ПЦР, об этом не узнает, и
+/// узнать об этом должен был хотя бы врач.
+class FollowUpList {
+  const FollowUpList({required this.tasks, this.failedSources = const []});
+
+  final List<FollowUpTask> tasks;
+
+  /// Человекочитаемые названия непрочитанных источников.
+  final List<String> failedSources;
+
+  bool get isComplete => failedSources.isEmpty;
 }
 
 /// Задачи наблюдения на сегодня. keep-alive: экран обновляется кнопкой, а
 /// пересчёт стоит нескольких запросов — дёргать его на каждую перерисовку
 /// незачем.
-final followUpTasksProvider = FutureProvider<List<FollowUpTask>>(
+final followUpTasksProvider = FutureProvider<FollowUpList>(
   (ref) => ref.watch(followUpRepositoryProvider).tasks(),
 );

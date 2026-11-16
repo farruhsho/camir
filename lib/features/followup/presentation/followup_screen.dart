@@ -68,10 +68,11 @@ class _FollowUpScreenState extends ConsumerState<FollowUpScreen> {
         ],
       ),
       body: SafeArea(
-        child: AsyncValueWidget<List<FollowUpTask>>(
+        child: AsyncValueWidget<FollowUpList>(
           value: tasks,
           onRetry: () => ref.invalidate(followUpTasksProvider),
-          builder: (all) {
+          builder: (list) {
+            final all = list.tasks;
             final overdue = all.where((t) => t.isOverdue).toList();
             final filtered = all
                 .where((t) => !_onlyOverdue || t.isOverdue)
@@ -87,6 +88,34 @@ class _FollowUpScreenState extends ConsumerState<FollowUpScreen> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
+                        // Неполнота — ДО сводки. «Все контроли в срок» на
+                        // экране, собранном не из всех источников, означает,
+                        // что пациента не вернут на контрольный ПЦР и об этом
+                        // никто не узнает.
+                        if (!list.isComplete)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 12),
+                            child: Container(
+                              padding: const EdgeInsets.all(12),
+                              decoration: BoxDecoration(
+                                color: AppColors.redBg,
+                                borderRadius: BorderRadius.circular(
+                                  AppColors.rField,
+                                ),
+                              ),
+                              child: Text(
+                                'Список НЕПОЛНЫЙ: не прочитано — '
+                                '${list.failedSources.join(', ')}. Часть '
+                                'контролей сюда не попала, и пустой список не '
+                                'означает, что всё в срок. Обновите экран.',
+                                style: const TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: AppColors.red,
+                                ),
+                              ),
+                            ),
+                          ),
                         _summary(all.length, overdue.length),
                         const SizedBox(height: 12),
                         _filters(all),

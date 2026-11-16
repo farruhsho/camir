@@ -639,7 +639,16 @@ service cloud.firestore {
     // Из completed и stopped выхода нет: курс это свершившийся факт лечения,
     // повторную терапию оформляют отдельным курсом.
     match /treatment_courses/{id} {
-      allow read: if hasPerm('patients.read') && (sameClinic() || isPlatform());
+      // Чтение — под МЕДИЦИНСКИМ правом, не под `patients.read`.
+      //
+      // Курс несёт диагноз, генотип и схему лечения — для гепатита это самые
+      // чувствительные данные в карте. Под `patients.read` их видели кассир,
+      // регистратор, медсестра и лаборант: право заведено для того, чтобы
+      // найти карту и сверить ФИО, а не для истории лечения. Соседняя секция
+      // карты — врачебные приёмы — закрыта именно `encounters.read`, и курсы
+      // выпадали из этого правила.
+      allow read: if hasPerm('encounters.read')
+        && (sameClinic() || isPlatform());
       // Назначает врач — терапию не выписывает регистратура.
       allow create: if hasPerm('encounters.write')
         && request.resource.data.status == 'planned'

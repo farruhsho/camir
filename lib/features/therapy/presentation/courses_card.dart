@@ -28,7 +28,12 @@ class CoursesCard extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final user = ref.watch(authControllerProvider).user;
-    if (!(user?.can('patients.read') ?? false)) return const SizedBox.shrink();
+    // Диагноз, генотип и схема лечения — медицинская часть карты, и закрыта
+    // она тем же правом, что врачебные приёмы. Под `patients.read` её видели
+    // кассир, регистратор, медсестра и лаборант.
+    if (!(user?.can('encounters.read') ?? false)) {
+      return const SizedBox.shrink();
+    }
     final canWrite = user?.can('encounters.write') ?? false;
     final async = ref.watch(patientCoursesProvider(patientId));
 
@@ -138,7 +143,14 @@ class CoursesCard extends ConsumerWidget {
               children: [
                 Pill(label: '${c.weeks} нед.'),
                 Pill(label: 'с ${_dmy(c.startIso)}'),
-                Pill(label: 'по ${_dmy(c.endIso)}'),
+                // Сдвиг плана виден на карточке: по разнице между плановым
+                // и фактическим окончанием врач понимает, почему контроль
+                // SVR12 назначен позже, чем он ожидал.
+                Pill(
+                  label: c.endShifted
+                      ? 'факт. по ${_dmy(c.endIso)}'
+                      : 'по ${_dmy(c.endIso)}',
+                ),
                 if (c.genotype != null) Pill(label: 'генотип ${c.genotype}'),
               ],
             ),

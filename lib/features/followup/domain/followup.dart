@@ -130,7 +130,35 @@ class FollowUpTask {
 }
 
 /// Стадии фиброза, при которых нужен АФП-скрининг ГЦК.
+///
+/// Остались для записей, где ЧИСЛА нет, а подпись стадии есть (снимок
+/// заключения без LSM, перенос из бумажного журнала). Как основной критерий
+/// подписи не годятся — см. [kAdvancedFibrosisLsmMin].
 const Set<String> kAdvancedFibrosisStages = <String>{'F3', 'F4'};
+
+/// Порог жёсткости печени (кПа), с которого показан АФП-скрининг ГЦК.
+///
+/// ПОЧЕМУ ЧИСЛО, А НЕ НАЗВАНИЕ СТАДИИ. Показание проверялось строгим
+/// сравнением подписи бэнда: `kAdvancedFibrosisStages.contains(label)`, где
+/// label — это `FibroRef.label` из справочника клиники. Справочник правится
+/// без кода, и администратор, переименовавший «F3» в «F3 (выраженный)», МОЛЧА
+/// отключал скрининг рака печени всем таким пациентам. Ни ошибки, ни пустого
+/// списка — просто задачи перестали появляться.
+///
+/// 9.5 кПа — нижняя граница F3 для вирусных гепатитов, та же, что в
+/// `kDefaultFibroRefs`. Это клиническое решение, выраженное в единицах
+/// прибора, а не в названии, которое кто-то может переписать.
+const num kAdvancedFibrosisLsmMin = 9.5;
+
+/// Показан ли АФП-скрининг по последней эластометрии.
+///
+/// Решает ЧИСЛО, когда оно есть; подпись стадии — только когда числа нет.
+/// Направление подстраховки выбрано осознанно: лишняя задача на скрининг
+/// стоит одного визита, пропущенная — пропущенного рака печени.
+bool needsAfpScreening({required num? lsm, required String? stageLabel}) {
+  if (lsm != null) return lsm >= kAdvancedFibrosisLsmMin;
+  return stageLabel != null && kAdvancedFibrosisStages.contains(stageLabel);
+}
 
 /// Наблюдения одного пациента, из которых считается план.
 class PatientObservations {
@@ -139,6 +167,7 @@ class PatientObservations {
     required this.patientName,
     this.phone,
     this.lastElastographyIso,
+    this.lastFibrosisLsm,
     this.lastFibrosisStage,
     this.lastViralLoadIso,
     this.lastTransaminaseIso,
@@ -154,6 +183,12 @@ class PatientObservations {
   /// Стадия последнего фиброскана (`F0-F1`…`F4`) — от неё зависит, нужен ли
   /// АФП-скрининг.
   final String? lastFibrosisStage;
+
+  /// Жёсткость печени (кПа) последней эластометрии.
+  ///
+  /// Хранится рядом с подписью стадии, потому что показание к скринингу
+  /// решается ЧИСЛОМ: подпись правится в справочнике клиники, число — нет.
+  final num? lastFibrosisLsm;
 
   final String? lastViralLoadIso;
   final String? lastTransaminaseIso;
@@ -272,7 +307,10 @@ List<FollowUpTask> buildFollowUpTasks(
 
     // АФП-скрининг — только при выраженном фиброзе. Для F0–F2 он не показан, и
     // тянуть таких пациентов в список значит утопить в шуме тех, кому он нужен.
-    if (kAdvancedFibrosisStages.contains(p.lastFibrosisStage)) {
+    if (needsAfpScreening(
+      lsm: p.lastFibrosisLsm,
+      stageLabel: p.lastFibrosisStage,
+    )) {
       consider(
         p,
         FollowUpKind.afpScreening,
@@ -339,6 +377,8 @@ List<PatientObservations> collectObservations({
       // показанием к скринингу рака печени. Ненадёжный скан даёт `null` —
       // «стадия неизвестна», а не «фиброза нет»: первое вернёт пациента на
       // повторное исследование, второе тихо снимет его с наблюдения.
+      // Число сохраняем рядом с подписью: показание к скринингу решается им.
+      a.lsm = isFibroStageDerivable(f.iqrMed) ? lsm : null;
       a.stage =
           (lsm != null && stageOf != null && isFibroStageDerivable(f.iqrMed))
           ? stageOf(lsm)
@@ -373,6 +413,7 @@ List<PatientObservations> collectObservations({
         phone: e.value.phone,
         lastElastographyIso: e.value.elastography,
         lastFibrosisStage: e.value.stage,
+        lastFibrosisLsm: e.value.lsm,
         lastViralLoadIso: e.value.viralLoad,
         lastTransaminaseIso: e.value.transaminases,
         lastAfpIso: e.value.afp,
@@ -386,6 +427,10 @@ class _Acc {
   final String? phone;
   String? elastography;
   String? stage;
+
+  /// Жёсткость последней НАДЁЖНОЙ эластометрии (кПа). Ненадёжная серия и
+  /// погашенная запись сюда не попадают — по ним стадию не выводят.
+  num? lsm;
   String? viralLoad;
   String? transaminases;
   String? afp;
