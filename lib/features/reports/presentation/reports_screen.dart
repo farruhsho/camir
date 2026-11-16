@@ -78,6 +78,10 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
                     children: [
                       _periodBar(r),
                       const SizedBox(height: 16),
+                      // Полоса неполноты идёт ДО цифр: по этому отчёту
+                      // сверяют выручку и считают процент врачам, и узнать о
+                      // неполноте надо раньше, чем глаз зацепится за сумму.
+                      _completenessNotice(r),
                       _totals(r),
                       const SizedBox(height: 16),
                       _marginSection(r),
@@ -106,6 +110,53 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
               ),
             ],
           ),
+        ),
+      ),
+    );
+  }
+
+  /// Полоса «числам нельзя доверять как полным».
+  ///
+  /// Молчание здесь — это утверждение, что отчёт полный. Раньше упавший или
+  /// запрещённый раздел деградировал в пустой список, и «Назначений: 0»
+  /// читалось как «исследований не назначали». А потолок выборки показал бы
+  /// часть года как год.
+  Widget _completenessNotice(PeriodReport r) {
+    if (r.isComplete) return const SizedBox.shrink();
+    final lines = <String>[
+      if (r.truncatedSections.isNotEmpty)
+        'Данных в периоде больше, чем удалось загрузить '
+            '(${r.truncatedSections.join(', ')}). Суммы по этим разделам '
+            'НЕПОЛНЫЕ — сузьте период.',
+      if (r.failedSections.isNotEmpty)
+        'Не загрузилось: ${r.failedSections.join(', ')}. По этим разделам '
+            'показаны нули, но это НЕ значит, что данных не было — возможно, '
+            'нет прав или не прошёл запрос.',
+    ];
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 16),
+      child: Container(
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: AppColors.redBg,
+          borderRadius: BorderRadius.circular(AppColors.rField),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            for (final l in lines)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 2),
+                child: Text(
+                  l,
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: AppColors.red,
+                  ),
+                ),
+              ),
+          ],
         ),
       ),
     );
@@ -558,13 +609,34 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
         <Object?>['Назначения', l.label, l.count, ''],
       for (final l in r.encountersByDoctor)
         <Object?>['Приёмы врачей', l.label, l.count, ''],
+      // Оговорка о неполноте едет В ФАЙЛЕ. Выгрузку пересылают, печатают и
+      // сверяют по ней деньги уже без экрана с полосой предупреждения; файл,
+      // где часть года выглядит как год, опаснее отсутствия файла.
+      if (r.truncatedSections.isNotEmpty)
+        <Object?>[
+          'ВНИМАНИЕ',
+          'Данные НЕПОЛНЫЕ — загружено не всё: '
+              '${r.truncatedSections.join(', ')}. Сузьте период.',
+          '',
+          '',
+        ],
+      if (r.failedSections.isNotEmpty)
+        <Object?>[
+          'ВНИМАНИЕ',
+          'Не загрузилось: ${r.failedSections.join(', ')}. Нули по этим '
+              'разделам не означают отсутствия данных.',
+          '',
+          '',
+        ],
     ];
 
     try {
       await exportRowsToXlsx(
         fileName: 'Отчёт_${r.range.fromIso}_${r.range.toIso}',
         sheetName: 'Отчёт',
-        title: 'Отчёт ${r.range.label}',
+        title: r.isComplete
+            ? 'Отчёт ${r.range.label}'
+            : 'Отчёт ${r.range.label} — ДАННЫЕ НЕПОЛНЫЕ',
         headers: const <String>['Раздел', 'Показатель', 'Кол-во', 'Сумма, сом'],
         rows: rows,
       );

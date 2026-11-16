@@ -448,4 +448,58 @@ void main() {
       expect(r.expenses, 900);
     });
   });
+
+  group('Полнота отчёта', () {
+    // Молчание о неполноте — это утверждение, что отчёт полный. По нему
+    // сверяют выручку и считают процент врачам, поэтому ноль из-за сбоя и
+    // ноль по факту обязаны выглядеть по-разному.
+    test('по умолчанию отчёт считается полным', () {
+      final r = buildPeriodReport(
+        range: _range,
+        payments: const [],
+        refunds: const [],
+        expenses: const [],
+        visits: const [],
+      );
+      expect(r.isComplete, isTrue);
+      expect(r.failedSections, isEmpty);
+      expect(r.truncatedSections, isEmpty);
+    });
+
+    test('непрочитанный раздел назван и отличим от пустого', () {
+      final r = buildPeriodReport(
+        range: _range,
+        payments: const [],
+        refunds: const [],
+        expenses: const [],
+        visits: const [],
+        failedSections: const {'назначения'},
+      );
+      expect(r.isComplete, isFalse);
+      expect(r.failed('назначения'), isTrue);
+      expect(r.failed('склад'), isFalse);
+      // Счётчики при этом остаются нулями — именно поэтому и нужен признак:
+      // по самим числам отличить сбой от отсутствия данных невозможно.
+      expect(r.ordersByStatus, isEmpty);
+    });
+
+    test('усечение и сбой — разные состояния', () {
+      // «Не прочитали вовсе» просит повторить попытку, «прочитали часть» —
+      // сузить период. Сводить их в один флаг значит давать неверный совет.
+      final r = buildPeriodReport(
+        range: _range,
+        payments: const [],
+        refunds: const [],
+        expenses: const [],
+        visits: const [],
+        failedSections: const {'склад'},
+        truncatedSections: const {'платежи'},
+      );
+      expect(r.failed('склад'), isTrue);
+      expect(r.truncated('склад'), isFalse);
+      expect(r.truncated('платежи'), isTrue);
+      expect(r.failed('платежи'), isFalse);
+      expect(r.isComplete, isFalse);
+    });
+  });
 }

@@ -9,6 +9,7 @@ import '../../payments/data/expenses_repository.dart';
 import '../../payments/data/payments_repository.dart';
 import '../../staff/data/staff_repository.dart';
 import '../domain/doctor_payout.dart';
+import '../../../core/constants/period_scan.dart';
 
 final payrollRepositoryProvider = Provider<PayrollRepository>(
   (ref) => PayrollRepository(FirebaseFirestore.instance, ref),
@@ -26,6 +27,7 @@ class PayrollPeriod {
     required this.range,
     required this.earnings,
     required this.runs,
+    this.truncated = false,
   });
 
   final DateRange range;
@@ -41,6 +43,14 @@ class PayrollPeriod {
 
   /// Специалисты без ставки — их выработка видна, а начисление нет.
   int get withoutRate => earnings.where((e) => !e.hasRate).length;
+
+  /// Платежей в периоде больше, чем удалось прочитать: выработка ЗАНИЖЕНА.
+  ///
+  /// Начисление по таким данным заплатит врачу меньше заработанного, причём
+  /// необратимо — выплата сразу пишет расход кассы. Поэтому признак не
+  /// украшение: по нему начисление запрещается целиком (см. [validatePayout]),
+  /// а не просто помечается на экране.
+  final bool truncated;
 }
 
 class PayrollRepository {
@@ -56,6 +66,10 @@ class PayrollRepository {
     final payments = await _ref
         .read(paymentsRepositoryProvider)
         .listForPeriod(range);
+    // Упор в потолок означает, что платежи периода прочитаны не все, а
+    // выработка — это сумма по платежам. Молча начислить процент от части
+    // выручки значило бы недоплатить врачу и не сказать об этом никому.
+    final truncated = payments.length >= kPeriodScanCeiling;
 
     // Ставки берём из живых профилей: изменение ставки должно отражаться в
     // ещё НЕ начисленных периодах сразу, без пересборки чего-либо.
@@ -77,7 +91,12 @@ class PayrollRepository {
         (d.data()['performer_id'] as String? ?? ''): _map(d),
     };
 
-    return PayrollPeriod(range: range, earnings: earnings, runs: runs);
+    return PayrollPeriod(
+      range: range,
+      earnings: earnings,
+      runs: runs,
+      truncated: truncated,
+    );
   }
 
   /// Начисляет и СРАЗУ выплачивает: пишет расход кассы и фиксирует начисление.
@@ -95,9 +114,18 @@ class PayrollRepository {
     required PerformerEarnings earnings,
     required DateRange range,
     required String method,
+    bool truncated = false,
   }) async {
     final error = validatePayout(earnings);
     if (error != null) throw PaymentException(error);
+    if (truncated) {
+      // Отказ, а не предупреждение: выплата необратима (сразу пишется расход
+      // кассы), а доплатить потом разницу никто не вспомнит.
+      throw const PaymentException(
+        'Платежей за период больше, чем удалось прочитать, — выработка '
+        'занижена. Начислять нельзя: сузьте период и начислите по частям.',
+      );
+    }
 
     final clinic = ClinicScope.current ?? '';
     final id = payoutDocId(

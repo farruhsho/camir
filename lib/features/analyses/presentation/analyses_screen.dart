@@ -386,8 +386,37 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
               'Есть критические значения — срочная консультация врача',
               strong: true,
             ),
-          for (final i in calcFibrosisIndexes(values: r.results, age: null))
+          // Возраст — ПРИБЛИЖЁННЫЙ, по году рождения: точной даты в записи
+          // анализа нет. Раньше здесь стоял `age: null`, и FIB-4 не считался
+          // никогда — у него возраст в числителе, и без него функция выходит
+          // в null. Погрешность до года даёт единицы процентов, и это честнее,
+          // чем не показать индекс вовсе; приближённость подписана.
+          for (final i in calcFibrosisIndexes(
+            values: r.results,
+            age: approximateAge(birthYear: r.birthYear, now: DateTime.now()),
+          ))
             DetailRow(i.name, '${i.display} — ${i.band.label}'),
+          // Оговорка (например «индекс валидирован для 35–75 лет») идёт
+          // отдельной строкой, а не хвостом к значению: её должно быть видно
+          // так же отчётливо, как само число.
+          for (final i in calcFibrosisIndexes(
+            values: r.results,
+            age: approximateAge(birthYear: r.birthYear, now: DateTime.now()),
+          ).where((i) => i.caveat != null))
+            DetailRow('${i.name} — оговорка', i.caveat!),
+          if (calcFibrosisIndexes(
+            values: r.results,
+            age: approximateAge(birthYear: r.birthYear, now: DateTime.now()),
+          ).isNotEmpty)
+            const DetailRow(
+              'Возраст для индекса',
+              'взят по году рождения (±1 год)',
+            ),
+          for (final g in fibrosisIndexGaps(
+            values: r.results,
+            age: approximateAge(birthYear: r.birthYear, now: DateTime.now()),
+          ))
+            DetailRow('Индексы фиброза', g),
         ] else ...[
           DetailRow(
             'Результат',

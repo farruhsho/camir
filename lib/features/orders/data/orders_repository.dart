@@ -10,6 +10,7 @@ import '../../service_costing/data/service_materials_repository.dart';
 import '../../service_costing/domain/auto_writeoff.dart';
 import '../domain/lab_order.dart';
 import '../../../core/utils/error_reporter.dart';
+import '../../../core/constants/period_scan.dart';
 
 final ordersRepositoryProvider = Provider<OrdersRepository>(
   (ref) => OrdersRepository(FirebaseFirestore.instance, ref),
@@ -135,13 +136,17 @@ class OrdersRepository {
   }
 
   /// Заказы за период — для отчёта «назначено / выполнено / отменено».
-  Future<List<LabOrder>> listForPeriod(DateRange range) async {
+  Future<List<LabOrder>> listForPeriod(
+    DateRange range, {
+    int limit = kPeriodScanCeiling,
+  }) async {
     final r = range.normalized();
     final snap = await _col
         .where('clinic_id', isEqualTo: ClinicScope.current)
         .where('day', isGreaterThanOrEqualTo: r.fromIso)
         .where('day', isLessThanOrEqualTo: r.toIso)
         .orderBy('day', descending: true)
+        .limit(limit)
         .get();
     return _parse(snap);
   }

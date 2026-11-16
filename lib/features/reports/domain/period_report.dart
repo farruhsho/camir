@@ -53,7 +53,30 @@ class PeriodReport {
     this.margins = const <ServiceMargin>[],
     this.discounts = 0,
     this.discountedChecks = 0,
+    this.failedSections = const <String>{},
+    this.truncatedSections = const <String>{},
   });
+
+  /// Разделы, которые загрузить НЕ УДАЛОСЬ (нет прав, сбой запроса).
+  ///
+  /// Раньше такой раздел деградировал в пустой список, и отчёт показывал по
+  /// нему нули. Директор читал «Назначений за период: 0» и делал вывод, что
+  /// исследований не назначали — вместо того, чтобы узнать, что их не удалось
+  /// прочитать. Факт попадал в журнал ошибок, но журнал — не отчёт.
+  final Set<String> failedSections;
+
+  /// Разделы, УСЕЧЁННЫЕ потолком выборки: данных в периоде больше, чем
+  /// загружено, и суммы по ним неполные.
+  ///
+  /// Отдельно от [failedSections]: «не прочитали вовсе» и «прочитали часть» —
+  /// разные сообщения. Второе требует сузить период, а не повторить попытку.
+  final Set<String> truncatedSections;
+
+  /// Можно ли доверять числам отчёта как полным.
+  bool get isComplete => failedSections.isEmpty && truncatedSections.isEmpty;
+
+  bool failed(String section) => failedSections.contains(section);
+  bool truncated(String section) => truncatedSections.contains(section);
 
   final DateRange range;
 
@@ -180,6 +203,8 @@ PeriodReport buildPeriodReport({
   List<ServiceMaterial> materials = const <ServiceMaterial>[],
   num? Function(String productId)? unitCostOf,
   int newPatients = 0,
+  Set<String> failedSections = const <String>{},
+  Set<String> truncatedSections = const <String>{},
 }) {
   final paid = payments.where((p) => !p.isRefunded).toList();
 
@@ -354,5 +379,7 @@ PeriodReport buildPeriodReport({
     // считается.
     discounts: payments.fold<num>(0, (s, p) => s + p.discountTotal),
     discountedChecks: payments.where((p) => p.hasDiscount).length,
+    failedSections: failedSections,
+    truncatedSections: truncatedSections,
   );
 }

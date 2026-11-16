@@ -6,6 +6,7 @@ import '../../../core/auth/clinic_scope.dart';
 import '../../../core/utils/date_range.dart';
 import '../../audit/data/audit_repository.dart';
 import '../domain/visit.dart';
+import '../../../core/constants/period_scan.dart';
 
 final visitRepositoryProvider = Provider<VisitRepository>(
   (ref) => VisitRepository(FirebaseFirestore.instance),
@@ -144,6 +145,7 @@ class VisitRepository {
   Future<List<Visit>> listForPeriod(
     DateRange range, {
     Set<String>? statuses,
+    int limit = kPeriodScanCeiling,
   }) async {
     final r = range.normalized();
     final snap = await _col
@@ -152,6 +154,7 @@ class VisitRepository {
         .where('day', isLessThanOrEqualTo: r.toIso)
         .orderBy('day', descending: true)
         .orderBy('queue_number')
+        .limit(limit)
         .get();
     return _parseVisits(snap, statuses);
   }

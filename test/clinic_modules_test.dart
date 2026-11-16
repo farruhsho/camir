@@ -29,16 +29,38 @@ void main() {
       expect(t.modules.contains(kModPayments), isTrue);
     });
 
-    test('гематология — с фиброскном', () {
+    test('гепатология и гематология — с фиброскном', () {
+      expect(
+        clinicTypeFor('hepatology').modules.contains(kModFibroscan),
+        isTrue,
+      );
       expect(
         clinicTypeFor('hematology').modules.contains(kModFibroscan),
         isTrue,
       );
     });
 
-    test('неизвестный/старый тип -> гематология (back-compat)', () {
-      expect(clinicTypeFor(null).key, 'hematology');
-      expect(clinicTypeFor('???').key, 'hematology');
+    test(
+      'профиль «Гепатология» существует и подписан своей специальностью',
+      () {
+        // «Цадмир» — гепатологический центр: справочник МКБ, эластометрия,
+        // курсы ПВТ с SVR12 и извещения ф.058/у написаны под него. Профиля при
+        // этом в каталоге не было вовсе, и своя же клиника подписывалась
+        // «Гематологический центр».
+        final hep = clinicTypeFor('hepatology');
+        expect(hep.key, 'hepatology');
+        expect(hep.label, 'Гепатология');
+        expect(hep.subtitle, contains('епатолог'));
+      },
+    );
+
+    test('неизвестный/старый тип -> гепатология (back-compat)', () {
+      // Профиль по умолчанию обязан совпадать с тем, чем система является:
+      // клиника `default` заведена до появления типов и модули терять не
+      // должна, но и подписываться чужой специальностью тоже.
+      expect(clinicTypeFor(null).key, 'hepatology');
+      expect(clinicTypeFor('???').key, 'hepatology');
+      expect(clinicTypeFor(null).modules.contains(kModFibroscan), isTrue);
     });
   });
 

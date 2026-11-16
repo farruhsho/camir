@@ -10,6 +10,7 @@ import '../../audit/data/audit_repository.dart';
 import '../domain/fiscal.dart';
 import '../domain/payment.dart';
 import 'open_shift.dart';
+import '../../../core/constants/period_scan.dart';
 
 final paymentsRepositoryProvider = Provider<PaymentsRepository>(
   (ref) => PaymentsRepository(FirebaseFirestore.instance),
@@ -216,7 +217,10 @@ class PaymentsRepository {
   /// лексикографически. Составной индекс `(clinic_id, day, created_at DESC)`
   /// уже есть, поэтому новых индексов не требуется; порядок `orderBy` обязан
   /// начинаться с поля диапазона (`day`), иначе Firestore отклонит запрос.
-  Future<List<Payment>> listForPeriod(DateRange range) async {
+  Future<List<Payment>> listForPeriod(
+    DateRange range, {
+    int limit = kPeriodScanCeiling,
+  }) async {
     final r = range.normalized();
     final snap = await _col
         .where('clinic_id', isEqualTo: ClinicScope.current)
@@ -224,6 +228,7 @@ class PaymentsRepository {
         .where('day', isLessThanOrEqualTo: r.toIso)
         .orderBy('day', descending: true)
         .orderBy('created_at', descending: true)
+        .limit(limit)
         .get();
     return _parse(snap);
   }
@@ -231,13 +236,17 @@ class PaymentsRepository {
   /// Возвраты, ОФОРМЛЕННЫЕ в периоде (по `refund_day`). Отдельная выборка:
   /// платёж могли провести в прошлом месяце, а вернуть в этом — деньги ушли из
   /// кассы текущего периода.
-  Future<List<Payment>> refundsForPeriod(DateRange range) async {
+  Future<List<Payment>> refundsForPeriod(
+    DateRange range, {
+    int limit = kPeriodScanCeiling,
+  }) async {
     final r = range.normalized();
     final snap = await _col
         .where('clinic_id', isEqualTo: ClinicScope.current)
         .where('refund_day', isGreaterThanOrEqualTo: r.fromIso)
         .where('refund_day', isLessThanOrEqualTo: r.toIso)
         .orderBy('refund_day', descending: true)
+        .limit(limit)
         .get();
     return _parseRefunds(snap);
   }

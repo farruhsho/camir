@@ -1,5 +1,6 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/constants/period_scan.dart';
 import '../../../core/utils/date_range.dart';
 import '../../encounters/data/encounters_repository.dart';
 import '../../inventory/data/warehouse_repository.dart';
@@ -38,41 +39,74 @@ class ReportsRepository {
 
   final Ref _ref;
 
+  /// Названия разделов — ключи для [PeriodReport.failedSections] и
+  /// [PeriodReport.truncatedSections].
+  static const String sPayments = 'платежи';
+  static const String sRefunds = 'возвраты';
+  static const String sExpenses = 'расходы';
+  static const String sVisits = 'приёмы';
+  static const String sOrders = 'назначения';
+  static const String sEncounters = 'приёмы врача';
+  static const String sStock = 'склад';
+  static const String sMaterials = 'нормы расхода';
+
   Future<PeriodReport> build(DateRange range) async {
+    // Что не прочиталось и что прочиталось не целиком. Пустой раздел и
+    // непрочитанный раздел выглядят на экране одинаково, если об этом молчать.
+    final failed = <String>{};
+    final truncated = <String>{};
+
+    // Деньги — обязательные разделы: без них отчёта нет вообще, и сбой здесь
+    // должен дойти до экрана исключением, а не нулями.
     final payments = await _ref
         .read(paymentsRepositoryProvider)
         .listForPeriod(range);
+    if (payments.length >= kPeriodScanCeiling) truncated.add(sPayments);
     final refunds = await _ref
         .read(paymentsRepositoryProvider)
         .refundsForPeriod(range);
+    if (refunds.length >= kPeriodScanCeiling) truncated.add(sRefunds);
     final expenses = await _ref
         .read(expensesRepositoryProvider)
         .listForPeriod(range);
+    if (expenses.length >= kPeriodScanCeiling) truncated.add(sExpenses);
+
     final visits = await _safe<Visit>(
       () => _ref.read(visitRepositoryProvider).listForPeriod(range),
-      'приёмы',
+      sVisits,
+      failed,
+      truncated,
     );
     // Назначения и врачебные приёмы — необязательные разрезы: у роли может не
-    // быть прав на них, и отчёт по деньгам не должен из-за этого падать.
+    // быть прав на них, и отчёт по деньгам не должен из-за этого падать. Но
+    // пропуск называется вслух, а не подменяется нулём.
     final orders = await _safe<LabOrder>(
       () => _ref.read(ordersRepositoryProvider).listForPeriod(range),
-      'назначения',
+      sOrders,
+      failed,
+      truncated,
     );
     final encounters = await _safe<Encounter>(
       () => _ref.read(encountersRepositoryProvider).listForPeriod(range),
-      'приёмы врача',
+      sEncounters,
+      failed,
+      truncated,
     );
 
     final stock = await _safe<WarehouseMovement>(
       () => _ref.read(warehouseRepositoryProvider).listForPeriod(range),
-      'склад',
+      sStock,
+      failed,
+      truncated,
     );
 
     // Нормы расхода и цены товаров — для маржи по услуге. Разрез
     // необязательный: без склада и норм отчёт по деньгам остаётся полным.
     final materials = await _safe<ServiceMaterial>(
       () => _ref.read(serviceMaterialsRepositoryProvider).list(),
-      'нормы расхода',
+      sMaterials,
+      failed,
+      truncated,
     );
     Map<String, num> unitCosts = const <String, num>{};
     try {
@@ -80,6 +114,7 @@ class ReportsRepository {
           .read(serviceMaterialsRepositoryProvider)
           .unitCosts();
     } catch (e) {
+      failed.add(sMaterials);
       await reportError(e, module: 'reports', operation: 'unit_costs');
     }
 
@@ -94,15 +129,29 @@ class ReportsRepository {
       stockMovements: stock,
       materials: materials,
       unitCostOf: (productId) => unitCosts[productId],
+      failedSections: failed,
+      truncatedSections: truncated,
     );
   }
 
-  /// Секция, которой нет прав или которая упала, деградирует до пустого списка
-  /// — но факт пропуска попадает в лог, а не прячется.
-  Future<List<T>> _safe<T>(Future<List<T>> Function() load, String what) async {
+  /// Необязательный раздел: сбой не роняет отчёт, но и не прячется.
+  ///
+  /// Пустой список как результат ошибки неотличим на экране от «данных в
+  /// периоде не было». Поэтому имя раздела попадает в [failed] и доходит до
+  /// экрана словами; журнал ошибок — не замена этому, в отчёт никто не
+  /// заглядывает через журнал.
+  Future<List<T>> _safe<T>(
+    Future<List<T>> Function() load,
+    String what,
+    Set<String> failed,
+    Set<String> truncated,
+  ) async {
     try {
-      return await load();
+      final out = await load();
+      if (out.length >= kPeriodScanCeiling) truncated.add(what);
+      return out;
     } catch (e) {
+      failed.add(what);
       await reportError(e, module: 'reports', operation: 'section_$what');
       return <T>[];
     }

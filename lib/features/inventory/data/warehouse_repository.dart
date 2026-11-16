@@ -9,6 +9,7 @@ import '../domain/stock_batch.dart';
 import '../domain/stock_math.dart';
 import '../domain/warehouse_movement.dart';
 import '../domain/warehouse_product.dart';
+import '../../../core/constants/period_scan.dart';
 
 final warehouseRepositoryProvider = Provider<WarehouseRepository>(
   (ref) => WarehouseRepository(FirebaseFirestore.instance),
@@ -180,11 +181,15 @@ class WarehouseRepository {
   /// Фильтр по `date` (ISO `YYYY-MM-DD` сравнивается лексикографически), то есть
   /// по дате ОПЕРАЦИИ, а не по времени записи: расход, оформленный задним
   /// числом, попадёт в свой день, как и положено в учёте.
-  Future<List<WarehouseMovement>> listForPeriod(DateRange range) async {
+  Future<List<WarehouseMovement>> listForPeriod(
+    DateRange range, {
+    int limit = kPeriodScanCeiling,
+  }) async {
     final snap = await _movements
         .where('clinic_id', isEqualTo: ClinicScope.current)
         .where('date', isGreaterThanOrEqualTo: range.fromIso)
         .where('date', isLessThanOrEqualTo: range.toIso)
+        .limit(limit)
         .get();
     return snap.docs.map(_movement).toList();
   }

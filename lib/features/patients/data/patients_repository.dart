@@ -242,20 +242,35 @@ class PatientsRepository {
     );
   }
 
-  /// Точный поиск карты по нормализованному номеру `+996XXXXXXXXX`. Используется
-  /// регистратурой (agent G) для выявления дублей при приёме. Возвращает `null`,
-  /// если номер пустой/неполный либо карта с таким телефоном не найдена.
-  Future<Patient?> findByPhone(String phone) async {
+  /// ВСЕ карты с этим номером `+996XXXXXXXXX` — для выявления дублей при
+  /// регистрации.
+  ///
+  /// РАНЬШЕ ЗДЕСЬ БЫЛ `findByPhone` с `.limit(1)` без сортировки, то есть
+  /// Firestore отдавал ПРОИЗВОЛЬНУЮ из подходящих карт. В Кыргызстане один
+  /// номер на семью — обычное дело, и регистратору показывали «карта уже есть:
+  /// Иванова Мария» при регистрации её сына. Нажатие «Использовать» вешало
+  /// приём, а потом и результаты анализов, на чужую карту.
+  ///
+  /// Теперь возвращаются все совпадения, и решение «которая из них» принимает
+  /// человек, а не порядок документов в индексе. Сортировка по дате создания
+  /// задаёт устойчивый порядок: список не должен перетасовываться между
+  /// открытиями.
+  ///
+  /// Потолок намеренно низкий: номер, под которым заведено больше десяти карт,
+  /// — это либо телефон регистратуры, вписанный всем подряд, либо ошибка ввода,
+  /// и тогда дедуп по телефону смысла не имеет.
+  Future<List<Patient>> findAllByPhone(String phone, {int limit = 10}) async {
     final normalized = assembleUzPhone(extractUzPhoneLocal(phone));
-    if (normalized == null) return null;
+    if (normalized == null) return const <Patient>[];
     final snap = await _col
         .where('clinic_id', isEqualTo: ClinicScope.current)
         .where('phone', isEqualTo: normalized)
-        .limit(1)
+        .orderBy('created_at')
+        .limit(limit)
         .get();
-    if (snap.docs.isEmpty) return null;
-    final d = snap.docs.first;
-    return Patient.fromMap({...d.data(), 'id': d.id});
+    return snap.docs
+        .map((d) => Patient.fromMap({...d.data(), 'id': d.id}))
+        .toList();
   }
 
   /// Одна карта по id документа. Изоляция по клинике: карта чужой клиники

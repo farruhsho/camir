@@ -4,6 +4,7 @@ import 'package:go_router/go_router.dart';
 
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
+import '../../../core/utils/server_ack.dart';
 import '../../../core/utils/formatters.dart';
 import '../../../core/utils/input_formatters.dart';
 import '../../../core/widgets/async_value_widget.dart';
@@ -31,7 +32,7 @@ const String _kCustomService = '__custom__';
 /// направление**.
 ///
 /// Форма заводит пациента (дедуп по телефону через
-/// [PatientsRepository.findByPhone]) и создаёт приём в статусе
+/// [PatientsRepository.findAllByPhone]) и создаёт приём в статусе
 /// `awaiting_payment` с выбранной услугой (из прайса [activeServicesProvider]
 /// или своей). Список «Сегодня» ([todayVisitsProvider]) показывает приёмы со
 /// статусом и действиями по стадии: «Оплатить» (инкассация прямо здесь +
@@ -81,6 +82,13 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
 
   /// id приёма, по которому сейчас выполняется действие (оплата/завершение).
   String? _busyId;
+
+  /// Платёж ушёл в офлайн-очередь и сервером не подтверждён.
+  ///
+  /// Кнопки оплаты больше не включаются: документ уже создан и уйдёт сам, а
+  /// идемпотентности у платежа нет — не дать нажать повторно — единственная
+  /// надёжная защита от двойного списания.
+  bool _queuedOffline = false;
 
   /// Выбранный из картотеки пациент — режим «приём для уже зарегистрированного».
   /// `null` — обычный режим регистрации нового пациента (идентичность вводится
@@ -165,15 +173,17 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
         final phone = assembleUzPhone(_phone.text);
         final patientsRepo = ref.read(patientsRepositoryProvider);
 
-        // Дедуп по телефону: если карта уже есть — предложить переиспользовать.
+        // Дедуп по телефону. Карт с одним номером может быть несколько —
+        // один телефон на семью здесь норма, — поэтому выбор делает
+        // регистратор, а не порядок документов в индексе.
         Patient? found;
         if (phone != null) {
-          final dup = await patientsRepo.findByPhone(phone);
-          if (dup != null) {
+          final dups = await patientsRepo.findAllByPhone(phone);
+          if (dups.isNotEmpty) {
             if (!mounted) return;
-            final choice = await _confirmReuse(dup);
+            final choice = await _pickDuplicate(dups);
             if (choice == null) return; // отмена — прервать регистрацию
-            if (choice) found = dup;
+            found = choice.patient;
           }
         }
 
@@ -241,14 +251,53 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
 
   /// Диалог дедупликации. Возвращает: `true` — переиспользовать карту,
   /// `false` — завести новую, `null` — отменить регистрацию.
-  Future<bool?> _confirmReuse(Patient existing) {
-    return showDialog<bool>(
+  /// Выбор карты среди найденных по телефону.
+  ///
+  /// Возвращает `null`, если регистрацию отменили, и `_DuplicateChoice` с
+  /// выбранной картой либо с `null` внутри — «ни одна, завести новую».
+  ///
+  /// Диалог ПЕРЕЧИСЛЯЕТ всех найденных, а не показывает одного. Раньше
+  /// показывался произвольный однофамилец или родственник, и ответ
+  /// «Использовать» вешал приём на чужую карту — вместе со всеми результатами,
+  /// которые потом к этому приёму привяжутся. Год рождения выведен рядом с ФИО
+  /// именно для того, чтобы мать и сына можно было различить.
+  Future<_DuplicateChoice?> _pickDuplicate(List<Patient> found) {
+    final single = found.length == 1;
+    return showDialog<_DuplicateChoice>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Пациент уже есть'),
-        content: Text(
-          'Пациент с этим телефоном уже есть: '
-          '${existing.fullName} №${existing.mrn}. Использовать карту?',
+        title: Text(single ? 'Пациент уже есть' : 'Найдено несколько карт'),
+        content: SizedBox(
+          width: 460,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                single
+                    ? 'С этим телефоном уже есть карта. Это тот же человек?'
+                    : 'С этим телефоном заведено ${found.length} карт — один '
+                          'номер на семью здесь обычное дело. Выберите, кого '
+                          'регистрируете, или заведите новую карту.',
+                style: const TextStyle(fontSize: 13, color: AppColors.sub),
+              ),
+              const SizedBox(height: 12),
+              for (final p in found)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: OutlinedButton(
+                    onPressed: () => Navigator.pop(ctx, _DuplicateChoice(p)),
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: Text(
+                        '${p.fullName} · ${p.birthYear} г.р. · №${p.mrn}',
+                        style: const TextStyle(color: AppColors.ink),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
         ),
         actions: [
           TextButton(
@@ -256,12 +305,8 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
             child: const Text('Отмена'),
           ),
           TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
+            onPressed: () => Navigator.pop(ctx, const _DuplicateChoice(null)),
             child: const Text('Новая карта'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Использовать'),
           ),
         ],
       ),
@@ -313,6 +358,27 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
         final route = _routeForReferral(v.referral);
         if (route != null) context.go(route);
       }
+    } on WriteNotConfirmed catch (e) {
+      // Третий путь оплаты. В кассе и в задолженностях это предупреждение уже
+      // показывается диалогом, а здесь оставалось всплывашкой — она уедет
+      // раньше, чем кассир прочтёт главное: повторять НЕЛЬЗЯ, платёж уже в
+      // очереди и уйдёт сам. Повторное нажатие спишет с пациента дважды.
+      if (!mounted) return;
+      setState(() => _queuedOffline = true);
+      await showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Оплата не подтверждена'),
+          content: Text(e.toString()),
+          actions: [
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Понятно'),
+            ),
+          ],
+        ),
+      );
     } catch (e) {
       if (mounted) _snack(friendlyError(e), error: true);
     } finally {
@@ -889,7 +955,7 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
                     VisitTile(
                       visit: v,
                       busy: _busyId == v.id,
-                      onPay: (v.isAwaitingPayment && canPay)
+                      onPay: (v.isAwaitingPayment && canPay && !_queuedOffline)
                           ? () => _pay(v)
                           : null,
                       // Кнопки «Направить» больше нет: после оплаты переход
@@ -1093,4 +1159,16 @@ class _CancelVisitDialogState extends State<_CancelVisitDialog> {
       ],
     );
   }
+}
+
+/// Ответ диалога дедупа.
+///
+/// Нужен отдельный тип: иначе «регистрацию отменили» и «ни одна карта не
+/// подходит, заводим новую» оба приходили бы как `null`, а это два разных
+/// решения — прервать работу или продолжить.
+class _DuplicateChoice {
+  const _DuplicateChoice(this.patient);
+
+  /// Выбранная карта, либо `null` — «завести новую».
+  final Patient? patient;
 }

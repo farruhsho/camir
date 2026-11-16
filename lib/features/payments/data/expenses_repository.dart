@@ -10,6 +10,7 @@ import '../domain/cash_expense.dart';
 import '../domain/expense_category.dart';
 import 'open_shift.dart';
 import 'payments_repository.dart';
+import '../../../core/constants/period_scan.dart';
 
 /// Встроенные статьи затрат — показываются в выпадашке всегда. UI объединяет их
 /// с пользовательскими статьями из [ExpensesRepository.categories] (без
@@ -88,13 +89,17 @@ class ExpensesRepository {
 
   /// Расходы за период (обе границы включительно). Индекс `(clinic_id, day)`
   /// уже есть — диапазон по строковому ISO-дню новых индексов не требует.
-  Future<List<CashExpense>> listForPeriod(DateRange range) async {
+  Future<List<CashExpense>> listForPeriod(
+    DateRange range, {
+    int limit = kPeriodScanCeiling,
+  }) async {
     final r = range.normalized();
     final snap = await _expenses
         .where('clinic_id', isEqualTo: ClinicScope.current)
         .where('day', isGreaterThanOrEqualTo: r.fromIso)
         .where('day', isLessThanOrEqualTo: r.toIso)
         .orderBy('day', descending: true)
+        .limit(limit)
         .get();
     return _parse(snap);
   }

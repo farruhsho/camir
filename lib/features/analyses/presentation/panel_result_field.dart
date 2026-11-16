@@ -99,6 +99,11 @@ class _PanelResultFieldState extends State<PanelResultField> {
     final abnormal = filled.where((v) => v.isAbnormal).toList();
     final critical = filled.where((v) => v.isCritical).toList();
     final indexes = calcFibrosisIndexes(values: filled, age: widget.age);
+    // Почему индекса нет — говорим словами. Раньше блок просто исчезал, и
+    // врач не мог отличить «не посчитан» от «у пациента всё хорошо».
+    final gaps = indexes.isEmpty
+        ? fibrosisIndexGaps(values: filled, age: widget.age)
+        : const <String>[];
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -110,10 +115,38 @@ class _PanelResultFieldState extends State<PanelResultField> {
         if (indexes.isNotEmpty) ...[
           const SizedBox(height: 12),
           _indexes(indexes),
+        ] else if (gaps.isNotEmpty) ...[
+          const SizedBox(height: 12),
+          _gaps(gaps),
         ],
       ],
     );
   }
+
+  /// Подпись «индексы не посчитаны и вот почему».
+  ///
+  /// Цвет не красный: это не ошибка ввода, а недостающие данные, и паниковать
+  /// по этому поводу лаборанту незачем — ему нужно знать, чего донести.
+  Widget _gaps(List<String> gaps) => Container(
+    padding: const EdgeInsets.all(12),
+    decoration: BoxDecoration(
+      color: AppColors.line2,
+      borderRadius: BorderRadius.circular(AppColors.rField),
+    ),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (final g in gaps)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 2),
+            child: Text(
+              g,
+              style: const TextStyle(fontSize: 11.5, color: AppColors.sub),
+            ),
+          ),
+      ],
+    ),
+  );
 
   Widget _sexWarning() => Padding(
     padding: const EdgeInsets.only(bottom: 12),

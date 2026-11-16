@@ -40,7 +40,13 @@ service firebase.storage {
     }
 
     function isSuper() {
-      return activeStaff() && staffData().get('superuser', false) == true;
+      // Поле называется `is_superuser` — так его пишет staff_repository и так
+      // читает firestore.rules:57. Здесь годами стоял ключ `superuser`, то
+      // есть isSuper() в Storage был ВСЕГДА ложным: супер-админ не мог ни
+      // открыть, ни загрузить файл пациента, а удалить вложение не мог никто.
+      // Отсутствующий ключ в правилах — не null, а значение по умолчанию, и
+      // опечатка не падала с ошибкой, а молча запрещала.
+      return activeStaff() && staffData().get('is_superuser', false) == true;
     }
 
     function hasPerm(p) {

@@ -360,4 +360,80 @@ void main() {
       }
     });
   });
+
+  group('Почему индекс не посчитан — говорится вслух', () {
+    AnalysisValue v(String code, num value, {String? ref}) =>
+        AnalysisValue(code: code, name: code, value: value, refLabel: ref);
+
+    test('значения ОДНОЙ панели не дают FIB-4 — и это названо', () {
+      // Тромбоциты заведены в ОАК, АЛТ и АСТ — в панели печени. Значения
+      // одной записи не содержат всех трёх НИКОГДА, и раньше блок индексов
+      // просто исчезал: врач не мог отличить «не посчитан» от «всё хорошо».
+      final liverOnly = [v('ALT', 40, ref: '0–40'), v('AST', 35, ref: '0–40')];
+      expect(calcFibrosisIndexes(values: liverOnly, age: 50), isEmpty);
+      final gaps = fibrosisIndexGaps(values: liverOnly, age: 50);
+      expect(gaps, isNotEmpty);
+      expect(gaps.first, contains('тромбоциты'));
+      expect(gaps.first, contains('ОАК'));
+    });
+
+    test('все три показателя вместе — индексы считаются', () {
+      final all = [
+        v('ALT', 40, ref: '0–40'),
+        v('AST', 35, ref: '0–40'),
+        v('PLT', 200),
+      ];
+      final idx = calcFibrosisIndexes(values: all, age: 50);
+      expect(idx.map((i) => i.name), containsAll(<String>['FIB-4', 'APRI']));
+      expect(fibrosisIndexGaps(values: all, age: 50), isEmpty);
+    });
+
+    test('без возраста FIB-4 не считается, и причина отдельная', () {
+      final all = [
+        v('ALT', 40, ref: '0–40'),
+        v('AST', 35, ref: '0–40'),
+        v('PLT', 200),
+      ];
+      final gaps = fibrosisIndexGaps(values: all, age: null);
+      expect(gaps.any((g) => g.contains('возраст')), isTrue);
+      // APRI возраста не требует и считается.
+      expect(calcFibrosisIndexes(values: all, age: null).map((i) => i.name), [
+        'APRI',
+      ]);
+    });
+
+    test('без референса АСТ APRI не считается — и это названо', () {
+      final noRef = [v('ALT', 40), v('AST', 35), v('PLT', 200)];
+      final names = calcFibrosisIndexes(
+        values: noRef,
+        age: 50,
+      ).map((i) => i.name).toList();
+      expect(names, ['FIB-4'], reason: 'APRI без границы нормы не показываем');
+      expect(
+        fibrosisIndexGaps(
+          values: noRef,
+          age: 50,
+        ).any((g) => g.contains('APRI')),
+        isTrue,
+      );
+    });
+
+    test('посторонний анализ молчит, а не жалуется на нехватку', () {
+      // Подпись про индексы фиброза под посевом мочи — шум, который заставит
+      // перестать читать подписи там, где они важны.
+      expect(fibrosisIndexGaps(values: [v('WBC', 6.0)], age: 50), isEmpty);
+      expect(fibrosisIndexGaps(values: const [], age: 50), isEmpty);
+    });
+
+    test('возраст по году рождения — приближённо, но не выдуман', () {
+      final now = DateTime(2026, 8, 11);
+      expect(approximateAge(birthYear: 1980, now: now), 46);
+      // Мусор и будущее не превращаются в число: лучше без индекса, чем с
+      // индексом по выдуманному возрасту.
+      expect(approximateAge(birthYear: null, now: now), isNull);
+      expect(approximateAge(birthYear: 0, now: now), isNull);
+      expect(approximateAge(birthYear: 2030, now: now), isNull);
+      expect(approximateAge(birthYear: 2026, now: now), isNull);
+    });
+  });
 }

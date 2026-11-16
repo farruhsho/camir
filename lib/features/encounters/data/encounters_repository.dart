@@ -7,6 +7,7 @@ import '../../../core/auth/clinic_scope.dart';
 import '../../../core/utils/date_range.dart';
 import '../../audit/data/audit_repository.dart';
 import '../domain/encounter.dart';
+import '../../../core/constants/period_scan.dart';
 
 final encountersRepositoryProvider = Provider<EncountersRepository>(
   (ref) => EncountersRepository(FirebaseFirestore.instance),
@@ -182,13 +183,17 @@ class EncountersRepository {
   }
 
   /// Приёмы за период — источник отчёта по врачам и выработке.
-  Future<List<Encounter>> listForPeriod(DateRange range) async {
+  Future<List<Encounter>> listForPeriod(
+    DateRange range, {
+    int limit = kPeriodScanCeiling,
+  }) async {
     final r = range.normalized();
     final snap = await _col
         .where('clinic_id', isEqualTo: ClinicScope.current)
         .where('day', isGreaterThanOrEqualTo: r.fromIso)
         .where('day', isLessThanOrEqualTo: r.toIso)
         .orderBy('day', descending: true)
+        .limit(limit)
         .get();
     return _parse(snap);
   }
