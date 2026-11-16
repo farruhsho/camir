@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -41,6 +42,29 @@ Future<bool> clearCacheIfPending() async {
   try {
     final prefs = await SharedPreferences.getInstance();
     if (prefs.getBool(_kPendingKey) != true) return false;
+
+    // СНАЧАЛА убеждаемся, что в очереди нет НЕОТПРАВЛЕННЫХ записей.
+    //
+    // `clearPersistence()` стирает локальную базу ЦЕЛИКОМ, вместе с очередью
+    // записей, которые ещё не ушли на сервер. А система этим записям дала
+    // прямое обещание: текст `WriteNotConfirmed` говорит кассиру «запись уже
+    // поставлена в очередь и уйдёт на сервер сама, не проводите повторно».
+    // Стереть её на следующем старте — значит уничтожить платёж, который
+    // пациент уже оплатил, и сделать это молча.
+    //
+    // Приватность кэша на общем рабочем месте важна, но она НЕ СТОИТ
+    // потерянных денег пациента: при непустой очереди очистка откладывается,
+    // отметка остаётся, и попытка повторится на следующем старте — когда
+    // записи уже уйдут.
+    try {
+      await FirebaseFirestore.instance.waitForPendingWrites().timeout(
+        kPendingWritesWait,
+      );
+    } on TimeoutException {
+      debugPrint('cache_reset: очистка отложена — есть неотправленные записи');
+      return false;
+    }
+
     await FirebaseFirestore.instance.clearPersistence();
     await prefs.remove(_kPendingKey);
     return true;
@@ -51,3 +75,9 @@ Future<bool> clearCacheIfPending() async {
     return false;
   }
 }
+
+/// Сколько ждать, пока очередь записей опустеет, прежде чем отложить очистку.
+///
+/// Пять секунд: при живой связи очередь уходит почти мгновенно, а ждать
+/// дольше на старте приложения нельзя — пользователь смотрит на пустой экран.
+const Duration kPendingWritesWait = Duration(seconds: 5);

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -26,6 +27,7 @@ import '../../cabinets/data/cabinets_repository.dart';
 import '../../cabinets/domain/cabinet.dart';
 import '../../visits/domain/visit.dart';
 import '../../visits/presentation/visit_tile.dart';
+import '../../../core/utils/error_reporter.dart';
 
 /// Sentinel-значение выпадашки услуг: «своя услуга» (ввод названия + цены).
 const String _kCustomService = '__custom__';
@@ -85,12 +87,16 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
   /// id приёма, по которому сейчас выполняется действие (оплата/завершение).
   String? _busyId;
 
-  /// Платёж ушёл в офлайн-очередь и сервером не подтверждён.
+  /// Приёмы, платёж по которым ушёл в офлайн-очередь и сервером не подтверждён.
   ///
-  /// Кнопки оплаты больше не включаются: документ уже создан и уйдёт сам, а
-  /// идемпотентности у платежа нет — не дать нажать повторно — единственная
-  /// надёжная защита от двойного списания.
-  bool _queuedOffline = false;
+  /// Набор, а не один флаг: раньше один обрыв связи выключал оплату ДЛЯ ВСЕХ
+  /// приёмов до перезапуска приложения. Идемпотентности у платежа нет, поэтому
+  /// не дать нажать повторно — единственная надёжная защита от двойного
+  /// списания, но распространять её на чужие приёмы незачем.
+  ///
+  /// Это подстраховка на время, пока экран открыт; настоящая защита —
+  /// отметка приёма оплаченным, которая уходит в той же очереди.
+  final Set<String> _queuedOffline = <String>{};
 
   /// Выбранный из картотеки пациент — режим «приём для уже зарегистрированного».
   /// `null` — обычный режим регистрации нового пациента (идентичность вводится
@@ -369,8 +375,35 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
       // показывается диалогом, а здесь оставалось всплывашкой — она уедет
       // раньше, чем кассир прочтёт главное: повторять НЕЛЬЗЯ, платёж уже в
       // очереди и уйдёт сам. Повторное нажатие спишет с пациента дважды.
+      //
+      // ПРИЁМ ВСЁ РАВНО ПОМЕЧАЕМ ОПЛАЧЕННЫМ. Платёж лёг в очередь и уйдёт
+      // сам — значит и отметка приёма должна уйти следом (Firestore сохраняет
+      // порядок записей одного клиента). Без этого приём навсегда оставался
+      // бы «ждёт оплаты»: кассир после перезапуска увидел бы его в очереди на
+      // оплату и списал бы с пациента ВТОРОЙ раз — ровно то, от чего
+      // предупреждает диалог.
+      //
+      // Отметка идёт без ожидания подтверждения: ждать второй раз незачем,
+      // связи по-прежнему нет, а запись уже в той же очереди.
+      unawaited(
+        ref
+            .read(visitRepositoryProvider)
+            .markPaid(v.id)
+            .catchError(
+              (Object err) => unawaited(
+                reportError(
+                  err,
+                  module: 'reception',
+                  operation: 'mark_paid_offline',
+                ),
+              ),
+            ),
+      );
+      ref.invalidate(todayVisitsProvider);
       if (!mounted) return;
-      setState(() => _queuedOffline = true);
+      // Блокируем ЭТОТ приём, а не кассу целиком: раньше один обрыв связи
+      // выключал оплату для всех приёмов до перезапуска приложения.
+      setState(() => _queuedOffline.add(v.id));
       await showDialog<void>(
         context: context,
         barrierDismissible: false,
@@ -1013,7 +1046,10 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
                     VisitTile(
                       visit: v,
                       busy: _busyId == v.id,
-                      onPay: (v.isAwaitingPayment && canPay && !_queuedOffline)
+                      onPay:
+                          (v.isAwaitingPayment &&
+                              canPay &&
+                              !_queuedOffline.contains(v.id))
                           ? () => _pay(v)
                           : null,
                       // Кнопки «Направить» больше нет: после оплаты переход

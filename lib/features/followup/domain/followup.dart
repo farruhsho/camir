@@ -30,6 +30,14 @@ enum FollowUpKind {
   /// АФП-скрининг гепатоцеллюлярной карциномы при выраженном фиброзе.
   afpScreening,
 
+  /// Повтор эластометрии: последняя серия не годится для вывода стадии.
+  ///
+  /// Отдельный вид, а не «просроченная эластометрия», потому что причина
+  /// другая и срок другой: исследование СДЕЛАНО, но IQR/Med вышел за 30 % —
+  /// асцит, ожирение, узкие межрёберья. Ждать год до планового контроля
+  /// нельзя: именно по стадии решают, нужен ли пациенту скрининг рака печени.
+  unreliableElastography,
+
   /// SVR12 — ПЦР через 12 недель после окончания противовирусной терапии.
   ///
   /// Единственная точка, которая не выводится из истории анализов: она
@@ -46,6 +54,8 @@ extension FollowUpKindInfo on FollowUpKind {
     FollowUpKind.viralLoad => 'Контроль вирусной нагрузки (ПЦР)',
     FollowUpKind.transaminases => 'Контроль АЛТ/АСТ',
     FollowUpKind.afpScreening => 'АФП-скрининг ГЦК',
+    FollowUpKind.unreliableElastography =>
+      'Повтор эластометрии — серия ненадёжна',
     FollowUpKind.svr12 => 'ПЦР SVR12 — подтверждение излечения',
   };
 
@@ -59,6 +69,10 @@ extension FollowUpKindInfo on FollowUpKind {
     FollowUpKind.viralLoad => 6,
     FollowUpKind.transaminases => 6,
     FollowUpKind.afpScreening => 6,
+    // Повтор зовут сразу: исследование уже сделано, но стадию по нему вывести
+    // нельзя, а от стадии зависит показание к скринингу ГЦК. Ноль означает
+    // «срок наступил в день исследования».
+    FollowUpKind.unreliableElastography => 0,
     // SVR12 не «через N месяцев после прошлого раза»: его дата берётся из
     // курса терапии (окончание + 12 недель), а не считается от предыдущего
     // анализа. Значение здесь техническое и в расчёте не участвует.
@@ -168,6 +182,7 @@ class PatientObservations {
     this.phone,
     this.lastElastographyIso,
     this.lastFibrosisLsm,
+    this.unreliableElastographyIso,
     this.lastFibrosisStage,
     this.lastViralLoadIso,
     this.lastTransaminaseIso,
@@ -183,6 +198,10 @@ class PatientObservations {
   /// Стадия последнего фиброскана (`F0-F1`…`F4`) — от неё зависит, нужен ли
   /// АФП-скрининг.
   final String? lastFibrosisStage;
+
+  /// Дата последней эластометрии, серия которой НЕ ГОДИТСЯ для вывода стадии
+  /// (IQR/Med > 30 %). `null` — последняя серия надёжна.
+  final String? unreliableElastographyIso;
 
   /// Жёсткость печени (кПа) последней эластометрии.
   ///
@@ -302,6 +321,12 @@ List<FollowUpTask> buildFollowUpTasks(
           ? null
           : 'последняя стадия ${p.lastFibrosisStage}',
     );
+    // Последняя серия ненадёжна — зовём на повтор немедленно, не дожидаясь
+    // планового года: без стадии не возникает показания к скринингу ГЦК.
+    final bad = p.unreliableElastographyIso;
+    if (bad != null) {
+      consider(p, FollowUpKind.unreliableElastography, bad);
+    }
     consider(p, FollowUpKind.viralLoad, p.lastViralLoadIso);
     consider(p, FollowUpKind.transaminases, p.lastTransaminaseIso);
 
@@ -369,20 +394,30 @@ List<PatientObservations> collectObservations({
     // не везде, и это был пропуск той же правки.
     if (f.voided) continue;
     final a = accFor(id, fallbackName: f.fullName);
+    final reliable = isFibroStageDerivable(f.iqrMed);
+
+    // ДАТА последней эластометрии — по любой непогашенной записи: исследование
+    // состоялось, и плановый отсчёт идёт от него.
     if (_isNewer(f.date, a.elastography)) {
       a.elastography = f.date;
-      final lsm = f.lsm;
-      // Стадия выставляется ТОЛЬКО по надёжной серии. При IQR/Med > 30 %
-      // измерение жёсткости клинически не трактуют, а здесь оно управляло
-      // показанием к скринингу рака печени. Ненадёжный скан даёт `null` —
-      // «стадия неизвестна», а не «фиброза нет»: первое вернёт пациента на
-      // повторное исследование, второе тихо снимет его с наблюдения.
-      // Число сохраняем рядом с подписью: показание к скринингу решается им.
-      a.lsm = isFibroStageDerivable(f.iqrMed) ? lsm : null;
-      a.stage =
-          (lsm != null && stageOf != null && isFibroStageDerivable(f.iqrMed))
-          ? stageOf(lsm)
-          : null;
+      // Ненадёжная последняя серия — сама по себе повод позвать на повтор.
+      // Раньше этого не было: обещание «вернёт пациента на повторное
+      // исследование» жило в комментарии, а кода за ним не стояло.
+      a.unreliableScan = reliable ? null : f.date;
+    }
+
+    // СТАДИЯ — только по надёжной серии, и считается ОТДЕЛЬНОЙ датой.
+    //
+    // Раньше стадия писалась в той же ветке, что и дата, то есть более свежий
+    // НЕНАДЁЖНЫЙ скан затирал стадию предыдущего надёжного: пациент с циррозом
+    // приходил на контроль, серия выходила с IQR/Med 35 % — и он молча
+    // пропадал из АФП-скрининга ГЦК до следующего планового напоминания через
+    // год. Для наблюдения за раком печени это худший возможный исход.
+    final lsm = f.lsm;
+    if (reliable && lsm != null && _isNewer(f.date, a.stageDate)) {
+      a.stageDate = f.date;
+      a.lsm = lsm;
+      a.stage = stageOf == null ? null : stageOf(lsm);
     }
   }
 
@@ -391,7 +426,12 @@ List<PatientObservations> collectObservations({
     if (id == null || id.isEmpty) continue;
     // Пустой результат — исследование назначено, но не выполнено: как точка
     // отсчёта наблюдения оно не годится.
-    if (!r.hasResult) continue;
+    //
+    // Погашенная запись не годится тоже: она аннулирована как ошибочная, и
+    // считать её последним контролем значит отложить настоящий вызов
+    // пациента на полгода. Для фиброскана этот фильтр добавили, а для
+    // анализов пропустили — в домене для обоих есть `isUsable`.
+    if (!r.isUsable) continue;
     final a = accFor(id, fallbackName: r.fullName, fallbackPhone: r.phone);
     final t = r.analysisType.toUpperCase();
     if (t.contains('ПЦР')) {
@@ -414,6 +454,7 @@ List<PatientObservations> collectObservations({
         lastElastographyIso: e.value.elastography,
         lastFibrosisStage: e.value.stage,
         lastFibrosisLsm: e.value.lsm,
+        unreliableElastographyIso: e.value.unreliableScan,
         lastViralLoadIso: e.value.viralLoad,
         lastTransaminaseIso: e.value.transaminases,
         lastAfpIso: e.value.afp,
@@ -426,6 +467,15 @@ class _Acc {
   final String name;
   final String? phone;
   String? elastography;
+
+  /// Дата последней НАДЁЖНОЙ серии — отдельно от даты последнего скана.
+  /// Стадия принадлежит ей, а не самому свежему исследованию.
+  String? stageDate;
+
+  /// Дата последней эластометрии, по которой стадию вывести НЕЛЬЗЯ.
+  /// `null` — последняя серия надёжна.
+  String? unreliableScan;
+
   String? stage;
 
   /// Жёсткость последней НАДЁЖНОЙ эластометрии (кПа). Ненадёжная серия и

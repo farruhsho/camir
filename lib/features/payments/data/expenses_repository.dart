@@ -144,7 +144,7 @@ class ExpensesRepository {
       clinicId: ClinicScope.current,
       day: day,
     );
-    final ref = await _expenses.add(<String, dynamic>{
+    final ref = await addConfirmed(_expenses, <String, dynamic>{
       'clinic_id': ClinicScope.current,
       'amount': amount,
       'category': cat,
@@ -155,10 +155,9 @@ class ExpensesRepository {
       'payroll_run_id': ?_blankToNull(payrollRunId),
       'created_by': uid,
       'created_at': FieldValue.serverTimestamp(),
-    });
+    }, what: 'расход');
     // Расход наличными уменьшает ящик так же, как изъятие: неподтверждённая
     // запись превратится в недостачу при сверке смены.
-    await awaitServerAck(ref, what: 'расход');
     await logAudit(
       module: 'payments',
       entity: 'cash_expense',

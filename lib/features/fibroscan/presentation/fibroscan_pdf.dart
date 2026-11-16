@@ -96,10 +96,15 @@ Future<void> printFibroscanReport(
   // У записей до появления снимка его нет — тогда значение выведено по
   // СЕГОДНЯШНИМ порогам, и на бланке это сказано прямо.
   final derivedLive = lsm != null && !stageView.fromSnapshot;
-  final stageNote = lsm != null
+  // Расшифровку бэнда берём ТОЛЬКО когда стадия выведена по живому
+  // справочнику. У записи со снимком она относилась бы к сегодняшним
+  // порогам, а подпись рядом — к зафиксированным: в одной фразе склеивались
+  // два разных справочника, и врач читал «F2 (9.5–12.5 кПа)», где диапазон
+  // от другой шкалы.
+  final stageNote = (lsm != null && !stageView.fromSnapshot)
       ? _bandNote(lsm, refs, kFibroKindFibrosis)
       : null;
-  final gradeNote = cap != null
+  final gradeNote = (cap != null && !gradeView.fromSnapshot)
       ? _bandNote(cap, refs, kFibroKindSteatosis)
       : null;
 

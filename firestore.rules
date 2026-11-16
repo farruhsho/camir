@@ -1051,6 +1051,20 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    // ---- справочник специалистов (зеркало staff без чувствительных полей) ----
+    // Выбор исполнителя при оплате нужен кассиру и ресепшену — только у них
+    // есть `payments.create`. Читать `staff` им нельзя: там права, супер-флаг
+    // и ПРОЦЕНТ ЗАРПЛАТЫ, а правила не умеют отдавать часть полей. Поэтому
+    // здесь лежит ровно то, что нужно списку: кто, как зовут, в какой роли,
+    // работает ли. Пишет только тот, кто управляет персоналом.
+    match /specialists/{uid} {
+      allow read: if (hasPerm('payments.create') || hasPerm('dashboard.view'))
+        && (sameClinic() || isPlatform());
+      allow write: if (isSuper() || isPlatform())
+        && (request.resource.data.get('clinic_id', myClinic()) == myClinic()
+            || isPlatform());
+    }
+
     // ---- журнал выдачи печатных бланков ----
     // Запись о том, что бланк с таким номером выдан: по ней сверяют
     // предъявленный документ. Без неё номер на бланке и в QR не с чем было
@@ -1146,7 +1160,13 @@ service cloud.firestore {
                            'updated_by'])
             // Документ Firestore ограничен 1 MiB; факсимиле не должно
             // превращать профиль в файловое хранилище.
-            && request.resource.data.get('signature_png', '').size() < 262144);
+            // `.get(ключ, умолчание)` отдаёт умолчание, только когда ключа
+            // НЕТ. Ключ со значением `null` вернёт `null`, а `null.size()` —
+            // ошибка вычисления, то есть отказ. Клиент пишет именно
+            // `signature_png: null`, когда факсимиле стирают: врач не мог ни
+            // стереть подпись, ни сохранить должность для бланка.
+            && (request.resource.data.get('signature_png', null) == null
+                || request.resource.data.signature_png.size() < 262144));
       allow delete: if isPlatform()
         || (isSuper() && resource.data.clinic_id == myClinic());
     }
@@ -1170,9 +1190,14 @@ service cloud.firestore {
       // тогда клиент пишет uid. Врать можно только ЧУЖИМ именем.
       allow create: if isActive()
         && request.resource.data.created_by == request.auth.uid
+        // Сравниваем с ОБРЕЗАННЫМ именем: клиент пишет `full_name.trim()`
+        // (audit_repository), а в профиле строка может лежать с пробелами по
+        // краям — тогда посимвольное сравнение не сходилось и КАЖДАЯ запись
+        // журнала молча отвергалась. Журнал аудита пишется best-effort и
+        // ошибку глотает, поэтому пропажа была бы не видна никому.
         && (request.resource.data.get('created_by_name', '') == ''
             || request.resource.data.get('created_by_name', '')
-                 == staffData().get('full_name', '')
+                 == staffData().get('full_name', '').trim()
             || request.resource.data.get('created_by_name', '')
                  == request.auth.uid)
         && createSameClinic();

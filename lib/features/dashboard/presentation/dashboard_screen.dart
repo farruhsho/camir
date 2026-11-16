@@ -129,19 +129,25 @@ class _KpiGrid extends StatelessWidget {
         label: 'Приход сегодня',
         accent: true,
       ),
+      // Эти три показателя тоже считаются из выручки и кассы. Плашка внизу
+      // обещает дословно: «показатели по этим разделам помечены прочерком —
+      // это НЕ ноль», а прочерк стоял только у прихода: остальные печатали
+      // число по непрочитанным данным и тем самым обесценивали саму плашку.
       KpiCard(
         icon: Icons.account_balance_wallet_outlined,
-        value: _som(data.inDrawer),
+        value: _money(data.inDrawer, DashboardRepository.sCash),
         label: data.hasOpenShift ? 'В кассе (наличные)' : 'Наличные за день',
       ),
       KpiCard(
         icon: Icons.receipt_long_outlined,
-        value: formatInt(data.paymentsCountToday),
+        value: data.failed(DashboardRepository.sRevenue)
+            ? '—'
+            : formatInt(data.paymentsCountToday),
         label: 'Платежей',
       ),
       KpiCard(
         icon: Icons.calculate_outlined,
-        value: _som(data.averageCheck),
+        value: _money(data.averageCheck, DashboardRepository.sRevenue),
         label: 'Средний чек',
       ),
       KpiCard(

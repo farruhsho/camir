@@ -1,3 +1,4 @@
+import 'analysis_record.dart';
 import 'dart:math' as math;
 
 import '../../analysis_types/domain/cbc_panel.dart';
@@ -267,4 +268,89 @@ int? approximateAge({required int? birthYear, required DateTime now}) {
   }
   final age = now.year - birthYear;
   return age <= 0 ? null : age;
+}
+
+/// Входные значения для индексов фиброза, СОБРАННЫЕ ИЗ НЕСКОЛЬКИХ ЗАПИСЕЙ.
+///
+/// ЗАЧЕМ ЭТО ВООБЩЕ ЕСТЬ. FIB-4 требует АСТ, АЛТ, тромбоциты и возраст. В
+/// справочнике клиники тромбоциты живут в панели ОАК, а АЛТ и АСТ — в панели
+/// «Биохимия печени»: значений ОДНОЙ записи никогда не хватает. Пока оба
+/// вызывающих кормили функцию значениями одной записи, FIB-4 не показывался
+/// НИ РАЗУ — при том что подпись на экране велела врачу «сдать обе панели»,
+/// как будто после этого индекс появится.
+///
+/// Здесь значения берутся из истории пациента: по каждому коду — самое свежее
+/// значение НЕ ПОЗЖЕ опорной даты и не старше [kFibrosisInputWindowDays].
+/// Окно нужно, потому что индекс из АСТ этого месяца и тромбоцитов
+/// прошлогодних не означает ничего: показатели меняются, а формула
+/// предполагает, что они сняты примерно одновременно.
+class FibrosisInputs {
+  const FibrosisInputs({required this.values, required this.sources});
+
+  /// Собранные значения — вход [calcFibrosisIndexes].
+  final List<AnalysisValue> values;
+
+  /// Код показателя → дата записи, из которой он взят. Нужен экрану: если
+  /// значения из разных дней, это обязано быть сказано вслух.
+  final Map<String, String> sources;
+
+  /// Взяты ли все показатели из одного дня.
+  bool get sameDay => sources.values.toSet().length <= 1;
+
+  /// Самая ранняя дата среди использованных — по ней видно разброс.
+  String? get earliest =>
+      sources.isEmpty ? null : (sources.values.toList()..sort()).first;
+
+  String? get latest =>
+      sources.isEmpty ? null : (sources.values.toList()..sort()).last;
+}
+
+/// Окно, внутри которого показатели считаются снятыми «примерно вместе».
+///
+/// 90 дней — обычный интервал контроля при хроническом гепатите: значения из
+/// одного такого окна клинически сопоставимы, из разных — уже нет.
+const int kFibrosisInputWindowDays = 90;
+
+/// Собирает вход индексов из истории анализов пациента.
+///
+/// [records] — записи пациента (погашенные отсеиваются). [asOfIso] — опорная
+/// дата: для детального листа это дата показываемой записи, чтобы архивный
+/// анализ не «дособирался» сегодняшними значениями.
+FibrosisInputs collectFibrosisInputs({
+  required List<AnalysisRecord> records,
+  required String asOfIso,
+}) {
+  const codes = <String>['AST', 'ALT', 'PLT'];
+  final best = <String, ({AnalysisValue value, String date})>{};
+
+  for (final r in records) {
+    if (!r.isUsable) continue;
+    // Будущее относительно опорной даты не берём: индекс архивной записи не
+    // должен зависеть от анализов, сданных позже неё.
+    if (r.date.compareTo(asOfIso) > 0) continue;
+    if (_daysBetweenIso(r.date, asOfIso) > kFibrosisInputWindowDays) continue;
+
+    for (final v in r.results) {
+      final code = v.code.toUpperCase();
+      if (!codes.contains(code) || !v.hasValue) continue;
+      final cur = best[code];
+      // Свежее — лучше: ближе к опорной дате.
+      if (cur == null || r.date.compareTo(cur.date) > 0) {
+        best[code] = (value: v, date: r.date);
+      }
+    }
+  }
+
+  return FibrosisInputs(
+    values: [for (final e in best.values) e.value],
+    sources: {for (final e in best.entries) e.key: e.value.date},
+  );
+}
+
+/// Разница в днях между двумя ISO-датами (`YYYY-MM-DD`), по модулю.
+int _daysBetweenIso(String a, String b) {
+  final da = DateTime.tryParse(a);
+  final db = DateTime.tryParse(b);
+  if (da == null || db == null) return 1 << 30;
+  return da.difference(db).inDays.abs();
 }

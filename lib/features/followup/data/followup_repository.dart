@@ -9,6 +9,7 @@ import '../../therapy/data/courses_repository.dart';
 import '../../therapy/domain/treatment_course.dart';
 import '../domain/followup.dart';
 import '../../../core/utils/error_reporter.dart';
+import '../../../core/constants/period_scan.dart';
 
 /// Насколько глубоко смотрим в прошлое, собирая последние наблюдения.
 ///
@@ -40,22 +41,38 @@ class FollowUpRepository {
       today,
     );
 
+    // Источники, которые не прочитались ИЛИ прочитались не полностью. Пустой
+    // recall-лист и recall-лист, собранный не из всех источников, выглядят
+    // одинаково — и читаются как «все контроли в срок». Для списка, по
+    // которому ВОЗВРАЩАЮТ пациентов на контрольный ПЦР и АФП-скрининг, это
+    // худший из возможных ответов.
+    final failed = <String>[];
+
+    // Окно recall — 24 месяца, а выборка ограничена потолком и отдаёт САМЫЕ
+    // СВЕЖИЕ записи. Для recall-листа это ровно наоборот тому, что нужно:
+    // отбрасываются самые старые, то есть пациенты, которых не видели дольше
+    // всех, — именно те, ради кого список и существует. Молчать об этом
+    // нельзя: пустая строка в списке читается как «все контроли в срок».
     final analyses = await _ref
         .read(analysesRepositoryProvider)
         .listForPeriod(range);
+    if (analyses.length >= kPeriodScanCeiling) {
+      failed.add(
+        'история анализов (прочитаны только последние '
+        '$kPeriodScanCeiling записей — самые давние пациенты могли не попасть '
+        'в список)',
+      );
+    }
     final fibroscans = await _ref
         .read(fibroscanRepositoryProvider)
         .listForPeriod(range.fromIso, range.toIso);
+    if (fibroscans.length >= kPeriodScanCeiling) {
+      failed.add('история фибросканов (прочитаны не все записи)');
+    }
 
     // Справочник референсов нужен, чтобы определить стадию фиброза: от неё
     // зависит показание к АФП-скринингу. Если он недоступен, стадию НЕ
     // выдумываем — просто не будет задач на скрининг.
-    // Источники, которые не прочитались. Пустой recall-лист и recall-лист,
-    // собранный не из всех источников, выглядят одинаково — и читаются как
-    // «все контроли в срок». Для списка, по которому ВОЗВРАЩАЮТ пациентов на
-    // контрольный ПЦР и АФП-скрининг, это худший из возможных ответов.
-    final failed = <String>[];
-
     List<FibroRef> refs = const <FibroRef>[];
     try {
       refs = await _ref.read(fibroscanRefsRepositoryProvider).list();

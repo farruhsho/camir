@@ -61,7 +61,7 @@ class InvoicesRepository {
 
     final uid = FirebaseAuth.instance.currentUser?.uid;
     final name = patientName.trim().isEmpty ? 'Без карты' : patientName.trim();
-    final ref = await _col.add(<String, dynamic>{
+    final ref = await addConfirmed(_col, <String, dynamic>{
       'clinic_id': ClinicScope.current,
       'patient_id': ?patientId,
       'patient_name': name,
@@ -76,10 +76,9 @@ class InvoicesRepository {
       'note': ?_trimmedOrNull(note),
       'created_by': uid,
       'created_at': FieldValue.serverTimestamp(),
-    });
+    }, what: 'счёт');
     // Счёт — обязательство пациента; неподтверждённый счёт нельзя выдавать
     // за выставленный, иначе долг разойдётся с тем, что видит пациент.
-    await awaitServerAck(ref, what: 'счёт');
     await logAudit(
       module: 'payments',
       entity: 'invoice',
@@ -98,9 +97,20 @@ class InvoicesRepository {
   /// список должников открывают целиком, и запрос на счёт превратил бы экран
   /// в десятки обращений.
   Future<List<InvoiceBalance>> outstanding() async {
+    // Счета берутся НЕ ТОЛЬКО со статусом `open`.
+    //
+    // `outstandingDebts` специально переписан так, чтобы долг определялся
+    // арифметикой (`paid` против `total`), а не флагом: счёт, закрытый
+    // оплатой, по которой потом оформили возврат, обязан вернуться в долги —
+    // деньги пациенту отдали, услуга осталась неоплаченной. Но сюда правка не
+    // дошла, и запрос по-прежнему отсекал такие счета ДО расчёта: исправление
+    // не доходило до экрана вообще.
+    //
+    // Аннулированные отсекаем в запросе — они долгом не станут никогда, и
+    // тащить их через сеть незачем.
     final invSnap = await _col
         .where('clinic_id', isEqualTo: ClinicScope.current)
-        .where('status', isEqualTo: kInvoiceOpen)
+        .where('status', whereIn: <String>[kInvoiceOpen, kInvoicePaid])
         .get();
     final invoices = invSnap.docs
         .map((d) => Invoice.fromMap({...d.data(), 'id': d.id}))

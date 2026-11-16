@@ -118,18 +118,17 @@ class CashRepository {
       throw StateError('Смена уже открыта');
     }
     final uid = FirebaseAuth.instance.currentUser?.uid;
-    final ref = await _shifts.add(<String, dynamic>{
+    final ref = await addConfirmed(_shifts, <String, dynamic>{
       'clinic_id': ClinicScope.current,
       'day': PaymentsRepository.todayIso(),
       'opening_amount': openingAmount,
       'status': kShiftOpen,
       'opened_by': uid,
       'opened_at': FieldValue.serverTimestamp(),
-    });
+    }, what: 'открытие смены');
     // Открытие смены — основание для всей дневной сверки. Неподтверждённая
     // смена существует только на этом устройстве, и платежи, которые к ней
     // привяжутся, на сервере окажутся без смены.
-    await awaitServerAck(ref, what: 'открытие смены');
     await logAudit(
       module: 'payments',
       entity: 'cash_shift',
@@ -170,7 +169,7 @@ class CashRepository {
         'опишите причину — она останется в журнале смены.',
       );
     }
-    await _shifts.doc(shiftId).update(<String, dynamic>{
+    await updateConfirmed(_shifts.doc(shiftId), <String, dynamic>{
       'status': kShiftClosed,
       'counted_amount': countedAmount,
       'expected_amount': expectedAmount,
@@ -179,11 +178,7 @@ class CashRepository {
       'closed_at': FieldValue.serverTimestamp(),
       if (fiscalGapCount > 0) 'fiscal_gap_count': fiscalGapCount,
       if (fiscalGapCount > 0) 'fiscal_gap_reason': fiscalGapReason!.trim(),
-    });
-    // Закрытие фиксирует недостачу или излишек. Неподтверждённое закрытие
-    // оставляет смену открытой на сервере, а кассир уже ушёл, посчитав день
-    // закрытым.
-    await awaitServerAck(_shifts.doc(shiftId), what: 'закрытие смены');
+    }, what: 'закрытие смены');
     final diffLabel = difference == 0
         ? 'касса сходится'
         : difference > 0
@@ -278,7 +273,7 @@ class CashRepository {
       clinicId: ClinicScope.current,
       day: day,
     );
-    final ref = await _withdrawals.add(<String, dynamic>{
+    final ref = await addConfirmed(_withdrawals, <String, dynamic>{
       'clinic_id': ClinicScope.current,
       'amount': amount,
       if (r.isNotEmpty) 'reason': r,
@@ -286,10 +281,9 @@ class CashRepository {
       'shift_id': ?shiftId,
       'created_by': uid,
       'created_at': FieldValue.serverTimestamp(),
-    });
+    }, what: 'изъятие');
     // Изъятие — наличные, физически вынутые из ящика. Неподтверждённое
     // изъятие даст недостачу при сверке: деньги ушли, записи на сервере нет.
-    await awaitServerAck(ref, what: 'изъятие');
     await logAudit(
       module: 'payments',
       entity: 'cash_withdrawal',

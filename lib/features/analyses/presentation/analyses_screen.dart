@@ -32,6 +32,7 @@ import 'analysis_pdf.dart';
 import 'panel_result_field.dart';
 import '../../../core/constants/period_scan.dart';
 import '../../../core/utils/date_range.dart';
+import '../../../core/utils/error_reporter.dart';
 
 /// Модуль «Анализы» (лабораторные исследования — ОАК, биохимия, маркеры
 /// вирусных гепатитов, ПЦР …). Запись = пациент (ФИО, год рождения, телефон) +
@@ -334,6 +335,42 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
   /// Открывает единый детальный просмотр записи (все поля + референс + оценка).
   /// Внизу — действия «Печать/Экспорт», «Изменить», «Погасить».
   Future<void> _openDetail(AnalysisRecord r, AnalysisType? type) async {
+    // ВХОД ИНДЕКСОВ СОБИРАЕТСЯ ИЗ ИСТОРИИ ПАЦИЕНТА, а не из одной записи.
+    //
+    // FIB-4 требует АСТ, АЛТ и тромбоциты вместе, но тромбоциты заведены в
+    // панели ОАК, а АЛТ/АСТ — в «Биохимии печени»: значений одной записи не
+    // хватает НИКОГДА. Пока сюда подавались `r.results`, индекс не
+    // показывался ни разу — при том что подпись ниже велела врачу «сдать обе
+    // панели», как будто после этого он появится.
+    //
+    // Опорная дата — дата ПОКАЗЫВАЕМОЙ записи: архивный анализ не должен
+    // дособираться сегодняшними значениями, иначе его индекс менялся бы со
+    // временем сам по себе.
+    var fib = FibrosisInputs(values: r.results, sources: const {});
+    final pid = r.patientId;
+    if (pid != null && pid.isNotEmpty) {
+      try {
+        final history = await ref
+            .read(analysesRepositoryProvider)
+            .listForPatient(pid, fullName: r.fullName);
+        fib = collectFibrosisInputs(records: history, asOfIso: r.date);
+      } catch (e) {
+        // История не прочиталась — считаем по одной записи, как раньше.
+        // Молчать об этом нельзя только если индекс из-за этого не вышел;
+        // текст нехватки ниже это и скажет.
+        await reportError(e, module: 'analyses', operation: 'fibrosis_inputs');
+      }
+    }
+    if (!mounted) return;
+
+    // Возраст — НА ДАТУ АНАЛИЗА, а не на сегодня: FIB-4 линеен по возрасту, и
+    // счёт «на сегодня» заставлял индекс архивной записи расти каждый год сам
+    // по себе, меняя трактовку уже выданного результата.
+    final asOf = DateTime.tryParse(r.date) ?? DateTime.now();
+    final age = approximateAge(birthYear: r.birthYear, now: asOf);
+    final indexes = calcFibrosisIndexes(values: fib.values, age: age);
+    final gaps = fibrosisIndexGaps(values: fib.values, age: age);
+
     final flag = resultFlag(r.result, type);
     final reference = referenceRange(type);
     final hasResult = (r.result ?? '').trim().isNotEmpty;
@@ -388,37 +425,28 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
               'Есть критические значения — срочная консультация врача',
               strong: true,
             ),
-          // Возраст — ПРИБЛИЖЁННЫЙ, по году рождения: точной даты в записи
-          // анализа нет. Раньше здесь стоял `age: null`, и FIB-4 не считался
-          // никогда — у него возраст в числителе, и без него функция выходит
-          // в null. Погрешность до года даёт единицы процентов, и это честнее,
-          // чем не показать индекс вовсе; приближённость подписана.
-          for (final i in calcFibrosisIndexes(
-            values: r.results,
-            age: approximateAge(birthYear: r.birthYear, now: DateTime.now()),
-          ))
+          for (final i in indexes)
             DetailRow(i.name, '${i.display} — ${i.band.label}'),
           // Оговорка (например «индекс валидирован для 35–75 лет») идёт
           // отдельной строкой, а не хвостом к значению: её должно быть видно
           // так же отчётливо, как само число.
-          for (final i in calcFibrosisIndexes(
-            values: r.results,
-            age: approximateAge(birthYear: r.birthYear, now: DateTime.now()),
-          ).where((i) => i.caveat != null))
+          for (final i in indexes.where((i) => i.caveat != null))
             DetailRow('${i.name} — оговорка', i.caveat!),
-          if (calcFibrosisIndexes(
-            values: r.results,
-            age: approximateAge(birthYear: r.birthYear, now: DateTime.now()),
-          ).isNotEmpty)
+          if (indexes.isNotEmpty) ...[
             const DetailRow(
               'Возраст для индекса',
-              'взят по году рождения (±1 год)',
+              'взят по году рождения на дату анализа (±1 год)',
             ),
-          for (final g in fibrosisIndexGaps(
-            values: r.results,
-            age: approximateAge(birthYear: r.birthYear, now: DateTime.now()),
-          ))
-            DetailRow('Индексы фиброза', g),
+            // Показатели из РАЗНЫХ дней — это оговорка, а не мелочь: формула
+            // предполагает, что они сняты примерно одновременно.
+            if (!fib.sameDay && fib.earliest != null)
+              DetailRow(
+                'Показатели для индекса',
+                'собраны из анализов за '
+                    '${_dmyFromIso(fib.earliest!)} – ${_dmyFromIso(fib.latest!)}',
+              ),
+          ],
+          for (final g in gaps) DetailRow('Индексы фиброза', g),
         ] else ...[
           DetailRow(
             'Результат',

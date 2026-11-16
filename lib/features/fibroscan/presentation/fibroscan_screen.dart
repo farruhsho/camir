@@ -499,8 +499,22 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
     // записи. Без него стадия выводилась бы из живого справочника при каждом
     // показе, и правка порога переписывала бы уже выданные заключения:
     // пациент держит бланк с F2, система показывает F3.
-    final liveRefs =
-        ref.read(fibroRefsProvider).valueOrNull ?? const <FibroRef>[];
+    // Справочник обязан быть ЗАГРУЖЕН. Пустой список `stageForLsm` молча
+    // подменяет порогами ПО УМОЛЧАНИЮ (`kDefaultFibroRefs`), и в снимок —
+    // который потом не переписывается никогда — попала бы стадия по чужой
+    // шкале. Клиника, настроившая свои границы, получила бы заключения по
+    // стандартным, и отличить их было бы нечем.
+    final refsAsync = ref.read(fibroRefsProvider);
+    final liveRefs = refsAsync.valueOrNull ?? const <FibroRef>[];
+    if ((lsm != null || cap != null) && liveRefs.isEmpty) {
+      _snack(
+        'Справочник порогов не загружен — заключение зафиксировать нельзя: '
+        'стадия вышла бы по стандартной шкале, а не по вашей. Обновите экран '
+        'и повторите.',
+        error: true,
+      );
+      return;
+    }
     final stageSnapshot = lsm == null ? null : stageForLsm(lsm, liveRefs);
     final steatosisSnapshot = cap == null ? null : gradeForCap(cap, liveRefs);
 
@@ -1008,7 +1022,21 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
                   color: AppColors.sub,
                 ),
                 onSelected: (v) {
-                  if (v == 'print') _printReport(r, refs);
+                  // Погашенная запись аннулирована как ошибочная: печатать её
+                  // как действующее заключение нельзя — пациент унесёт бланк,
+                  // по которому назначают противовирусную терапию, и ничто на
+                  // бумаге не скажет, что он отозван.
+                  if (v == 'print') {
+                    if (r.voided) {
+                      _snack(
+                        'Запись погашена — заключение по ней не выдаётся. '
+                        'Если нужен бланк, заведите новое исследование.',
+                        error: true,
+                      );
+                    } else {
+                      _printReport(r, refs);
+                    }
+                  }
                   if (v == 'edit') _startEdit(r);
                   if (v == 'void') _confirmVoid(r);
                 },

@@ -1,3 +1,4 @@
+import 'package:cadmir/features/fibroscan/domain/fibroscan_record.dart';
 import 'package:cadmir/features/followup/domain/followup.dart';
 import 'package:cadmir/features/therapy/domain/treatment_course.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -99,6 +100,115 @@ void main() {
       final svr = done.where((p) => p.kind == kPointSvr12).toList();
       expect(svr.length, 1);
       expect(svr.first.dueIso, '2026-07-13');
+    });
+  });
+
+  group('Ненадёжный скан не стирает стадию', () {
+    FibroscanRecord scan({
+      required String id,
+      required String date,
+      required num lsm,
+      num? iqrMed,
+      bool voided = false,
+    }) => FibroscanRecord(
+      id: id,
+      patientId: 'p1',
+      fullName: 'Иванов',
+      birthYear: 1970,
+      date: date,
+      diagnosis: 'ХГC',
+      lsm: lsm,
+      iqrMed: iqrMed,
+      voided: voided,
+    );
+
+    String stageOf(num lsm) => lsm >= 12.5 ? 'F4' : (lsm >= 9.5 ? 'F3' : 'F1');
+
+    test('свежая плохая серия НЕ затирает стадию прошлой надёжной', () {
+      // Пациент с циррозом приходит на контроль, у него асцит, серия выходит
+      // с IQR/Med 35 %. Пока стадия писалась в той же ветке, что и дата, он
+      // молча пропадал из АФП-скрининга ГЦК до следующего планового
+      // напоминания через год — худший исход для наблюдения за раком печени.
+      final obs = collectObservations(
+        analyses: const [],
+        fibroscans: [
+          scan(id: 'a', date: '2025-06-01', lsm: 18.0, iqrMed: 12),
+          scan(id: 'b', date: '2026-06-01', lsm: 7.0, iqrMed: 35),
+        ],
+        stageOf: stageOf,
+      ).single;
+
+      expect(
+        obs.lastElastographyIso,
+        '2026-06-01',
+        reason: 'исследование состоялось — дата новая',
+      );
+      expect(
+        obs.lastFibrosisStage,
+        'F4',
+        reason: 'стадия остаётся от последней НАДЁЖНОЙ серии',
+      );
+      expect(obs.lastFibrosisLsm, 18.0);
+      expect(
+        needsAfpScreening(
+          lsm: obs.lastFibrosisLsm,
+          stageLabel: obs.lastFibrosisStage,
+        ),
+        isTrue,
+        reason: 'пациент с циррозом остаётся под скринингом ГЦК',
+      );
+    });
+
+    test('ненадёжная последняя серия зовёт на ПОВТОР немедленно', () {
+      // Обещание «вернёт пациента на повторное исследование» жило в
+      // комментарии, а кода за ним не стояло.
+      final obs = collectObservations(
+        analyses: const [],
+        fibroscans: [scan(id: 'b', date: '2026-06-01', lsm: 7.0, iqrMed: 35)],
+        stageOf: stageOf,
+      ).single;
+      expect(obs.unreliableElastographyIso, '2026-06-01');
+
+      final tasks = buildFollowUpTasks([obs], today: DateTime(2026, 6, 2));
+      expect(
+        tasks.any((t) => t.kind == FollowUpKind.unreliableElastography),
+        isTrue,
+      );
+    });
+
+    test('надёжная свежая серия стадию обновляет', () {
+      // Обратная сторона: защита от затирания не должна заморозить стадию.
+      final obs = collectObservations(
+        analyses: const [],
+        fibroscans: [
+          scan(id: 'a', date: '2025-06-01', lsm: 18.0, iqrMed: 12),
+          scan(id: 'b', date: '2026-06-01', lsm: 7.0, iqrMed: 10),
+        ],
+        stageOf: stageOf,
+      ).single;
+      expect(obs.lastFibrosisStage, 'F1', reason: 'лечение подействовало');
+      expect(obs.lastFibrosisLsm, 7.0);
+      expect(obs.unreliableElastographyIso, isNull);
+      expect(
+        needsAfpScreening(
+          lsm: obs.lastFibrosisLsm,
+          stageLabel: obs.lastFibrosisStage,
+        ),
+        isFalse,
+      );
+    });
+
+    test('погашенная запись не влияет ни на дату, ни на стадию', () {
+      final obs = collectObservations(
+        analyses: const [],
+        fibroscans: [
+          scan(id: 'a', date: '2025-06-01', lsm: 18.0, iqrMed: 12),
+          scan(id: 'b', date: '2026-06-01', lsm: 7.0, iqrMed: 10, voided: true),
+        ],
+        stageOf: stageOf,
+      ).single;
+      expect(obs.lastElastographyIso, '2025-06-01');
+      expect(obs.lastFibrosisStage, 'F4');
     });
   });
 }

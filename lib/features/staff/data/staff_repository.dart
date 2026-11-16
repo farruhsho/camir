@@ -9,6 +9,7 @@ import '../../../firebase_options.dart';
 import '../../audit/data/audit_repository.dart';
 import '../../../core/pdf/pdf_signature.dart' show kFacsimileMaxBase64;
 import '../domain/staff_member.dart';
+import '../../../core/utils/error_reporter.dart';
 
 final staffRepositoryProvider = Provider<StaffRepository>(
   (ref) => StaffRepository(FirebaseFirestore.instance, FirebaseAuth.instance),
@@ -34,12 +35,9 @@ final staffListProvider = FutureProvider<List<StaffMember>>(
 /// процент ещё не задали: сначала видно, кто что принёс, потом решают ставку.
 /// Обратный порядок означал бы, что услуги, оказанные до решения о ставке,
 /// пропали бы из учёта.
-final specialistsProvider = FutureProvider<List<StaffMember>>((ref) async {
-  final all = await ref.watch(staffListProvider.future);
-  final out = all.where((s) => !s.disabled).toList()
-    ..sort((a, b) => a.fullName.compareTo(b.fullName));
-  return out;
-});
+final specialistsProvider = FutureProvider<List<StaffMember>>(
+  (ref) => ref.watch(staffRepositoryProvider).specialists(),
+);
 
 /// Управление персоналом «Цадмир» в **Firestore** (коллекция `staff`).
 ///
@@ -65,6 +63,83 @@ class StaffRepository {
   /// КЛИЕНТЕ, а не через `orderBy('created_at')`, — иначе документы без этого
   /// поля (напр. первый супер-админ, заведённый вручную в консоли) выпали бы
   /// из списка.
+  /// Специалисты клиники для выбора исполнителя при оплате.
+  ///
+  /// Читает ЗЕРКАЛО (`specialists`), а не `staff`: кассиру и ресепшену нужен
+  /// список имён, а не права и оклады коллег. Отключённые исключены —
+  /// записать услугу на уволенного нельзя. Фильтра по ставке нет намеренно:
+  /// выработку собирают и по тем, кому процент ещё не задали, иначе услуги,
+  /// оказанные до решения о ставке, выпали бы из учёта.
+  Future<List<StaffMember>> specialists() async {
+    final snap = await _specialists
+        .where('clinic_id', isEqualTo: ClinicScope.current)
+        .get();
+    final out = <StaffMember>[];
+    for (final d in snap.docs) {
+      final m = d.data();
+      if (m['disabled'] == true) continue;
+      out.add(
+        StaffMember(
+          uid: d.id,
+          email: '',
+          fullName: (m['full_name'] as String?)?.trim() ?? '',
+          role: (m['role'] as String?) ?? '',
+        ),
+      );
+    }
+    out.sort((a, b) => a.fullName.compareTo(b.fullName));
+    return out;
+  }
+
+  /// Сотрудники, у которых СОХРАНЁННЫЕ права расходятся с их ролью.
+  ///
+  /// ЗАЧЕМ ЭТО ВИДЕТЬ. `firestore.rules` гейтят по массиву `permissions` в
+  /// документе сотрудника, а клиент считает права свежими из
+  /// `permissionsForRole(role)`. Когда в каталог ролей добавляют право (так
+  /// было с `inventory.write_off` для лаборанта), клиент его сразу видит, а
+  /// база — нет: кнопка на экране есть, запись отклоняется правилами.
+  ///
+  /// Досинхронизация при входе существует, но под прод-правилами writes в
+  /// `staff` доступны только супер-админу — у обычного сотрудника она молча
+  /// падает, и расхождение живёт вечно. Поэтому его показывают тому, кто может
+  /// починить.
+  List<StaffMember> withStalePermissions(List<StaffMember> all) => [
+    for (final m in all)
+      if (!_permsMatchRole(m)) m,
+  ];
+
+  bool _permsMatchRole(StaffMember m) {
+    final want = permissionsForRole(m.role).toSet();
+    final have = m.permissions.toSet();
+    return want.length == have.length && have.containsAll(want);
+  }
+
+  /// Приводит права сотрудника к его роли. Доступно супер-админу.
+  ///
+  /// Никакой свободы: записывается РОВНО `permissionsForRole(role)`, то есть
+  /// то, что каталог ролей и так обещает. Это не выдача прав, а устранение
+  /// расхождения между тем, что показывает интерфейс, и тем, что проверяют
+  /// правила.
+  Future<int> resyncPermissions(List<StaffMember> all) async {
+    final stale = withStalePermissions(all);
+    for (final m in stale) {
+      await _staff.doc(m.uid).update(<String, dynamic>{
+        'permissions': permissionsForRole(m.role),
+        'is_superuser': isSuperRole(m.role),
+        'updated_by': _auth.currentUser?.uid,
+        'updated_at': FieldValue.serverTimestamp(),
+      });
+      await logAudit(
+        module: 'staff',
+        entity: 'staff',
+        entityId: m.uid,
+        action: 'update',
+        summary: 'Права приведены к роли «${m.role}» (расходились с каталогом)',
+      );
+    }
+    return stale.length;
+  }
+
   Future<List<StaffMember>> list() async {
     Query<Map<String, dynamic>> query = _staff;
     if (!ClinicScope.isPlatformAdmin) {
@@ -92,6 +167,43 @@ class StaffRepository {
   /// ОТКАТывает осиротевший Auth-аккаунт (иначе email навсегда «занят», а
   /// завести его из клиента повторно нельзя — нет Admin SDK). Возвращает
   /// [StaffMember]; бросает [StaffException] с RU-текстом при ошибке.
+  /// Справочник специалистов — ЗЕРКАЛО `staff` без чувствительных полей.
+  ///
+  /// ЗАЧЕМ ОТДЕЛЬНАЯ КОЛЛЕКЦИЯ. Выбор исполнителя при оплате нужен кассиру и
+  /// ресепшену — только у них есть `payments.create`. Но читать `staff` им
+  /// нельзя: в документе сотрудника лежат права, супер-флаг и ПРОЦЕНТ
+  /// ЗАРПЛАТЫ, и открывать кассиру оклады коллег ради выпадающего списка —
+  /// несоразмерная плата. Правила Firestore не умеют отдавать часть полей,
+  /// поэтому «прочитать только имя» невозможно: читается документ целиком.
+  ///
+  /// Здесь лежит ровно то, что нужно списку: кто это, как зовут, в какой роли
+  /// и работает ли ещё. Ни ставки, ни прав, ни почты.
+  CollectionReference<Map<String, dynamic>> get _specialists =>
+      _db.collection('specialists');
+
+  /// Пишет (или обновляет) зеркало. Best-effort: сбой зеркала не должен
+  /// ронять операцию с самим сотрудником — но и молчать о нём нельзя, иначе
+  /// список исполнителей тихо разойдётся с составом клиники.
+  Future<void> _mirrorSpecialist(
+    String uid, {
+    String? fullName,
+    String? role,
+    String? clinicId,
+    bool? disabled,
+  }) async {
+    try {
+      await _specialists.doc(uid).set(<String, dynamic>{
+        'clinic_id': ?clinicId,
+        'full_name': ?fullName,
+        'role': ?role,
+        'disabled': ?disabled,
+        'updated_at': FieldValue.serverTimestamp(),
+      }, SetOptions(merge: true));
+    } catch (e) {
+      await reportError(e, module: 'staff', operation: 'mirror_specialist');
+    }
+  }
+
   Future<StaffMember> createStaff({
     required String email,
     required String password,
@@ -126,6 +238,13 @@ class StaffRepository {
           'created_at': FieldValue.serverTimestamp(),
           'created_by': createdBy,
         });
+        await _mirrorSpecialist(
+          uid,
+          fullName: normName,
+          role: role,
+          clinicId: clinicId,
+          disabled: false,
+        );
       } catch (_) {
         // Профиль не записался — удаляем осиротевший Auth-аккаунт (сессия
         // вторичного приложения ещё залогинена как этот пользователь).
@@ -174,6 +293,7 @@ class StaffRepository {
       'updated_by': _auth.currentUser?.uid,
       'updated_at': FieldValue.serverTimestamp(),
     });
+    await _mirrorSpecialist(uid, role: role);
     await logAudit(
       module: 'staff',
       entity: 'staff',
@@ -273,6 +393,9 @@ class StaffRepository {
       'updated_by': _auth.currentUser?.uid,
       'updated_at': FieldValue.serverTimestamp(),
     });
+    // Уволенный исчезает и из списка исполнителей: записать на него услугу
+    // после отзыва доступа нельзя.
+    await _mirrorSpecialist(uid, disabled: disabled);
     await logAudit(
       module: 'staff',
       entity: 'staff',

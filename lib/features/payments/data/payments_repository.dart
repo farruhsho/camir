@@ -1,3 +1,5 @@
+import 'dart:async';
+import '../../../core/utils/error_reporter.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -150,7 +152,18 @@ class PaymentsRepository {
 
     DocumentReference<Map<String, dynamic>> ref;
     try {
-      ref = await _col.add(payload());
+      // addConfirmed, а не `await add()`: Future от add() завершается по
+      // подтверждению СЕРВЕРА и без связи не завершается вообще, то есть касса
+      // зависала бы с индикатором навсегда, так и не показав предупреждение
+      // «не проводите повторно».
+      ref = await addConfirmed(
+        _col,
+        payload(),
+        what: 'платёж',
+        onRejected: (e) => unawaited(
+          reportError(e, module: 'payments', operation: 'create_rejected'),
+        ),
+      );
     } on FirebaseException catch (e) {
       if (e.code != 'permission-denied') rethrow;
       // Единственная штатная причина отказа здесь — смена закрылась между
@@ -167,13 +180,15 @@ class PaymentsRepository {
       );
       if (fresh == shiftId) rethrow;
       shiftId = fresh;
-      ref = await _col.add(payload());
+      ref = await addConfirmed(
+        _col,
+        payload(),
+        what: 'платёж',
+        onRejected: (e) => unawaited(
+          reportError(e, module: 'payments', operation: 'create_rejected'),
+        ),
+      );
     }
-    // Firestore с офлайн-персистентностью завершает `add()` СРАЗУ, как только
-    // запись легла в локальный кэш. Без этой строки касса рапортовала бы
-    // «проведено» и печатала чек при потерянной связи, а платежа на сервере не
-    // было бы — и обнаружилось бы это при сверке смены, когда пациент ушёл.
-    await awaitServerAck(ref, what: 'платёж');
     await logAudit(
       module: 'payments',
       entity: 'payment',
@@ -241,9 +256,16 @@ class PaymentsRepository {
   /// Платежи, СОЗДАННЫЕ в периоде [range] (обе границы включительно).
   ///
   /// Диапазон строится по строковому полю `day` — ISO-даты сортируются
-  /// лексикографически. Составной индекс `(clinic_id, day, created_at DESC)`
-  /// уже есть, поэтому новых индексов не требуется; порядок `orderBy` обязан
-  /// начинаться с поля диапазона (`day`), иначе Firestore отклонит запрос.
+  /// лексикографически. Порядок `orderBy` обязан начинаться с поля диапазона
+  /// (`day`), иначе Firestore отклонит запрос.
+  ///
+  /// ИНДЕКСУ ВАЖНЫ НАПРАВЛЕНИЯ. Здесь оба `orderBy` идут DESC, поэтому нужен
+  /// индекс `(clinic_id ASC, day DESC, created_at DESC)` — объявленный ранее
+  /// `(clinic_id, day ASC, created_at DESC)` этот запрос НЕ обслуживает:
+  /// Firestore применяет индекс, только если направления совпадают целиком
+  /// либо обращены целиком. Комментарий на этом месте годами утверждал, что
+  /// «новых индексов не требуется», и отчёт за период с выработкой не
+  /// открылись бы в проде вовсе.
   Future<List<Payment>> listForPeriod(
     DateRange range, {
     int limit = kPeriodScanCeiling,
@@ -289,18 +311,24 @@ class PaymentsRepository {
   }) async {
     final r = reason?.trim();
     final hasReason = r != null && r.isNotEmpty;
-    await _col.doc(id).update(<String, dynamic>{
-      'status': kPayRefunded,
-      'refunded_at': FieldValue.serverTimestamp(),
-      'refunded_by': FirebaseAuth.instance.currentUser?.uid,
-      'refund_day': todayIso(),
-      if (hasReason) 'refund_reason': r,
-      // Возврат на ККМ — отдельная операция со своим чеком.
-      'fiscal_refund_number': ?_trimmedOrNull(fiscalRefundNumber),
-    });
+    await updateConfirmed(
+      _col.doc(id),
+      <String, dynamic>{
+        'status': kPayRefunded,
+        'refunded_at': FieldValue.serverTimestamp(),
+        'refunded_by': FirebaseAuth.instance.currentUser?.uid,
+        'refund_day': todayIso(),
+        if (hasReason) 'refund_reason': r,
+        // Возврат на ККМ — отдельная операция со своим чеком.
+        'fiscal_refund_number': ?_trimmedOrNull(fiscalRefundNumber),
+      },
+      what: 'возврат',
+      onRejected: (e) => unawaited(
+        reportError(e, module: 'payments', operation: 'refund_rejected'),
+      ),
+    );
     // Возврат — те же деньги, только в другую сторону: неподтверждённый
     // возврат так же нельзя выдавать за состоявшийся.
-    await awaitServerAck(_col.doc(id), what: 'возврат');
     await logAudit(
       module: 'payments',
       entity: 'payment',

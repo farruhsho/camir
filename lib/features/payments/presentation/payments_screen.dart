@@ -537,7 +537,14 @@ class PaymentsScreen extends ConsumerWidget {
         await exportRowsToXlsx(
           fileName: 'Отчёт_кассы_$iso',
           sheetName: 'Касса',
-          title: 'Отчёт кассы за $dateLabel',
+          // Неполнота — В ЗАГОЛОВОК файла. Печатный бланк об этом
+          // предупреждает красным, а выгрузка молчала: таблицу откроют в
+          // Excel без экрана с плашкой и сверят кассу по заниженным числам.
+          title: current.missing.isEmpty
+              ? 'Отчёт кассы за $dateLabel'
+              : 'Отчёт кассы за $dateLabel — ДАННЫЕ НЕПОЛНЫЕ '
+                    '(не загрузились: ${current.missing.join(', ')}); '
+                    'сверять кассу по этому файлу нельзя',
           headers: headers,
           rows: rows,
         );

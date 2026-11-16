@@ -47,18 +47,33 @@ void main() {
 
     final problems = <String>[];
     for (final q in queries) {
-      final fields = <String>{...q.equalities, ...q.ranges, ...q.orders};
-      if (fields.length < 2) continue;
-      final covered = (declared[q.collection] ?? const <Set<String>>[]).any(
-        (idx) => idx.containsAll(fields),
+      // Поле диапазона, по которому нет `orderBy`, Firestore сортирует им же
+      // неявно и требует в индексе сразу после равенств.
+      // Поле диапазона встречается дважды (`>=` и `<=`) — в индексе оно одно.
+      final rangeFields = q.ranges.toSet();
+      final sorts = <({String path, bool desc})>[
+        ...q.orders,
+        for (final r in rangeFields)
+          if (!q.orders.any((o) => o.path == r)) (path: r, desc: false),
+      ];
+      final equalities = q.equalities.toSet()
+        ..removeWhere((e) => sorts.any((s2) => s2.path == e));
+      if (equalities.length + sorts.length < 2) continue;
+
+      final indexes =
+          declared[q.collection] ?? const <List<({String path, bool desc})>>[];
+      final covered = indexes.any(
+        (idx) => _indexServes(idx, equalities, sorts),
       );
       if (!covered) {
         problems.add(
           '${q.where}\n'
           '    коллекция: ${q.collection}\n'
-          '    поля запроса: ${fields.join(' + ')}\n'
-          '    объявлено для коллекции: '
-          '${(declared[q.collection] ?? const <Set<String>>[]).map((s) => s.join('+')).join(' | ')}',
+          '    равенства: ${equalities.join(', ')}\n'
+          '    сортировка: '
+          '${sorts.map((s2) => '${s2.path} ${s2.desc ? 'DESC' : 'ASC'}').join(' → ')}\n'
+          '    объявлено: '
+          '${indexes.map((idx) => idx.map((f) => '${f.path}${f.desc ? '↓' : '↑'}').join('+')).join(' | ')}',
         );
       }
     }
@@ -113,26 +128,73 @@ class _Query {
   final String collection;
   final List<String> equalities;
   final List<String> ranges;
-  final List<String> orders;
+
+  /// Поля сортировки в порядке `orderBy`, с направлением.
+  final List<({String path, bool desc})> orders;
 
   /// `файл:строка` — чтобы из сообщения теста можно было сразу перейти к месту.
   final String where;
 }
 
-Map<String, List<Set<String>>> _declaredIndexes() {
+/// Объявленные индексы: ПОСЛЕДОВАТЕЛЬНОСТЬ полей с направлениями.
+///
+/// Набора полей недостаточно. Firestore применяет составной индекс, только
+/// если направления сортировки совпадают целиком ЛИБО обращены целиком.
+/// Индекс `(clinic_id ASC, day ASC, created_at DESC)` не обслуживает запрос
+/// `orderBy(day DESC).orderBy(created_at DESC)` — а первая версия сторожа
+/// сравнивала множества и выдавала зелёный на двух реально отсутствующих
+/// индексах: отчёт за период и журнал приёмов не открылись бы в проде вовсе.
+Map<String, List<List<({String path, bool desc})>>> _declaredIndexes() {
   final raw = File('firestore.indexes.json').readAsStringSync();
   final json = jsonDecode(raw) as Map<String, dynamic>;
-  final out = <String, List<Set<String>>>{};
+  final out = <String, List<List<({String path, bool desc})>>>{};
   for (final i in (json['indexes'] as List).cast<Map<String, dynamic>>()) {
     final group = i['collectionGroup'] as String;
     final fields = (i['fields'] as List)
         .cast<Map<String, dynamic>>()
-        .map((f) => f['fieldPath'] as String)
-        .toSet();
-    (out[group] ??= <Set<String>>[]).add(fields);
+        .map(
+          (f) => (
+            path: f['fieldPath'] as String,
+            desc: (f['order'] as String?) == 'DESCENDING',
+          ),
+        )
+        .toList();
+    (out[group] ??= <List<({String path, bool desc})>>[]).add(fields);
   }
   return out;
 }
+
+/// Обслуживает ли объявленный индекс этот запрос.
+///
+/// Правило Firestore: сначала поля РАВЕНСТВА (в любом порядке), затем поля
+/// сортировки — строго в порядке `orderBy` и с совпадающими направлениями
+/// либо со всеми обращёнными.
+bool _indexServes(
+  List<({String path, bool desc})> index,
+  Set<String> equalities,
+  List<({String path, bool desc})> sorts,
+) {
+  if (index.length < equalities.length + sorts.length) return false;
+  final head = index.take(equalities.length).map((f) => f.path).toSet();
+  if (!_sameSet(head, equalities)) return false;
+
+  final tail = index.skip(equalities.length).take(sorts.length).toList();
+  for (final flip in <bool>[false, true]) {
+    var ok = true;
+    for (var i = 0; i < sorts.length; i++) {
+      if (tail[i].path != sorts[i].path ||
+          tail[i].desc != (flip ? !sorts[i].desc : sorts[i].desc)) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) return true;
+  }
+  return false;
+}
+
+bool _sameSet(Set<String> a, Set<String> b) =>
+    a.length == b.length && a.containsAll(b);
 
 final _collectionCall = RegExp(r"collection\('([a-z_]+)'\)");
 
@@ -167,9 +229,14 @@ Map<String, String> _collectionGetters(String src) {
 /// построить точную модель кода. Ложное срабатывание здесь дешевле пропуска,
 /// потому что лечится добавлением индекса, который всё равно не помешает.
 List<_Query> _queriesNeedingComposite() {
-  final eq = RegExp(r"\.where\(\s*'([a-z_]+)'\s*,\s*isEqualTo");
+  // whereIn / arrayContains / arrayContainsAny Firestore трактует для индекса
+  // ТАК ЖЕ, как равенство. Сторож их не видел, и запросы рабочего списка
+  // лаборатории и поиска пациента проходили мимо проверки целиком.
+  final eq = RegExp(
+    r"\.where\(\s*'([a-z_]+)'\s*,\s*(?:isEqualTo|whereIn|arrayContains)",
+  );
   final range = RegExp(r"\.where\(\s*'([a-z_]+)'\s*,\s*is(?:Greater|Less)");
-  final order = RegExp(r"\.orderBy\(\s*'([a-z_]+)'[^)]*\)");
+  final order = RegExp(r"\.orderBy\(\s*'([a-z_]+)'([^)]*)\)");
 
   final out = <_Query>[];
   for (final f in _dartFiles(Directory('lib'))) {
@@ -213,7 +280,15 @@ List<_Query> _queriesNeedingComposite() {
           collection: col,
           equalities: eq.allMatches(body).map((x) => x.group(1)!).toList(),
           ranges: range.allMatches(body).map((x) => x.group(1)!).toList(),
-          orders: order.allMatches(body).map((x) => x.group(1)!).toList(),
+          orders: order
+              .allMatches(body)
+              .map(
+                (x) => (
+                  path: x.group(1)!,
+                  desc: (x.group(2) ?? '').contains('descending: true'),
+                ),
+              )
+              .toList(),
           where: '${f.path.replaceAll(r'\', '/')}:$line',
         ),
       );
