@@ -208,15 +208,39 @@ class AnalysesRepository {
     if (fullName != null) data['full_name'] = fullName.trim();
     if (birthYear != null) data['birth_year'] = birthYear;
 
+    // Прежнее значение читаем ДО перезаписи: правка идёт на месте, и после
+    // update() старого результата не существует больше нигде. Раньше аудит
+    // писался без карты `changes`, то есть фиксировал ФАКТ правки, но не её
+    // содержание — и ответить, что стояло в бланке до исправления, было
+    // нечем. Результат анализа оспаривают, и «было 900, стало 40» — это и
+    // есть предмет спора.
+    final before = await _col.doc(id).get();
+    final prev = before.data() ?? const <String, dynamic>{};
+
     await _col.doc(id).update(data);
     final doc = await _col.doc(id).get();
     final record = AnalysisRecord.fromJson({...?doc.data(), 'id': doc.id});
+
+    // В журнал идут только реально изменённые поля, и каждое — парой
+    // «было → стало». Поля-штампы не пишем: они меняются при каждой правке и
+    // засоряли бы запись, не объясняя ничего.
+    final changes = <String, dynamic>{};
+    for (final key in data.keys) {
+      if (key == 'updated_by' || key == 'updated_at') continue;
+      final was = prev[key];
+      final now = data[key];
+      if (was?.toString() != now?.toString()) {
+        changes[key] = <String, dynamic>{'было': was, 'стало': now};
+      }
+    }
+
     await logAudit(
       module: 'analyses',
       entity: 'analysis',
       entityId: id,
       action: 'update',
       summary: 'Изменён анализ «${record.analysisType}» — ${record.fullName}',
+      changes: changes.isEmpty ? null : changes,
     );
     return record;
   }

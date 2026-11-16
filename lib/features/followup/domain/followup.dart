@@ -324,11 +324,25 @@ List<PatientObservations> collectObservations({
   for (final f in fibroscans) {
     final id = f.patientId;
     if (id == null || id.isEmpty) continue;
+    // Погашенная запись не определяет ни дату последней эластометрии, ни
+    // стадию. Она аннулирована как ошибочная, а от стадии зависит показание к
+    // АФП-скринингу ГЦК: по ней решают, вызывать пациента или нет. Графики
+    // динамики погашенное уже отсеивают (trend.dart) — recall-лист отсеивал
+    // не везде, и это был пропуск той же правки.
+    if (f.voided) continue;
     final a = accFor(id, fallbackName: f.fullName);
     if (_isNewer(f.date, a.elastography)) {
       a.elastography = f.date;
       final lsm = f.lsm;
-      a.stage = (lsm != null && stageOf != null) ? stageOf(lsm) : null;
+      // Стадия выставляется ТОЛЬКО по надёжной серии. При IQR/Med > 30 %
+      // измерение жёсткости клинически не трактуют, а здесь оно управляло
+      // показанием к скринингу рака печени. Ненадёжный скан даёт `null` —
+      // «стадия неизвестна», а не «фиброза нет»: первое вернёт пациента на
+      // повторное исследование, второе тихо снимет его с наблюдения.
+      a.stage =
+          (lsm != null && stageOf != null && isFibroStageDerivable(f.iqrMed))
+          ? stageOf(lsm)
+          : null;
     }
   }
 

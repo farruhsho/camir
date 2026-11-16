@@ -81,8 +81,21 @@ Future<void> printFibroscanReport(
   final iqr = record.iqrMed;
   final valid = record.validMeasurements;
 
-  final stage = lsm != null ? stageForLsm(lsm, refs) : '';
-  final grade = cap != null ? gradeForCap(cap, refs) : '';
+  // Стадия берётся из СНИМКА, сделанного при выдаче. Пока она выводилась из
+  // живого справочника, правка порога переписывала уже выданные заключения:
+  // пациент держит бланк с F2, а повторная печать той же записи даёт F3, и
+  // понять, что изменилось — диагноз или справочник, — невозможно.
+  final stageView = record.stageForDisplay(
+    lsm != null ? stageForLsm(lsm, refs) : '',
+  );
+  final gradeView = record.steatosisForDisplay(
+    cap != null ? gradeForCap(cap, refs) : '',
+  );
+  final stage = stageView.label;
+  final grade = gradeView.label;
+  // У записей до появления снимка его нет — тогда значение выведено по
+  // СЕГОДНЯШНИМ порогам, и на бланке это сказано прямо.
+  final derivedLive = lsm != null && !stageView.fromSnapshot;
   final stageNote = lsm != null
       ? _bandNote(lsm, refs, kFibroKindFibrosis)
       : null;
@@ -184,6 +197,20 @@ Future<void> printFibroscanReport(
                 style: const pw.TextStyle(fontSize: 11, lineSpacing: 2),
               ),
             ),
+            if (derivedLive) ...[
+              pw.SizedBox(height: 8),
+              pw.Text(
+                'Стадия выведена по ДЕЙСТВУЮЩИМ сейчас порогам справочника: '
+                'запись сделана до того, как заключение стало фиксироваться '
+                'в момент выдачи. Если пороги с тех пор правились, стадия '
+                'могла измениться — сверьте с выданным ранее бланком.',
+                style: pw.TextStyle(
+                  fontSize: 9,
+                  fontWeight: pw.FontWeight.bold,
+                  color: PdfColor.fromInt(0xFF9A3412),
+                ),
+              ),
+            ],
             pw.SizedBox(height: 10),
             pw.Text(
               'Стадии фиброза: F0–F1 (норма/мин.) · F2 (умеренный) · '

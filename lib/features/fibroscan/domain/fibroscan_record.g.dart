@@ -21,6 +21,8 @@ _FibroscanRecord _$FibroscanRecordFromJson(Map<String, dynamic> json) =>
       createdAt: const FibroTimestampConverter().fromJson(json['created_at']),
       voided: json['voided'] as bool? ?? false,
       voidReason: json['void_reason'] as String?,
+      stageLabel: json['stage_label'] as String?,
+      steatosisLabel: json['steatosis_label'] as String?,
     );
 
 Map<String, dynamic> _$FibroscanRecordToJson(_FibroscanRecord instance) =>
@@ -38,4 +40,6 @@ Map<String, dynamic> _$FibroscanRecordToJson(_FibroscanRecord instance) =>
       'created_at': const FibroTimestampConverter().toJson(instance.createdAt),
       'voided': instance.voided,
       'void_reason': instance.voidReason,
+      'stage_label': instance.stageLabel,
+      'steatosis_label': instance.steatosisLabel,
     };

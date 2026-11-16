@@ -37,7 +37,22 @@ mixin _$FibroscanRecord {
 // Раньше такую запись УДАЛЯЛИ, и измерение, по которому уже выставили
 // стадию фиброза, исчезало бесследно. Теперь оно остаётся в карте —
 // перечёркнутым и с причиной, — но выбывает из расчётов и графиков.
- bool get voided;@JsonKey(name: 'void_reason') String? get voidReason;
+ bool get voided;@JsonKey(name: 'void_reason') String? get voidReason;// СНИМОК заключения на момент выдачи: стадия фиброза по LSM и степень
+// стеатоза по CAP, как они были истолкованы ДЕЙСТВУЮЩИМ ТОГДА
+// справочником `fibroscan_refs`.
+//
+// Зачем снимок. Пороги стадий правятся без кода — это справочник клиники.
+// Пока стадия выводилась из живого справочника при каждом показе и печати,
+// правка порога ПЕРЕПИСЫВАЛА уже выданные заключения: пациент держит в
+// руках бланк с F2, а система показывает F3, и понять, что изменилось —
+// диагноз или справочник, — невозможно. Ровно от этого в журнале анализов
+// уже защищён `AnalysisValue.refLabel`: справочник задаёт правило в момент
+// внесения результата, а выданный бланк остаётся неизменным.
+//
+// У записей, заведённых до появления снимка, поля пусты — тогда стадия
+// выводится из текущего справочника, и это РАСКРЫВАЕТСЯ на экране и в
+// бланке, а не умалчивается.
+@JsonKey(name: 'stage_label') String? get stageLabel;@JsonKey(name: 'steatosis_label') String? get steatosisLabel;
 /// Create a copy of FibroscanRecord
 /// with the given fields replaced by the non-null parameter values.
 @JsonKey(includeFromJson: false, includeToJson: false)
@@ -50,16 +65,16 @@ $FibroscanRecordCopyWith<FibroscanRecord> get copyWith => _$FibroscanRecordCopyW
 
 @override
 bool operator ==(Object other) {
-  return identical(this, other) || (other.runtimeType == runtimeType&&other is FibroscanRecord&&(identical(other.id, id) || other.id == id)&&(identical(other.patientId, patientId) || other.patientId == patientId)&&(identical(other.fullName, fullName) || other.fullName == fullName)&&(identical(other.birthYear, birthYear) || other.birthYear == birthYear)&&(identical(other.date, date) || other.date == date)&&(identical(other.diagnosis, diagnosis) || other.diagnosis == diagnosis)&&(identical(other.lsm, lsm) || other.lsm == lsm)&&(identical(other.cap, cap) || other.cap == cap)&&(identical(other.iqrMed, iqrMed) || other.iqrMed == iqrMed)&&(identical(other.validMeasurements, validMeasurements) || other.validMeasurements == validMeasurements)&&(identical(other.createdAt, createdAt) || other.createdAt == createdAt)&&(identical(other.voided, voided) || other.voided == voided)&&(identical(other.voidReason, voidReason) || other.voidReason == voidReason));
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is FibroscanRecord&&(identical(other.id, id) || other.id == id)&&(identical(other.patientId, patientId) || other.patientId == patientId)&&(identical(other.fullName, fullName) || other.fullName == fullName)&&(identical(other.birthYear, birthYear) || other.birthYear == birthYear)&&(identical(other.date, date) || other.date == date)&&(identical(other.diagnosis, diagnosis) || other.diagnosis == diagnosis)&&(identical(other.lsm, lsm) || other.lsm == lsm)&&(identical(other.cap, cap) || other.cap == cap)&&(identical(other.iqrMed, iqrMed) || other.iqrMed == iqrMed)&&(identical(other.validMeasurements, validMeasurements) || other.validMeasurements == validMeasurements)&&(identical(other.createdAt, createdAt) || other.createdAt == createdAt)&&(identical(other.voided, voided) || other.voided == voided)&&(identical(other.voidReason, voidReason) || other.voidReason == voidReason)&&(identical(other.stageLabel, stageLabel) || other.stageLabel == stageLabel)&&(identical(other.steatosisLabel, steatosisLabel) || other.steatosisLabel == steatosisLabel));
 }
 
 @JsonKey(includeFromJson: false, includeToJson: false)
 @override
-int get hashCode => Object.hash(runtimeType,id,patientId,fullName,birthYear,date,diagnosis,lsm,cap,iqrMed,validMeasurements,createdAt,voided,voidReason);
+int get hashCode => Object.hash(runtimeType,id,patientId,fullName,birthYear,date,diagnosis,lsm,cap,iqrMed,validMeasurements,createdAt,voided,voidReason,stageLabel,steatosisLabel);
 
 @override
 String toString() {
-  return 'FibroscanRecord(id: $id, patientId: $patientId, fullName: $fullName, birthYear: $birthYear, date: $date, diagnosis: $diagnosis, lsm: $lsm, cap: $cap, iqrMed: $iqrMed, validMeasurements: $validMeasurements, createdAt: $createdAt, voided: $voided, voidReason: $voidReason)';
+  return 'FibroscanRecord(id: $id, patientId: $patientId, fullName: $fullName, birthYear: $birthYear, date: $date, diagnosis: $diagnosis, lsm: $lsm, cap: $cap, iqrMed: $iqrMed, validMeasurements: $validMeasurements, createdAt: $createdAt, voided: $voided, voidReason: $voidReason, stageLabel: $stageLabel, steatosisLabel: $steatosisLabel)';
 }
 
 
@@ -70,7 +85,7 @@ abstract mixin class $FibroscanRecordCopyWith<$Res>  {
   factory $FibroscanRecordCopyWith(FibroscanRecord value, $Res Function(FibroscanRecord) _then) = _$FibroscanRecordCopyWithImpl;
 @useResult
 $Res call({
- String id, String? patientId, String fullName, int birthYear, String date, String diagnosis, num? lsm, num? cap, num? iqrMed, int? validMeasurements,@FibroTimestampConverter() DateTime? createdAt, bool voided,@JsonKey(name: 'void_reason') String? voidReason
+ String id, String? patientId, String fullName, int birthYear, String date, String diagnosis, num? lsm, num? cap, num? iqrMed, int? validMeasurements,@FibroTimestampConverter() DateTime? createdAt, bool voided,@JsonKey(name: 'void_reason') String? voidReason,@JsonKey(name: 'stage_label') String? stageLabel,@JsonKey(name: 'steatosis_label') String? steatosisLabel
 });
 
 
@@ -87,7 +102,7 @@ class _$FibroscanRecordCopyWithImpl<$Res>
 
 /// Create a copy of FibroscanRecord
 /// with the given fields replaced by the non-null parameter values.
-@pragma('vm:prefer-inline') @override $Res call({Object? id = null,Object? patientId = freezed,Object? fullName = null,Object? birthYear = null,Object? date = null,Object? diagnosis = null,Object? lsm = freezed,Object? cap = freezed,Object? iqrMed = freezed,Object? validMeasurements = freezed,Object? createdAt = freezed,Object? voided = null,Object? voidReason = freezed,}) {
+@pragma('vm:prefer-inline') @override $Res call({Object? id = null,Object? patientId = freezed,Object? fullName = null,Object? birthYear = null,Object? date = null,Object? diagnosis = null,Object? lsm = freezed,Object? cap = freezed,Object? iqrMed = freezed,Object? validMeasurements = freezed,Object? createdAt = freezed,Object? voided = null,Object? voidReason = freezed,Object? stageLabel = freezed,Object? steatosisLabel = freezed,}) {
   return _then(_self.copyWith(
 id: null == id ? _self.id : id // ignore: cast_nullable_to_non_nullable
 as String,patientId: freezed == patientId ? _self.patientId : patientId // ignore: cast_nullable_to_non_nullable
@@ -102,6 +117,8 @@ as num?,validMeasurements: freezed == validMeasurements ? _self.validMeasurement
 as int?,createdAt: freezed == createdAt ? _self.createdAt : createdAt // ignore: cast_nullable_to_non_nullable
 as DateTime?,voided: null == voided ? _self.voided : voided // ignore: cast_nullable_to_non_nullable
 as bool,voidReason: freezed == voidReason ? _self.voidReason : voidReason // ignore: cast_nullable_to_non_nullable
+as String?,stageLabel: freezed == stageLabel ? _self.stageLabel : stageLabel // ignore: cast_nullable_to_non_nullable
+as String?,steatosisLabel: freezed == steatosisLabel ? _self.steatosisLabel : steatosisLabel // ignore: cast_nullable_to_non_nullable
 as String?,
   ));
 }
@@ -187,10 +204,10 @@ return $default(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeWhen<TResult extends Object?>(TResult Function( String id,  String? patientId,  String fullName,  int birthYear,  String date,  String diagnosis,  num? lsm,  num? cap,  num? iqrMed,  int? validMeasurements, @FibroTimestampConverter()  DateTime? createdAt,  bool voided, @JsonKey(name: 'void_reason')  String? voidReason)?  $default,{required TResult orElse(),}) {final _that = this;
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>(TResult Function( String id,  String? patientId,  String fullName,  int birthYear,  String date,  String diagnosis,  num? lsm,  num? cap,  num? iqrMed,  int? validMeasurements, @FibroTimestampConverter()  DateTime? createdAt,  bool voided, @JsonKey(name: 'void_reason')  String? voidReason, @JsonKey(name: 'stage_label')  String? stageLabel, @JsonKey(name: 'steatosis_label')  String? steatosisLabel)?  $default,{required TResult orElse(),}) {final _that = this;
 switch (_that) {
 case _FibroscanRecord() when $default != null:
-return $default(_that.id,_that.patientId,_that.fullName,_that.birthYear,_that.date,_that.diagnosis,_that.lsm,_that.cap,_that.iqrMed,_that.validMeasurements,_that.createdAt,_that.voided,_that.voidReason);case _:
+return $default(_that.id,_that.patientId,_that.fullName,_that.birthYear,_that.date,_that.diagnosis,_that.lsm,_that.cap,_that.iqrMed,_that.validMeasurements,_that.createdAt,_that.voided,_that.voidReason,_that.stageLabel,_that.steatosisLabel);case _:
   return orElse();
 
 }
@@ -208,10 +225,10 @@ return $default(_that.id,_that.patientId,_that.fullName,_that.birthYear,_that.da
 /// }
 /// ```
 
-@optionalTypeArgs TResult when<TResult extends Object?>(TResult Function( String id,  String? patientId,  String fullName,  int birthYear,  String date,  String diagnosis,  num? lsm,  num? cap,  num? iqrMed,  int? validMeasurements, @FibroTimestampConverter()  DateTime? createdAt,  bool voided, @JsonKey(name: 'void_reason')  String? voidReason)  $default,) {final _that = this;
+@optionalTypeArgs TResult when<TResult extends Object?>(TResult Function( String id,  String? patientId,  String fullName,  int birthYear,  String date,  String diagnosis,  num? lsm,  num? cap,  num? iqrMed,  int? validMeasurements, @FibroTimestampConverter()  DateTime? createdAt,  bool voided, @JsonKey(name: 'void_reason')  String? voidReason, @JsonKey(name: 'stage_label')  String? stageLabel, @JsonKey(name: 'steatosis_label')  String? steatosisLabel)  $default,) {final _that = this;
 switch (_that) {
 case _FibroscanRecord():
-return $default(_that.id,_that.patientId,_that.fullName,_that.birthYear,_that.date,_that.diagnosis,_that.lsm,_that.cap,_that.iqrMed,_that.validMeasurements,_that.createdAt,_that.voided,_that.voidReason);case _:
+return $default(_that.id,_that.patientId,_that.fullName,_that.birthYear,_that.date,_that.diagnosis,_that.lsm,_that.cap,_that.iqrMed,_that.validMeasurements,_that.createdAt,_that.voided,_that.voidReason,_that.stageLabel,_that.steatosisLabel);case _:
   throw StateError('Unexpected subclass');
 
 }
@@ -228,10 +245,10 @@ return $default(_that.id,_that.patientId,_that.fullName,_that.birthYear,_that.da
 /// }
 /// ```
 
-@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>(TResult? Function( String id,  String? patientId,  String fullName,  int birthYear,  String date,  String diagnosis,  num? lsm,  num? cap,  num? iqrMed,  int? validMeasurements, @FibroTimestampConverter()  DateTime? createdAt,  bool voided, @JsonKey(name: 'void_reason')  String? voidReason)?  $default,) {final _that = this;
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>(TResult? Function( String id,  String? patientId,  String fullName,  int birthYear,  String date,  String diagnosis,  num? lsm,  num? cap,  num? iqrMed,  int? validMeasurements, @FibroTimestampConverter()  DateTime? createdAt,  bool voided, @JsonKey(name: 'void_reason')  String? voidReason, @JsonKey(name: 'stage_label')  String? stageLabel, @JsonKey(name: 'steatosis_label')  String? steatosisLabel)?  $default,) {final _that = this;
 switch (_that) {
 case _FibroscanRecord() when $default != null:
-return $default(_that.id,_that.patientId,_that.fullName,_that.birthYear,_that.date,_that.diagnosis,_that.lsm,_that.cap,_that.iqrMed,_that.validMeasurements,_that.createdAt,_that.voided,_that.voidReason);case _:
+return $default(_that.id,_that.patientId,_that.fullName,_that.birthYear,_that.date,_that.diagnosis,_that.lsm,_that.cap,_that.iqrMed,_that.validMeasurements,_that.createdAt,_that.voided,_that.voidReason,_that.stageLabel,_that.steatosisLabel);case _:
   return null;
 
 }
@@ -243,7 +260,7 @@ return $default(_that.id,_that.patientId,_that.fullName,_that.birthYear,_that.da
 @JsonSerializable()
 
 class _FibroscanRecord extends FibroscanRecord {
-  const _FibroscanRecord({required this.id, this.patientId, required this.fullName, required this.birthYear, required this.date, required this.diagnosis, this.lsm, this.cap, this.iqrMed, this.validMeasurements, @FibroTimestampConverter() this.createdAt, this.voided = false, @JsonKey(name: 'void_reason') this.voidReason}): super._();
+  const _FibroscanRecord({required this.id, this.patientId, required this.fullName, required this.birthYear, required this.date, required this.diagnosis, this.lsm, this.cap, this.iqrMed, this.validMeasurements, @FibroTimestampConverter() this.createdAt, this.voided = false, @JsonKey(name: 'void_reason') this.voidReason, @JsonKey(name: 'stage_label') this.stageLabel, @JsonKey(name: 'steatosis_label') this.steatosisLabel}): super._();
   factory _FibroscanRecord.fromJson(Map<String, dynamic> json) => _$FibroscanRecordFromJson(json);
 
 @override final  String id;
@@ -281,6 +298,23 @@ class _FibroscanRecord extends FibroscanRecord {
 // перечёркнутым и с причиной, — но выбывает из расчётов и графиков.
 @override@JsonKey() final  bool voided;
 @override@JsonKey(name: 'void_reason') final  String? voidReason;
+// СНИМОК заключения на момент выдачи: стадия фиброза по LSM и степень
+// стеатоза по CAP, как они были истолкованы ДЕЙСТВУЮЩИМ ТОГДА
+// справочником `fibroscan_refs`.
+//
+// Зачем снимок. Пороги стадий правятся без кода — это справочник клиники.
+// Пока стадия выводилась из живого справочника при каждом показе и печати,
+// правка порога ПЕРЕПИСЫВАЛА уже выданные заключения: пациент держит в
+// руках бланк с F2, а система показывает F3, и понять, что изменилось —
+// диагноз или справочник, — невозможно. Ровно от этого в журнале анализов
+// уже защищён `AnalysisValue.refLabel`: справочник задаёт правило в момент
+// внесения результата, а выданный бланк остаётся неизменным.
+//
+// У записей, заведённых до появления снимка, поля пусты — тогда стадия
+// выводится из текущего справочника, и это РАСКРЫВАЕТСЯ на экране и в
+// бланке, а не умалчивается.
+@override@JsonKey(name: 'stage_label') final  String? stageLabel;
+@override@JsonKey(name: 'steatosis_label') final  String? steatosisLabel;
 
 /// Create a copy of FibroscanRecord
 /// with the given fields replaced by the non-null parameter values.
@@ -295,16 +329,16 @@ Map<String, dynamic> toJson() {
 
 @override
 bool operator ==(Object other) {
-  return identical(this, other) || (other.runtimeType == runtimeType&&other is _FibroscanRecord&&(identical(other.id, id) || other.id == id)&&(identical(other.patientId, patientId) || other.patientId == patientId)&&(identical(other.fullName, fullName) || other.fullName == fullName)&&(identical(other.birthYear, birthYear) || other.birthYear == birthYear)&&(identical(other.date, date) || other.date == date)&&(identical(other.diagnosis, diagnosis) || other.diagnosis == diagnosis)&&(identical(other.lsm, lsm) || other.lsm == lsm)&&(identical(other.cap, cap) || other.cap == cap)&&(identical(other.iqrMed, iqrMed) || other.iqrMed == iqrMed)&&(identical(other.validMeasurements, validMeasurements) || other.validMeasurements == validMeasurements)&&(identical(other.createdAt, createdAt) || other.createdAt == createdAt)&&(identical(other.voided, voided) || other.voided == voided)&&(identical(other.voidReason, voidReason) || other.voidReason == voidReason));
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is _FibroscanRecord&&(identical(other.id, id) || other.id == id)&&(identical(other.patientId, patientId) || other.patientId == patientId)&&(identical(other.fullName, fullName) || other.fullName == fullName)&&(identical(other.birthYear, birthYear) || other.birthYear == birthYear)&&(identical(other.date, date) || other.date == date)&&(identical(other.diagnosis, diagnosis) || other.diagnosis == diagnosis)&&(identical(other.lsm, lsm) || other.lsm == lsm)&&(identical(other.cap, cap) || other.cap == cap)&&(identical(other.iqrMed, iqrMed) || other.iqrMed == iqrMed)&&(identical(other.validMeasurements, validMeasurements) || other.validMeasurements == validMeasurements)&&(identical(other.createdAt, createdAt) || other.createdAt == createdAt)&&(identical(other.voided, voided) || other.voided == voided)&&(identical(other.voidReason, voidReason) || other.voidReason == voidReason)&&(identical(other.stageLabel, stageLabel) || other.stageLabel == stageLabel)&&(identical(other.steatosisLabel, steatosisLabel) || other.steatosisLabel == steatosisLabel));
 }
 
 @JsonKey(includeFromJson: false, includeToJson: false)
 @override
-int get hashCode => Object.hash(runtimeType,id,patientId,fullName,birthYear,date,diagnosis,lsm,cap,iqrMed,validMeasurements,createdAt,voided,voidReason);
+int get hashCode => Object.hash(runtimeType,id,patientId,fullName,birthYear,date,diagnosis,lsm,cap,iqrMed,validMeasurements,createdAt,voided,voidReason,stageLabel,steatosisLabel);
 
 @override
 String toString() {
-  return 'FibroscanRecord(id: $id, patientId: $patientId, fullName: $fullName, birthYear: $birthYear, date: $date, diagnosis: $diagnosis, lsm: $lsm, cap: $cap, iqrMed: $iqrMed, validMeasurements: $validMeasurements, createdAt: $createdAt, voided: $voided, voidReason: $voidReason)';
+  return 'FibroscanRecord(id: $id, patientId: $patientId, fullName: $fullName, birthYear: $birthYear, date: $date, diagnosis: $diagnosis, lsm: $lsm, cap: $cap, iqrMed: $iqrMed, validMeasurements: $validMeasurements, createdAt: $createdAt, voided: $voided, voidReason: $voidReason, stageLabel: $stageLabel, steatosisLabel: $steatosisLabel)';
 }
 
 
@@ -315,7 +349,7 @@ abstract mixin class _$FibroscanRecordCopyWith<$Res> implements $FibroscanRecord
   factory _$FibroscanRecordCopyWith(_FibroscanRecord value, $Res Function(_FibroscanRecord) _then) = __$FibroscanRecordCopyWithImpl;
 @override @useResult
 $Res call({
- String id, String? patientId, String fullName, int birthYear, String date, String diagnosis, num? lsm, num? cap, num? iqrMed, int? validMeasurements,@FibroTimestampConverter() DateTime? createdAt, bool voided,@JsonKey(name: 'void_reason') String? voidReason
+ String id, String? patientId, String fullName, int birthYear, String date, String diagnosis, num? lsm, num? cap, num? iqrMed, int? validMeasurements,@FibroTimestampConverter() DateTime? createdAt, bool voided,@JsonKey(name: 'void_reason') String? voidReason,@JsonKey(name: 'stage_label') String? stageLabel,@JsonKey(name: 'steatosis_label') String? steatosisLabel
 });
 
 
@@ -332,7 +366,7 @@ class __$FibroscanRecordCopyWithImpl<$Res>
 
 /// Create a copy of FibroscanRecord
 /// with the given fields replaced by the non-null parameter values.
-@override @pragma('vm:prefer-inline') $Res call({Object? id = null,Object? patientId = freezed,Object? fullName = null,Object? birthYear = null,Object? date = null,Object? diagnosis = null,Object? lsm = freezed,Object? cap = freezed,Object? iqrMed = freezed,Object? validMeasurements = freezed,Object? createdAt = freezed,Object? voided = null,Object? voidReason = freezed,}) {
+@override @pragma('vm:prefer-inline') $Res call({Object? id = null,Object? patientId = freezed,Object? fullName = null,Object? birthYear = null,Object? date = null,Object? diagnosis = null,Object? lsm = freezed,Object? cap = freezed,Object? iqrMed = freezed,Object? validMeasurements = freezed,Object? createdAt = freezed,Object? voided = null,Object? voidReason = freezed,Object? stageLabel = freezed,Object? steatosisLabel = freezed,}) {
   return _then(_FibroscanRecord(
 id: null == id ? _self.id : id // ignore: cast_nullable_to_non_nullable
 as String,patientId: freezed == patientId ? _self.patientId : patientId // ignore: cast_nullable_to_non_nullable
@@ -347,6 +381,8 @@ as num?,validMeasurements: freezed == validMeasurements ? _self.validMeasurement
 as int?,createdAt: freezed == createdAt ? _self.createdAt : createdAt // ignore: cast_nullable_to_non_nullable
 as DateTime?,voided: null == voided ? _self.voided : voided // ignore: cast_nullable_to_non_nullable
 as bool,voidReason: freezed == voidReason ? _self.voidReason : voidReason // ignore: cast_nullable_to_non_nullable
+as String?,stageLabel: freezed == stageLabel ? _self.stageLabel : stageLabel // ignore: cast_nullable_to_non_nullable
+as String?,steatosisLabel: freezed == steatosisLabel ? _self.steatosisLabel : steatosisLabel // ignore: cast_nullable_to_non_nullable
 as String?,
   ));
 }

@@ -374,8 +374,12 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
       if (r.voided) return 'погашено';
       final lsm = r.lsm;
       if (lsm == null) return '—';
-      final stage = stageForLsm(lsm, refs);
-      return stage.isEmpty ? _numStr(lsm) : '${_numStr(lsm)} · $stage';
+      // Снимок, сделанный при выдаче, а не трактовка по сегодняшнему
+      // справочнику: иначе правка порога переписывает выданные заключения.
+      final v = r.stageForDisplay(stageForLsm(lsm, refs));
+      if (v.label.isEmpty) return _numStr(lsm);
+      // Звёздочка у записей без снимка — стадия выведена по текущим порогам.
+      return '${_numStr(lsm)} · ${v.label}${v.fromSnapshot ? '' : ' *'}';
     }
 
     // Ячейка CAP: «250 · S1» (значение + степень) или «—».
@@ -383,8 +387,9 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
       if (r.voided) return 'погашено';
       final cap = r.cap;
       if (cap == null) return '—';
-      final grade = gradeForCap(cap, refs);
-      return grade.isEmpty ? _numStr(cap) : '${_numStr(cap)} · $grade';
+      final v = r.steatosisForDisplay(gradeForCap(cap, refs));
+      if (v.label.isEmpty) return _numStr(cap);
+      return '${_numStr(cap)} · ${v.label}${v.fromSnapshot ? '' : ' *'}';
     }
 
     const headers = <String>[
@@ -484,6 +489,15 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
     }
 
     final iso = _iso(date);
+    // Снимок заключения ДЕЙСТВУЮЩИМ справочником — делается здесь, в момент
+    // записи. Без него стадия выводилась бы из живого справочника при каждом
+    // показе, и правка порога переписывала бы уже выданные заключения:
+    // пациент держит бланк с F2, система показывает F3.
+    final liveRefs =
+        ref.read(fibroRefsProvider).valueOrNull ?? const <FibroRef>[];
+    final stageSnapshot = lsm == null ? null : stageForLsm(lsm, liveRefs);
+    final steatosisSnapshot = cap == null ? null : gradeForCap(cap, liveRefs);
+
     setState(() => _busy = true);
     try {
       final repo = ref.read(fibroscanRepositoryProvider);
@@ -498,6 +512,8 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
           cap: cap,
           iqrMed: iqrMed,
           validMeasurements: valid,
+          stageLabel: stageSnapshot,
+          steatosisLabel: steatosisSnapshot,
         );
         if (!mounted) return;
         _snack('Запись добавлена');
@@ -523,6 +539,8 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
           cap: cap,
           iqrMed: iqrMed,
           validMeasurements: valid,
+          stageLabel: stageSnapshot,
+          steatosisLabel: steatosisSnapshot,
         );
         if (!mounted) return;
         _snack('Запись обновлена');

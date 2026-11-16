@@ -48,12 +48,56 @@ abstract class FibroscanRecord with _$FibroscanRecord {
     // перечёркнутым и с причиной, — но выбывает из расчётов и графиков.
     @Default(false) bool voided,
     @JsonKey(name: 'void_reason') String? voidReason,
+    // СНИМОК заключения на момент выдачи: стадия фиброза по LSM и степень
+    // стеатоза по CAP, как они были истолкованы ДЕЙСТВУЮЩИМ ТОГДА
+    // справочником `fibroscan_refs`.
+    //
+    // Зачем снимок. Пороги стадий правятся без кода — это справочник клиники.
+    // Пока стадия выводилась из живого справочника при каждом показе и печати,
+    // правка порога ПЕРЕПИСЫВАЛА уже выданные заключения: пациент держит в
+    // руках бланк с F2, а система показывает F3, и понять, что изменилось —
+    // диагноз или справочник, — невозможно. Ровно от этого в журнале анализов
+    // уже защищён `AnalysisValue.refLabel`: справочник задаёт правило в момент
+    // внесения результата, а выданный бланк остаётся неизменным.
+    //
+    // У записей, заведённых до появления снимка, поля пусты — тогда стадия
+    // выводится из текущего справочника, и это РАСКРЫВАЕТСЯ на экране и в
+    // бланке, а не умалчивается.
+    @JsonKey(name: 'stage_label') String? stageLabel,
+    @JsonKey(name: 'steatosis_label') String? steatosisLabel,
   }) = _FibroscanRecord;
 
   const FibroscanRecord._();
 
   factory FibroscanRecord.fromJson(Map<String, dynamic> json) =>
       _$FibroscanRecordFromJson(json);
+
+  /// Стадия фиброза для показа и печати: снимок, если он есть.
+  ///
+  /// [liveStage] — что сказал бы ТЕКУЩИЙ справочник. Возвращает пару
+  /// «подпись, это снимок?»: вызывающий обязан показать оговорку, когда
+  /// снимка нет и значение выведено по сегодняшним порогам.
+  ({String label, bool fromSnapshot}) stageForDisplay(String liveStage) =>
+      _snapshotOr(stageLabel, liveStage);
+
+  ({String label, bool fromSnapshot}) steatosisForDisplay(String liveGrade) =>
+      _snapshotOr(steatosisLabel, liveGrade);
+
+  /// Снимок, если он содержательный, иначе живое значение с признаком.
+  ///
+  /// Обрезка пробелов не косметика: документ Firestore может нести строку из
+  /// пробелов вместо отсутствия поля, и такой «снимок» выглядел бы
+  /// зафиксированным заключением, которого на самом деле нет. Поймано
+  /// тестом — проверка на `isNotEmpty` это пропускала.
+  static ({String label, bool fromSnapshot}) _snapshotOr(
+    String? snapshot,
+    String live,
+  ) {
+    final s = snapshot?.trim();
+    return (s != null && s.isNotEmpty)
+        ? (label: s, fromSnapshot: true)
+        : (label: live, fromSnapshot: false);
+  }
 
   /// Годна ли запись для расчёта стадии, графиков и когорт.
   ///
@@ -93,6 +137,18 @@ const num kFibroIqrMedReliableMax = 30;
 
 /// Признак надёжного измерения LSM по IQR/Med (%): `true` при `iqr <= 30`.
 bool isFibroIqrReliable(num iqrMed) => iqrMed <= kFibroIqrMedReliableMax;
+
+/// Годится ли серия для ВЫВОДА СТАДИИ, когда IQR/Med может быть неизвестен.
+///
+/// Отличается от [isFibroIqrReliable] обращением с `null`, и это главное
+/// решение здесь. Разовые и старые записи заведены без IQR/Med, и трактовать
+/// отсутствие метрики как ненадёжность значило бы снять пациента со
+/// наблюдения: без стадии не возникает показания к АФП-скринингу ГЦК. Для
+/// скрининга рака печени ложноотрицательный исход дороже ложноположительного,
+/// поэтому неизвестная надёжность стадию НЕ отменяет — отменяет только явно
+/// плохая серия (> 30 %).
+bool isFibroStageDerivable(num? iqrMed) =>
+    iqrMed == null || isFibroIqrReliable(iqrMed);
 
 /// Текстовая метка надёжности по IQR/Med (%): «надёжно» при ≤ 30 %, иначе
 /// «низкая надёжность».

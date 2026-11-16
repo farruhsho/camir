@@ -164,4 +164,50 @@ void main() {
       );
     });
   });
+
+  group('Снимок заключения фиброскана', () {
+    // Пороги стадий — справочник клиники, правится без кода. Пока стадия
+    // выводилась из живого справочника при каждом показе, правка порога
+    // переписывала уже выданные заключения: пациент держит бланк с F2, а
+    // повторная печать той же записи даёт F3.
+    FibroscanRecord rec({String? stage, String? steatosis}) => FibroscanRecord(
+      id: 'f1',
+      fullName: 'Иванов',
+      birthYear: 1980,
+      date: '2026-08-01',
+      diagnosis: 'ХГC',
+      lsm: 8.2,
+      cap: 250,
+      stageLabel: stage,
+      steatosisLabel: steatosis,
+    );
+
+    test('снимок побеждает текущий справочник', () {
+      final v = rec(stage: 'F2').stageForDisplay('F3');
+      expect(v.label, 'F2', reason: 'выданное заключение не переписывается');
+      expect(v.fromSnapshot, isTrue);
+    });
+
+    test('без снимка берётся текущий справочник, и это ПОМЕЧЕНО', () {
+      // Старые записи снимка не имеют. Показать их стадию можно, выдать её
+      // за зафиксированную — нет: вызывающий обязан раскрыть оговорку.
+      final v = rec().stageForDisplay('F3');
+      expect(v.label, 'F3');
+      expect(v.fromSnapshot, isFalse);
+    });
+
+    test('пустая строка снимком не считается', () {
+      // Firestore-документ может нести пустую строку вместо отсутствия поля;
+      // пустой снимок хуже отсутствующего — он выглядел бы зафиксированным.
+      expect(rec(stage: '').stageForDisplay('F4').fromSnapshot, isFalse);
+      expect(rec(stage: '   ').stageForDisplay('F4').label, 'F4');
+    });
+
+    test('стеатоз фиксируется отдельно от фиброза', () {
+      final r = rec(stage: 'F2');
+      expect(r.stageForDisplay('F3').fromSnapshot, isTrue);
+      expect(r.steatosisForDisplay('S2').fromSnapshot, isFalse);
+      expect(r.steatosisForDisplay('S2').label, 'S2');
+    });
+  });
 }

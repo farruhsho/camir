@@ -37,6 +37,24 @@ class PatientSearchResult {
   bool get isEmpty => items.isEmpty && !tooShort;
 }
 
+/// Результат одной пачки переиндексации.
+class ReindexPage {
+  const ReindexPage({
+    required this.done,
+    required this.lastId,
+    required this.exhausted,
+  });
+
+  /// Сколько карт в этой пачке реально переиндексировано.
+  final int done;
+
+  /// Идентификатор последнего документа пачки — курсор для следующей.
+  final String? lastId;
+
+  /// Картотека кончилась (страница пришла неполной).
+  final bool exhausted;
+}
+
 final patientsRepositoryProvider = Provider<PatientsRepository>(
   (ref) => PatientsRepository(FirebaseFirestore.instance),
 );
@@ -184,15 +202,31 @@ class PatientsRepository {
     }
   }
 
-  /// Переиндексирует карты без индекса. Возвращает, сколько обработано.
+  /// Переиндексирует одну ПАЧКУ карт и отдаёт курсор на следующую.
   ///
-  /// Пачками: у Firestore ограничение в 500 операций на батч, а картотека
-  /// может быть больше.
-  Future<int> reindex({int batchSize = 200}) async {
-    final snap = await _col
+  /// РАНЬШЕ ЗДЕСЬ НЕ БЫЛО КУРСОРА: запрос брал первые `batchSize` документов
+  /// без сортировки и без фильтра, а Firestore применяет неявный порядок по
+  /// `__name__` — то есть каждый вызов возвращал ОДНИ И ТЕ ЖЕ 200 карт. Цикл
+  /// на экране останавливается, когда пачка ничего не изменила, поэтому
+  /// переиндексация выдыхалась на первой же странице: карты после двухсотой не
+  /// индексировались никогда и поиском не находились, а плашка «N карт не
+  /// попали в индекс» висела вечно. Регистратор, не нашедший карту, заводил
+  /// дубль.
+  ///
+  /// Фильтровать по `search_v` в запросе нельзя: `!=` и `<` в Firestore
+  /// ИСКЛЮЧАЮТ документы, у которых поля нет вовсе, — а это ровно те карты,
+  /// которые и надо переиндексировать. Поэтому идём курсором по всем и
+  /// пропускаем уже проиндексированные на клиенте.
+  Future<ReindexPage> reindex({
+    int batchSize = 200,
+    String? startAfterId,
+  }) async {
+    var q = _col
         .where('clinic_id', isEqualTo: ClinicScope.current)
-        .limit(batchSize)
-        .get();
+        .orderBy(FieldPath.documentId);
+    if (startAfterId != null) q = q.startAfter(<Object?>[startAfterId]);
+    final snap = await q.limit(batchSize).get();
+
     var done = 0;
     final batch = _db.batch();
     for (final d in snap.docs) {
@@ -209,7 +243,16 @@ class PatientsRepository {
       done++;
     }
     if (done > 0) await batch.commit();
-    return done;
+
+    return ReindexPage(
+      done: done,
+      lastId: snap.docs.isEmpty ? null : snap.docs.last.id,
+      // Неполная страница означает, что картотека кончилась. Это единственный
+      // честный признак завершения: `done == 0` означает лишь «в этой пачке
+      // всё уже проиндексировано», и останавливаться по нему — как раз та
+      // ошибка, из-за которой переиндексация не доходила до конца.
+      exhausted: snap.docs.length < batchSize,
+    );
   }
 
   Future<Page<Patient>> list({String? q, int limit = 200}) async {

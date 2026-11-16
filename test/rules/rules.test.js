@@ -2469,3 +2469,78 @@ describe('Отчёты об ошибках клиента', () => {
     await assertFails(deleteDoc(doc(ctx('root'), 'client_errors', 'e-a')));
   });
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Касса append-only на самом деле, а не на словах.
+//
+// Заголовок блока payments объявлял append-only, update был сведён к двум
+// узким переходам — а delete оставался открытым супер-админу клиники. То есть
+// весь append-only обходился одним нажатием: платёж исчезал, сверка смены
+// сходилась, и доказать, что деньги были, становилось нечем.
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Кассу нельзя стереть', () => {
+  // Фикстура ПОЛНАЯ намеренно. refundUpdate() сверяет items, created_at и
+  // другие поля напрямую, а не через .get(): на документе без них правило
+  // падает в ошибку вычисления, и assertFails прошёл бы по НЕ ТОЙ причине —
+  // из-за неполной фикстуры, а не из-за проверяемого запрета.
+  const pay = (over = {}) => ({
+    clinic_id: CLINIC_A,
+    patient_name: 'Иванов Иван',
+    items: [{ service: 'Консультация', price: 500, qty: 1 }],
+    total: 500,
+    method: 'cash',
+    status: 'paid',
+    day: dayKey(),
+    created_by: 'cashierA',
+    created_at: serverTimestamp(),
+    ...over,
+  });
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      await setDoc(doc(db, 'payments', 'p-del'), pay());
+      await setDoc(doc(db, 'payments', 'p-refund'), pay());
+      await setDoc(doc(db, 'cash_shifts', 's-del'), {
+        clinic_id: CLINIC_A, day: dayKey(), status: 'open',
+        opened_by: 'cashierA', opening_amount: 0,
+      });
+      await setDoc(doc(db, 'cash_withdrawals', 'w-del'), {
+        clinic_id: CLINIC_A, day: dayKey(), amount: 100,
+        created_by: 'cashierA',
+      });
+      await setDoc(doc(db, 'cash_expenses', 'x-del'), {
+        clinic_id: CLINIC_A, day: dayKey(), amount: 100,
+        category: 'прочее', method: 'cash', created_by: 'cashierA',
+      });
+    });
+  });
+
+  it('платёж не удалить ни кассиру, ни супер-админу, ни владельцу', async () => {
+    await assertFails(deleteDoc(doc(ctx('cashierA'), 'payments', 'p-del')));
+    await assertFails(deleteDoc(doc(ctx('root'), 'payments', 'p-del')));
+    await assertFails(deleteDoc(doc(ctx('platform'), 'payments', 'p-del')));
+  });
+
+  it('смену, изъятие и расход тоже не удалить', async () => {
+    await assertFails(deleteDoc(doc(ctx('root'), 'cash_shifts', 's-del')));
+    await assertFails(
+      deleteDoc(doc(ctx('root'), 'cash_withdrawals', 'w-del')),
+    );
+    await assertFails(deleteDoc(doc(ctx('root'), 'cash_expenses', 'x-del')));
+  });
+
+  it('возврат по-прежнему оформляется — append-only не сломан', async () => {
+    // Обратная сторона: запрет не должен лишить кассу законной операции.
+    // Ошибочный платёж гасится возвратом, и этот путь обязан работать.
+    await assertSucceeds(
+      updateDoc(doc(ctx('cashierA'), 'payments', 'p-refund'), {
+        status: 'refunded',
+        refunded_at: serverTimestamp(),
+        refunded_by: 'cashierA',
+        refund_day: dayKey(),
+        refund_reason: 'ошибочно проведён',
+      }),
+    );
+  });
+});

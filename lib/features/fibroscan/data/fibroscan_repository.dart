@@ -133,6 +133,12 @@ class FibroscanRepository {
     num? cap,
     num? iqrMed,
     int? validMeasurements,
+    // Снимок заключения ДЕЙСТВУЮЩИМ справочником: считает экран, у которого
+    // справочник уже загружен. Репозиторий намеренно не читает `fibroscan_refs`
+    // сам — иначе снимок зависел бы от того, успел ли догрузиться справочник
+    // в момент записи.
+    String? stageLabel,
+    String? steatosisLabel,
   }) async {
     final ref = await _col.add(<String, dynamic>{
       // Мульти-клиничность: запись принадлежит клинике текущей сессии
@@ -147,6 +153,8 @@ class FibroscanRepository {
       'cap': ?cap,
       'iqr_med': ?iqrMed,
       'valid_measurements': ?validMeasurements,
+      'stage_label': ?_blankToNull(stageLabel),
+      'steatosis_label': ?_blankToNull(steatosisLabel),
       'created_by': FirebaseAuth.instance.currentUser?.uid,
       'created_at': FieldValue.serverTimestamp(),
     });
@@ -188,6 +196,8 @@ class FibroscanRepository {
     num? cap,
     num? iqrMed,
     int? validMeasurements,
+    String? stageLabel,
+    String? steatosisLabel,
   }) async {
     await _col.doc(id).update(<String, dynamic>{
       'full_name': ?fullName,
@@ -198,6 +208,11 @@ class FibroscanRepository {
       'cap': cap ?? FieldValue.delete(),
       'iqr_med': iqrMed ?? FieldValue.delete(),
       'valid_measurements': validMeasurements ?? FieldValue.delete(),
+      // Снимок пересчитывается вместе с измерением: исправили LSM — заключение
+      // должно соответствовать новому числу. Правка справочника при этом
+      // по-прежнему ничего не переписывает.
+      'stage_label': _blankToNull(stageLabel) ?? FieldValue.delete(),
+      'steatosis_label': _blankToNull(steatosisLabel) ?? FieldValue.delete(),
       'updated_by': FirebaseAuth.instance.currentUser?.uid,
       'updated_at': FieldValue.serverTimestamp(),
     });
@@ -220,6 +235,11 @@ class FibroscanRepository {
     );
     final doc = await _col.doc(id).get();
     return FibroscanRecord.fromJson({...?doc.data(), 'id': doc.id});
+  }
+
+  static String? _blankToNull(String? v) {
+    final t = v?.trim();
+    return (t == null || t.isEmpty) ? null : t;
   }
 
   /// Гасит ошибочно созданную запись исследования. [summary] — человеко-

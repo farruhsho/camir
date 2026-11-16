@@ -57,8 +57,10 @@ String _lsmCell(FibroscanRecord r, List<FibroRef> refs) {
   }
   final lsm = r.lsm;
   if (lsm == null) return '—';
-  final stage = stageForLsm(lsm, refs);
-  return stage.isEmpty ? _num(lsm) : '${_num(lsm)} · $stage';
+  final v = r.stageForDisplay(stageForLsm(lsm, refs));
+  if (v.label.isEmpty) return _num(lsm);
+  // «*» — стадия выведена по сегодняшним порогам, снимка выдачи нет.
+  return '${_num(lsm)} · ${v.label}${v.fromSnapshot ? '' : ' *'}';
 }
 
 /// Ячейка CAP: «250 · S1» (значение дБ/м + степень стеатоза) или «—». Степень —
@@ -67,8 +69,9 @@ String _capCell(FibroscanRecord r, List<FibroRef> refs) {
   if (r.voided) return '—';
   final cap = r.cap;
   if (cap == null) return '—';
-  final grade = gradeForCap(cap, refs);
-  return grade.isEmpty ? _num(cap) : '${_num(cap)} · $grade';
+  final v = r.steatosisForDisplay(gradeForCap(cap, refs));
+  if (v.label.isEmpty) return _num(cap);
+  return '${_num(cap)} · ${v.label}${v.fromSnapshot ? '' : ' *'}';
 }
 
 /// Печатает / экспортирует ЖУРНАЛ исследований фиброскана за период.

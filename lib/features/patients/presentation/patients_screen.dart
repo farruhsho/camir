@@ -226,12 +226,24 @@ class _PatientsScreenState extends ConsumerState<PatientsScreen> {
     final messenger = ScaffoldMessenger.of(context);
     var total = 0;
     try {
-      // Цикл, а не один проход: пачка ограничена, а картотека может быть
-      // больше. Останавливаемся, когда очередная пачка ничего не изменила.
+      // Цикл по КУРСОРУ, а не до первой пустой пачки. Остановка по
+      // «пачка ничего не изменила» выдыхалась на первой же странице, где все
+      // карты уже проиндексированы, и остальная картотека оставалась вне
+      // поиска навсегда. Признак завершения — неполная страница.
+      String? cursor;
+      var pages = 0;
       while (true) {
-        final done = await ref.read(patientsRepositoryProvider).reindex();
-        if (done == 0) break;
-        total += done;
+        final page = await ref
+            .read(patientsRepositoryProvider)
+            .reindex(startAfterId: cursor);
+        total += page.done;
+        pages++;
+        if (page.exhausted || page.lastId == null) break;
+        cursor = page.lastId;
+        // Предохранитель от бесконечного цикла, если курсор перестанет
+        // двигаться: 200 страниц по 200 карт — это 40 000 карт, больше любой
+        // реальной картотеки центра.
+        if (pages >= 200) break;
       }
       ref.invalidate(unindexedCountProvider);
       ref.invalidate(patientsListProvider);
