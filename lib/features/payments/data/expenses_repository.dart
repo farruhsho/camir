@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -150,18 +151,36 @@ class ExpensesRepository {
     if (shiftId == null && method == kPayCash) {
       throw const PaymentException(kNoShiftMessage);
     }
-    final ref = await addConfirmed(_expenses, <String, dynamic>{
-      'clinic_id': ClinicScope.current,
-      'amount': amount,
-      'category': cat,
-      if (hasDesc) 'description': desc,
-      'method': method,
-      'day': day,
-      'shift_id': ?shiftId,
-      'payroll_run_id': ?_blankToNull(payrollRunId),
-      'created_by': uid,
-      'created_at': FieldValue.serverTimestamp(),
-    }, what: 'расход');
+    final DocumentReference<Map<String, dynamic>> ref;
+    // При отсутствии связи запись в очереди и уйдёт сама — запись журнала
+    // ставится в ту же очередь. Раньше WriteNotConfirmed пролетал мимо
+    // logAudit, и денежная операция не оставляла в журнале ни следа.
+    try {
+      ref = await addConfirmed(_expenses, <String, dynamic>{
+        'clinic_id': ClinicScope.current,
+        'amount': amount,
+        'category': cat,
+        if (hasDesc) 'description': desc,
+        'method': method,
+        'day': day,
+        'shift_id': ?shiftId,
+        'payroll_run_id': ?_blankToNull(payrollRunId),
+        'created_by': uid,
+        'created_at': FieldValue.serverTimestamp(),
+      }, what: 'расход');
+    } on WriteNotConfirmed {
+      unawaited(
+        logAudit(
+          module: 'payments',
+          entity: 'cash_expense',
+          action: 'create',
+          summary:
+              'Расход ${formatMoney(amount.toString())} · $cat '
+              '(без связи, ожидает отправки)',
+        ),
+      );
+      rethrow;
+    }
     // Расход наличными уменьшает ящик так же, как изъятие: неподтверждённая
     // запись превратится в недостачу при сверке смены.
     await logAudit(

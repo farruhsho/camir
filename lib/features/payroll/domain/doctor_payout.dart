@@ -175,3 +175,27 @@ String? validatePayout(PerformerEarnings e) {
   }
   return null;
 }
+
+/// Выручка, у позиций которой НЕ указан исполнитель, и число таких чеков.
+///
+/// Чистая функция ради теста: прежний тест пересчитывал эту сумму своим
+/// циклом и потому проверял сам себя, а не код экрана «Выработка». Правила те
+/// же, что у [earningsByPerformer]: возвращённые чеки не участвуют, иначе
+/// суммы нельзя было бы сложить и сверить с отчётом.
+({num revenue, int checks}) unassignedRevenue(List<Payment> payments) {
+  num revenue = 0;
+  var checks = 0;
+  for (final p in payments) {
+    if (p.isRefunded) continue;
+    var any = false;
+    for (final i in p.items) {
+      final id = i.performerId;
+      if (id == null || id.isEmpty) {
+        revenue += i.subtotal;
+        any = true;
+      }
+    }
+    if (any) checks++;
+  }
+  return (revenue: revenue, checks: checks);
+}

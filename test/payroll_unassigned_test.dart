@@ -133,17 +133,13 @@ void main() {
       expect(earnings.first.accrued, 400);
 
       // Непривязанные 200 сом не исчезают: их считает экран «Выработка»
-      // отдельной строкой, иначе разница между чеком и выработкой выглядела
-      // бы необъяснимой.
-      num unassigned = 0;
-      for (final p in payments) {
-        for (final i in p.items) {
-          final id = i.performerId;
-          if (id == null || id.isEmpty) unassigned += i.subtotal;
-        }
-      }
-      expect(unassigned, 200);
-      expect(earnings.first.revenue + unassigned, payments.first.total);
+      // отдельной строкой. Проверяется ФУНКЦИЯ экрана, а не свой пересчёт —
+      // прежняя версия теста считала сумму собственным циклом и проверяла
+      // сама себя.
+      final un = unassignedRevenue(payments);
+      expect(un.revenue, 200);
+      expect(un.checks, 1);
+      expect(earnings.first.revenue + un.revenue, payments.first.total);
     });
   });
 }

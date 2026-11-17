@@ -77,6 +77,10 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
   // id редактируемой записи (null — режим создания новой).
   String? _editingId;
 
+  /// Запись, открытая на правку, — чтобы при сохранении понять, менялось ли
+  /// само измерение и нужно ли пересчитывать снимок заключения.
+  FibroscanRecord? _editingRecord;
+
   @override
   void initState() {
     super.initState();
@@ -221,6 +225,7 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
   void _startEdit(FibroscanRecord r) {
     setState(() {
       _editingId = r.id;
+      _editingRecord = r;
       _patientId = r.patientId;
       _fullName.text = r.fullName;
       _birthYear.text = r.birthYear > 0 ? r.birthYear.toString() : '';
@@ -244,6 +249,7 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
   void _cancelEdit() {
     setState(() {
       _editingId = null;
+      _editingRecord = null;
       _patientId = null;
       _fullName.clear();
       _birthYear.clear();
@@ -515,8 +521,24 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
       );
       return;
     }
-    final stageSnapshot = lsm == null ? null : stageForLsm(lsm, liveRefs);
-    final steatosisSnapshot = cap == null ? null : gradeForCap(cap, liveRefs);
+    // При ПРАВКЕ снимок пересчитывается, только если изменилось само
+    // измерение. Исправление ФИО или диагноза не должно переписывать уже
+    // выданное заключение по сегодняшним порогам.
+    final editing = _editingRecord;
+    final keepStage =
+        editing != null &&
+        editing.lsm == lsm &&
+        (editing.stageLabel ?? '').isNotEmpty;
+    final keepGrade =
+        editing != null &&
+        editing.cap == cap &&
+        (editing.steatosisLabel ?? '').isNotEmpty;
+    final stageSnapshot = keepStage
+        ? editing.stageLabel
+        : (lsm == null ? null : stageForLsm(lsm, liveRefs));
+    final steatosisSnapshot = keepGrade
+        ? editing.steatosisLabel
+        : (cap == null ? null : gradeForCap(cap, liveRefs));
 
     setState(() => _busy = true);
     try {

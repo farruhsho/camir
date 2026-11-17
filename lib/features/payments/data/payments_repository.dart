@@ -171,6 +171,21 @@ class PaymentsRepository {
           reportError(e, module: 'payments', operation: 'create_rejected'),
         ),
       );
+    } on WriteNotConfirmed {
+      // Платёж в очереди и уйдёт сам — запись журнала должна уйти следом.
+      // Раньше исключение пролетало мимо logAudit, и операция, которую
+      // система обещала провести, не оставляла в журнале ни следа.
+      unawaited(
+        logAudit(
+          module: 'payments',
+          entity: 'payment',
+          action: 'create',
+          summary:
+              'Проведён платёж (без связи, ожидает отправки): $name · '
+              '${formatMoney(total.toString())}',
+        ),
+      );
+      rethrow;
     } on FirebaseException catch (e) {
       if (e.code != 'permission-denied') rethrow;
       // Единственная штатная причина отказа здесь — смена закрылась между
@@ -327,23 +342,39 @@ class PaymentsRepository {
       clinicId: ClinicScope.current,
       day: todayIso(),
     );
-    await updateConfirmed(
-      _col.doc(id),
-      <String, dynamic>{
-        'refund_shift_id': ?refundShift,
-        'status': kPayRefunded,
-        'refunded_at': FieldValue.serverTimestamp(),
-        'refunded_by': FirebaseAuth.instance.currentUser?.uid,
-        'refund_day': todayIso(),
-        if (hasReason) 'refund_reason': r,
-        // Возврат на ККМ — отдельная операция со своим чеком.
-        'fiscal_refund_number': ?_trimmedOrNull(fiscalRefundNumber),
-      },
-      what: 'возврат',
-      onRejected: (e) => unawaited(
-        reportError(e, module: 'payments', operation: 'refund_rejected'),
-      ),
-    );
+    // При отсутствии связи запись в очереди и уйдёт сама — запись журнала
+    // ставится в ту же очередь. Раньше WriteNotConfirmed пролетал мимо
+    // logAudit, и денежная операция не оставляла в журнале ни следа.
+    try {
+      await updateConfirmed(
+        _col.doc(id),
+        <String, dynamic>{
+          'refund_shift_id': ?refundShift,
+          'status': kPayRefunded,
+          'refunded_at': FieldValue.serverTimestamp(),
+          'refunded_by': FirebaseAuth.instance.currentUser?.uid,
+          'refund_day': todayIso(),
+          if (hasReason) 'refund_reason': r,
+          // Возврат на ККМ — отдельная операция со своим чеком.
+          'fiscal_refund_number': ?_trimmedOrNull(fiscalRefundNumber),
+        },
+        what: 'возврат',
+        onRejected: (e) => unawaited(
+          reportError(e, module: 'payments', operation: 'refund_rejected'),
+        ),
+      );
+    } on WriteNotConfirmed {
+      unawaited(
+        logAudit(
+          module: 'payments',
+          entity: 'payment',
+          entityId: id,
+          action: 'refund',
+          summary: 'Оформлен возврат (без связи, ожидает отправки)',
+        ),
+      );
+      rethrow;
+    }
     // Возврат — те же деньги, только в другую сторону: неподтверждённый
     // возврат так же нельзя выдавать за состоявшийся.
     await logAudit(

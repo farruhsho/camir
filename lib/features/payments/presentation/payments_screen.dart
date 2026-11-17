@@ -861,11 +861,10 @@ class _Report extends StatelessWidget {
 
   /// Расходы по категориям (Σ по каждой), в порядке убывания суммы.
   List<MapEntry<String, num>> _byCategory() {
-    final map = <String, num>{};
-    for (final e in expenses) {
-      map[e.category] = (map[e.category] ?? 0) + e.amount;
-    }
-    final entries = map.entries.toList()
+    // Из СВОДКИ, а не из всех расходов дня: при открытой смене итоги рядом
+    // сужены до неё, и разбивка по дню давала числа, не сходящиеся с итогом.
+    // Печатный отчёт так уже считал, экран — нет.
+    final entries = summary.expensesByCategory.entries.toList()
       ..sort((a, b) => b.value.compareTo(a.value));
     return entries;
   }
@@ -874,8 +873,8 @@ class _Report extends StatelessWidget {
   Widget build(BuildContext context) {
     // Разбивка по способам через methodBreakdown(): смешанный платёж отдаёт
     // наличную часть в «Наличные», карточную — в «Карту» и т.д.
-    num byMethod(String m) =>
-        payments.fold<num>(0, (s, p) => s + (p.methodBreakdown()[m] ?? 0));
+    // Из той же сводки, что и «Собрано»: охват один (смена, если открыта).
+    num byMethod(String m) => summary.incomeByMethod[m] ?? 0;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -2895,6 +2894,19 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
                   final specialists =
                       cRef.watch(specialistsProvider).valueOrNull ??
                       const <StaffMember>[];
+                  // Сбой загрузки — не «специалистов нет». Молча убрать поле
+                  // значило бы записать чек без исполнителя, и выручка врача
+                  // ушла бы в «без исполнителя» без единого слова.
+                  if (cRef.watch(specialistsProvider).hasError) {
+                    return const Padding(
+                      padding: EdgeInsets.only(bottom: 12),
+                      child: Text(
+                        'Список специалистов не загрузился — исполнитель в '
+                        'этом чеке записан не будет. Обновите экран кассы.',
+                        style: TextStyle(fontSize: 12, color: AppColors.red),
+                      ),
+                    );
+                  }
                   if (specialists.isEmpty) return const SizedBox.shrink();
                   return Padding(
                     padding: const EdgeInsets.only(bottom: 12),

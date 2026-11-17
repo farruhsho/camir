@@ -99,20 +99,9 @@ class PayrollRepository {
     // Выручка, у которой исполнитель не указан. Считается по тем же правилам,
     // что и выработка (возвращённые чеки не участвуют), чтобы суммы можно было
     // сложить и сверить с отчётом.
-    num unassigned = 0;
-    var unassignedChecks = 0;
-    for (final p in payments) {
-      if (p.isRefunded) continue;
-      var any = false;
-      for (final i in p.items) {
-        final id = i.performerId;
-        if (id == null || id.isEmpty) {
-          unassigned += i.subtotal;
-          any = true;
-        }
-      }
-      if (any) unassignedChecks++;
-    }
+    final un = unassignedRevenue(payments);
+    final unassigned = un.revenue;
+    final unassignedChecks = un.checks;
 
     final snap = await _runs
         .where('clinic_id', isEqualTo: ClinicScope.current)

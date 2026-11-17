@@ -482,6 +482,15 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
                 ],
                 onChanged: (x) => setLocal(() => method = x ?? kPayCash),
               ),
+              if (ref.read(specialistsProvider).hasError)
+                const Padding(
+                  padding: EdgeInsets.only(top: 12),
+                  child: Text(
+                    'Список специалистов не загрузился — исполнитель записан '
+                    'не будет.',
+                    style: TextStyle(fontSize: 12, color: AppColors.red),
+                  ),
+                ),
               if (specialists.isNotEmpty) ...[
                 const SizedBox(height: 12),
                 DropdownButtonFormField<String?>(

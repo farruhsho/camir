@@ -1215,7 +1215,11 @@ service cloud.firestore {
                  == staffData().get('full_name', '').trim()
             || request.resource.data.get('created_by_name', '')
                  == request.auth.uid)
-        && createSameClinic();
+        // Владелец платформы управляет персоналом ЧУЖОЙ клиники — и раньше
+        // не мог записать об этом ни строки в её журнал: createSameClinic()
+        // требовал его домашнюю клинику. Действия самого привилегированного
+        // аккаунта не оставляли следов.
+        && (createSameClinic() || isPlatform());
       allow read: if (hasPerm('audit.read') || isSuper()) && (sameClinic() || isPlatform());
       allow update, delete: if false;
     }

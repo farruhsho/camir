@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -347,15 +349,33 @@ class CashRepository {
     // Изъятие — наличные из ящика; без открытой смены оно не попадёт ни в
     // одну сверку.
     if (shiftId == null) throw const PaymentException(kNoShiftMessage);
-    final ref = await addConfirmed(_withdrawals, <String, dynamic>{
-      'clinic_id': ClinicScope.current,
-      'amount': amount,
-      if (r.isNotEmpty) 'reason': r,
-      'day': day,
-      'shift_id': shiftId,
-      'created_by': uid,
-      'created_at': FieldValue.serverTimestamp(),
-    }, what: 'изъятие');
+    final DocumentReference<Map<String, dynamic>> ref;
+    // При отсутствии связи запись в очереди и уйдёт сама — запись журнала
+    // ставится в ту же очередь. Раньше WriteNotConfirmed пролетал мимо
+    // logAudit, и денежная операция не оставляла в журнале ни следа.
+    try {
+      ref = await addConfirmed(_withdrawals, <String, dynamic>{
+        'clinic_id': ClinicScope.current,
+        'amount': amount,
+        if (r.isNotEmpty) 'reason': r,
+        'day': day,
+        'shift_id': shiftId,
+        'created_by': uid,
+        'created_at': FieldValue.serverTimestamp(),
+      }, what: 'изъятие');
+    } on WriteNotConfirmed {
+      unawaited(
+        logAudit(
+          module: 'payments',
+          entity: 'cash_withdrawal',
+          action: 'create',
+          summary:
+              'Изъятие из кассы ${formatMoney(amount.toString())} '
+              '(без связи, ожидает отправки)',
+        ),
+      );
+      rethrow;
+    }
     // Изъятие — наличные, физически вынутые из ящика. Неподтверждённое
     // изъятие даст недостачу при сверке: деньги ушли, записи на сервере нет.
     await logAudit(

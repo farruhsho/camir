@@ -87,10 +87,17 @@ final cohortsProvider = FutureProvider.autoDispose<List<CohortLine>>((
   );
 });
 
+/// Сколько карт когорты показывается списком.
+const int kCohortShown = 300;
+
 /// Пациенты выбранной когорты — серверной выборкой.
 final cohortPatientsProvider = FutureProvider.autoDispose
     .family<List<Patient>, String>(
-      (ref, code) => ref.watch(patientsRepositoryProvider).byIcd(code),
+      // На одну больше показываемого: так видно, что когорта больше, и экран
+      // говорит об этом, а не обрывает список молча под чипом с полным числом.
+      (ref, code) => ref
+          .watch(patientsRepositoryProvider)
+          .byIcd(code, limit: kCohortShown + 1),
     );
 
 /// Ключ семейства историй пациента: id карты + ФИО (записи Фиброскана/Анализов
@@ -349,9 +356,14 @@ class _PatientsScreenState extends ConsumerState<PatientsScreen> {
                       );
                     }
                   }
+                  final cohortAll =
+                      cohortAsync?.valueOrNull ?? const <Patient>[];
+                  final cohortCut = cohortAll.length > kCohortShown;
                   final items = _cohort == null
                       ? all
-                      : (cohortAsync?.valueOrNull ?? const <Patient>[]);
+                      : (cohortCut
+                            ? cohortAll.sublist(0, kCohortShown)
+                            : cohortAll);
                   if (items.isEmpty) {
                     return Center(
                       child: Text(
@@ -364,9 +376,30 @@ class _PatientsScreenState extends ConsumerState<PatientsScreen> {
                   }
                   return ListView.separated(
                     padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
-                    itemCount: items.length,
+                    itemCount: items.length + (cohortCut ? 1 : 0),
                     separatorBuilder: (_, _) => const SizedBox(height: 8),
-                    itemBuilder: (context, i) => _patientTile(items[i]),
+                    itemBuilder: (context, i) {
+                      if (cohortCut && i == 0) {
+                        return Container(
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: AppColors.amberBg,
+                            borderRadius: BorderRadius.circular(
+                              AppColors.rField,
+                            ),
+                          ),
+                          child: const Text(
+                            'Показаны первые $kCohortShown карт когорты — в ней '
+                            'больше. Найдите нужного пациента поиском.',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: AppColors.amber,
+                            ),
+                          ),
+                        );
+                      }
+                      return _patientTile(items[cohortCut ? i - 1 : i]);
+                    },
                   );
                 },
               ),
