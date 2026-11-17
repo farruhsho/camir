@@ -74,7 +74,10 @@ step "6/6 Приложение: Netlify"
 # Вход в Netlify — один раз на компьютере: `netlify login` (владелец
 # подтверждает в браузере). Без него сайт клиники остался бы на старой
 # версии — об этом говорится громко, и скрипт завершается с ошибкой.
-if command -v netlify >/dev/null 2>&1 && netlify status >/dev/null 2>&1; then
+# Вход проверяется запросом к API, а не `netlify status`: тот завершается с
+# ошибкой в любой папке, не привязанной к сайту (а эта не привязана — сайт
+# задан явно через --site), и принимал вошедшего владельца за невошедшего.
+if command -v netlify >/dev/null 2>&1 && netlify api getCurrentUser >/dev/null 2>&1; then
   netlify deploy --prod --dir build/web --site "$NETLIFY_SITE"     --message "$(git log --oneline -1 2>/dev/null || echo deploy)"
 else
   echo "ВНИМАНИЕ: Netlify НЕ обновлён — нет netlify CLI или не выполнен вход"
