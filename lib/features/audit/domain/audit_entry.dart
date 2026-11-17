@@ -17,6 +17,16 @@ const Map<String, String> kAuditActionLabels = <String, String>{
   'role_change': 'Смена роли',
   'disable': 'Отключение',
   'archive': 'Архивирование',
+  // Эти пять писались в журнал БЕЗ подписи, и директор видел в графе
+  // «Действие» латинские коды: `call`, `cancel`, `contact_opened`,
+  // `fiscalize`, `hide`. Разбирая, кто что сделал, он не мог понять половину
+  // строк — а журнал изменений существует именно для этого разбора.
+  // Расхождение теперь ловит test/audit_labels_guard_test.dart.
+  'call': 'Вызов в кабинет',
+  'cancel': 'Отмена',
+  'contact_opened': 'Открыт телефон пациента',
+  'fiscalize': 'Привязан чек ККМ',
+  'hide': 'Скрытие',
 };
 
 /// Человеко-читаемые подписи модулей (значения поля `module`). Список
@@ -25,7 +35,6 @@ const Map<String, String> kAuditModuleLabels = <String, String>{
   'patients': 'Пациенты',
   'visits': 'Регистратура',
   'reception': 'Регистратура',
-  'queue': 'Очередь',
   'analyses': 'Анализы',
   'analysis_types': 'Виды анализов',
   'fibroscan': 'Фиброскан',
@@ -39,7 +48,31 @@ const Map<String, String> kAuditModuleLabels = <String, String>{
   'clinics': 'Клиники',
   'orders': 'Назначения',
   'encounters': 'Приёмы врача',
+  // Двенадцать модулей писали в журнал без подписи и выводились латиницей.
+  // Фильтр по модулю без этого тоже был бесполезен: в списке стояло бы
+  // `service_costing` вместо «Себестоимость».
+  'attachments': 'Вложения',
+  'cabinets': 'Кабинеты',
+  'dashboard': 'Дашборд',
+  'devices': 'Оборудование',
+  'followup': 'Наблюдение (recall)',
+  'messaging': 'Сообщения пациентам',
+  'notices': 'Экстренные извещения',
+  'payroll': 'Выработка и процент',
+  'print': 'Печать и бланки',
+  'reports': 'Отчёты',
+  'service_costing': 'Себестоимость услуг',
+  'therapy': 'Курсы терапии',
 };
+
+/// Подпись действия для экрана: человеческий текст либо сам код.
+///
+/// Код остаётся видимым намеренно, когда подписи нет: «Неизвестное действие»
+/// скрыло бы, ЧТО именно произошло, а код хотя бы поддаётся расследованию.
+/// Но появление кода на экране — дефект, и его ловит сторож.
+String auditActionLabel(String action) => kAuditActionLabels[action] ?? action;
+
+String auditModuleLabel(String module) => kAuditModuleLabels[module] ?? module;
 
 /// Одна запись «Журнала изменений» из коллекции Firestore `audit`.
 ///

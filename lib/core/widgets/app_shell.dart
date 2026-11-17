@@ -244,6 +244,7 @@ const Map<String, String> kRouteModule = <String, String>{
   '/fibroscan': kModFibroscan,
   '/inventory': kModInventory,
   '/payments': kModPayments,
+  '/cash-history': kModPayments,
   '/audit': kModAudit,
   '/analysis-types': kModCatalog,
   '/fibroscan-refs': kModCatalog,

@@ -31,6 +31,7 @@ import '../features/reception/presentation/reception_screen.dart';
 import '../features/splash/splash_screen.dart';
 import '../features/staff/presentation/my_signature_screen.dart';
 import '../features/staff/presentation/staff_screen.dart';
+import '../features/payments/presentation/cash_history_screen.dart';
 
 final routerProvider = Provider<GoRouter>((ref) {
   final notifier = _RouterNotifier(ref);
@@ -54,6 +55,12 @@ final routerProvider = Provider<GoRouter>((ref) {
             builder: (_, _) => const ReceptionScreen(),
           ),
           GoRoute(path: '/payments', builder: (_, _) => const PaymentsScreen()),
+          // История кассы — отдельный маршрут того же модуля: экран кассы
+          // показывает только текущий день, а разбор идёт по периоду.
+          GoRoute(
+            path: '/cash-history',
+            builder: (_, _) => const CashHistoryScreen(),
+          ),
           GoRoute(path: '/patients', builder: (_, _) => const PatientsScreen()),
           GoRoute(path: '/cabinets', builder: (_, _) => const CabinetsScreen()),
           GoRoute(path: '/notices', builder: (_, _) => const NoticesScreen()),

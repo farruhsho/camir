@@ -215,44 +215,51 @@ class DashboardRepository {
       await reportError(e, module: 'dashboard', operation: 'visits');
     }
 
-    // ── Счётчики (count() агрегация; фолбэк — ограниченное чтение) ─────────────
-    final newPatientsToday = await _safeCount(
-      _db
-          .collection('patients')
-          .where('clinic_id', isEqualTo: ClinicScope.current)
-          .where('created_at', isGreaterThanOrEqualTo: startTs),
-    );
-    final totalPatients = await _safeCount(
-      _db
-          .collection('patients')
-          .where('clinic_id', isEqualTo: ClinicScope.current),
-    );
-    final analysesToday = await _safeCount(
-      _db
-          .collection('analyses')
-          .where('clinic_id', isEqualTo: ClinicScope.current)
-          .where('created_at', isGreaterThanOrEqualTo: startTs),
-    );
-    final fibroscanToday = await _safeCount(
-      _db
-          .collection('fibroscan')
-          .where('clinic_id', isEqualTo: ClinicScope.current)
-          .where('created_at', isGreaterThanOrEqualTo: startTs),
-    );
+    // ── Счётчики и склад: ОДНОВРЕМЕННО ───────────────────────────────────────
+    //
+    // Пять независимых запросов шли друг за другом, и дашборд ждал сумму их
+    // задержек. На мобильной связи это 1.5–3 секунды только на ожидании, при
+    // том что ни один из них не нужен остальным. Теперь ждём самый медленный,
+    // а не все по очереди: это главный экран директора, он открывается десятки
+    // раз в день.
+    //
+    // `Future.wait` без `eagerError` — чтобы падение одного запроса не
+    // отменяло остальные: каждый уже защищён своим try/catch внутри.
+    final counts = await Future.wait<Object?>(<Future<Object?>>[
+      _safeCount(
+        _db
+            .collection('patients')
+            .where('clinic_id', isEqualTo: ClinicScope.current)
+            .where('created_at', isGreaterThanOrEqualTo: startTs),
+      ),
+      _safeCount(
+        _db
+            .collection('patients')
+            .where('clinic_id', isEqualTo: ClinicScope.current),
+      ),
+      _safeCount(
+        _db
+            .collection('analyses')
+            .where('clinic_id', isEqualTo: ClinicScope.current)
+            .where('created_at', isGreaterThanOrEqualTo: startTs),
+      ),
+      _safeCount(
+        _db
+            .collection('fibroscan')
+            .where('clinic_id', isEqualTo: ClinicScope.current)
+            .where('created_at', isGreaterThanOrEqualTo: startTs),
+      ),
+      _inventoryFlags(),
+    ]);
 
-    // ── Склад: «мало» и «истекает/просрочено» ─────────────────────────────────
-    var inventoryLow = 0;
-    var inventoryExpiry = 0;
-    try {
-      final stock = await _warehouse.listWithStock();
-      for (final s in stock) {
-        if (s.low) inventoryLow++;
-        if (s.product.expired || s.product.expiringSoon) inventoryExpiry++;
-      }
-    } catch (e) {
-      failed.add(sInventory);
-      await reportError(e, module: 'dashboard', operation: 'inventory');
-    }
+    final newPatientsToday = counts[0] as int?;
+    final totalPatients = counts[1] as int?;
+    final analysesToday = counts[2] as int?;
+    final fibroscanToday = counts[3] as int?;
+    final inv = counts[4] as ({int low, int expiry})?;
+    final inventoryLow = inv?.low ?? 0;
+    final inventoryExpiry = inv?.expiry ?? 0;
+    if (inv == null) failed.add(sInventory);
 
     // Чистая выручка = ВАЛОВЫЙ приход дня − возвраты дня.
     //
@@ -302,6 +309,26 @@ class DashboardRepository {
       inventoryExpiryCount: inventoryExpiry,
       failedSections: failed,
     );
+  }
+
+  /// Склад одним запросом: сколько позиций «мало» и сколько истекает.
+  ///
+  /// Возвращает `null` при сбое — вызывающий отметит раздел непрочитанным, а
+  /// не покажет ноль. Ноль здесь означал бы «на складе всё в порядке».
+  Future<({int low, int expiry})?> _inventoryFlags() async {
+    try {
+      final stock = await _warehouse.listWithStock();
+      var low = 0;
+      var expiry = 0;
+      for (final s in stock) {
+        if (s.low) low++;
+        if (s.product.expired || s.product.expiringSoon) expiry++;
+      }
+      return (low: low, expiry: expiry);
+    } catch (e) {
+      await reportError(e, module: 'dashboard', operation: 'inventory');
+      return null;
+    }
   }
 
   /// Дешёвый `count()`; при недоступности агрегации — ограниченное чтение

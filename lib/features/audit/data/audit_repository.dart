@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/auth/clinic_scope.dart';
 import '../domain/audit_entry.dart';
+import '../../../core/utils/date_range.dart';
 
 final auditRepositoryProvider = Provider<AuditRepository>(
   (ref) => AuditRepository(FirebaseFirestore.instance),
@@ -17,6 +18,20 @@ final auditRepositoryProvider = Provider<AuditRepository>(
 final auditLogProvider = FutureProvider<AuditPage>(
   (ref) => ref.watch(auditRepositoryProvider).recent(),
 );
+
+/// Журнал за ВЫБРАННЫЙ период — то, по чему идёт настоящий разбор.
+///
+/// Экран по умолчанию смотрел последние 300 записей без выбора периода: в
+/// работающей клинике это несколько дней, и вопрос «кто это сделал на прошлой
+/// неделе» ответа не имел вообще. Теперь период задаёт запрос, а не удача.
+///
+/// `family` по диапазону + autoDispose: периодов много, держать их все в
+/// памяти незачем, а повторный выбор того же диапазона отдаётся из кэша
+/// Riverpod мгновенно.
+final auditForPeriodProvider = FutureProvider.autoDispose
+    .family<AuditPage, DateRange>(
+      (ref, range) => ref.watch(auditRepositoryProvider).forPeriod(range),
+    );
 
 /// Страница журнала вместе с признаком «показаны не все».
 ///
@@ -42,6 +57,32 @@ class AuditRepository {
   final FirebaseFirestore _db;
 
   CollectionReference<Map<String, dynamic>> get _col => _db.collection('audit');
+
+  /// Записи за период [range], свежие сверху.
+  ///
+  /// Фильтр по `created_at` (серверное время записи) — именно по нему человек
+  /// и ищет: «что происходило во вторник». Границы включительно: `to` берётся
+  /// концом дня, иначе записи последнего дня периода выпадали бы.
+  Future<AuditPage> forPeriod(DateRange range, {int limit = 1500}) async {
+    final r = range.normalized();
+    final from = DateTime.parse('${r.fromIso}T00:00:00');
+    final to = DateTime.parse('${r.toIso}T23:59:59');
+    final snap = await _col
+        .where('clinic_id', isEqualTo: ClinicScope.current)
+        .where('created_at', isGreaterThanOrEqualTo: Timestamp.fromDate(from))
+        .where('created_at', isLessThanOrEqualTo: Timestamp.fromDate(to))
+        .orderBy('created_at', descending: true)
+        .limit(limit + 1)
+        .get();
+    final truncated = snap.docs.length > limit;
+    final docs = truncated ? snap.docs.sublist(0, limit) : snap.docs;
+    return AuditPage(
+      entries: docs
+          .map((d) => AuditEntry.fromMap({...d.data(), 'id': d.id}))
+          .toList(),
+      truncated: truncated,
+    );
+  }
 
   /// Последние [limit] записей журнала, свежие сверху (по `created_at`).
   ///

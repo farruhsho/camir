@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 
 import '../../../core/pdf/pdf_brand.dart';
 import '../../../core/export/xlsx_export.dart';
@@ -120,6 +121,14 @@ class PaymentsScreen extends ConsumerWidget {
                 ),
               ),
             ),
+          IconButton(
+            tooltip: 'История кассы за период',
+            icon: const Icon(Icons.history, size: 20),
+            // Экран кассы показывает только сегодняшний день. Вопрос «что было
+            // во вторник» и «почему в той смене недостача» задают постоянно, а
+            // посмотреть это было негде — ни здесь, ни в отчётах.
+            onPressed: () => context.push('/cash-history'),
+          ),
           IconButton(
             tooltip: 'Отчёт кассы',
             icon: const Icon(Icons.summarize_outlined, size: 20),

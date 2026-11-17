@@ -18,6 +18,8 @@ import '../../visits/domain/visit.dart';
 import '../domain/period_report.dart';
 import '../../../core/utils/error_reporter.dart';
 import '../../payments/domain/invoice.dart';
+import '../../payments/domain/payment.dart';
+import '../../payments/domain/cash_expense.dart';
 
 final reportsRepositoryProvider = Provider<ReportsRepository>(
   (ref) => ReportsRepository(ref),
@@ -59,51 +61,56 @@ class ReportsRepository {
     final failed = <String>{};
     final truncated = <String>{};
 
-    // Деньги — обязательные разделы: без них отчёта нет вообще, и сбой здесь
-    // должен дойти до экрана исключением, а не нулями.
-    final payments = await _ref
-        .read(paymentsRepositoryProvider)
-        .listForPeriod(range);
+    // ВСЕ РАЗДЕЛЫ ЧИТАЮТСЯ ОДНОВРЕМЕННО.
+    //
+    // Раньше восемь выборок шли друг за другом, и отчёт за месяц ждал сумму
+    // их задержек: на мобильной связи это десятки секунд при том, что ни один
+    // раздел не нужен другому. Теперь ждём самый медленный.
+    //
+    // Обязательные разделы (деньги) по-прежнему роняют отчёт исключением:
+    // отчёт без выручки — не отчёт. Необязательные идут через `_safe` и
+    // называют себя в `failed`, а не подменяются нулями.
+    final results = await Future.wait<Object?>(<Future<Object?>>[
+      _ref.read(paymentsRepositoryProvider).listForPeriod(range),
+      _ref.read(paymentsRepositoryProvider).refundsForPeriod(range),
+      _ref.read(expensesRepositoryProvider).listForPeriod(range),
+      _safe<Visit>(
+        () => _ref.read(visitRepositoryProvider).listForPeriod(range),
+        sVisits,
+        failed,
+        truncated,
+      ),
+      _safe<LabOrder>(
+        () => _ref.read(ordersRepositoryProvider).listForPeriod(range),
+        sOrders,
+        failed,
+        truncated,
+      ),
+      _safe<Encounter>(
+        () => _ref.read(encountersRepositoryProvider).listForPeriod(range),
+        sEncounters,
+        failed,
+        truncated,
+      ),
+      _safe<Invoice>(
+        () => _ref.read(invoicesRepositoryProvider).listForPeriod(range),
+        sInvoices,
+        failed,
+        truncated,
+      ),
+    ]);
+
+    final payments = results[0] as List<Payment>;
+    final refunds = results[1] as List<Payment>;
+    final expenses = results[2] as List<CashExpense>;
+    final visits = results[3] as List<Visit>;
+    final orders = results[4] as List<LabOrder>;
+    final encounters = results[5] as List<Encounter>;
+    final invoices = results[6] as List<Invoice>;
+
     if (payments.length >= kPeriodScanCeiling) truncated.add(sPayments);
-    final refunds = await _ref
-        .read(paymentsRepositoryProvider)
-        .refundsForPeriod(range);
     if (refunds.length >= kPeriodScanCeiling) truncated.add(sRefunds);
-    final expenses = await _ref
-        .read(expensesRepositoryProvider)
-        .listForPeriod(range);
     if (expenses.length >= kPeriodScanCeiling) truncated.add(sExpenses);
-
-    final visits = await _safe<Visit>(
-      () => _ref.read(visitRepositoryProvider).listForPeriod(range),
-      sVisits,
-      failed,
-      truncated,
-    );
-    // Назначения и врачебные приёмы — необязательные разрезы: у роли может не
-    // быть прав на них, и отчёт по деньгам не должен из-за этого падать. Но
-    // пропуск называется вслух, а не подменяется нулём.
-    final orders = await _safe<LabOrder>(
-      () => _ref.read(ordersRepositoryProvider).listForPeriod(range),
-      sOrders,
-      failed,
-      truncated,
-    );
-    final encounters = await _safe<Encounter>(
-      () => _ref.read(encountersRepositoryProvider).listForPeriod(range),
-      sEncounters,
-      failed,
-      truncated,
-    );
-
-    // Счета нужны ради скидок, данных при выставлении: без них строка
-    // «Скидки за период» молчала о самом частом случае — рассрочке со скидкой.
-    final invoices = await _safe<Invoice>(
-      () => _ref.read(invoicesRepositoryProvider).listForPeriod(range),
-      sInvoices,
-      failed,
-      truncated,
-    );
 
     final stock = await _safe<WarehouseMovement>(
       () => _ref.read(warehouseRepositoryProvider).listForPeriod(range),

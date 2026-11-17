@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/utils/date_range.dart';
@@ -10,6 +11,8 @@ import '../../therapy/domain/treatment_course.dart';
 import '../domain/followup.dart';
 import '../../../core/utils/error_reporter.dart';
 import '../../../core/constants/period_scan.dart';
+import '../../analyses/domain/analysis_record.dart';
+import '../../fibroscan/domain/fibroscan_record.dart';
 
 /// Насколько глубоко смотрим в прошлое, собирая последние наблюдения.
 ///
@@ -48,38 +51,48 @@ class FollowUpRepository {
     // худший из возможных ответов.
     final failed = <String>[];
 
-    // Окно recall — 24 месяца, а выборка ограничена потолком и отдаёт САМЫЕ
-    // СВЕЖИЕ записи. Для recall-листа это ровно наоборот тому, что нужно:
+    // ЧЕТЫРЕ ИСТОЧНИКА ЧИТАЮТСЯ ОДНОВРЕМЕННО: анализы за 24 месяца,
+    // фибросканы, справочник порогов и курсы терапии. Ни один не нужен
+    // другому, а шли они по очереди — recall-лист открывался за время их
+    // суммы. Теперь ждём самый медленный.
+    //
+    // Окно recall — 24 месяца, а выборки ограничены потолком и отдают САМЫЕ
+    // СВЕЖИЕ записи. Для recall-листа это ровно наоборот нужному:
     // отбрасываются самые старые, то есть пациенты, которых не видели дольше
-    // всех, — именно те, ради кого список и существует. Молчать об этом
-    // нельзя: пустая строка в списке читается как «все контроли в срок».
-    final analyses = await _ref
-        .read(analysesRepositoryProvider)
-        .listForPeriod(range);
+    // всех — именно те, ради кого список и существует. Молчать нельзя: пустая
+    // строка читается как «все контроли в срок».
+    final sources = await Future.wait<Object?>(<Future<Object?>>[
+      _ref.read(analysesRepositoryProvider).listForPeriod(range),
+      _ref
+          .read(fibroscanRepositoryProvider)
+          .listForPeriod(range.fromIso, range.toIso),
+      _ref.read(fibroscanRefsRepositoryProvider).list().catchError((Object e) {
+        unawaited(reportError(e, module: 'followup', operation: 'fibro_refs'));
+        return <FibroRef>[];
+      }),
+      _ref.read(coursesRepositoryProvider).openAndRecent().catchError((
+        Object e,
+      ) {
+        unawaited(reportError(e, module: 'followup', operation: 'courses'));
+        return <TreatmentCourse>[];
+      }),
+    ]);
+
+    final analyses = sources[0] as List<AnalysisRecord>;
+    final fibroscans = sources[1] as List<FibroscanRecord>;
+    final refs = sources[2] as List<FibroRef>;
+    final courses = sources[3] as List<TreatmentCourse>;
+
     if (analyses.length >= kPeriodScanCeiling) {
       failed.add(
-        'история анализов (прочитаны только последние '
-        '$kPeriodScanCeiling записей — самые давние пациенты могли не попасть '
-        'в список)',
+        'история анализов (прочитаны только последние $kPeriodScanCeiling '
+        'записей — самые давние пациенты могли не попасть в список)',
       );
     }
-    final fibroscans = await _ref
-        .read(fibroscanRepositoryProvider)
-        .listForPeriod(range.fromIso, range.toIso);
     if (fibroscans.length >= kPeriodScanCeiling) {
       failed.add('история фибросканов (прочитаны не все записи)');
     }
-
-    // Справочник референсов нужен, чтобы определить стадию фиброза: от неё
-    // зависит показание к АФП-скринингу. Если он недоступен, стадию НЕ
-    // выдумываем — просто не будет задач на скрининг.
-    List<FibroRef> refs = const <FibroRef>[];
-    try {
-      refs = await _ref.read(fibroscanRefsRepositoryProvider).list();
-    } catch (e) {
-      failed.add('справочник стадий фиброза');
-      await reportError(e, module: 'followup', operation: 'fibro_refs');
-    }
+    if (refs.isEmpty) failed.add('справочник стадий фиброза');
 
     final observations = collectObservations(
       analyses: analyses,
@@ -93,9 +106,6 @@ class FollowUpRepository {
     // отсчитывается от окончания лечения. Сбой этого источника не должен
     // ронять весь recall-лист — остальные задачи остаются на месте.
     try {
-      final courses = await _ref
-          .read(coursesRepositoryProvider)
-          .openAndRecent();
       final points =
           <
             ({
@@ -122,8 +132,9 @@ class FollowUpRepository {
       }
       tasks.addAll(buildSvr12Tasks(points: points, today: today));
     } catch (e) {
-      failed.add('курсы терапии (контроль SVR12)');
-      await reportError(e, module: 'followup', operation: 'courses');
+      // Сами курсы прочитаны выше; здесь могла упасть только сборка точек.
+      failed.add('контроль SVR12 (курсы терапии)');
+      await reportError(e, module: 'followup', operation: 'svr12_points');
     }
 
     // Пересортировка после слияния двух источников: просроченное вперёд.
