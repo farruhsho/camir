@@ -12,6 +12,7 @@ import 'open_shift.dart';
 import 'payments_repository.dart';
 import '../../../core/constants/period_scan.dart';
 import '../../../core/utils/server_ack.dart';
+import '../domain/payment.dart';
 
 /// Встроенные статьи затрат — показываются в выпадашке всегда. UI объединяет их
 /// с пользовательскими статьями из [ExpensesRepository.categories] (без
@@ -144,6 +145,11 @@ class ExpensesRepository {
       clinicId: ClinicScope.current,
       day: day,
     );
+    // Расход НАЛИЧНЫМИ уходит из ящика — только в открытой смене. Расход
+    // картой или переводом ящика не касается и смены не требует.
+    if (shiftId == null && method == kPayCash) {
+      throw const PaymentException(kNoShiftMessage);
+    }
     final ref = await addConfirmed(_expenses, <String, dynamic>{
       'clinic_id': ClinicScope.current,
       'amount': amount,

@@ -126,7 +126,9 @@ class OrdersRepository {
       // полю возвращала бы ПУСТОЙ набор всегда — без ошибки, без плашки, с
       // надписью «Открытых назначений нет» при полном штативе пробирок.
       .orderBy('ordered_at', descending: true)
-      .limit(kWorklistCeiling);
+      // На одну больше потолка: ровно 300 открытых назначений — это ВСЕ
+      // назначения, и плашка «показаны не все» была бы ложной.
+      .limit(kWorklistCeiling + 1);
 
   List<LabOrder> _parse(QuerySnapshot<Map<String, dynamic>> snap) {
     final out = <LabOrder>[];
@@ -144,12 +146,14 @@ class OrdersRepository {
   /// Живая подписка на открытые заказы (рабочий список) вместе с признаком
   /// усечения: упор в потолок означает, что открытых назначений больше, и
   /// пустое место внизу списка — не конец работы.
-  Stream<OrdersWorklist> watchOpen() => _openQuery().snapshots().map(
-    (snap) => OrdersWorklist(
-      orders: _parse(snap),
-      truncated: snap.docs.length >= kWorklistCeiling,
-    ),
-  );
+  Stream<OrdersWorklist> watchOpen() => _openQuery().snapshots().map((snap) {
+    final all = _parse(snap);
+    final truncated = all.length > kWorklistCeiling;
+    return OrdersWorklist(
+      orders: truncated ? all.sublist(0, kWorklistCeiling) : all,
+      truncated: truncated,
+    );
+  });
 
   Future<List<LabOrder>> listOpen() async => _parse(await _openQuery().get());
 

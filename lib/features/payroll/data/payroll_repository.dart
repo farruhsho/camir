@@ -10,6 +10,7 @@ import '../../payments/data/payments_repository.dart';
 import '../../staff/data/staff_repository.dart';
 import '../domain/doctor_payout.dart';
 import '../../../core/constants/period_scan.dart';
+import '../../../core/utils/error_messages.dart';
 
 final payrollRepositoryProvider = Provider<PayrollRepository>(
   (ref) => PayrollRepository(FirebaseFirestore.instance, ref),
@@ -195,34 +196,21 @@ class PayrollRepository {
       'created_at': FieldValue.serverTimestamp(),
     });
 
-    // Расход кассы: выплата это реальный уход денег и обязана попасть в сверку.
-    try {
-      await _ref
-          .read(expensesRepositoryProvider)
-          .addExpense(
-            amount: amount,
-            category: kPayrollExpenseCategory,
-            description:
-                'Процент: ${earnings.performerName} · ${range.label} · '
-                '${earnings.percent}%',
-            method: method,
-            // Ссылка на начисление — вход проверки в правилах: по ней
-            // выплатной расход разрешён тому, кто начислил, и ровно на
-            // начисленную сумму.
-            payrollRunId: id,
-          );
-      await ref.update(<String, dynamic>{
-        'paid_at': FieldValue.serverTimestamp(),
-        'paid_by': uid,
-      });
-    } catch (e) {
-      // Расход не прошёл — начисление остаётся неоплаченным и видно на экране.
-      // Молча удалять его нельзя: расчёт уже сделан и зафиксирован.
-      throw PaymentException(
-        'Начисление сохранено, но расход кассы не прошёл: $e. '
-        'Проведите выплату повторно из раздела начислений.',
-      );
-    }
+    // Расход кассы и отметка «выплачено» — ДВА шага, и у каждого своя ошибка.
+    //
+    // Раньше их накрывал один try, и при сбое ВТОРОГО шага (расход уже
+    // записан, а отметка не долетела) человеку говорили «расход кассы не
+    // прошёл» — то есть неправду о деньгах. И отправляли «провести выплату
+    // повторно из раздела начислений», хотя такой функции не было вовсе.
+    // Теперь повтор есть ([payExisting]), и он не создаёт второй расход.
+    await _payOut(
+      runId: id,
+      amount: amount,
+      performerName: earnings.performerName,
+      rangeLabel: range.label,
+      percent: earnings.percent,
+      method: method,
+    );
 
     await logAudit(
       module: 'payroll',
@@ -244,6 +232,86 @@ class PayrollRepository {
 
     final doc = await ref.get();
     return _map(doc);
+  }
+
+  /// Доводит до конца выплату по начислению, которое осталось «начислено, не
+  /// выплачено» (обрыв связи, отказ на втором шаге).
+  ///
+  /// Повтор БЕЗОПАСЕН: сначала ищется уже записанный расход по этому
+  /// начислению, и если он есть — второй не создаётся, только ставится
+  /// отметка «выплачено». Иначе повтор после частичного успеха вынул бы деньги
+  /// из кассы дважды.
+  Future<void> payExisting(PayoutRun run, {required String method}) async {
+    if (run.isPaid) return;
+    await _payOut(
+      runId: run.id,
+      amount: run.amount,
+      performerName: run.performerName,
+      rangeLabel: '${run.fromIso} – ${run.toIso}',
+      percent: run.percent,
+      method: method,
+    );
+    await logAudit(
+      module: 'payroll',
+      entity: 'payout',
+      entityId: run.id,
+      action: 'update',
+      summary: 'Выплата по начислению доведена: ${run.performerName}',
+    );
+  }
+
+  Future<void> _payOut({
+    required String runId,
+    required num amount,
+    required String performerName,
+    required String rangeLabel,
+    required num? percent,
+    required String method,
+  }) async {
+    // Шаг 1. Расход кассы — если его ещё нет.
+    final existing = await _db
+        .collection('cash_expenses')
+        .where('clinic_id', isEqualTo: ClinicScope.current)
+        .where('payroll_run_id', isEqualTo: runId)
+        .limit(1)
+        .get();
+    if (existing.docs.isEmpty) {
+      try {
+        await _ref
+            .read(expensesRepositoryProvider)
+            .addExpense(
+              amount: amount,
+              category: kPayrollExpenseCategory,
+              description:
+                  'Процент: $performerName · $rangeLabel'
+                  '${percent == null ? '' : ' · $percent%'}',
+              method: method,
+              // Ссылка на начисление — вход проверки в правилах: выплатной
+              // расход разрешён тому, кто начислил, и ровно на его сумму.
+              payrollRunId: runId,
+            );
+      } catch (e) {
+        throw PaymentException(
+          'Начисление сохранено, но расход кассы НЕ записан: '
+          '${friendlyError(e)} Деньги из кассы не выданы. Повторите кнопкой '
+          '«Выплатить» в строке специалиста.',
+        );
+      }
+    }
+
+    // Шаг 2. Отметка «выплачено».
+    try {
+      await _runs.doc(runId).update(<String, dynamic>{
+        'paid_at': FieldValue.serverTimestamp(),
+        'paid_by': FirebaseAuth.instance.currentUser?.uid,
+      });
+    } catch (e) {
+      throw PaymentException(
+        'Расход кассы ЗАПИСАН, деньги выданы, но отметка «выплачено» не '
+        'сохранилась: ${friendlyError(e)} Нажмите «Выплатить» ещё раз — второй '
+        'расход не создастся, только поставится отметка.',
+      );
+    }
   }
 
   PayoutRun _map(DocumentSnapshot<Map<String, dynamic>> doc) {

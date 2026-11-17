@@ -123,6 +123,13 @@ class PaymentsRepository {
       clinicId: ClinicScope.current,
       day: day,
     );
+    // Деньги принимаются ТОЛЬКО в открытой смене.
+    //
+    // Платёж без смены не принадлежит ни одной сверке: в сводке открытой
+    // смены такие записи засчитываются по старым правилам совместимости, и
+    // при двух сменах за день одни и те же деньги могли попасть в ожидание
+    // обеих. Как в любой кассе: нет смены — нет операций с деньгами.
+    if (shiftId == null) throw const PaymentException(kNoShiftMessage);
 
     Map<String, dynamic> payload() => <String, dynamic>{
       'clinic_id': ClinicScope.current,
@@ -179,6 +186,8 @@ class PaymentsRepository {
         fromServer: true,
       );
       if (fresh == shiftId) rethrow;
+      // Смену закрыли, а новую ещё не открыли — платёж принимать некуда.
+      if (fresh == null) throw const PaymentException(kNoShiftMessage);
       shiftId = fresh;
       ref = await addConfirmed(
         _col,
@@ -443,6 +452,11 @@ class PaymentsRepository {
 /// Ошибка проведения платежа с уже готовым для показа русским текстом
 /// (`toString()` возвращает сообщение как есть, поэтому [friendlyError] отдаёт
 /// его без технических префиксов).
+/// Текст отказа при попытке провести деньги без открытой смены.
+const String kNoShiftMessage =
+    'Смена не открыта — откройте смену в кассе, чтобы принимать и выдавать '
+    'деньги.';
+
 class PaymentException implements Exception {
   const PaymentException(this.message);
 

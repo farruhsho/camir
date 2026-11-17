@@ -100,7 +100,11 @@ class FollowUpRepository {
       stageOf: refs.isEmpty ? null : (lsm) => stageForLsm(lsm, refs),
     );
 
-    final tasks = buildFollowUpTasks(observations, today: today);
+    final tasks = buildFollowUpTasks(
+      observations,
+      today: today,
+      afpThreshold: afpScreeningThreshold(refs),
+    );
 
     // SVR12 приходит из КУРСОВ терапии, а не из истории анализов: его дата
     // отсчитывается от окончания лечения. Сбой этого источника не должен

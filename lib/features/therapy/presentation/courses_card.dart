@@ -237,6 +237,36 @@ class CoursesCard extends ConsumerWidget {
     _ => BadgeKind.warning,
   };
 
+  /// Спрашивает дату последнего приёма препарата.
+  ///
+  /// По умолчанию — сегодня, но не раньше старта курса и не в будущем: дата
+  /// окончания после сегодняшней означала бы, что курс ещё идёт, а до старта
+  /// — что его не было.
+  Future<String?> _askEndDate(BuildContext context, TreatmentCourse c) async {
+    final now = DateTime.now();
+    final start = DateTime.tryParse(c.startIso) ?? now;
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: now.isBefore(start) ? start : now,
+      firstDate: start,
+      lastDate: now,
+      helpText: 'Последний день приёма препарата',
+      confirmText: 'Готово',
+      cancelText: 'Отмена',
+    );
+    if (picked == null) return null;
+    return '${picked.year.toString().padLeft(4, '0')}-'
+        '${picked.month.toString().padLeft(2, '0')}-'
+        '${picked.day.toString().padLeft(2, '0')}';
+  }
+
+  static String _addDaysIso(String iso, int days) {
+    final d = DateTime.parse(iso).add(Duration(days: days));
+    return '${d.year.toString().padLeft(4, '0')}-'
+        '${d.month.toString().padLeft(2, '0')}-'
+        '${d.day.toString().padLeft(2, '0')}';
+  }
+
   Future<void> _move(
     BuildContext context,
     WidgetRef ref,
@@ -244,14 +274,33 @@ class CoursesCard extends ConsumerWidget {
     String next,
   ) async {
     final messenger = ScaffoldMessenger.of(context);
+
+    // При завершении спрашиваем ФАКТИЧЕСКУЮ дату последнего приёма препарата.
+    // Раньше записывался день нажатия кнопки: курс, закрытый задним числом
+    // (врач отметил через неделю), получал неверную дату окончания, и SVR12 —
+    // контрольный ПЦР через 12 недель после окончания — съезжал вместе с ней.
+    // Исправить эту дату потом было нечем.
+    String? endIso;
+    if (next == kCourseCompleted) {
+      endIso = await _askEndDate(context, c);
+      if (endIso == null || !context.mounted) return;
+    }
+
     try {
-      await ref.read(coursesRepositoryProvider).setStatus(c, next);
+      await ref
+          .read(coursesRepositoryProvider)
+          .setStatus(c, next, actualEndIso: endIso);
       ref.invalidate(patientCoursesProvider(patientId));
+      // Дата SVR12 считается по ТОЙ дате окончания, что записана, а не по
+      // старому объекту курса: раньше сообщение называло плановую дату, а в
+      // базу уходила фактическая — врач запоминал не ту.
+      final svr12 = endIso == null ? null : _addDaysIso(endIso, 12 * 7);
       messenger.showSnackBar(
         SnackBar(
           content: Text(
             next == kCourseCompleted
-                ? 'Курс завершён — SVR12 назначен на ${_dmy(c.svr12Iso)}'
+                ? 'Курс завершён ${_dmy(endIso!)} — контроль SVR12 '
+                      '${_dmy(svr12!)}'
                 : 'Курс начат',
           ),
         ),
@@ -317,12 +366,20 @@ class CoursesCard extends ConsumerWidget {
     );
     controller.dispose();
     if (reason == null || reason.isEmpty || !context.mounted) return;
+    // Прерывание — тоже окончание терапии, и контроль считают от него.
+    final endIso = await _askEndDate(context, c);
+    if (endIso == null || !context.mounted) return;
 
     final messenger = ScaffoldMessenger.of(context);
     try {
       await ref
           .read(coursesRepositoryProvider)
-          .setStatus(c, kCourseStopped, stopReason: reason);
+          .setStatus(
+            c,
+            kCourseStopped,
+            stopReason: reason,
+            actualEndIso: endIso,
+          );
       ref.invalidate(patientCoursesProvider(patientId));
       messenger.showSnackBar(const SnackBar(content: Text('Курс прерван')));
     } catch (e) {

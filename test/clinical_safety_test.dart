@@ -1,4 +1,5 @@
 import 'package:cadmir/features/fibroscan/domain/fibroscan_record.dart';
+import 'package:cadmir/features/fibroscan_refs/domain/fibro_ref.dart';
 import 'package:cadmir/features/followup/domain/followup.dart';
 import 'package:cadmir/features/therapy/domain/treatment_course.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -100,6 +101,56 @@ void main() {
       final svr = done.where((p) => p.kind == kPointSvr12).toList();
       expect(svr.length, 1);
       expect(svr.first.dueIso, '2026-07-13');
+    });
+  });
+
+  group('Порог скрининга ГЦК из справочника клиники', () {
+    FibroRef band(String label, num min) =>
+        FibroRef(id: label, kind: kFibroKindFibrosis, label: label, min: min);
+
+    test('стандартный справочник — 9.5 кПа', () {
+      expect(afpScreeningThreshold(kDefaultFibroRefs), 9.5);
+    });
+
+    test('клиника ОПУСТИЛА границу F3 — порог опускается за ней', () {
+      // Пациент с LSM 9.0 получал подпись «F3», а скрининга рака печени — нет.
+      final refs = [
+        band('F0-F1', 0),
+        band('F2', 7.0),
+        band('F3', 8.8),
+        band('F4', 12.0),
+      ];
+      final t = afpScreeningThreshold(refs);
+      expect(t, 8.8);
+      expect(
+        needsAfpScreening(lsm: 9.0, stageLabel: 'F3', threshold: t),
+        isTrue,
+      );
+    });
+
+    test('клиника ПОДНЯЛА границу F3 — порог не выше 9.5', () {
+      // Пропущенный пациент при скрининге ГЦК дороже лишнего визита.
+      final refs = [
+        band('F0-F1', 0),
+        band('F2', 7.0),
+        band('F3', 11.0),
+        band('F4', 14.0),
+      ];
+      expect(afpScreeningThreshold(refs), 9.5);
+    });
+
+    test('подпись переименована — бэнд находится по положению', () {
+      final refs = [
+        band('норма', 0),
+        band('умеренный', 7.0),
+        band('выраженный', 9.0),
+        band('цирроз', 12.5),
+      ];
+      expect(afpScreeningThreshold(refs), 9.0);
+    });
+
+    test('пустой справочник — стандартный порог, а не «нет скрининга»', () {
+      expect(afpScreeningThreshold(const []), 9.5);
     });
   });
 

@@ -344,12 +344,15 @@ class CashRepository {
       clinicId: ClinicScope.current,
       day: day,
     );
+    // Изъятие — наличные из ящика; без открытой смены оно не попадёт ни в
+    // одну сверку.
+    if (shiftId == null) throw const PaymentException(kNoShiftMessage);
     final ref = await addConfirmed(_withdrawals, <String, dynamic>{
       'clinic_id': ClinicScope.current,
       'amount': amount,
       if (r.isNotEmpty) 'reason': r,
       'day': day,
-      'shift_id': ?shiftId,
+      'shift_id': shiftId,
       'created_by': uid,
       'created_at': FieldValue.serverTimestamp(),
     }, what: 'изъятие');

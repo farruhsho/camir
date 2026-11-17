@@ -1,5 +1,6 @@
 import '../../analyses/domain/analysis_record.dart';
 import '../../fibroscan/domain/fibroscan_record.dart';
+import '../../fibroscan_refs/domain/fibro_ref.dart';
 
 /// План диспансерного наблюдения и recall-лист «кого звать».
 ///
@@ -169,9 +170,44 @@ const num kAdvancedFibrosisLsmMin = 9.5;
 /// Решает ЧИСЛО, когда оно есть; подпись стадии — только когда числа нет.
 /// Направление подстраховки выбрано осознанно: лишняя задача на скрининг
 /// стоит одного визита, пропущенная — пропущенного рака печени.
-bool needsAfpScreening({required num? lsm, required String? stageLabel}) {
-  if (lsm != null) return lsm >= kAdvancedFibrosisLsmMin;
+bool needsAfpScreening({
+  required num? lsm,
+  required String? stageLabel,
+  num threshold = kAdvancedFibrosisLsmMin,
+}) {
+  if (lsm != null) return lsm >= threshold;
   return stageLabel != null && kAdvancedFibrosisStages.contains(stageLabel);
+}
+
+/// Порог скрининга ГЦК с учётом справочника клиники.
+///
+/// ЗАЧЕМ. Константа 9.5 кПа не знала о справочнике: если клиника опустила
+/// нижнюю границу F3 (другой аппарат, гепатит B — пороги ниже), пациент с LSM
+/// 9.0 получал подпись «F3», а скрининга рака печени — нет. Подпись и
+/// показание расходились в опасную сторону.
+///
+/// Справочник может ПОНИЗИТЬ порог, но не поднять выше 9.5: для скрининга ГЦК
+/// пропущенный пациент обходится дороже лишнего визита. Если клиника подняла
+/// границу F3, пациенты с LSM от 9.5 всё равно остаются под скринингом.
+///
+/// Бэнд F3 ищется по подписи, а если её переименовали — по положению: второй
+/// сверху бэнд фиброза. На подпись одну полагаться нельзя — с этого дефект и
+/// начинался.
+num afpScreeningThreshold(List<FibroRef> refs) {
+  final bands =
+      refs.where((r) => r.kind == kFibroKindFibrosis && r.min != null).toList()
+        ..sort((a, b) => a.min!.compareTo(b.min!));
+  if (bands.isEmpty) return kAdvancedFibrosisLsmMin;
+  final byLabel = bands.where(
+    (b) => b.label.trim().toUpperCase().replaceAll(' ', '').startsWith('F3'),
+  );
+  final num? clinicF3 = byLabel.isNotEmpty
+      ? byLabel.first.min
+      : (bands.length >= 3 ? bands[bands.length - 2].min : null);
+  if (clinicF3 == null || clinicF3 <= 0) return kAdvancedFibrosisLsmMin;
+  return clinicF3 < kAdvancedFibrosisLsmMin
+      ? clinicF3
+      : kAdvancedFibrosisLsmMin;
 }
 
 /// Наблюдения одного пациента, из которых считается план.
@@ -279,6 +315,7 @@ List<FollowUpTask> buildFollowUpTasks(
   List<PatientObservations> patients, {
   required DateTime today,
   int horizonDays = 30,
+  num afpThreshold = kAdvancedFibrosisLsmMin,
 }) {
   final out = <FollowUpTask>[];
 
@@ -335,6 +372,7 @@ List<FollowUpTask> buildFollowUpTasks(
     if (needsAfpScreening(
       lsm: p.lastFibrosisLsm,
       stageLabel: p.lastFibrosisStage,
+      threshold: afpThreshold,
     )) {
       consider(
         p,

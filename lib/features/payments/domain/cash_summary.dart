@@ -215,9 +215,11 @@ class CashSummary {
     final out = <String, num>{};
     final shown = <String, String>{};
     for (final e in expenses) {
-      final key = e.category.trim().toLowerCase();
-      if (key.isEmpty) continue;
-      shown.putIfAbsent(key, () => e.category.trim());
+      // Расход без статьи — тоже расход. Раньше он выпадал из разбивки, и
+      // печатный «Оборот» не сходился с итогом расходов на эту сумму.
+      final raw = e.category.trim();
+      final key = raw.isEmpty ? '—без статьи—' : raw.toLowerCase();
+      shown.putIfAbsent(key, () => raw.isEmpty ? 'Без статьи' : raw);
       out[key] = (out[key] ?? 0) + e.amount;
     }
     return <String, num>{

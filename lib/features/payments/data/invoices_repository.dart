@@ -108,18 +108,46 @@ class InvoicesRepository {
     //
     // Аннулированные отсекаем в запросе — они долгом не станут никогда, и
     // тащить их через сеть незачем.
-    final invSnap = await _col
-        .where('clinic_id', isEqualTo: ClinicScope.current)
-        .where('status', whereIn: <String>[kInvoiceOpen, kInvoicePaid])
-        .get();
-    final invoices = invSnap.docs
-        .map((d) => Invoice.fromMap({...d.data(), 'id': d.id}))
-        .toList();
+    // Открытые счета — все: это и есть долги, их немного по природе.
+    // Оплаченные — только за последние [kReopenWindowDays] дней: они нужны
+    // лишь ради одного случая — платёж по счёту вернули, и долг снова возник.
+    // Читать ВСЕ оплаченные счета клиники за всю историю значило бы, что
+    // экран долгов тяжелеет с каждым оплаченным счётом навсегда.
+    final since = DateTime.now().subtract(
+      const Duration(days: kReopenWindowDays),
+    );
+    final sinceIso =
+        '${since.year.toString().padLeft(4, '0')}-'
+        '${since.month.toString().padLeft(2, '0')}-'
+        '${since.day.toString().padLeft(2, '0')}';
+    final snaps = await Future.wait([
+      _col
+          .where('clinic_id', isEqualTo: ClinicScope.current)
+          .where('status', isEqualTo: kInvoiceOpen)
+          .limit(kPeriodScanCeiling)
+          .get(),
+      _col
+          .where('clinic_id', isEqualTo: ClinicScope.current)
+          .where('status', isEqualTo: kInvoicePaid)
+          .where('day', isGreaterThanOrEqualTo: sinceIso)
+          .limit(kPeriodScanCeiling)
+          .get(),
+    ]);
+    final invoices = [
+      for (final snap in snaps)
+        for (final d in snap.docs) Invoice.fromMap({...d.data(), 'id': d.id}),
+    ];
     if (invoices.isEmpty) return const <InvoiceBalance>[];
 
     final payments = await _paymentsFor(invoices.map((i) => i.id).toList());
     return outstandingDebts(balancesOf(invoices, payments));
   }
+
+  /// Окно, в котором оплаченный счёт проверяется на возврат платежа.
+  ///
+  /// Полгода: возврат по счёту старше этого — исключительный случай, а без
+  /// окна экран долгов перечитывал бы всю историю оплаченных счетов.
+  static const int kReopenWindowDays = 180;
 
   /// Остаток по одному счёту — перед приёмом оплаты.
   Future<InvoiceBalance> balanceOf(String invoiceId) async {

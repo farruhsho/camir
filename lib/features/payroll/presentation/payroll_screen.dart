@@ -285,12 +285,22 @@ class _PayrollScreenState extends ConsumerState<PayrollScreen> {
                   ),
                 ),
                 const SizedBox(height: 4),
-                if (run != null)
+                if (run != null) ...[
                   StatusBadge(
                     run.isPaid ? 'выплачено' : 'начислено, не выплачено',
                     kind: run.isPaid ? BadgeKind.success : BadgeKind.warning,
-                  )
-                else if (e.hasRate && (accrued ?? 0) > 0)
+                  ),
+                  // Без этой кнопки «начислено, не выплачено» было тупиком:
+                  // повторить начисление нельзя (идентификатор занят), а
+                  // довести выплату было нечем.
+                  if (!run.isPaid) ...[
+                    const SizedBox(height: 6),
+                    FilledButton(
+                      onPressed: () => _payExisting(run),
+                      child: const Text('Выплатить'),
+                    ),
+                  ],
+                ] else if (e.hasRate && (accrued ?? 0) > 0)
                   FilledButton(
                     onPressed: () => _pay(e),
                     child: const Text('Начислить'),
@@ -301,6 +311,35 @@ class _PayrollScreenState extends ConsumerState<PayrollScreen> {
         ),
       ),
     );
+  }
+
+  Future<void> _payExisting(PayoutRun run) async {
+    final ok = await confirmDialog(
+      context,
+      title: 'Выплатить ${_som(run.amount)}?',
+      message:
+          '${run.performerName}: сумма уйдёт расходом из кассы. Если расход по '
+          'этому начислению уже записан, второй не создастся — поставится '
+          'только отметка «выплачено».',
+    );
+    if (ok != true || !mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      await ref
+          .read(payrollRepositoryProvider)
+          .payExisting(run, method: kPayCash);
+      ref.invalidate(payrollProvider(_range));
+      messenger.showSnackBar(
+        const SnackBar(content: Text('Выплата проведена')),
+      );
+    } catch (e) {
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(friendlyError(e)),
+          backgroundColor: AppColors.red,
+        ),
+      );
+    }
   }
 
   Future<void> _pay(PerformerEarnings e) async {
