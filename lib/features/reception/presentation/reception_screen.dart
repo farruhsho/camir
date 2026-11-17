@@ -141,8 +141,14 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
   bool _saving = false;
   String? _error;
 
-  /// id приёма, по которому сейчас выполняется действие (оплата/завершение).
+  /// Общий слот: id приёма, по которому сейчас открыто окно (оплата, выбор
+  /// кабинета, причина отмены) или идёт платёж. Пока он занят, [_save] не
+  /// открывает поверх своё окно оплаты.
   String? _busyId;
+
+  /// Приёмы, по которым идёт запись вызова, завершения или отмены — см.
+  /// [_writeVisit]. Блокирует кнопки только своей плитки, а не всю очередь.
+  final Set<String> _writing = <String>{};
 
   /// Приёмы, платёж по которым ушёл в офлайн-очередь и сервером не подтверждён.
   ///
@@ -480,7 +486,7 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
             ? digits.substring(digits.length - kUzPhoneLocalLength)
             : digits;
       } else {
-        final words = q
+        final words = _unifyApostrophes(q)
             .replaceAll(RegExp(r"[^A-Za-zЀ-ӿ \-'ʼ’]"), ' ')
             .split(RegExp(r'\s+'))
             .where((w) => w.isNotEmpty)
@@ -503,6 +509,33 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) next.requestFocus();
     });
+  }
+
+  /// Все апострофы запроса — к прямому `'`, чтобы перенос в ФИО не рвал по
+  /// ним слово.
+  ///
+  /// Раньше сюда пропускались только ' ʼ ’, а ʻ, ‘ и обратный апостроф `
+  /// (им на обычной клавиатуре пишут «O`zbek») становились пробелом:
+  /// «Gʻaniyev Bobur» раскладывалось в Фамилию «G», Имя «Aniyev», Отчество
+  /// «Bobur», а курсор прыгал мимо искажённого ФИО в «Телефон».
+  ///
+  /// Что считать апострофом, спрашиваем у самого [normalizeForSearch]: он
+  /// удаляет апостроф внутри слова, не разрывая его (`a?a` → `aa`), а
+  /// разделитель превращает в пробел. Так форма и поиск понимают слово
+  /// одинаково, а набор апострофов не дублируется и не разойдётся с поиском.
+  ///
+  /// Удалять апостроф, как поиск, здесь нельзя: Gʻ в узбекской латинице —
+  /// отдельная буква, и «Ganiyev» в карте — уже другое ФИО. Прямой `'`, а не
+  /// исходный символ: значение ставится в поле через .text, мимо
+  /// [nameFormatters], которые ʻ не пропускают и выкинули бы его при первой
+  /// же правке; `'` есть в любой раскладке и в любом шрифте печати.
+  static String _unifyApostrophes(String q) {
+    final b = StringBuffer();
+    for (final r in q.runes) {
+      final ch = String.fromCharCode(r);
+      b.write(normalizeForSearch('a${ch}a') == 'aa' ? "'" : ch);
+    }
+    return b.toString();
   }
 
   static String _capitalize(String w) =>
@@ -579,7 +612,7 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
   /// ушла в офлайн-очередь или упала с сообщением), и `false`, если до
   /// проведения не дошло: окно закрыли «Отменой» или у приёма нет цены.
   Future<bool> _pay(Visit v) async {
-    if (_busyId != null) return false;
+    if (_slotBusy()) return false;
     final price = v.servicePrice ?? 0;
     if (price <= 0) {
       _snack('У приёма не указана цена услуги', error: true);
@@ -642,8 +675,14 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
       // в том же окне, что и в Кассе. Раньше регистратор шёл ради него в
       // Кассу искать свой платёж в списке. Перевод чека ККМ не требует, и
       // лишнего окна тогда нет.
+      //
+      // Через [_modal], как и все окна экрана. Раньше «Чек» в [_modalDepth]
+      // не учитывался: если в это время заканчивалась регистрация, [_save]
+      // вызывал [_focusLastName], и курсор уходил из «Номера чека ККМ» в
+      // «Фамилию» за окном — цифры чека отсекались фильтром ФИО, а Enter
+      // уводил дальше по форме.
       if (mounted && paymentNeedsFiscal(payment)) {
-        await showPaymentReceipt(context, payment);
+        await _modal(() => showPaymentReceipt(context, payment));
       }
       // Кассир остаётся в Регистратуре. Раньше после каждой оплаты с
       // направлением программа сама уводила его на Анализы/Фиброскан:
@@ -687,18 +726,22 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
       // Блокируем ЭТОТ приём, а не кассу целиком: раньше один обрыв связи
       // выключал оплату для всех приёмов до перезапуска приложения.
       setState(() => _queuedOffline.add(v.id));
-      await showDialog<void>(
-        context: context,
-        barrierDismissible: false,
-        builder: (ctx) => AlertDialog(
-          title: const Text('Оплата не подтверждена'),
-          content: Text(e.toString()),
-          actions: [
-            FilledButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('Понятно'),
-            ),
-          ],
+      // Через [_modal] — по той же причине, что и «Чек» выше: иначе
+      // законченная в это время регистрация уводила фокус из окна в форму.
+      await _modal(
+        () => showDialog<void>(
+          context: context,
+          barrierDismissible: false,
+          builder: (ctx) => AlertDialog(
+            title: const Text('Оплата не подтверждена'),
+            content: Text(e.toString()),
+            actions: [
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Понятно'),
+              ),
+            ],
+          ),
         ),
       );
     } catch (e) {
@@ -888,51 +931,131 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
     );
   }
 
-  /// Завершает приём (`paid` → `done`).
+  /// Общий слот [_busyId] занят окном или платежом другого приёма: говорим
+  /// об этом и возвращаем `true`.
+  ///
+  /// Раньше «Оплатить», «Завершить», «Отменить» и «Вызвать» в этом случае
+  /// молча ничего не делали: занятой показана только плитка того приёма, и
+  /// кнопки остальных выглядели рабочими, но не отвечали.
+  bool _slotBusy() {
+    final id = _busyId;
+    if (id == null) return false;
+    final no = ref
+        .read(todayVisitsProvider)
+        .valueOrNull
+        ?.where((x) => x.id == id)
+        .firstOrNull
+        ?.queueNumber;
+    _snack(
+      no != null && no > 0
+          ? 'Дождитесь окончания операции с приёмом №$no'
+          : 'Дождитесь окончания операции с другим приёмом',
+    );
+    return true;
+  }
+
+  /// Ведёт запись [write] по приёму [v] (вызов, завершение, отмена) БЕЗ
+  /// общего слота [_busyId] и сообщает итог. Возвращает `true`, только если
+  /// сервер запись подтвердил.
+  ///
+  /// Future от `update()` завершается по ответу сервера и без связи не
+  /// завершается вовсе (см. [awaitWriteConfirmed]). Раньше запись держала
+  /// общий слот: один обрыв связи на «Вызвать» молча выключал «Оплатить»,
+  /// «Завершить» и «Отменить» у всей очереди, пока связь не вернётся, — хотя
+  /// оплата без связи нарочно сделана рабочей. Теперь занята только плитка
+  /// этого приёма и не дольше [kServerAckTimeout]. Дальше запись лежит в
+  /// локальной очереди и уйдёт сама — так и говорим, а не «готово».
+  ///
+  /// [what] — что записываем, для сообщений; [done] — снэк об успехе
+  /// (`null` — без снэка: итог и так виден по плитке).
+  Future<bool> _writeVisit(
+    Visit v,
+    Future<void> Function() write, {
+    required String what,
+    String? done,
+    required String operation,
+  }) async {
+    // Мессенджер берём до ожидания: к ответу сервера экран могли закрыть.
+    final messenger = ScaffoldMessenger.of(context);
+    void show(String text, {bool error = false}) {
+      if (!messenger.mounted) return;
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(text),
+          backgroundColor: error ? AppColors.red : null,
+        ),
+      );
+    }
+
+    setState(() => _writing.add(v.id));
+    try {
+      await awaitWriteConfirmed(write(), 'запись', kServerAckTimeout, (e) {
+        // Сервер отверг запись позже, когда связь вернулась. На экране она
+        // успела выглядеть сделанной — значит, сказать, что нет, обязательно.
+        unawaited(reportError(e, module: 'reception', operation: operation));
+        show('Сервер не принял: $what — ${friendlyError(e)}', error: true);
+      });
+      if (done != null) show(done);
+      return true;
+    } on WriteNotConfirmed {
+      show(
+        '$what: сервер пока не подтвердил — похоже, пропала связь. Запись '
+        'уже в очереди и уйдёт сама, когда связь вернётся; повторять не нужно.',
+      );
+      return false;
+    } catch (e) {
+      show(friendlyError(e), error: true);
+      return false;
+    } finally {
+      if (mounted) setState(() => _writing.remove(v.id));
+    }
+  }
+
   /// Вызвать пациента: выбрать кабинет и зажечь номер на табло.
   Future<void> _callToCabinet(Visit v) async {
+    if (_slotBusy()) return;
     // Слот — до окна, как в [_pay]: иначе окно оплаты, открытое [_save] по
-    // окончании сохранения, вставало поверх выбора кабинета.
-    if (_busyId != null) return;
+    // окончании сохранения, вставало поверх выбора кабинета. Но ТОЛЬКО на
+    // время окна: саму запись слот не держит (см. [_writeVisit]).
     setState(() => _busyId = v.id);
+    Cabinet? picked;
     try {
-      final cabinet = await _modal(
+      picked = await _modal(
         () => showDialog<Cabinet>(
           context: context,
           builder: (_) => const _CabinetPicker(),
         ),
       );
-      if (cabinet == null || !mounted) return;
-      final messenger = ScaffoldMessenger.of(context);
-      try {
-        await ref.read(cabinetsRepositoryProvider).call(v, cabinet);
-        messenger.showSnackBar(
-          SnackBar(content: Text('№ ${v.queueNumber} → ${cabinet.name}')),
-        );
-      } catch (e) {
-        messenger.showSnackBar(
-          SnackBar(
-            content: Text(friendlyError(e)),
-            backgroundColor: AppColors.red,
-          ),
-        );
-      }
     } finally {
       if (mounted) setState(() => _busyId = null);
     }
+    final cabinet = picked;
+    if (cabinet == null || !mounted) return;
+    final repo = ref.read(cabinetsRepositoryProvider);
+    final call = '№ ${v.queueNumber} → ${cabinet.name}';
+    await _writeVisit(
+      v,
+      () => repo.call(v, cabinet),
+      what: 'Вызов $call',
+      done: call,
+      operation: 'call_visit',
+    );
   }
 
-  Future<void> _markDone(String id) async {
-    if (_busyId != null) return;
-    setState(() => _busyId = id);
-    try {
-      await ref.read(visitRepositoryProvider).markDone(id);
-      ref.invalidate(todayVisitsProvider);
-    } catch (e) {
-      if (mounted) _snack(friendlyError(e), error: true);
-    } finally {
-      if (mounted) setState(() => _busyId = null);
-    }
+  /// Завершает приём (`paid` → `done`).
+  ///
+  /// Общий слот не берёт: окна здесь нет, а запись ведёт [_writeVisit].
+  /// Раньше слот держался на всё время записи, и без связи одно «Завершить»
+  /// выключало кнопки всей очереди.
+  Future<void> _markDone(Visit v) async {
+    final repo = ref.read(visitRepositoryProvider);
+    final ok = await _writeVisit(
+      v,
+      () => repo.markDone(v.id),
+      what: 'Завершение приёма №${v.queueNumber}',
+      operation: 'mark_done',
+    );
+    if (ok && mounted) ref.invalidate(todayVisitsProvider);
   }
 
   /// Закрывает приём отменой или неявкой (только до оплаты).
@@ -940,14 +1063,16 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
   /// Для отмены обязательна причина — иначе «отмена» становится способом тихо
   /// убрать приём из отчётности; причина уходит в аудит вместе со статусом.
   Future<void> _closeVisit(Visit v, {required String status}) async {
-    if (_busyId != null) return;
+    if (_slotBusy()) return;
     // Слот — до окна, как в [_pay]: иначе окно оплаты, открытое [_save] по
     // окончании сохранения, вставало поверх окна причины отмены и забирало
-    // фокус — пробел в набираемой причине проводил чужой платёж.
+    // фокус — пробел в набираемой причине проводил чужой платёж. Но ТОЛЬКО на
+    // время окна: саму запись слот не держит (см. [_writeVisit]).
     setState(() => _busyId = v.id);
     final isCancel = status == kVisitCancelled;
+    String? reason;
+    var confirmed = false;
     try {
-      String? reason;
       if (isCancel) {
         reason = await _modal(
           () => showDialog<String>(
@@ -955,9 +1080,9 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
             builder: (_) => const _CancelVisitDialog(),
           ),
         );
-        if (reason == null) return;
+        confirmed = reason != null;
       } else {
-        final ok = await _modal(
+        confirmed = await _modal(
           () => confirmDialog(
             context,
             title: 'Отметить неявку?',
@@ -967,21 +1092,22 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
             confirmLabel: 'Отметить неявку',
           ),
         );
-        if (!ok) return;
       }
-      if (!mounted) return;
-      await ref
-          .read(visitRepositoryProvider)
-          .close(v, status: status, reason: reason);
-      ref.invalidate(todayVisitsProvider);
-      if (mounted) {
-        _snack(isCancel ? 'Приём отменён' : 'Отмечена неявка');
-      }
-    } catch (e) {
-      if (mounted) _snack(friendlyError(e), error: true);
     } finally {
       if (mounted) setState(() => _busyId = null);
     }
+    if (!confirmed || !mounted) return;
+    final repo = ref.read(visitRepositoryProvider);
+    final ok = await _writeVisit(
+      v,
+      () => repo.close(v, status: status, reason: reason),
+      what: isCancel
+          ? 'Отмена приёма №${v.queueNumber}'
+          : 'Неявка по приёму №${v.queueNumber}',
+      done: isCancel ? 'Приём отменён' : 'Отмечена неявка',
+      operation: 'close_visit',
+    );
+    if (ok && mounted) ref.invalidate(todayVisitsProvider);
   }
 
   /// Профильный экран специалиста по направлению приёма (`null` — нет экрана,
@@ -1658,7 +1784,7 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
                   for (final v in shown)
                     VisitTile(
                       visit: v,
-                      busy: _busyId == v.id,
+                      busy: _busyId == v.id || _writing.contains(v.id),
                       onPay:
                           (v.isAwaitingPayment &&
                               canPay &&
@@ -1670,7 +1796,7 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
                       // _paidSnack) и не уводит кассира из очереди сам.
                       onRoute: null,
                       onDone: (v.isPaid && canUpdate)
-                          ? () => _markDone(v.id)
+                          ? () => _markDone(v)
                           : null,
                       onCancel: (v.canCancel && canUpdate)
                           ? () => _closeVisit(v, status: kVisitCancelled)

@@ -35,6 +35,26 @@ import 'analysis_pdf.dart';
 import 'panel_result_field.dart';
 import '../../../core/utils/date_range.dart';
 import '../../../core/utils/error_reporter.dart';
+import '../../followup/data/followup_repository.dart';
+
+/// Записи БЕЗ КАРТЫ за окно «Наблюдения» — для фильтра «Только без карты».
+///
+/// Окно то же, что у recall-листа ([kFollowUpLookbackMonths]): ровно эти
+/// записи «Наблюдение» называет не учтёнными в контроле и отправляет сюда
+/// привязывать. autoDispose — читается только пока фильтр включён: выборка
+/// за два года дорогая, держать её в памяти без экрана незачем.
+final _unlinkedAnalysesProvider =
+    FutureProvider.autoDispose<AnalysisRecordList>((ref) {
+      final now = DateTime.now();
+      return ref
+          .watch(analysesRepositoryProvider)
+          .listUnlinked(
+            DateRange(
+              DateTime(now.year, now.month - kFollowUpLookbackMonths, now.day),
+              now,
+            ),
+          );
+    });
 
 /// Модуль «Анализы» (лабораторные исследования — ОАК, биохимия, маркеры
 /// вирусных гепатитов, ПЦР …). Запись = пациент (ФИО, год рождения, телефон) +
@@ -81,6 +101,11 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
 
   bool _saving = false;
   String? _error;
+
+  /// Журнал показывает только записи без карты за окно «Наблюдения», а не
+  /// последние [kAnalysesJournalLimit] записей. Иначе ручная запись старше
+  /// окна журнала была недостижима: ни найти, ни привязать к карте.
+  bool _onlyUnlinked = false;
 
   // Счётчик сбросов формы: меняет ключ выпадашки вида, чтобы после сохранения
   // она визуально очистилась (DropdownButtonFormField хранит своё значение и не
@@ -385,6 +410,9 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
   /// при следующем открытии, поэтому только что внесённый результат там виден.
   void _invalidateAfterMutation() {
     ref.invalidate(analysesListProvider);
+    // Фильтр «Только без карты» — тот же журнал другой выборкой: привязанная
+    // или погашенная запись должна из него уйти сразу.
+    ref.invalidate(_unlinkedAnalysesProvider);
   }
 
   void _snack(
@@ -964,6 +992,10 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
             patientLabel: '№ ${p.mrn} (${p.fullName})',
           );
       _invalidateAfterMutation();
+      // Привязанная запись входит в контроль наблюдения и уходит из его
+      // перечня «без карты» — recall-лист держится в памяти и без этого
+      // показывал бы её непривязанной до ручного обновления.
+      ref.invalidate(followUpTasksProvider);
       if (mounted) _snack('Анализ привязан к карте ${p.fullName}');
     } on StateError catch (e) {
       if (mounted) _snack(e.message, error: true);
@@ -1355,38 +1387,60 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
               IconButton(
                 tooltip: 'Обновить',
                 icon: const Icon(Icons.refresh, size: 20),
-                onPressed: () => ref.invalidate(analysesListProvider),
+                onPressed: () {
+                  if (_onlyUnlinked) {
+                    ref.invalidate(_unlinkedAnalysesProvider);
+                  } else {
+                    ref.invalidate(analysesListProvider);
+                  }
+                },
               ),
             ],
           ),
-          const SizedBox(height: 8),
-          AsyncValueWidget<AnalysisRecordList>(
-            value: records,
-            onRetry: () => ref.invalidate(analysesListProvider),
-            builder: (items) {
-              // «Записей пока нет» — только когда их действительно нет:
-              // нечитаемые записи в базе есть, просто не показаны.
-              if (items.isEmpty && items.unreadable == 0) {
-                return const Padding(
-                  padding: EdgeInsets.symmetric(vertical: 28),
-                  child: Center(
-                    child: Text(
-                      'Записей пока нет',
-                      style: TextStyle(color: AppColors.sub),
-                    ),
-                  ),
-                );
-              }
-              return Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  ..._journalNotices(items),
-                  for (final r in items)
-                    _recordTile(r, findAnalysisType(allTypes, r.analysisType)),
-                ],
-              );
-            },
+          const SizedBox(height: 4),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: FilterChip(
+              avatar: const Icon(Icons.link_off, size: 16),
+              label: Text('Только без карты · $kFollowUpLookbackMonths мес.'),
+              selected: _onlyUnlinked,
+              onSelected: (v) => setState(() => _onlyUnlinked = v),
+            ),
           ),
+          const SizedBox(height: 8),
+          if (_onlyUnlinked)
+            _unlinkedJournal(allTypes)
+          else
+            AsyncValueWidget<AnalysisRecordList>(
+              value: records,
+              onRetry: () => ref.invalidate(analysesListProvider),
+              builder: (items) {
+                // «Записей пока нет» — только когда их действительно нет:
+                // нечитаемые записи в базе есть, просто не показаны.
+                if (items.isEmpty && items.unreadable == 0) {
+                  return const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 28),
+                    child: Center(
+                      child: Text(
+                        'Записей пока нет',
+                        style: TextStyle(color: AppColors.sub),
+                      ),
+                    ),
+                  );
+                }
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    ..._journalNotices(items),
+                    for (final r in items)
+                      _recordTile(
+                        r,
+                        findAnalysisType(allTypes, r.analysisType),
+                      ),
+                  ],
+                );
+              },
+            ),
         ],
       ),
     );
@@ -1405,14 +1459,91 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
         'Сообщите администратору.',
         color: AppColors.red,
       ),
+    // Раньше здесь стояло «они есть в карте пациента и в «Отчёт / Экспорт» за
+    // период» — для записей без карты это было неправдой: в карту они
+    // попадают только при совпадении ФИО, а отчёт строится не дальше 30
+    // дней. Ручная запись двухмесячной давности не находилась нигде.
     if (items.truncated)
       const _JournalNotice(
         'Показаны последние $kAnalysesJournalLimit записей — более ранние '
-        'здесь не видны. Они есть в карте пациента и в «Отчёт / Экспорт» '
-        'за период.',
+        'здесь не видны. Привязанные к карте — в карте пациента; за '
+        'последние 30 дней — в «Отчёт / Экспорт». Записи без карты в карту '
+        'попадают только при совпадении ФИО — их за '
+        '$kFollowUpLookbackMonths мес. показывает фильтр «Только без карты».',
         color: AppColors.amber,
       ),
   ];
+
+  /// Журнал в режиме «Только без карты»: непогашенные записи без карты за
+  /// окно «Наблюдения», каждая со своим меню «⋮ → Привязать к карте».
+  ///
+  /// Плитки те же, что в обычном журнале, — с теми же действиями и
+  /// пометками; отличается только выборка.
+  Widget _unlinkedJournal(List<AnalysisType> allTypes) {
+    final unlinked = ref.watch(_unlinkedAnalysesProvider);
+    return AsyncValueWidget<AnalysisRecordList>(
+      value: unlinked,
+      onRetry: () => ref.invalidate(_unlinkedAnalysesProvider),
+      builder: (items) {
+        final notices = <Widget>[
+          if (items.unreadable > 0)
+            _JournalNotice(
+              'Не удалось прочитать записей: ${items.unreadable}. Среди них '
+              'могут быть записи без карты — список ниже неполный. '
+              'Сообщите администратору.',
+              color: AppColors.red,
+            ),
+          if (items.truncated)
+            const _JournalNotice(
+              'Прочитаны не все записи за период (упор в потолок выборки) — '
+              'записей без карты может быть больше, чем показано.',
+              color: AppColors.red,
+            ),
+        ];
+        // «Нет» — только если прочитано всё: при усечении или нечитаемых
+        // документах пустой список не значит, что записей без карты нет.
+        if (items.isEmpty) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              ...notices,
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 28),
+                child: Center(
+                  child: Text(
+                    notices.isEmpty
+                        ? 'Записей без карты за $kFollowUpLookbackMonths мес. '
+                              'нет — все анализы этого периода привязаны к '
+                              'картам.'
+                        : 'Среди прочитанного записей без карты нет — но '
+                              'прочитано не всё (см. выше).',
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(color: AppColors.sub),
+                  ),
+                ),
+              ),
+            ],
+          );
+        }
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            ...notices,
+            _JournalNotice(
+              'Записей без карты за $kFollowUpLookbackMonths мес.: '
+              '${items.length}${notices.isEmpty ? '' : ' (не меньше)'}. В '
+              'контроль наблюдения они не попадают. Если это пациент '
+              'клиники — «⋮ → Привязать к карте»; разовым пациентам привязка '
+              'не нужна.',
+              color: AppColors.sub,
+            ),
+            for (final r in items)
+              _recordTile(r, findAnalysisType(allTypes, r.analysisType)),
+          ],
+        );
+      },
+    );
+  }
 
   Widget _recordTile(AnalysisRecord r, AnalysisType? type) {
     // «Ожидается» — только когда результата действительно нет. Раньше признак

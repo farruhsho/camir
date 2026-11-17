@@ -94,6 +94,8 @@ class _PatientSearchDialogState extends ConsumerState<_PatientSearchDialog> {
         _resultsFor = null;
         _searched = false;
         _failed = false;
+        _offline = false;
+        _mrnUnchecked = false;
         _loading = false;
       });
       return;
@@ -116,6 +118,8 @@ class _PatientSearchDialogState extends ConsumerState<_PatientSearchDialog> {
           _truncated = res.truncated;
           _tooShort = res.tooShort;
           _scanIncomplete = res.scanIncomplete;
+          _offline = res.offline;
+          _mrnUnchecked = res.mrnUnchecked;
           _searched = true;
         });
       }
@@ -133,6 +137,8 @@ class _PatientSearchDialogState extends ConsumerState<_PatientSearchDialog> {
           _truncated = false;
           _tooShort = false;
           _scanIncomplete = false;
+          _offline = false;
+          _mrnUnchecked = false;
           _searched = true;
           _failed = true;
         });
@@ -184,6 +190,16 @@ class _PatientSearchDialogState extends ConsumerState<_PatientSearchDialog> {
   /// выгрузки. Пустой список при этом НЕ означает «такого пациента нет».
   bool _scanIncomplete = false;
 
+  /// Ответил офлайн-кэш устройства, а не сервер (всегда вместе с
+  /// [_scanIncomplete]). Хранится отдельно, чтобы назвать причину: РАНЬШЕ
+  /// окно без связи писало «однофамильцев слишком много — добавьте
+  /// отчество», регистратор уточнял запрос, и это не помогало ничем.
+  bool _offline = false;
+
+  /// Точный поиск по номеру карты не выполнился (всегда вместе с
+  /// [_scanIncomplete]) — помогает повтор, а не уточнение ФИО.
+  bool _mrnUnchecked = false;
+
   /// Честное «не найдено»: искали по всей картотеке ИМЕННО то, что сейчас в
   /// поле, и ничего нет. Только тогда можно предлагать новую карту.
   /// Именно `== 0`, а не «не больше нуля»: `null` (подсчёт идёт или не
@@ -226,6 +242,25 @@ class _PatientSearchDialogState extends ConsumerState<_PatientSearchDialog> {
     // Короткий запрос и сбой поиска объясняет сам список (см. [_body]):
     // повторять то же под ним — шум.
     if (_tooShort || _failed) return const SizedBox.shrink();
+    // Без связи — раньше всего остального: ответил кэш устройства, и любое
+    // другое объяснение (индекс, однофамильцы) назвало бы не ту причину и не
+    // то действие. Помогает только связь. Пустой список говорит это сам
+    // (см. [_emptyText]).
+    if (_offline) {
+      if (_results.isEmpty) return const SizedBox.shrink();
+      return const Padding(
+        padding: EdgeInsets.only(top: 8),
+        child: Text(
+          'Нет связи с сервером — показаны только карты, сохранённые на этом '
+          'устройстве. Остальные появятся, когда связь вернётся.',
+          style: TextStyle(
+            fontSize: 12,
+            color: AppColors.red,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+      );
+    }
     final unindexed = _unindexed;
     if (unindexed != null && unindexed > 0) {
       return Padding(
@@ -245,13 +280,20 @@ class _PatientSearchDialogState extends ConsumerState<_PatientSearchDialog> {
     // Идёт ПЕРВЫМ: «искали не везде» важнее, чем «показали не всё», и
     // особенно когда список пуст — иначе пустой список читается как «такого
     // пациента в клинике нет», и заводится дубль карты.
+    // Причину называем точно, как и экран «Пациенты»: при сбое поиска по
+    // номеру карты совет «добавьте отчество» не поможет. Пустой список при
+    // этом сбое объясняет себя сам (см. [_emptyText]).
     if (_scanIncomplete) {
-      return const Padding(
-        padding: EdgeInsets.only(top: 8),
+      if (_mrnUnchecked && _results.isEmpty) return const SizedBox.shrink();
+      return Padding(
+        padding: const EdgeInsets.only(top: 8),
         child: Text(
-          'Однофамильцев слишком много — проверены не все. Этот список '
-          'неполный: добавьте отчество или последние цифры телефона.',
-          style: TextStyle(
+          _mrnUnchecked
+              ? 'Поиск по номеру карты не выполнился — список может быть '
+                    'неполным. Повторите поиск.'
+              : 'Однофамильцев слишком много — проверены не все. Этот список '
+                    'неполный: добавьте отчество или последние цифры телефона.',
+          style: const TextStyle(
             fontSize: 12,
             color: AppColors.red,
             fontWeight: FontWeight.w600,
@@ -361,6 +403,9 @@ class _PatientSearchDialogState extends ConsumerState<_PatientSearchDialog> {
     if (_results.isEmpty) {
       final checkFailed =
           _searched && !_tooShort && !_scanIncomplete && _indexCheckFailed;
+      // Без связи и при сбое поиска по номеру помогает повтор поиска, а не
+      // уточнение запроса — кнопка та же, что при упавшем поиске.
+      final canRetry = _searched && (_offline || _mrnUnchecked);
       return Center(
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -378,6 +423,14 @@ class _PatientSearchDialogState extends ConsumerState<_PatientSearchDialog> {
                 onPressed: () => ref.invalidate(unindexedCountProvider),
                 icon: const Icon(Icons.refresh, size: 18),
                 label: const Text('Проверить снова'),
+              ),
+            ],
+            if (canRetry) ...[
+              const SizedBox(height: 12),
+              OutlinedButton.icon(
+                onPressed: () => _search(_q.text),
+                icon: const Icon(Icons.refresh, size: 18),
+                label: const Text('Повторить'),
               ),
             ],
           ],
@@ -417,6 +470,17 @@ class _PatientSearchDialogState extends ConsumerState<_PatientSearchDialog> {
   String _emptyText() {
     if (!_searched) return 'Введите запрос для поиска';
     if (_tooShort) return 'Введите не менее двух символов';
+    // Причина неполноты — раньше общей фразы «проверены не все»: без связи
+    // проверены лишь карты этого устройства, и уточнение запроса тут не
+    // поможет.
+    if (_offline) {
+      return 'Нет связи с сервером — среди карт на этом устройстве совпадений '
+          'нет, картотека не проверена';
+    }
+    if (_mrnUnchecked) {
+      return 'Совпадений по ФИО и телефону нет, а поиск по номеру карты не '
+          'выполнился — повторите поиск';
+    }
     final unindexed = _unindexed;
     if (_scanIncomplete || (unindexed != null && unindexed > 0)) {
       return 'Среди проверенных совпадений нет — но проверены не все';

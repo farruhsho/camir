@@ -199,6 +199,31 @@ class AnalysesRepository {
     );
   }
 
+  /// Непогашенные записи БЕЗ КАРТЫ с датой анализа в [range].
+  ///
+  /// ЗАЧЕМ. Запись без карты, внесённая до последних
+  /// [kAnalysesJournalLimit] записей, была недостижима: в журнале её нет
+  /// (окно), в «Отчёт / Экспорт» — только за 30 дней и без «Привязать», а в
+  /// карту она попадает лишь при совпадении ФИО (у старых документов нет
+  /// `full_name_norm`, и «Омурбеков» не находит «Өмүрбеков»). «Наблюдение»
+  /// при этом просило «привяжите их к картам» — привязать было неоткуда.
+  ///
+  /// Firestore не умеет выбрать документы БЕЗ поля, поэтому фильтр — на
+  /// клиенте поверх [listForPeriod] (тот же индекс `clinic_id + date`).
+  /// Признаки [AnalysisRecordList.truncated] и `unreadable` переносятся: если
+  /// выборка упёрлась в потолок, список записей без карты тоже неполный.
+  Future<AnalysisRecordList> listUnlinked(DateRange range) async {
+    final all = await listForPeriod(range);
+    return AnalysisRecordList(
+      [
+        for (final r in all)
+          if (!r.voided && (r.patientId ?? '').isEmpty) r,
+      ],
+      unreadable: all.unreadable,
+      truncated: all.truncated,
+    );
+  }
+
   /// Одна запись по id — СВЕЖАЯ, из базы, а не снимок из памяти экрана.
   ///
   /// ЗАЧЕМ. Кнопка «Печать» в снэке «Сохранено» держала объект, прочитанный

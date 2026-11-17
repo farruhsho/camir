@@ -50,6 +50,17 @@ class _EncounterScreenState extends ConsumerState<EncounterScreen> {
 
   bool _busy = false;
 
+  /// Идёт подпись — на это время ввод в форму закрыт.
+  ///
+  /// ЗАЧЕМ. Пока подпись писалась (секунды, а без связи — до её появления),
+  /// поля оставались открытыми, и после закрытия вопроса «Подписать?» фокус
+  /// возвращался прямо в них. Допечатанное в базу не попадало, но на экране
+  /// стояло под «Приём подписан»; при уходе пропадало без вопроса, а
+  /// сменённый код МКБ уходил в извещение, хотя в подписанном приёме его нет.
+  /// Черновик ввод не закрывает: допечатанное во время сохранения ловит
+  /// счётчик [_edits], а запертое поле теряло бы нажатия посреди фразы.
+  bool _signing = false;
+
   /// Есть ли в форме несохранённые правки.
   ///
   /// ЗАЧЕМ. Врач набирал жалобы и осмотр, жал «назад», чтобы глянуть анализы
@@ -145,8 +156,14 @@ class _EncounterScreenState extends ConsumerState<EncounterScreen> {
 
     // Подписанный приём не редактируется, а без права на запись не
     // редактируется и черновик — терять в них нечего, вопроса нет.
+    //
+    // Идущая запись ([_busy]) тоже не пускает сразу, даже без правок.
+    // ЗАЧЕМ. Обычный порядок — Ctrl+S, потом «Подписать»: форма чистая, и
+    // системный «назад» закрывал экран посреди подписи, минуя [_ask]. Ни
+    // ожидания, ни предупреждения «подпись сервер не подтвердил» врач не
+    // получал. `_busy`, а не `_saving`: только первый меняется через setState.
     return PopScope<Object?>(
-      canPop: !_dirty || readOnly,
+      canPop: readOnly || (!_dirty && !_busy),
       onPopInvokedWithResult: _onBack,
       // Ctrl+S (на Mac — Cmd+S) сохраняет черновик: кнопка внизу длинной
       // формы, и тянуться к ней посреди набора неудобно. Focus с autofocus
@@ -511,7 +528,8 @@ class _EncounterScreenState extends ConsumerState<EncounterScreen> {
     padding: const EdgeInsets.only(bottom: 12),
     child: TextField(
       controller: c,
-      readOnly: readOnly,
+      // Во время подписи — тоже только чтение, см. [_signing].
+      readOnly: readOnly || _signing,
       minLines: lines,
       maxLines: lines + 4,
       textCapitalization: TextCapitalization.sentences,
@@ -543,7 +561,9 @@ class _EncounterScreenState extends ConsumerState<EncounterScreen> {
             child: Text(c.display, overflow: TextOverflow.ellipsis),
           ),
       ],
-      onChanged: readOnly
+      // Во время подписи код не меняется: иначе извещение взяло бы код,
+      // которого нет в подписанном приёме (см. [_signing]).
+      onChanged: (readOnly || _signing)
           ? null
           : (v) => setState(() {
               _icd = v;
@@ -594,9 +614,13 @@ class _EncounterScreenState extends ConsumerState<EncounterScreen> {
   /// [bounded] — ждать сервер не дольше [kServerAckTimeout] (черновик, см.
   /// [_write]). Подпись ждёт без ограничения: подпись, «отпущенная» по
   /// таймауту, могла бы лечь на сервер позже правок, сделанных уже после неё.
+  ///
+  /// [failed] — что не удалось («Приём не подписан»): сообщение об ошибке
+  /// может всплыть уже на другом экране, и без этих слов не понять, о чём оно.
   Future<bool> _run(
     Future<void> Function() action,
     String ok, {
+    required String failed,
     bool bounded = false,
   }) {
     // Повторная запись поверх идущей (Ctrl+S, кнопка в шапке и внизу) ничего
@@ -609,7 +633,13 @@ class _EncounterScreenState extends ConsumerState<EncounterScreen> {
       return Future<bool>.value(false);
     }
     final editsBefore = _edits;
-    final write = _write(action, ok, editsBefore, bounded: bounded);
+    final write = _write(
+      action,
+      ok,
+      editsBefore,
+      failed: failed,
+      bounded: bounded,
+    );
     _saving = write;
     _savingEdits = editsBefore;
     unawaited(
@@ -624,6 +654,7 @@ class _EncounterScreenState extends ConsumerState<EncounterScreen> {
     Future<void> Function() action,
     String ok,
     int editsBefore, {
+    required String failed,
     required bool bounded,
   }) async {
     // Мессенджер и контейнер берём до записи: без связи она может завершиться,
@@ -690,13 +721,21 @@ class _EncounterScreenState extends ConsumerState<EncounterScreen> {
       container.invalidate(patientEncountersProvider(patientId));
       // Допечатанное во время записи в неё не попало — флаг остаётся.
       if (_edits == editsBefore) _dirty = false;
-      if (mounted) messenger.showSnackBar(SnackBar(content: Text(ok)));
+      // Итог и ошибку показываем и тогда, когда экрана уже нет: врач мог уйти,
+      // пока подпись ждала связь. Раньше здесь стояло `if (mounted)`, и отказ
+      // подписи после ухода (правила, нет ФИО в профиле, выход из системы)
+      // пропадал молча — врач считал приём подписанным. Проверяем живость
+      // самого мессенджера, а не экрана. Без ФИО — снэк может всплыть на
+      // другом экране.
+      if (messenger.mounted) {
+        messenger.showSnackBar(SnackBar(content: Text(ok)));
+      }
       return true;
     } catch (e) {
-      if (mounted) {
+      if (messenger.mounted) {
         messenger.showSnackBar(
           SnackBar(
-            content: Text(friendlyError(e)),
+            content: Text('$failed: ${friendlyError(e)}'),
             backgroundColor: AppColors.red,
           ),
         );
@@ -747,11 +786,15 @@ class _EncounterScreenState extends ConsumerState<EncounterScreen> {
       _asking ??= _ask().whenComplete(() => _asking = null);
 
   Future<bool> _ask() async {
-    if (!mounted || !_dirty || _readOnly) return true;
+    if (!mounted || _readOnly) return true;
 
     // Ctrl+S и сразу «назад»: запись ещё идёт — сначала дождаться её, а не
     // открывать вопрос поверх. Черновик ждёт сервер не дольше той же
     // отсрочки и к её концу ответит сам; не ответить может только подпись.
+    //
+    // Ждём и при ЧИСТОЙ форме. Раньше выход по `!_dirty` стоял выше этой
+    // проверки, а подписывают обычно уже сохранённый черновик — и врач,
+    // ушедший посреди подписи без связи, не получал предупреждения ниже.
     final inFlight = _saving;
     if (inFlight != null) {
       final editsAtStart = _savingEdits;
@@ -841,6 +884,7 @@ class _EncounterScreenState extends ConsumerState<EncounterScreen> {
       if (mounted) _enc = _current;
     },
     'Черновик сохранён',
+    failed: 'Черновик приёма не сохранён',
     bounded: true,
   );
 
@@ -856,24 +900,62 @@ class _EncounterScreenState extends ConsumerState<EncounterScreen> {
     if (!ok || !mounted) return;
 
     final me = ref.read(authControllerProvider).user;
-    await _run(() async {
-      final repo = ref.read(encountersRepositoryProvider);
-      // Сначала фиксируем содержимое, потом подписываем: подпись без сохранения
-      // закрепила бы то, чего врач не вносил.
-      await repo.saveDraft(
-        _enc,
-        complaints: _complaints.text,
-        anamnesis: _anamnesis.text,
-        exam: _exam.text,
-        diagnosisText: _diagnosis.text,
-        icdCode: _icd,
-        plan: _plan.text,
-        recommendations: _recommendations.text,
+    final repo = ref.read(encountersRepositoryProvider);
+
+    // Один снимок формы на всю подпись — его и сохраняем, и подписываем, и
+    // показываем. Раньше сохранялся текст на момент нажатия, а подписывался и
+    // показывался `_current`, снятый после трёх ожиданий записи: в базе
+    // подписано одно, на экране под «Приём подписан» — другое. Ввод на время
+    // подписи закрыт ([_signing]); снимок держит запись честной и без этого.
+    setState(() => _signing = true);
+    final snap = _current;
+    final icd = _icd;
+    final editsBefore = _edits;
+    try {
+      final signed = await _run(
+        () async {
+          // Сначала фиксируем содержимое, потом подписываем: подпись без
+          // сохранения закрепила бы то, чего врач не вносил.
+          await repo.saveDraft(
+            snap,
+            complaints: snap.complaints,
+            anamnesis: snap.anamnesis,
+            exam: snap.exam,
+            diagnosisText: snap.diagnosisText,
+            icdCode: icd,
+            plan: snap.plan,
+            recommendations: snap.recommendations,
+          );
+          await repo.sign(snap, doctorName: me?.fullName);
+          _enc = snap.copyWith(status: kEncounterSigned);
+        },
+        'Приём подписан',
+        failed: 'Приём не подписан',
       );
-      final filled = _current;
-      await repo.sign(filled, doctorName: me?.fullName);
-      _enc = filled.copyWith(status: kEncounterSigned);
-    }, 'Приём подписан');
+      if (!mounted || !signed || _edits == editsBefore) return;
+
+      // Страховка: если правка всё же прошла мимо запертых полей, форма
+      // показывала бы под «Приём подписан» то, чего в подписи нет. Возвращаем
+      // подписанное и говорим прямо, куда девать допечатанное.
+      _complaints.text = snap.complaints ?? '';
+      _anamnesis.text = snap.anamnesis ?? '';
+      _exam.text = snap.exam ?? '';
+      _diagnosis.text = snap.diagnosisText ?? '';
+      _plan.text = snap.plan ?? '';
+      _recommendations.text = snap.recommendations ?? '';
+      setState(() {
+        _icd = icd;
+        _dirty = false;
+      });
+      _snack(
+        'Правки, внесённые во время подписи, в подписанный приём не вошли и '
+        'не сохранены. Внесите их новым приёмом — он сошлётся на этот.',
+        color: AppColors.amber,
+        duration: const Duration(seconds: 10),
+      );
+    } finally {
+      if (mounted) setState(() => _signing = false);
+    }
   }
 
   static String _initials(String name) {

@@ -60,6 +60,10 @@ class PatientSearchResult {
 /// не ноль: экран обязан назвать их, а не молча убрать когорту.
 typedef IcdCounts = ({Map<String, int> counts, List<String> failed});
 
+/// Карты одной когорты; `fromCache` — ответил офлайн-кэш устройства, а не
+/// сервер, и список тогда неполный (см. [PatientsRepository.byIcd]).
+typedef CohortPatients = ({List<Patient> items, bool fromCache});
+
 /// Результат одной пачки переиндексации.
 class ReindexPage {
   const ReindexPage({
@@ -310,16 +314,26 @@ class PatientsRepository {
   }
 
   /// Пациенты одной когорты — серверной выборкой, а не фильтром загруженного.
-  Future<List<Patient>> byIcd(String code, {int limit = 300}) async {
+  ///
+  /// `fromCache` — ответ собран из офлайн-кэша устройства. Без связи `.get()`
+  /// не падает, а отдаёт только карты, которые здесь уже открывались, вплоть
+  /// до пустого списка. РАНЬШЕ возвращался голый список, и экран без связи
+  /// показывал три карты как всю когорту или писал «В этой когорте
+  /// пациентов нет» под чипом «B18.2 · 143», посчитанным на сервере.
+  Future<CohortPatients> byIcd(String code, {int limit = 300}) async {
     final snap = await _col
         .where('clinic_id', isEqualTo: ClinicScope.current)
         .where('icd_code', isEqualTo: code)
         .limit(limit)
         .get();
-    return snap.docs
-        .map((d) => Patient.fromMap({...d.data(), 'id': d.id}))
-        .toList()
-      ..sort((a, b) => a.fullName.compareTo(b.fullName));
+    return (
+      items:
+          snap.docs
+              .map((d) => Patient.fromMap({...d.data(), 'id': d.id}))
+              .toList()
+            ..sort((a, b) => a.fullName.compareTo(b.fullName)),
+      fromCache: snap.metadata.isFromCache,
+    );
   }
 
   /// Сколько карт ещё не проиндексировано.

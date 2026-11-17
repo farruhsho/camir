@@ -124,6 +124,30 @@ class FibroscanRepository {
     return _mapDocs(snap.docs, operation: 'parse_period');
   }
 
+  /// Непогашенные исследования БЕЗ КАРТЫ с датой в [fromIso, toIso].
+  ///
+  /// ЗАЧЕМ. Разовая запись, внесённая до последних [kFibroscanJournalLimit],
+  /// была недостижима: в журнале её нет (окно), отчёт — только за 30 дней и
+  /// без «Привязать», а в карту она попадает лишь при совпадении ФИО (у
+  /// старых документов нет `full_name_norm`). «Наблюдение» при этом просило
+  /// привязать такие записи к картам — привязать было неоткуда.
+  ///
+  /// Firestore не умеет выбрать документы БЕЗ поля, поэтому фильтр — на
+  /// клиенте поверх [listForPeriod] (тот же индекс `clinic_id + date`).
+  /// Признаки неполноты выборки переносятся как есть. Свежие сверху — как в
+  /// журнале, на месте которого этот список показывается.
+  Future<FibroscanRecordList> listUnlinked(String fromIso, String toIso) async {
+    final all = await listForPeriod(fromIso, toIso);
+    return FibroscanRecordList(
+      [
+        for (final r in all)
+          if (!r.voided && (r.patientId ?? '').isEmpty) r,
+      ]..sort((a, b) => b.date.compareTo(a.date)),
+      unreadable: all.unreadable,
+      truncated: all.truncated,
+    );
+  }
+
   /// Записи фиброскана конкретного пациента (для карточки пациента, агент B).
   /// Основной матч — по `patient_id`. Если передан [fullName], дополнительно
   /// подхватываются записи-«сироты» БЕЗ `patient_id` с тем же ФИО (разовые

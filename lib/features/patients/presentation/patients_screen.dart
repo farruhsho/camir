@@ -30,6 +30,7 @@ import '../../fibroscan_refs/data/fibroscan_refs_repository.dart';
 import '../../fibroscan_refs/domain/fibro_ref.dart';
 import '../../icd/data/icd_repository.dart';
 import '../../therapy/data/courses_repository.dart';
+import '../application/search_index_healer.dart';
 import '../domain/cohort.dart';
 import '../../icd/domain/icd_code.dart';
 import '../data/patients_repository.dart';
@@ -113,7 +114,7 @@ const int kCohortShown = 300;
 
 /// Пациенты выбранной когорты — серверной выборкой.
 final cohortPatientsProvider = FutureProvider.autoDispose
-    .family<List<Patient>, String>(
+    .family<CohortPatients, String>(
       // На одну больше показываемого: так видно, что когорта больше, и экран
       // говорит об этом, а не обрывает список молча под чипом с полным числом.
       (ref, code) => ref
@@ -182,9 +183,9 @@ class _PatientsScreenState extends ConsumerState<PatientsScreen> {
   /// Когортный фильтр: код МКБ-10 или `null` — все пациенты.
   ///
   /// Отвечает на вопрос, который до появления кода был неотвечаем в принципе:
-  /// «сколько у нас пациентов с ВГС». Фильтр применяется НА КЛИЕНТЕ поверх уже
-  /// загруженной выборки — отдельный индекс и запрос под каждую когорту не
-  /// нужны, а картотека центра в такую выборку укладывается.
+  /// «сколько у нас пациентов с ВГС». Список когорты — отдельной серверной
+  /// выборкой ([cohortPatientsProvider]), а не фильтром загруженной страницы:
+  /// фильтр показал бы часть когорты как целую.
   String? _cohort;
   Timer? _debounce;
 
@@ -261,8 +262,10 @@ class _PatientsScreenState extends ConsumerState<PatientsScreen> {
       );
     }
     if (n == null || n <= 0) return const SizedBox.shrink();
-    final canFix =
-        ref.read(authControllerProvider).user?.can('patients.update') ?? false;
+    // То же условие, что у самовосстановления индекса: в чужой клинике
+    // платформенному владельцу правила запись карт не пропустят, и кнопка
+    // давала бы только отказ.
+    final canFix = canHealSearchIndex(ref.read(authControllerProvider).user);
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
       child: Container(
@@ -300,10 +303,19 @@ class _PatientsScreenState extends ConsumerState<PatientsScreen> {
   Future<void> _reindex() async {
     setState(() => _reindexing = true);
     final messenger = ScaffoldMessenger.of(context);
+    // Контейнер — ДО await. Переиндексация большой картотеки идёт десятки
+    // секунд, и человек успевает уйти в другой раздел. РАНЬШЕ после await
+    // звался `ref.invalidate` уже уничтоженного экрана: StateError уходил в
+    // catch, поверх чужого экрана всплывало красное «Bad state…», хотя все
+    // карты были перестроены. Контейнер живёт дольше экрана, и сброс через
+    // него заодно обновляет счётчик в уже открытых Кассе и окне поиска.
+    final container = ProviderScope.containerOf(context, listen: false);
     try {
-      final total = await ref.read(patientsRepositoryProvider).reindexAll();
-      ref.invalidate(unindexedCountProvider);
-      ref.invalidate(patientsListProvider);
+      final total = await container
+          .read(patientsRepositoryProvider)
+          .reindexAll();
+      container.invalidate(unindexedCountProvider);
+      container.invalidate(patientsListProvider);
       messenger.showSnackBar(
         SnackBar(content: Text('Переиндексировано карт: $total')),
       );
@@ -414,8 +426,9 @@ class _PatientsScreenState extends ConsumerState<PatientsScreen> {
                       );
                     }
                   }
-                  final cohortAll =
-                      cohortAsync?.valueOrNull ?? const <Patient>[];
+                  final cohortPage = cohortAsync?.valueOrNull;
+                  final cohortAll = cohortPage?.items ?? const <Patient>[];
+                  final cohortOffline = cohortPage?.fromCache ?? false;
                   final cohortCut = cohortAll.length > kCohortShown;
                   final items = _cohort == null
                       ? all
@@ -424,12 +437,7 @@ class _PatientsScreenState extends ConsumerState<PatientsScreen> {
                             : cohortAll);
                   if (items.isEmpty) {
                     if (_cohort != null) {
-                      return const Center(
-                        child: Text(
-                          'В этой когорте пациентов нет',
-                          style: TextStyle(color: AppColors.sub),
-                        ),
-                      );
+                      return _emptyCohort(_cohort!, offline: cohortOffline);
                     }
                     return _emptySearch(found, query, canRegister);
                   }
@@ -460,12 +468,18 @@ class _PatientsScreenState extends ConsumerState<PatientsScreen> {
                       return _patientTile(items[cohortCut ? i - 1 : i]);
                     },
                   );
-                  // Пояснения — только для списка поиска или свежих карт, не
-                  // для когорты: под чипом когорты показан её список, и слова
-                  // «показаны первые 50» относились бы к чужой выборке.
+                  // Пояснения поиска — только для списка поиска или свежих
+                  // карт: под чипом когорты показан её список, и слова
+                  // «показаны первые 50» относились бы к чужой выборке. У
+                  // когорты — свои: без связи и при расхождении с чипом.
                   final notice = _cohort == null
                       ? _searchNotice(found, query)
-                      : null;
+                      : _cohortNotice(
+                          _cohort!,
+                          shown: items.length,
+                          offline: cohortOffline,
+                          cut: cohortCut,
+                        );
                   if (notice == null) return list;
                   return Column(
                     children: [
@@ -521,16 +535,140 @@ class _PatientsScreenState extends ConsumerState<PatientsScreen> {
           )
         : null;
     if (n == null) return null;
+    return _bottomNotice(n.text, fg: n.fg, bg: n.bg);
+  }
+
+  /// Плашка под списком, прибитая к низу области; [onRetry] — кнопка
+  /// «Повторить» справа.
+  Widget _bottomNotice(
+    String text, {
+    required Color fg,
+    required Color bg,
+    VoidCallback? onRetry,
+  }) {
+    final label = Text(text, style: TextStyle(fontSize: 12, color: fg));
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
       child: Container(
         width: double.infinity,
         padding: const EdgeInsets.all(12),
         decoration: BoxDecoration(
-          color: n.bg,
+          color: bg,
           borderRadius: BorderRadius.circular(AppColors.rField),
         ),
-        child: Text(n.text, style: TextStyle(fontSize: 12, color: n.fg)),
+        child: onRetry == null
+            ? label
+            : Row(
+                children: [
+                  Expanded(child: label),
+                  TextButton(
+                    onPressed: onRetry,
+                    child: const Text('Повторить'),
+                  ),
+                ],
+              ),
+      ),
+    );
+  }
+
+  /// Пересчитать чип и перечитать список когорты [code] — вместе, иначе
+  /// одно из двух чисел останется старым.
+  void _reloadCohort(String code) {
+    ref.invalidate(cohortsProvider);
+    ref.invalidate(cohortPatientsProvider(code));
+  }
+
+  /// Число на чипе когорты [code] — серверный `count()`; `null`, если чипа
+  /// нет (когорта опустела при пересчёте) или регистр не загружен.
+  int? _cohortChipCount(String code) {
+    final lines = ref.watch(cohortsProvider).valueOrNull?.lines;
+    if (lines == null) return null;
+    for (final l in lines) {
+      if (l.icdCode == code) return l.patients;
+    }
+    return null;
+  }
+
+  /// Пояснение под непустым списком когорты; `null` — сказать нечего.
+  ///
+  /// Чип показывает серверное число, а список под ним может быть неполным:
+  /// без связи `.get()` отвечает из кэша устройства. РАНЬШЕ три карты из
+  /// кэша показывались под чипом «· 143» без единой оговорки, как вся
+  /// когорта.
+  Widget? _cohortNotice(
+    String code, {
+    required int shown,
+    required bool offline,
+    required bool cut,
+  }) {
+    final chip = _cohortChipCount(code);
+    if (offline) {
+      final tally = chip == null ? '' : ' ($shown из $chip)';
+      return _bottomNotice(
+        'Нет связи с сервером — показаны только карты когорты, сохранённые '
+        'на этом устройстве$tally. Остальные появятся, когда связь вернётся.',
+        fg: AppColors.red,
+        bg: AppColors.redBg,
+        onRetry: () => _reloadCohort(code),
+      );
+    }
+    // Усечённую когорту объясняет плашка над списком. Иначе число на чипе
+    // и длина списка обязаны совпасть; расхождение значит, что картотека
+    // изменилась между подсчётом и выборкой, — молча показать оба числа
+    // значит оставить врача гадать, какое из них верное.
+    if (!cut && chip != null && chip != shown) {
+      return _bottomNotice(
+        'В списке $shown карт, а на чипе $chip — картотека изменилась '
+        'после подсчёта. Обновите когорту.',
+        fg: AppColors.amber,
+        bg: AppColors.amberBg,
+        onRetry: () => _reloadCohort(code),
+      );
+    }
+    return null;
+  }
+
+  /// Пустой список когорты [code].
+  ///
+  /// «Пациентов нет» говорим только когда ответил сервер и чип с этим кодом
+  /// с полосы ушёл. РАНЬШЕ эта фраза стояла и при ответе из пустого
+  /// офлайн-кэша — под чипом «B18.2 · 143», посчитанным на сервере.
+  Widget _emptyCohort(String code, {required bool offline}) {
+    final chip = _cohortChipCount(code);
+    final String text;
+    if (offline) {
+      text =
+          'Нет связи с сервером — на этом устройстве карт этой когорты нет, '
+          'картотека не проверена';
+    } else if (chip != null && chip > 0) {
+      text =
+          'Сейчас карт с этим кодом не нашлось, хотя при подсчёте их было '
+          '$chip, — картотека изменилась. Обновите когорту.';
+    } else {
+      text = 'В этой когорте пациентов нет';
+    }
+    final retry = offline || (chip != null && chip > 0);
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              text,
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: AppColors.sub),
+            ),
+            if (retry) ...[
+              const SizedBox(height: 12),
+              OutlinedButton.icon(
+                onPressed: () => _reloadCohort(code),
+                icon: const Icon(Icons.refresh, size: 18),
+                label: const Text('Повторить'),
+              ),
+            ],
+          ],
+        ),
       ),
     );
   }

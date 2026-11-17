@@ -9,6 +9,7 @@ import '../../../core/pdf/pdf_brand.dart';
 import '../../../core/export/xlsx_export.dart';
 import '../../../core/navigation/patient_intents.dart';
 import '../../../core/theme/app_colors.dart';
+import '../../../core/utils/date_range.dart';
 import '../../../core/utils/error_messages.dart';
 import '../../../core/utils/input_formatters.dart';
 import '../../../core/widgets/reason_dialog.dart';
@@ -22,10 +23,29 @@ import '../../fibroscan_refs/domain/fibro_ref.dart';
 import '../../auth/application/auth_controller.dart';
 import '../../patients/data/patients_repository.dart';
 import '../../patients/domain/patient.dart';
+import '../../followup/data/followup_repository.dart';
 import '../data/fibroscan_repository.dart';
 import '../domain/fibroscan_record.dart';
 import 'fibroscan_journal_pdf.dart';
 import 'fibroscan_pdf.dart';
+
+/// Исследования БЕЗ КАРТЫ за окно «Наблюдения» — для фильтра «Только без
+/// карты».
+///
+/// Окно то же, что у recall-листа ([kFollowUpLookbackMonths]): ровно эти
+/// записи «Наблюдение» называет не учтёнными в контроле и отправляет сюда
+/// привязывать. autoDispose — читается только пока фильтр включён.
+final _unlinkedFibroscansProvider =
+    FutureProvider.autoDispose<FibroscanRecordList>((ref) {
+      final now = DateTime.now();
+      final range = DateRange(
+        DateTime(now.year, now.month - kFollowUpLookbackMonths, now.day),
+        now,
+      );
+      return ref
+          .watch(fibroscanRepositoryProvider)
+          .listUnlinked(range.fromIso, range.toIso);
+    });
 
 /// Период журнального отчёта по фиброскану (app-bar «Отчёт / Экспорт»).
 /// По умолчанию — [today] (сегодня).
@@ -75,6 +95,15 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
   // Ссылка на карту пациента, если запись создаётся по выбранному пациенту.
   // При ручном вводе остаётся null.
   String? _patientId;
+
+  /// Год рождения пришёл из карты (а не пуст в ней). Пока пациент выбран из
+  /// картотеки, ФИО и такой год только для чтения — см. поля формы.
+  bool _birthYearFromCard = false;
+
+  /// Журнал показывает только записи без карты за окно «Наблюдения», а не
+  /// последние [kFibroscanJournalLimit]. Иначе разовая запись старше окна
+  /// журнала была недостижима: ни найти, ни привязать к карте.
+  bool _onlyUnlinked = false;
 
   // id редактируемой записи (null — режим создания новой).
   String? _editingId;
@@ -247,6 +276,7 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
       _patientId = p.id;
       _fullName.text = p.fullName;
       _birthYear.text = p.birthYear > 0 ? p.birthYear.toString() : '';
+      _birthYearFromCard = p.birthYear > 0;
     });
   }
 
@@ -255,6 +285,7 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
       _patientId = null;
       _fullName.clear();
       _birthYear.clear();
+      _birthYearFromCard = false;
     });
   }
 
@@ -271,6 +302,9 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
       _patientId = r.patientId;
       _fullName.text = r.fullName;
       _birthYear.text = r.birthYear > 0 ? r.birthYear.toString() : '';
+      // При правке ФИО и год остаются редактируемыми — исправить опечатку:
+      // привязка к карте правкой не меняется (см. поля формы).
+      _birthYearFromCard = false;
       _date.text = _displayDate(r.date);
       _lsm.text = r.lsm != null ? _numStr(r.lsm!) : '';
       _cap.text = r.cap != null ? _numStr(r.cap!) : '';
@@ -293,6 +327,7 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
       _patientId = null;
       _fullName.clear();
       _birthYear.clear();
+      _birthYearFromCard = false;
       _lsm.clear();
       _cap.clear();
       _iqrMed.clear();
@@ -335,7 +370,7 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
       // и «Запись погашена» не должна ждать в очереди за ней.
       ScaffoldMessenger.of(context).hideCurrentSnackBar();
       _snack('Запись погашена');
-      ref.invalidate(fibroscanListProvider);
+      _invalidateJournals();
     } catch (e) {
       if (mounted) _snack(friendlyError(e), error: true);
     }
@@ -729,6 +764,7 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
           _patientId = null;
           _fullName.clear();
           _birthYear.clear();
+          _birthYearFromCard = false;
           _lsm.clear();
           _cap.clear();
           _iqrMed.clear();
@@ -753,7 +789,7 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
         _snack('Запись обновлена');
         _cancelEdit();
       }
-      ref.invalidate(fibroscanListProvider);
+      _invalidateJournals();
     } catch (e) {
       if (mounted) _snack(friendlyError(e), error: true);
     } finally {
@@ -872,10 +908,15 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
                   color: AppColors.accent,
                 ),
                 const SizedBox(width: 6),
-                const Expanded(
+                // ФИО карты — прямо в плашке. Раньше здесь стояло безымянное
+                // «Пациент из картотеки», и при автоподстановке с Регистратуры
+                // лаборант не видел, чья карта получит исследование.
+                Expanded(
                   child: Text(
-                    'Пациент из картотеки',
-                    style: TextStyle(
+                    'Из картотеки: ${_fullName.text.trim()}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
                       fontSize: 12.5,
                       fontWeight: FontWeight.w600,
                       color: AppColors.accent,
@@ -929,18 +970,33 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
             ],
           ),
         ),
+      // ФИО (и год, если он есть в карте) у пациента из картотеки — только
+      // для чтения. Раньше это были обычные поля: регистратура подставляла
+      // пациента А, лаборант с направлением Б стирал ФИО и год и вписывал Б —
+      // а привязка оставалась к карте А. Исследование Б с его LSM и стадией
+      // уходило в карту и recall-лист А, и по этой стадии решали, звать ли А
+      // на АФП-скрининг ГЦК. В «Анализах» этот же дефект закрыт так же.
+      // Сменить пациента — «Ввести вручную» или выбор в поиске. При ПРАВКЕ
+      // поля открыты: привязка там не меняется, а опечатку исправить надо.
       TextField(
         controller: _fullName,
+        readOnly: _patientId != null && !editing,
         textCapitalization: TextCapitalization.words,
-        decoration: const InputDecoration(
+        decoration: InputDecoration(
           labelText: 'ФИО',
           hintText: 'Фамилия Имя Отчество',
+          helperText: _patientId != null && !editing
+              ? 'Из карты. Сменить — «Ввести вручную» или поиск'
+              : null,
           isDense: true,
         ),
       ),
       const SizedBox(height: 12),
       TextField(
         controller: _birthYear,
+        // Год без значения в карте остаётся редактируемым: иначе пациента без
+        // года рождения было бы не сохранить вовсе.
+        readOnly: _patientId != null && !editing && _birthYearFromCard,
         keyboardType: TextInputType.number,
         inputFormatters: digitsOnly(4),
         decoration: const InputDecoration(
@@ -1116,32 +1172,45 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
   Widget _listSection(List<FibroRef> refs) {
     final async = ref.watch(fibroscanListProvider);
     return _card('Журнал исследований', [
-      AsyncValueWidget<FibroscanRecordList>(
-        value: async,
-        onRetry: () => ref.invalidate(fibroscanListProvider),
-        builder: (items) {
-          // «Пока нет записей» — только когда их действительно нет:
-          // нечитаемые исследования в базе есть, просто не показаны.
-          if (items.isEmpty && items.unreadable == 0) {
-            return const Padding(
-              padding: EdgeInsets.symmetric(vertical: 24),
-              child: Center(
-                child: Text(
-                  'Пока нет записей. Добавьте первое исследование.',
-                  style: TextStyle(color: AppColors.sub),
-                ),
-              ),
-            );
-          }
-          return Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              ..._journalNotices(items),
-              for (final r in items) _recordTile(r, refs),
-            ],
-          );
-        },
+      Align(
+        alignment: Alignment.centerLeft,
+        child: FilterChip(
+          avatar: const Icon(Icons.link_off, size: 16),
+          label: Text('Только без карты · $kFollowUpLookbackMonths мес.'),
+          selected: _onlyUnlinked,
+          onSelected: (v) => setState(() => _onlyUnlinked = v),
+        ),
       ),
+      const SizedBox(height: 8),
+      if (_onlyUnlinked)
+        _unlinkedJournal(refs)
+      else
+        AsyncValueWidget<FibroscanRecordList>(
+          value: async,
+          onRetry: () => ref.invalidate(fibroscanListProvider),
+          builder: (items) {
+            // «Пока нет записей» — только когда их действительно нет:
+            // нечитаемые исследования в базе есть, просто не показаны.
+            if (items.isEmpty && items.unreadable == 0) {
+              return const Padding(
+                padding: EdgeInsets.symmetric(vertical: 24),
+                child: Center(
+                  child: Text(
+                    'Пока нет записей. Добавьте первое исследование.',
+                    style: TextStyle(color: AppColors.sub),
+                  ),
+                ),
+              );
+            }
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                ..._journalNotices(items),
+                for (final r in items) _recordTile(r, refs),
+              ],
+            );
+          },
+        ),
     ]);
   }
 
@@ -1158,14 +1227,88 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
         'Сообщите администратору.',
         AppColors.red,
       ),
+    // Раньше здесь стояло «они есть в карте пациента и в отчёте за период» —
+    // для разовых записей без карты это было неправдой: в карту они попадают
+    // только при совпадении ФИО, а отчёт строится не дальше 30 дней.
     if (items.truncated)
       _notice(
         'Показаны последние $kFibroscanJournalLimit исследований — более '
-        'ранние здесь не видны. Они есть в карте пациента и в отчёте за '
-        'период (кнопка отчёта вверху).',
+        'ранние здесь не видны. Привязанные к карте — в карте пациента; за '
+        'последние 30 дней — в отчёте (кнопка вверху). Записи без карты в '
+        'карту попадают только при совпадении ФИО — их за '
+        '$kFollowUpLookbackMonths мес. показывает фильтр «Только без карты».',
         AppColors.amber,
       ),
   ];
+
+  /// Журнал в режиме «Только без карты»: непогашенные исследования без карты
+  /// за окно «Наблюдения», каждое со своим меню «⋮ → Привязать к карте».
+  ///
+  /// Плитки те же, что в обычном журнале, — с теми же действиями и
+  /// пометками; отличается только выборка.
+  Widget _unlinkedJournal(List<FibroRef> refs) {
+    final unlinked = ref.watch(_unlinkedFibroscansProvider);
+    return AsyncValueWidget<FibroscanRecordList>(
+      value: unlinked,
+      onRetry: () => ref.invalidate(_unlinkedFibroscansProvider),
+      builder: (items) {
+        final notices = <Widget>[
+          if (items.unreadable > 0)
+            _notice(
+              'Не удалось прочитать записей: ${items.unreadable}. Среди них '
+              'могут быть записи без карты — список ниже неполный. '
+              'Сообщите администратору.',
+              AppColors.red,
+            ),
+          if (items.truncated)
+            _notice(
+              'Прочитаны не все исследования за период — записей без карты '
+              'может быть больше, чем показано.',
+              AppColors.red,
+            ),
+        ];
+        // «Нет» — только если прочитано всё: при нечитаемых документах
+        // пустой список не значит, что записей без карты нет.
+        if (items.isEmpty) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              ...notices,
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 24),
+                child: Center(
+                  child: Text(
+                    notices.isEmpty
+                        ? 'Исследований без карты за $kFollowUpLookbackMonths '
+                              'мес. нет — все привязаны к картам.'
+                        : 'Среди прочитанного исследований без карты нет — '
+                              'но прочитано не всё (см. выше).',
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(color: AppColors.sub),
+                  ),
+                ),
+              ),
+            ],
+          );
+        }
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            ...notices,
+            _notice(
+              'Исследований без карты за $kFollowUpLookbackMonths мес.: '
+              '${items.length}${notices.isEmpty ? '' : ' (не меньше)'}. В '
+              'контроль наблюдения они не попадают. Если это пациент '
+              'клиники — «⋮ → Привязать к карте»; разовым пациентам привязка '
+              'не нужна.',
+              AppColors.sub,
+            ),
+            for (final r in items) _recordTile(r, refs),
+          ],
+        );
+      },
+    );
+  }
 
   static Widget _notice(String text, Color color) => Padding(
     padding: const EdgeInsets.only(bottom: 8),
@@ -1177,6 +1320,14 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
 
   static bool _isLinked(FibroscanRecord r) =>
       r.patientId != null && r.patientId!.isNotEmpty;
+
+  /// После правки, гашения или привязки перечитываем обе выборки журнала:
+  /// фильтр «Только без карты» — тот же журнал, и привязанная или погашенная
+  /// запись должна из него уйти сразу.
+  void _invalidateJournals() {
+    ref.invalidate(fibroscanListProvider);
+    ref.invalidate(_unlinkedFibroscansProvider);
+  }
 
   /// «Привязать к карте» — для исследования, внесённого без карты.
   ///
@@ -1217,7 +1368,11 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
           );
       if (!mounted) return;
       _snack('Исследование привязано к карте ${p.fullName}');
-      ref.invalidate(fibroscanListProvider);
+      _invalidateJournals();
+      // Привязанное исследование входит в контроль наблюдения и уходит из его
+      // перечня «без карты» — recall-лист держится в памяти и без этого
+      // показывал бы его непривязанным до ручного обновления.
+      ref.invalidate(followUpTasksProvider);
     } on StateError catch (e) {
       if (mounted) _snack(e.message, error: true);
     } catch (e) {

@@ -3,7 +3,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/utils/date_range.dart';
 import '../../analyses/data/analyses_repository.dart';
+import '../../analyses/domain/analysis_record.dart';
 import '../../fibroscan/data/fibroscan_repository.dart';
+import '../../fibroscan/domain/fibroscan_record.dart';
 import '../../fibroscan_refs/data/fibroscan_refs_repository.dart';
 import '../../fibroscan_refs/domain/fibro_ref.dart';
 import '../../therapy/data/courses_repository.dart';
@@ -80,13 +82,17 @@ class FollowUpRepository {
     // Упор в потолок — по признаку выборки, а не по длине разобранного
     // списка: если хоть один документ не разобрался, длина меньше потолка,
     // и усечение раньше пропускалось.
-    if (analyses.truncated || analyses.length >= kPeriodScanCeiling) {
+    final analysesShort =
+        analyses.truncated || analyses.length >= kPeriodScanCeiling;
+    final fibroscansShort =
+        fibroscans.truncated || fibroscans.length >= kPeriodScanCeiling;
+    if (analysesShort) {
       failed.add(
         'история анализов (прочитаны только последние $kPeriodScanCeiling '
         'записей — самые давние пациенты могли не попасть в список)',
       );
     }
-    if (fibroscans.truncated || fibroscans.length >= kPeriodScanCeiling) {
+    if (fibroscansShort) {
       failed.add('история фибросканов (прочитаны не все записи)');
     }
     // Нечитаемые документы выпадают из выборки: пациент, у которого
@@ -96,19 +102,23 @@ class FollowUpRepository {
       failed.add('повреждённые записи — $unreadable шт.');
     }
     // Записи без карты пациента в контроль не попадают: контроль ведётся по
-    // карте. Раньше они пропадали молча — теперь видно, сколько их и что
-    // делать.
-    final noCard =
-        analyses.where((r) => !r.voided && (r.patientId ?? '').isEmpty).length +
-        fibroscans
-            .where((r) => !r.voided && (r.patientId ?? '').isEmpty)
-            .length;
-    if (noCard > 0) {
-      failed.add(
-        'записи без карты пациента — $noCard шт. (контроль ведётся по '
-        'карте: привяжите их к картам)',
-      );
-    }
+    // карте. Но это НЕ сбой чтения, и в [failed] они больше не идут. Раньше
+    // шли — а разовая запись без карты штатна (Фиброскан «Разовая запись»,
+    // ручной ввод анализа), поэтому в любой работающей клинике плашка
+    // «Список НЕПОЛНЫЙ … Обновите экран» горела всегда: обновление её не
+    // убирало, «Никого звать не нужно» не появлялось никогда. К красной
+    // плашке привыкали, и настоящий сбой (курсы SVR12, справочник стадий)
+    // терялся лишним пунктом той же фразы. Теперь записи без карты едут
+    // отдельным списком: экран показывает их спокойной плашкой с кнопкой
+    // «Привязать» — не прячет, но и не выдаёт за сбой.
+    final unlinkedAnalyses = <AnalysisRecord>[
+      for (final r in analyses)
+        if (!r.voided && (r.patientId ?? '').isEmpty) r,
+    ];
+    final unlinkedFibroscans = <FibroscanRecord>[
+      for (final r in fibroscans)
+        if (!r.voided && (r.patientId ?? '').isEmpty) r,
+    ];
     if (refs.isEmpty) failed.add('справочник стадий фиброза');
 
     final observations = collectObservations(
@@ -166,7 +176,15 @@ class FollowUpRepository {
 
     // Пересортировка после слияния двух источников: просроченное вперёд.
     tasks.sort((a, b) => b.daysLate.compareTo(a.daysLate));
-    return FollowUpList(tasks: tasks, failedSources: failed);
+    return FollowUpList(
+      tasks: tasks,
+      failedSources: failed,
+      unlinkedAnalyses: unlinkedAnalyses,
+      unlinkedFibroscans: unlinkedFibroscans,
+      // Выборка усечена или часть документов не разобралась — записей без
+      // карты может быть больше, чем найдено: экран скажет «не меньше».
+      unlinkedIsLowerBound: analysesShort || fibroscansShort || unreadable > 0,
+    );
   }
 
   /// Курсы терапии для SVR12; `null` — прочитать не удалось.
@@ -197,12 +215,33 @@ class FollowUpRepository {
 /// Пациент, которого не вернули на контрольный ПЦР, об этом не узнает, и
 /// узнать об этом должен был хотя бы врач.
 class FollowUpList {
-  const FollowUpList({required this.tasks, this.failedSources = const []});
+  const FollowUpList({
+    required this.tasks,
+    this.failedSources = const [],
+    this.unlinkedAnalyses = const [],
+    this.unlinkedFibroscans = const [],
+    this.unlinkedIsLowerBound = false,
+  });
 
   final List<FollowUpTask> tasks;
 
-  /// Человекочитаемые названия непрочитанных источников.
+  /// Человекочитаемые названия источников, которые НЕ прочитались или
+  /// прочитались не полностью. Только сбои: записи без карты сюда не входят
+  /// (см. [unlinkedAnalyses]).
   final List<String> failedSources;
+
+  /// Непогашенные анализы окна наблюдения, не привязанные к карте. В контроле
+  /// они не учтены — контроль ведётся по карте, — но это прочитанные записи,
+  /// а не сбой: экран показывает их отдельно и даёт привязать.
+  final List<AnalysisRecord> unlinkedAnalyses;
+
+  /// То же для исследований фиброскана.
+  final List<FibroscanRecord> unlinkedFibroscans;
+
+  /// Выборка была неполной, и записей без карты может быть больше найденных.
+  final bool unlinkedIsLowerBound;
+
+  int get unlinkedCount => unlinkedAnalyses.length + unlinkedFibroscans.length;
 
   bool get isComplete => failedSources.isEmpty;
 }
