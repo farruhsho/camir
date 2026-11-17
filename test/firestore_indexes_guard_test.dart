@@ -166,9 +166,15 @@ Map<String, List<List<({String path, bool desc})>>> _declaredIndexes() {
 
 /// Обслуживает ли объявленный индекс этот запрос.
 ///
-/// Правило Firestore: сначала поля РАВЕНСТВА (в любом порядке), затем поля
-/// сортировки — строго в порядке `orderBy` и с совпадающими направлениями
-/// либо со всеми обращёнными.
+/// Правило: сначала поля РАВЕНСТВА (в любом порядке), затем поля сортировки —
+/// строго в порядке `orderBy` и с ТЕМИ ЖЕ направлениями.
+///
+/// ОБРАЩЕНИЕ НАПРАВЛЕНИЙ НЕ ДОПУСКАЕТСЯ. Прежняя версия считала, что индекс
+/// `(clinic_id, day ↑)` обслужит и `orderBy(day ↓)`, — и выдавала зелёный.
+/// Проверка на проде 17.11 показала FAILED_PRECONDITION ровно на таком запросе:
+/// смены за период и подсказка остатка на начало не работали, а на них
+/// держится закрытие смены прошлого дня. Правило сторожа — то, что
+/// подтверждено продом, а не то, что кажется разумным.
 bool _indexServes(
   List<({String path, bool desc})> index,
   Set<String> equalities,
@@ -179,18 +185,12 @@ bool _indexServes(
   if (!_sameSet(head, equalities)) return false;
 
   final tail = index.skip(equalities.length).take(sorts.length).toList();
-  for (final flip in <bool>[false, true]) {
-    var ok = true;
-    for (var i = 0; i < sorts.length; i++) {
-      if (tail[i].path != sorts[i].path ||
-          tail[i].desc != (flip ? !sorts[i].desc : sorts[i].desc)) {
-        ok = false;
-        break;
-      }
+  for (var i = 0; i < sorts.length; i++) {
+    if (tail[i].path != sorts[i].path || tail[i].desc != sorts[i].desc) {
+      return false;
     }
-    if (ok) return true;
   }
-  return false;
+  return true;
 }
 
 bool _sameSet(Set<String> a, Set<String> b) =>
