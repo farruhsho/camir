@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/auth/clinic_types.dart' show kModMessaging;
+import '../../../core/auth/module_access.dart';
 import '../../../core/pdf/pdf_brand.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/url_opener.dart';
@@ -24,6 +26,20 @@ Future<void> showSendMessageDialog(
   required MessageTemplate template,
   String? visitDate,
 }) async {
+  // Модуль «Сообщения пациентам» не подключён — окно не открываем. Своей
+  // коллекции у модуля нет, правилам закрывать нечего, поэтому проверка
+  // здесь, у единственного входа: кнопку, забывшую про модуль, она не
+  // пропустит.
+  if (!ref.read(moduleOnProvider(kModMessaging))) {
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Сообщения пациентам не подключены вашей клинике.'),
+        ),
+      );
+    }
+    return;
+  }
   final brand = ref.read(pdfBrandProvider);
   final text = buildMessageText(
     template: template,

@@ -1,5 +1,7 @@
 import 'package:firebase_auth/firebase_auth.dart';
 
+import '../auth/clinic_scope.dart';
+import '../auth/clinic_types.dart';
 import 'server_ack.dart';
 
 /// Переводит технические исключения (Firebase Auth / Firestore и пр.) в понятное
@@ -40,7 +42,8 @@ String friendlyError(Object? error) {
 
   if (error is FirebaseException) {
     return switch (error.code) {
-      'permission-denied' => 'Недостаточно прав для этого действия.',
+      'permission-denied' =>
+        _clinicLockMessage() ?? 'Недостаточно прав для этого действия.',
       'unavailable' || 'network-request-failed' =>
         'Нет связи с сервером. Проверьте интернет-соединение.',
       'not-found' => 'Запись не найдена (возможно, уже удалена).',
@@ -70,8 +73,9 @@ String friendlyError(Object? error) {
   final lower = raw.toLowerCase();
   if (lower.contains('permission-denied') ||
       lower.contains('insufficient permission')) {
-    return 'Недостаточно прав. Проверьте роль сотрудника и правила доступа '
-        'Firestore (см. README → Bootstrap).';
+    return _clinicLockMessage() ??
+        'Недостаточно прав. Проверьте роль сотрудника и правила доступа '
+            'Firestore (см. README → Bootstrap).';
   }
   if (lower.contains('unauthenticated')) {
     return 'Сессия истекла. Войдите заново.';
@@ -98,6 +102,31 @@ String friendlyError(Object? error) {
       .replaceFirst(RegExp(r'^Error:\s*'), '')
       .replaceFirst(RegExp(r'^\[[^\]]+\]\s*'), '');
   return text.isEmpty ? 'Произошла ошибка. Повторите попытку.' : text;
+}
+
+/// Причина отказа правил, если клиника закрыта на запись целиком.
+///
+/// Правила отклоняют запись неоплаченной или приостановленной клиники тем же
+/// permission-denied, что и нехватку права. Раньше сотрудник читал
+/// «Недостаточно прав» и шёл к администратору выяснять роль, хотя дело в
+/// оплате платформы. Владельца платформы правила не ограничивают — его отказ
+/// означает настоящую нехватку права, и ему причину не подменяем.
+///
+/// Что именно отклонено (запись или чтение выключенного модуля), из ответа не
+/// узнать, поэтому текст называет режим клиники, а не угадывает действие.
+String? _clinicLockMessage() {
+  if (ClinicScope.isPlatformAdmin) return null;
+  return switch (ClinicScope.accessLevel) {
+    ClinicAccessLevel.readOnly when ClinicScope.paidUntilUnreadable =>
+      'Срок оплаты клиники не распознан — внесение записей закрыто. '
+          'Обратитесь к владельцу платформы.',
+    ClinicAccessLevel.readOnly =>
+      'Оплата платформы истекла — клиника в режиме только просмотра: новые '
+          'записи и изменения не вносятся. Обратитесь к владельцу платформы.',
+    ClinicAccessLevel.suspended =>
+      'Доступ клиники приостановлен — обратитесь к владельцу платформы.',
+    _ => null,
+  };
 }
 
 /// Отказ из-за отсутствующего или строящегося индекса.

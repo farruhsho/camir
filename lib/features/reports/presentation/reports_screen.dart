@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/auth/clinic_types.dart';
+import '../../../core/auth/module_access.dart';
 import '../../../core/export/xlsx_export.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/date_range.dart';
@@ -50,6 +52,10 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
     }
 
     final report = ref.watch(periodReportProvider(_range));
+    // Без «Кассы» денежных разделов в отчёте нет вовсе: репозиторий их не
+    // запрашивает, и карточки «Приход: 0 сом» утверждали бы, что денег за
+    // период не было, — а их просто не учитывают в этой системе.
+    final paymentsOn = ref.watch(moduleOnProvider(kModPayments));
 
     return Scaffold(
       backgroundColor: AppColors.bg,
@@ -76,34 +82,39 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      _periodBar(r),
+                      _periodBar(r, paymentsOn: paymentsOn),
                       const SizedBox(height: 16),
                       // Полоса неполноты идёт ДО цифр: по этому отчёту
                       // сверяют выручку и считают процент врачам, и узнать о
                       // неполноте надо раньше, чем глаз зацепится за сумму.
                       _completenessNotice(r),
-                      _totals(r),
-                      const SizedBox(height: 16),
-                      _marginSection(r),
+                      if (paymentsOn) ...[
+                        _totals(r),
+                        const SizedBox(height: 16),
+                        _marginSection(r),
+                      ],
                       _cogsNotice(r),
-                      _table('Выручка по услугам', r.byService, money: true),
-                      _unlinkedNotice(r),
-                      _table(
-                        'Выработка специалистов',
-                        r.byPerformer,
-                        money: true,
-                      ),
-                      _table(
-                        'Расходы по статьям',
-                        r.expensesByCategory,
-                        money: true,
-                      ),
+                      if (paymentsOn) ...[
+                        _table('Выручка по услугам', r.byService, money: true),
+                        _unlinkedNotice(r),
+                        _table(
+                          'Выработка специалистов',
+                          r.byPerformer,
+                          money: true,
+                        ),
+                        _table(
+                          'Расходы по статьям',
+                          r.expensesByCategory,
+                          money: true,
+                        ),
+                      ],
                       _table('Приёмы по статусам', r.visitsByStatus),
                       _table('Назначения по статусам', r.ordersByStatus),
                       _table(
                         'Приёмы врачей (подписанные)',
                         r.encountersByDoctor,
                       ),
+                      _emptyNotice(r, paymentsOn: paymentsOn),
                     ],
                   ),
                 ),
@@ -162,7 +173,35 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
     );
   }
 
-  Widget _periodBar(PeriodReport r) => AppCard(
+  /// Отчёт без «Кассы», в котором и остальные разделы пусты.
+  ///
+  /// Без этой строки экран под выбором периода оставался бы пустым, и не
+  /// понять, загрузился отчёт или нет. Говорим ровно то, что проверено:
+  /// записей нет в ПОДКЛЮЧЁННЫХ разделах, а если часть не загрузилась —
+  /// что проверено не всё.
+  Widget _emptyNotice(PeriodReport r, {required bool paymentsOn}) {
+    final hasAny =
+        paymentsOn ||
+        r.visitsByStatus.isNotEmpty ||
+        r.ordersByStatus.isNotEmpty ||
+        r.encountersByDoctor.isNotEmpty ||
+        r.costOfGoods > 0 ||
+        r.uncostedWriteOffQty > 0;
+    if (hasAny) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 28),
+      child: Text(
+        r.isComplete
+            ? 'За период записей нет в подключённых разделах.'
+            : 'Среди загруженного записей нет — но загружено не всё '
+                  '(см. выше).',
+        textAlign: TextAlign.center,
+        style: const TextStyle(color: AppColors.sub),
+      ),
+    );
+  }
+
+  Widget _periodBar(PeriodReport r, {required bool paymentsOn}) => AppCard(
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -185,7 +224,7 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
               ),
             ),
             OutlinedButton.icon(
-              onPressed: () => _export(r),
+              onPressed: () => _export(r, paymentsOn: paymentsOn),
               icon: const Icon(Icons.download_outlined, size: 18),
               label: const Text('Excel'),
             ),
@@ -539,26 +578,31 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
     );
   }
 
-  Future<void> _export(PeriodReport r) async {
+  Future<void> _export(PeriodReport r, {required bool paymentsOn}) async {
     // Один плоский лист «раздел · показатель · количество · сумма»: бухгалтеру
     // нужна выгрузка, которую можно свести в своей таблице, а не наша вёрстка.
+    //
+    // Без «Кассы» денежных строк в файле нет вовсе: строка «Приход: 0»
+    // уехала бы из системы и читалась бы как «денег не было».
     final rows = <List<Object?>>[
-      <Object?>['Итоги', 'Приход (валовый)', r.paymentsCount, r.revenue],
-      <Object?>['Итоги', 'Оказано (без возвращённых)', '', r.paidRevenue],
-      <Object?>['Итоги', 'Возвраты', '', r.refunds],
-      <Object?>['Итоги', 'Расходы', '', r.expenses],
-      <Object?>['Итоги', 'Итог', '', r.net],
-      if (r.discounts > 0) ...[
-        <Object?>[
-          'Итоги',
-          'По прайсу (до скидок)',
-          '',
-          r.revenueBeforeDiscounts,
+      if (paymentsOn) ...[
+        <Object?>['Итоги', 'Приход (валовый)', r.paymentsCount, r.revenue],
+        <Object?>['Итоги', 'Оказано (без возвращённых)', '', r.paidRevenue],
+        <Object?>['Итоги', 'Возвраты', '', r.refunds],
+        <Object?>['Итоги', 'Расходы', '', r.expenses],
+        <Object?>['Итоги', 'Итог', '', r.net],
+        if (r.discounts > 0) ...[
+          <Object?>[
+            'Итоги',
+            'По прайсу (до скидок)',
+            '',
+            r.revenueBeforeDiscounts,
+          ],
+          <Object?>['Итоги', 'Скидки', r.discountedChecks, r.discounts],
         ],
-        <Object?>['Итоги', 'Скидки', r.discountedChecks, r.discounts],
+        if (r.unlinkedRevenue > 0)
+          <Object?>['Итоги', 'Не разложено по прайсу', '', r.unlinkedRevenue],
       ],
-      if (r.unlinkedRevenue > 0)
-        <Object?>['Итоги', 'Не разложено по прайсу', '', r.unlinkedRevenue],
       if (r.costOfGoods > 0)
         <Object?>[
           'Итоги',
@@ -573,26 +617,28 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
           r.uncostedWriteOffQty,
           '',
         ],
-      for (final l in r.byService)
-        <Object?>['Услуги', l.label, l.count, l.amount],
-      for (final m in r.margins.where((x) => !x.cost.hasNoNorms))
-        <Object?>[
-          'Маржа по услугам',
-          '${m.serviceName}${m.cost.complete ? '' : ' (с/с неполная)'}',
-          m.count,
-          m.margin,
-        ],
-      if (r.marginSummary.servicesWithoutNorms > 0)
-        <Object?>[
-          'Маржа по услугам',
-          'Без норм расхода: ${r.marginSummary.servicesWithoutNorms} услуг',
-          '',
-          r.marginSummary.revenueWithoutNorms,
-        ],
-      for (final l in r.byPerformer)
-        <Object?>['Специалисты', l.label, l.count, l.amount],
-      for (final l in r.expensesByCategory)
-        <Object?>['Расходы', l.label, l.count, l.amount],
+      if (paymentsOn) ...[
+        for (final l in r.byService)
+          <Object?>['Услуги', l.label, l.count, l.amount],
+        for (final m in r.margins.where((x) => !x.cost.hasNoNorms))
+          <Object?>[
+            'Маржа по услугам',
+            '${m.serviceName}${m.cost.complete ? '' : ' (с/с неполная)'}',
+            m.count,
+            m.margin,
+          ],
+        if (r.marginSummary.servicesWithoutNorms > 0)
+          <Object?>[
+            'Маржа по услугам',
+            'Без норм расхода: ${r.marginSummary.servicesWithoutNorms} услуг',
+            '',
+            r.marginSummary.revenueWithoutNorms,
+          ],
+        for (final l in r.byPerformer)
+          <Object?>['Специалисты', l.label, l.count, l.amount],
+        for (final l in r.expensesByCategory)
+          <Object?>['Расходы', l.label, l.count, l.amount],
+      ],
       for (final l in r.visitsByStatus)
         <Object?>['Приёмы', l.label, l.count, ''],
       for (final l in r.ordersByStatus)

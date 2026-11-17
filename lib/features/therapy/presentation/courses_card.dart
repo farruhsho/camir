@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/auth/clinic_types.dart' show kModTherapy;
+import '../../../core/auth/module_access.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
 import '../../../core/widgets/koz_widgets.dart';
@@ -27,6 +29,12 @@ class CoursesCard extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    // Модуль «Противовирусная терапия» не подключён клинике — карточки нет и
+    // курсы не запрашиваются: коллекцию тогда закрывают правила, и вместо
+    // «функции нет в тарифе» врач увидел бы ошибку доступа.
+    if (!ref.watch(moduleOnProvider(kModTherapy))) {
+      return const SizedBox.shrink();
+    }
     final user = ref.watch(authControllerProvider).user;
     // Диагноз, генотип и схема лечения — медицинская часть карты, и закрыта
     // она тем же правом, что врачебные приёмы. Под `patients.read` её видели

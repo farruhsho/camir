@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/auth/clinic_scope.dart';
 import '../../../core/auth/clinic_types.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
@@ -17,8 +18,8 @@ import '../domain/clinic.dart';
 import 'clinic_staff_screen.dart';
 
 /// Экран «Клиники» — ТОЛЬКО для платформенного администратора: реестр клиник,
-/// заведение новой клиники с её первым (клиническим) супер-админом и
-/// активация/деактивация клиники.
+/// заведение новой клиники с её первым (клиническим) супер-админом, модули
+/// (что клинике продано), срок оплаты и приостановка клиники.
 ///
 /// Гейт — жёсткий по `AuthUser.isPlatformAdmin`. Видимость пункта меню
 /// отдельно гейтится правом `clinics.manage` (см. `app_shell.dart`), которое
@@ -91,6 +92,10 @@ class ClinicsScreen extends ConsumerWidget {
                 ),
               );
             }
+            // Доступ считаем один раз на кадр одним «сейчас»: иначе плитка и
+            // сводка могли бы разойтись на границе суток.
+            final now = DateTime.now();
+            final ranked = _rankByAttention(items, now);
             return ListView(
               padding: const EdgeInsets.fromLTRB(16, 16, 16, 96),
               children: [
@@ -103,19 +108,26 @@ class ClinicsScreen extends ConsumerWidget {
                           clinicCount: items.length,
                           staffCount: staffLoaded ? allStaff.length : null,
                         ),
+                        _AttentionCard(
+                          levels: [for (final r in ranked) r.access.level],
+                        ),
                         const SizedBox(height: 12),
-                        for (final c in items)
+                        for (final r in ranked)
                           _ClinicTile(
-                            clinic: c,
+                            clinic: r.clinic,
+                            access: r.access,
                             staffCount: staffLoaded
-                                ? (staffByClinic[c.id] ?? 0)
+                                ? (staffByClinic[r.clinic.id] ?? 0)
                                 : null,
-                            onViewStaff: () => _viewStaff(context, c),
+                            onViewStaff: () => _viewStaff(context, r.clinic),
                             onToggleActive: () =>
-                                _toggleActive(context, ref, c),
-                            onAddAdmin: () => _addAdmin(context, ref, c),
-                            onEditModules: () => _editModules(context, ref, c),
-                            onEdit: () => _editClinic(context, ref, c),
+                                _toggleActive(context, ref, r.clinic),
+                            onAddAdmin: () => _addAdmin(context, ref, r.clinic),
+                            onEditModules: () =>
+                                _editModules(context, ref, r.clinic),
+                            onEditPaid: () =>
+                                _editPaidUntil(context, ref, r.clinic),
+                            onEdit: () => _editClinic(context, ref, r.clinic),
                           ),
                       ],
                     ),
@@ -192,24 +204,48 @@ class ClinicsScreen extends ConsumerWidget {
     }
   }
 
-  /// «Модули» — тумблеры включённых функций клиники.
+  /// «Модули» — тумблеры включённых функций клиники. Диалог возвращает
+  /// текст для снэка, если что-то записал (`null` — ничего не менялось).
   Future<void> _editModules(
+    BuildContext context,
+    WidgetRef ref,
+    Clinic c,
+  ) async {
+    final message = await showDialog<String>(
+      context: context,
+      builder: (_) => _ModulesDialog(clinic: c),
+    );
+    if (message != null && context.mounted) {
+      _refreshAfterChange(ref, c);
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(message)));
+    }
+  }
+
+  /// «Оплата» — срок «оплачено по» или «без ограничения».
+  Future<void> _editPaidUntil(
     BuildContext context,
     WidgetRef ref,
     Clinic c,
   ) async {
     final saved = await showDialog<bool>(
       context: context,
-      builder: (_) => _ModulesDialog(clinic: c),
+      builder: (_) => _PaidUntilDialog(clinic: c),
     );
     if (saved == true && context.mounted) {
-      ref.invalidate(clinicsProvider);
-      // Если правили СВОЮ клинику — сайдбар должен перечитать модули.
-      ref.invalidate(currentClinicProvider);
+      _refreshAfterChange(ref, c);
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Модули клиники «${c.name}» сохранены.')),
+        SnackBar(content: Text('Оплата клиники «${c.name}» сохранена.')),
       );
     }
+  }
+
+  /// Перечитать реестр, а если правили СВОЮ клинику — и её документ: по нему
+  /// сайдбар строит меню, а оболочка — баннер оплаты.
+  void _refreshAfterChange(WidgetRef ref, Clinic c) {
+    ref.invalidate(clinicsProvider);
+    if (c.id == ClinicScope.current) ref.invalidate(currentClinicProvider);
   }
 
   /// «Переименовать / сменить тип» — правка названия и профиля клиники.
@@ -222,10 +258,7 @@ class ClinicsScreen extends ConsumerWidget {
       context: context,
       builder: (_) => _EditClinicDialog(clinic: c),
     );
-    if (saved == true && context.mounted) {
-      ref.invalidate(clinicsProvider);
-      ref.invalidate(currentClinicProvider);
-    }
+    if (saved == true && context.mounted) _refreshAfterChange(ref, c);
   }
 
   Future<void> _toggleActive(
@@ -235,20 +268,38 @@ class ClinicsScreen extends ConsumerWidget {
   ) async {
     final deactivate = c.active;
     if (deactivate) {
+      // Раньше диалог обещал только «пометку неактивной», а флаг ни на что не
+      // влиял. Теперь приостановка останавливает работу целиком — владелец
+      // должен понимать, что нажимает.
       final ok = await confirmDialog(
         context,
-        title: 'Деактивировать клинику?',
+        title: 'Приостановить клинику?',
         message:
-            'Клиника «${c.name}» будет помечена неактивной. Работу в ней '
-            'можно возобновить повторной активацией.',
-        confirmLabel: 'Деактивировать',
+            'Сотрудники клиники «${c.name}» перестанут работать: при входе '
+            'они увидят «Доступ клиники приостановлен — обратитесь к '
+            'владельцу платформы». Данные клиники не удаляются. Возобновить '
+            'работу можно в любой момент тем же пунктом меню.',
+        confirmLabel: 'Приостановить',
         danger: true,
       );
       if (!ok) return;
     }
     try {
-      await ref.read(clinicsRepositoryProvider).setActive(c.id, !c.active);
-      if (context.mounted) ref.invalidate(clinicsProvider);
+      await ref
+          .read(clinicsRepositoryProvider)
+          .setActive(c.id, !c.active, name: c.name);
+      if (context.mounted) {
+        _refreshAfterChange(ref, c);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              deactivate
+                  ? 'Клиника «${c.name}» приостановлена.'
+                  : 'Клиника «${c.name}» снова работает.',
+            ),
+          ),
+        );
+      }
     } catch (e) {
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -265,9 +316,11 @@ class ClinicsScreen extends ConsumerWidget {
 class _ClinicTile extends StatelessWidget {
   const _ClinicTile({
     required this.clinic,
+    required this.access,
     required this.onToggleActive,
     required this.onAddAdmin,
     required this.onEditModules,
+    required this.onEditPaid,
     required this.onEdit,
     required this.onViewStaff,
     this.staffCount,
@@ -275,22 +328,33 @@ class _ClinicTile extends StatelessWidget {
 
   final Clinic clinic;
 
+  /// Доступ клиники на момент построения списка.
+  final ClinicAccess access;
+
   /// Число сотрудников этой клиники (`null`, пока список ещё грузится).
   final int? staffCount;
 
   final VoidCallback onToggleActive;
   final VoidCallback onAddAdmin;
   final VoidCallback onEditModules;
+  final VoidCallback onEditPaid;
   final VoidCallback onEdit;
   final VoidCallback onViewStaff;
 
   @override
   Widget build(BuildContext context) {
+    final badge = _accessBadge(access);
+    final lastPaid = _lastPaidDayOf(clinic);
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
       child: AppCard(
         padding: const EdgeInsets.all(14),
-        onTap: () => _showClinicDetail(context, clinic, staffCount: staffCount),
+        onTap: () => _showClinicDetail(
+          context,
+          clinic,
+          access: access,
+          staffCount: staffCount,
+        ),
         child: Row(
           children: [
             InitialsAvatar(_clinicInitials(clinic.name), size: 42),
@@ -334,12 +398,12 @@ class _ClinicTile extends StatelessWidget {
                     runSpacing: 4,
                     crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
-                      StatusBadge(
-                        clinic.active ? 'Активна' : 'Неактивна',
-                        kind: clinic.active
-                            ? BadgeKind.success
-                            : BadgeKind.neutral,
-                      ),
+                      StatusBadge(badge.label, kind: badge.kind),
+                      // Дата оплаты рядом со статусом, когда сама плашка её
+                      // не называет («Истекает через 3 дн.» — по какое?).
+                      if (lastPaid != null &&
+                          access.level != ClinicAccessLevel.full)
+                        Pill(label: 'Оплачено по ${_dmy(lastPaid)}'),
                       if (staffCount != null)
                         Pill(label: 'Сотрудников: $staffCount'),
                     ],
@@ -353,6 +417,7 @@ class _ClinicTile extends StatelessWidget {
                 if (v == 'staff') onViewStaff();
                 if (v == 'admin') onAddAdmin();
                 if (v == 'modules') onEditModules();
+                if (v == 'paid') onEditPaid();
                 if (v == 'edit') onEdit();
                 if (v == 'active') onToggleActive();
               },
@@ -363,6 +428,7 @@ class _ClinicTile extends StatelessWidget {
                   child: Text('Добавить администратора'),
                 ),
                 const PopupMenuItem(value: 'modules', child: Text('Модули')),
+                const PopupMenuItem(value: 'paid', child: Text('Оплата')),
                 const PopupMenuItem(
                   value: 'edit',
                   child: Text('Переименовать / сменить тип'),
@@ -370,7 +436,7 @@ class _ClinicTile extends StatelessWidget {
                 PopupMenuItem(
                   value: 'active',
                   child: Text(
-                    clinic.active ? 'Деактивировать' : 'Активировать',
+                    clinic.active ? 'Приостановить' : 'Возобновить работу',
                   ),
                 ),
               ],
@@ -428,8 +494,168 @@ String _clinicInitials(String name) {
   return parts[0][0] + parts[1][0];
 }
 
+/// Плашка «Требуют внимания»: клиники, у которых оплата истекает или уже
+/// истекла. Владелец продаёт по сроку — пропустить такую клинику значит
+/// узнать о ней от её администратора, когда записи уже не вносятся.
+/// Приостановленные сюда не входят: это решение владельца, а не забытая
+/// оплата.
+class _AttentionCard extends StatelessWidget {
+  const _AttentionCard({required this.levels});
+
+  final List<ClinicAccessLevel> levels;
+
+  @override
+  Widget build(BuildContext context) {
+    int count(ClinicAccessLevel l) => levels.where((x) => x == l).length;
+    final readOnly = count(ClinicAccessLevel.readOnly);
+    final grace = count(ClinicAccessLevel.grace);
+    final expiring = count(ClinicAccessLevel.expiringSoon);
+    if (readOnly + grace + expiring == 0) return const SizedBox.shrink();
+    final severe = readOnly + grace > 0;
+    final fg = severe ? AppColors.red : AppColors.amber;
+    final parts = <String>[
+      if (readOnly > 0) 'только просмотр — $readOnly',
+      if (grace > 0) 'льготный период — $grace',
+      if (expiring > 0) 'оплата истекает — $expiring',
+    ];
+    return Padding(
+      padding: const EdgeInsets.only(top: 12),
+      child: Container(
+        width: double.infinity,
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: severe ? AppColors.redBg : AppColors.amberBg,
+          borderRadius: BorderRadius.circular(AppColors.rField),
+        ),
+        child: Row(
+          children: [
+            Icon(Icons.error_outline, color: fg, size: 20),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                'Требуют внимания: ${parts.join(', ')}. Они показаны первыми.',
+                style: TextStyle(color: fg, fontWeight: FontWeight.w600),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Клиника вместе с её доступом на один и тот же момент.
+typedef _RankedClinic = ({Clinic clinic, ClinicAccess access});
+
+/// Порядок списка: сначала то, что требует действия владельца (только
+/// просмотр → льготный период → истекает, ближайший срок выше), затем
+/// работающие, внизу приостановленные. Внутри группы — исходный порядок
+/// (свежие сверху): `List.sort` не стабилен, поэтому индекс — последний
+/// ключ сравнения.
+List<_RankedClinic> _rankByAttention(List<Clinic> items, DateTime now) {
+  int rank(ClinicAccessLevel l) => switch (l) {
+    ClinicAccessLevel.readOnly => 0,
+    ClinicAccessLevel.grace => 1,
+    ClinicAccessLevel.expiringSoon => 2,
+    ClinicAccessLevel.full => 3,
+    ClinicAccessLevel.suspended => 4,
+  };
+  final rows = [
+    for (var i = 0; i < items.length; i++)
+      (i: i, clinic: items[i], access: items[i].access(now)),
+  ];
+  rows.sort((a, b) {
+    final r = rank(a.access.level).compareTo(rank(b.access.level));
+    if (r != 0) return r;
+    final urgent =
+        a.access.level == ClinicAccessLevel.expiringSoon ||
+        a.access.level == ClinicAccessLevel.grace;
+    if (urgent) {
+      final d = (a.access.days ?? 0).compareTo(b.access.days ?? 0);
+      if (d != 0) return d;
+    }
+    return a.i.compareTo(b.i);
+  });
+  return [for (final r in rows) (clinic: r.clinic, access: r.access)];
+}
+
+/// Подпись и цвет плашки доступа. Считается из [Clinic.access] — той же
+/// функции, по которой клиника видит свой баннер, так что владелец и
+/// клиника читают одно и то же.
+({String label, BadgeKind kind}) _accessBadge(ClinicAccess a) {
+  final days = a.days;
+  return switch (a.level) {
+    ClinicAccessLevel.suspended => (
+      label: 'Приостановлена',
+      kind: BadgeKind.neutral,
+    ),
+    // Нераспознанный срок — не «оплачено» и не «истекло»: правила на нём
+    // закрывают запись, а оплачена ли клиника, по полю не узнать. Раньше
+    // плашка показывала «Без ограничения».
+    ClinicAccessLevel.readOnly when a.paidUntilUnreadable => (
+      label: 'Срок оплаты не распознан',
+      kind: BadgeKind.danger,
+    ),
+    ClinicAccessLevel.readOnly => (
+      label: 'Только просмотр',
+      kind: BadgeKind.danger,
+    ),
+    // days == 1 — идут последние сутки окна: «через 1 дн.» читалось бы как
+    // «завтра».
+    ClinicAccessLevel.grace => (
+      label: days == 1
+          ? 'Льготный период: последний день'
+          : 'Льготный период: ${days ?? '—'} дн.',
+      kind: BadgeKind.danger,
+    ),
+    ClinicAccessLevel.expiringSoon => (
+      label: days == 1
+          ? 'Оплата истекает сегодня'
+          : 'Истекает через ${days ?? '—'} дн.',
+      kind: BadgeKind.warning,
+    ),
+    ClinicAccessLevel.full =>
+      a.lastPaidDay == null
+          ? (label: 'Без ограничения', kind: BadgeKind.info)
+          : (
+              label: 'Оплачено по ${_dmy(a.lastPaidDay!)}',
+              kind: BadgeKind.success,
+            ),
+  };
+}
+
+/// Последний оплаченный день клиники (`paid_until` — исключающая граница,
+/// начало следующего дня по Бишкеку) — календарная дата по Бишкеку, см.
+/// [lastPaidDayOf]. Считаем отдельно от [ClinicAccess]: у приостановленной
+/// клиники доступ даты не несёт, а владельцу она нужна.
+DateTime? _lastPaidDayOf(Clinic c) {
+  final p = c.paidUntil;
+  return p == null ? null : lastPaidDayOf(p);
+}
+
+/// Строка «Оплачено по» в карточке клиники.
+String _paidLabel(Clinic c) {
+  if (c.paidUntilUnreadable) {
+    return 'не распознано — запись в клинике закрыта, задайте срок заново';
+  }
+  final lastPaid = _lastPaidDayOf(c);
+  return lastPaid == null ? 'без ограничения' : _dmy(lastPaid);
+}
+
+String _two(int v) => v.toString().padLeft(2, '0');
+
+/// `ДД.ММ.ГГГГ`.
+String _dmy(DateTime d) =>
+    '${_two(d.day)}.${_two(d.month)}.${d.year.toString().padLeft(4, '0')}';
+
 /// Единый детальный просмотр «список → деталь» со всеми полями клиники.
-void _showClinicDetail(BuildContext context, Clinic c, {int? staffCount}) {
+void _showClinicDetail(
+  BuildContext context,
+  Clinic c, {
+  required ClinicAccess access,
+  int? staffCount,
+}) {
+  final notWorking = _notWorking(c);
   showDetailSheet(
     context,
     title: c.name.isEmpty ? c.id : c.name,
@@ -437,10 +663,14 @@ void _showClinicDetail(BuildContext context, Clinic c, {int? staffCount}) {
       DetailRow('Название', c.name),
       DetailRow('Тип', c.typeInfo.label),
       DetailRow('Специальность', c.subtitle),
-      DetailRow('Статус', c.active ? 'Активна' : 'Неактивна', strong: true),
+      DetailRow('Доступ', _accessBadge(access).label, strong: true),
+      DetailRow('Оплачено по', _paidLabel(c)),
       DetailRow('Сотрудников', staffCount?.toString() ?? ''),
       DetailRow.section('Модули'),
+      // По РАБОТАЮЩИМ модулям: «Долги» без «Кассы» в списке «Включены»
+      // обещали бы функцию, которой у клиники нет.
       DetailRow('Включены', _modulesLabel(c.modules)),
+      DetailRow('Не работают', notWorking),
       DetailRow.section('Служебное'),
       DetailRow('Создана', _fmtClinicTs(c.createdAt)),
       DetailRow('ID', c.id),
@@ -455,6 +685,27 @@ String _modulesLabel(Set<String> modules) {
       .map((m) => kModuleLabels[m] ?? m)
       .toList();
   return labels.isEmpty ? 'все выключены' : labels.join(', ');
+}
+
+/// Модули, которые владелец включил, но которые не работают из-за
+/// выключенной зависимости: «Долги (нет «Касса»)». Пусто — строка скрыта.
+String _notWorking(Clinic c) {
+  return kModuleCatalog
+      .where((m) => c.storedModules.contains(m.key) && !c.has(m.key))
+      .map((m) => '${m.label} (${_missingDeps(m, c.modules)})')
+      .join(', ');
+}
+
+/// Чего не хватает модулю [m] при работающих модулях [working]:
+/// «нет «Касса»» / «нужен один из: «Лаборатория», «Фиброскан»».
+String _missingDeps(ModuleInfo m, Set<String> working) {
+  String q(String k) => '«${kModuleLabels[k] ?? k}»';
+  final missing = m.requires.where((k) => !working.contains(k)).toList();
+  if (missing.isNotEmpty) return 'нет ${missing.map(q).join(', ')}';
+  if (m.requiresAny.isNotEmpty && !m.requiresAny.any(working.contains)) {
+    return 'нужен один из: ${m.requiresAny.map(q).join(', ')}';
+  }
+  return 'выключена зависимость';
 }
 
 /// Форматирует таймстамп как `ДД.ММ.ГГГГ ЧЧ:ММ` (или пустую строку — тогда
@@ -725,8 +976,12 @@ class _NewClinicAdminDialogState extends ConsumerState<_NewClinicAdminDialog> {
   }
 }
 
-/// Диалог «Модули» — тумблер на каждый модуль из [kAllModules]. Сохраняет
-/// через `setModules` и возвращает `true` (родитель перечитывает провайдеры).
+/// Диалог «Модули»: тумблеры по группам [kModuleGroups] с подписями и
+/// подсказками из [kModuleCatalog]. Работает по `storedModules` — выбору
+/// владельца, а не по работающему набору: иначе модуль, включённый без своей
+/// зависимости, выглядел бы выключенным, и сохранение молча стёрло бы выбор.
+///
+/// Возвращает текст для снэка, если что-то записано, иначе `null`.
 class _ModulesDialog extends ConsumerStatefulWidget {
   const _ModulesDialog({required this.clinic});
 
@@ -737,61 +992,189 @@ class _ModulesDialog extends ConsumerStatefulWidget {
 }
 
 class _ModulesDialogState extends ConsumerState<_ModulesDialog> {
-  late final Set<String> _enabled = {...widget.clinic.modules};
+  late final Set<String> _initial = {
+    ...widget.clinic.storedModules,
+    ...kCoreModules,
+  };
+  late final Set<String> _enabled = {..._initial};
   bool _saving = false;
 
+  static bool _sameSet(Set<String> a, Set<String> b) =>
+      a.length == b.length && a.containsAll(b);
+
+  bool get _dirty => !_sameSet(_initial, _enabled);
+
+  String _q(String key) => '«${kModuleLabels[key] ?? key}»';
+
+  Future<void> _toggle(ModuleInfo m, bool on) async {
+    if (on) {
+      setState(() => _enabled.add(m.key));
+      return;
+    }
+    // Кто перестанет работать вместе с этим модулем (включая цепочки).
+    final before = effectiveModules(_enabled);
+    final after = effectiveModules({..._enabled}..remove(m.key));
+    final lost = kAllModules
+        .where((k) => k != m.key && before.contains(k) && !after.contains(k))
+        .toList();
+    if (lost.isNotEmpty) {
+      final ok = await confirmDialog(
+        context,
+        title: 'Выключить «${m.label}»?',
+        message:
+            'Вместе с этим модулем перестанут работать: '
+            '${lost.map(_q).join(', ')}. '
+            'Их переключатели останутся включены — они заработают снова, '
+            'когда «${m.label}» включат обратно.',
+        confirmLabel: 'Выключить',
+      );
+      if (!ok || !mounted) return;
+    }
+    setState(() => _enabled.remove(m.key));
+  }
+
   Future<void> _save() async {
+    final name = widget.clinic.name;
+    if (!_dirty) {
+      Navigator.pop(context);
+      return;
+    }
     setState(() => _saving = true);
     try {
       await ref
           .read(clinicsRepositoryProvider)
           .setModules(widget.clinic.id, _enabled);
-      if (mounted) Navigator.pop(context, true);
+      if (mounted) Navigator.pop(context, 'Модули клиники «$name» сохранены.');
     } catch (e) {
-      if (mounted) {
-        setState(() => _saving = false);
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(friendlyError(e)),
-            backgroundColor: AppColors.red,
-          ),
-        );
-      }
+      _fail(e);
     }
+  }
+
+  /// «Привести к шаблону профиля» — с подтверждением, где перечислено, что
+  /// включится и что выключится (по сохранённому состоянию клиники).
+  Future<void> _applyTemplate() async {
+    final type = widget.clinic.typeInfo;
+    final template = <String>{...type.modules, ...kCoreModules};
+    final on = kAllModules
+        .where((k) => template.contains(k) && !_initial.contains(k))
+        .toList();
+    final off = kAllModules
+        .where((k) => _initial.contains(k) && !template.contains(k))
+        .toList();
+    if (on.isEmpty && off.isEmpty) {
+      final wasDirty = _dirty;
+      setState(() {
+        _enabled
+          ..clear()
+          ..addAll(_initial);
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Модули уже совпадают с шаблоном «${type.label}».'
+            '${wasDirty ? ' Изменения в окне сброшены.' : ''}',
+          ),
+        ),
+      );
+      return;
+    }
+    final ok = await confirmDialog(
+      context,
+      title: 'Привести к шаблону «${type.label}»?',
+      message: [
+        if (on.isNotEmpty) 'Включатся: ${on.map(_q).join(', ')}.',
+        if (off.isNotEmpty) 'Выключатся: ${off.map(_q).join(', ')}.',
+        if (_dirty) 'Несохранённые изменения в этом окне не сохранятся.',
+        'Данные модулей не удаляются.',
+      ].join('\n\n'),
+      confirmLabel: 'Привести к шаблону',
+      danger: off.isNotEmpty,
+    );
+    if (!ok || !mounted) return;
+    setState(() => _saving = true);
+    try {
+      final changed = await ref
+          .read(clinicsRepositoryProvider)
+          .applyTemplate(widget.clinic.id);
+      if (!mounted) return;
+      final name = widget.clinic.name;
+      Navigator.pop(
+        context,
+        changed
+            ? 'Модули клиники «$name» приведены к шаблону «${type.label}».'
+            : 'Модули клиники «$name» уже совпадали с шаблоном.',
+      );
+    } catch (e) {
+      _fail(e);
+    }
+  }
+
+  void _fail(Object e) {
+    if (!mounted) return;
+    setState(() => _saving = false);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(friendlyError(e)), backgroundColor: AppColors.red),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
+    final working = effectiveModules(_enabled);
+    final oldSchema = widget.clinic.modulesVersion < kModulesSchemaVersion;
     return AlertDialog(
       title: const Text('Модули клиники'),
       content: SizedBox(
-        width: 400,
+        width: 460,
         child: SingleChildScrollView(
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Text(
-                widget.clinic.name,
+                '${widget.clinic.name} · профиль '
+                '«${widget.clinic.typeInfo.label}»',
                 style: const TextStyle(fontSize: 12.5, color: AppColors.sub),
               ),
-              const SizedBox(height: 8),
-              for (final m in kAllModules)
-                SwitchListTile(
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
-                  title: Text(kModuleLabels[m] ?? m),
-                  value: _enabled.contains(m),
-                  onChanged: _saving
-                      ? null
-                      : (on) => setState(() {
-                          if (on) {
-                            _enabled.add(m);
-                          } else {
-                            _enabled.remove(m);
-                          }
-                        }),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton.icon(
+                  onPressed: _saving ? null : _applyTemplate,
+                  icon: const Icon(Icons.restart_alt, size: 18),
+                  label: const Text('Привести к шаблону профиля'),
                 ),
+              ),
+              if (oldSchema)
+                const Padding(
+                  padding: EdgeInsets.only(bottom: 4),
+                  child: Text(
+                    'Список модулей записан старой версией. Модули, '
+                    'появившиеся позже, показаны включёнными — так клиника '
+                    'и работает сейчас.',
+                    style: TextStyle(fontSize: 12, color: AppColors.sub),
+                  ),
+                ),
+              for (final group in kModuleGroups) ...[
+                Padding(
+                  padding: const EdgeInsets.only(top: 12, bottom: 2),
+                  child: Text(
+                    group,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      color: AppColors.sub,
+                    ),
+                  ),
+                ),
+                for (final m in kModuleCatalog.where((m) => m.group == group))
+                  _moduleSwitch(m, working),
+              ],
+              const SizedBox(height: 12),
+              const Text(
+                'Выключенный модуль скрыт у сотрудников клиники и закрыт '
+                'правилами доступа. Данные модуля не удаляются: при '
+                'включении всё вернётся.',
+                style: TextStyle(fontSize: 12, color: AppColors.sub),
+              ),
             ],
           ),
         ),
@@ -813,6 +1196,56 @@ class _ModulesDialogState extends ConsumerState<_ModulesDialog> {
         ),
       ],
     );
+  }
+
+  Widget _moduleSwitch(ModuleInfo m, Set<String> working) {
+    final on = _enabled.contains(m.key);
+    // Зависимость не работает → модуль не заработает, даже если включён.
+    // Включённому — красная пометка (обещание не выполняется), выключенному
+    // — серая (что понадобится, если его включить).
+    final blocked = !m.isCore && !working.contains(m.key) && on;
+    final needs = _needs(m, working);
+    return SwitchListTile(
+      dense: true,
+      contentPadding: EdgeInsets.zero,
+      title: Text(m.label),
+      subtitle: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(m.hint, style: const TextStyle(fontSize: 12)),
+          if (needs != null)
+            Text(
+              blocked
+                  ? 'Не работает без ${needs.any ? 'одного из: ' : ''}'
+                        '${needs.names}'
+                  : needs.any
+                  ? 'Нужен один из модулей: ${needs.names}'
+                  : 'Нужен модуль ${needs.names}',
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: blocked ? FontWeight.w700 : FontWeight.w400,
+                color: blocked ? AppColors.red : AppColors.muted,
+              ),
+            ),
+        ],
+      ),
+      // «Картотека» — основа: на карте пациента держится всё остальное.
+      value: m.isCore || on,
+      onChanged: (_saving || m.isCore) ? null : (v) => _toggle(m, v),
+    );
+  }
+
+  /// Каких модулей не хватает [m] при текущем выборе (`any` — достаточно
+  /// одного из перечисленных) или `null`, если зависимости работают.
+  ({String names, bool any})? _needs(ModuleInfo m, Set<String> working) {
+    final missing = m.requires.where((k) => !working.contains(k)).toList();
+    if (missing.isNotEmpty) {
+      return (names: missing.map(_q).join(', '), any: false);
+    }
+    if (m.requiresAny.isNotEmpty && !m.requiresAny.any(working.contains)) {
+      return (names: m.requiresAny.map(_q).join(', '), any: true);
+    }
+    return null;
   }
 }
 
@@ -867,7 +1300,7 @@ class _EditClinicDialogState extends ConsumerState<_EditClinicDialog> {
         message:
             'Тип станет «${newType.label}». Подзаголовок и набор модулей '
             'будут СБРОШЕНЫ на шаблон нового типа (ручную настройку модулей '
-            'придётся повторить).',
+            'придётся повторить). Данные клиники не удаляются.',
         confirmLabel: 'Сменить тип',
       );
       if (!ok || !mounted) return;
@@ -1012,6 +1445,292 @@ class _EditClinicDialogState extends ConsumerState<_EditClinicDialog> {
         ),
         FilledButton(
           onPressed: _saving ? null : _save,
+          child: _saving
+              ? const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Text('Сохранить'),
+        ),
+      ],
+    );
+  }
+}
+
+/// Диалог «Оплата»: «Оплачено по» (последний оплаченный день ВКЛЮЧИТЕЛЬНО)
+/// или «Без ограничения». Показывает, каким станет доступ после сохранения,
+/// и переспрашивает, если выбранная дата сразу переводит клинику в льготный
+/// период или «только просмотр» — дату в прошлом легко выбрать случайно.
+/// Возвращает `true`, если сохранено.
+class _PaidUntilDialog extends ConsumerStatefulWidget {
+  const _PaidUntilDialog({required this.clinic});
+
+  final Clinic clinic;
+
+  @override
+  ConsumerState<_PaidUntilDialog> createState() => _PaidUntilDialogState();
+}
+
+class _PaidUntilDialogState extends ConsumerState<_PaidUntilDialog> {
+  /// Нераспознанное значение — НЕ «без ограничения»: иначе диалог открылся
+  /// бы с включённым тумблером, и «Сохранить» ушло бы в «ничего не менялось»
+  /// — мусор, на котором правила закрыли запись клиники, остался бы в
+  /// документе, а владельцу не из чего было бы понять, что его надо стереть.
+  late bool _unlimited =
+      widget.clinic.paidUntil == null && !widget.clinic.paidUntilUnreadable;
+
+  /// Последний оплаченный день — календарная дата по Бишкеку
+  /// ([clinicDate]: `DateTime.utc(г, м, д)`), как её и показывают клинике.
+  late DateTime? _lastDay = _lastPaidDayOf(widget.clinic);
+  bool _saving = false;
+
+  /// «Сегодня» — по Бишкеку, а не по часам устройства владельца: от него
+  /// считаются «+1 мес.» и предупреждение «срок уже прошёл».
+  static DateTime _today() => clinicToday();
+
+  /// [d] + [months] месяцев; день, которого нет в целевом месяце, прижимается
+  /// к его последнему дню (31.01 + 1 мес. = 28/29.02, а не 03.03).
+  static DateTime _addMonths(DateTime d, int months) {
+    final first = DateTime.utc(d.year, d.month + months);
+    final lastDay = DateTime.utc(first.year, first.month + 1, 0).day;
+    return DateTime.utc(
+      first.year,
+      first.month,
+      d.day > lastDay ? lastDay : d.day,
+    );
+  }
+
+  /// Начало нового периода: первый неоплаченный день, если он ещё впереди
+  /// (продление без разрыва), иначе сегодня (оплата после перерыва идёт с
+  /// даты оплаты). Всё — календарными датами по Бишкеку.
+  DateTime get _extendBase {
+    final today = _today();
+    final current = _lastPaidDayOf(widget.clinic);
+    if (current == null) return today;
+    final firstUnpaid = current.add(const Duration(days: 1));
+    return firstUnpaid.isAfter(today) ? firstUnpaid : today;
+  }
+
+  void _extend(int months) {
+    final firstUnpaid = _addMonths(_extendBase, months);
+    setState(() {
+      _unlimited = false;
+      _lastDay = firstUnpaid.subtract(const Duration(days: 1));
+    });
+  }
+
+  Future<void> _pickDate() async {
+    final today = _today();
+    final first = DateTime.utc(2020);
+    final last = DateTime.utc(today.year + 10, 12, 31);
+    var initial = _lastDay ?? _addMonths(today, 1);
+    if (initial.isBefore(first)) initial = first;
+    if (initial.isAfter(last)) initial = last;
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: initial,
+      firstDate: first,
+      lastDate: last,
+      // Отметка «сегодня» в календаре — тоже по Бишкеку.
+      currentDate: today,
+      helpText: 'Оплачено по (включительно)',
+    );
+    if (picked != null && mounted) {
+      setState(() {
+        _unlimited = false;
+        _lastDay = clinicDate(picked);
+      });
+    }
+  }
+
+  /// Доступ, который будет у клиники после сохранения (`null` — дата ещё не
+  /// выбрана).
+  ClinicAccess? get _preview {
+    final d = _lastDay;
+    if (!_unlimited && d == null) return null;
+    return ClinicAccess.of(
+      active: widget.clinic.active,
+      paidUntil: _unlimited ? null : paidBoundaryFor(d!),
+      now: DateTime.now(),
+    );
+  }
+
+  Future<void> _save() async {
+    final preview = _preview;
+    if (preview == null) return;
+    final was = _lastPaidDayOf(widget.clinic);
+    // Нераспознанное значение изменено всегда: и дата, и «без ограничения»
+    // его перезаписывают (репозиторий сверяет с сырым полем и удалит мусор).
+    final unchanged =
+        !widget.clinic.paidUntilUnreadable &&
+        (_unlimited
+            ? was == null
+            : was != null &&
+                  _lastDay != null &&
+                  was.isAtSameMomentAs(_lastDay!));
+    if (unchanged) {
+      // Ничего не меняли — не пишем и не рапортуем «сохранено».
+      Navigator.pop(context);
+      return;
+    }
+    final lockedNow =
+        preview.level == ClinicAccessLevel.readOnly ||
+        preview.level == ClinicAccessLevel.grace;
+    if (lockedNow) {
+      final ok = await confirmDialog(
+        context,
+        title: 'Срок уже прошёл',
+        message: preview.level == ClinicAccessLevel.readOnly
+            ? 'С этой датой клиника «${widget.clinic.name}» сразу перейдёт '
+                  'в режим «только просмотр»: новые записи вноситься не '
+                  'будут. Сохранить?'
+            : 'С этой датой у клиники «${widget.clinic.name}» сразу начнётся '
+                  'льготный период (${preview.days ?? '—'} дн.), затем — '
+                  'только просмотр. Сохранить?',
+        confirmLabel: 'Сохранить',
+      );
+      if (!ok || !mounted) return;
+    }
+    setState(() => _saving = true);
+    try {
+      await ref
+          .read(clinicsRepositoryProvider)
+          .setPaidUntil(widget.clinic.id, _unlimited ? null : _lastDay);
+      if (mounted) Navigator.pop(context, true);
+    } catch (e) {
+      if (mounted) {
+        setState(() => _saving = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(friendlyError(e)),
+            backgroundColor: AppColors.red,
+          ),
+        );
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final current = _accessBadge(widget.clinic.access());
+    final preview = _preview;
+    final previewBadge = preview == null ? null : _accessBadge(preview);
+    final lastDay = _lastDay;
+    final extendsFromCurrent = !_extendBase.isAtSameMomentAs(_today());
+    return AlertDialog(
+      title: const Text('Оплата клиники'),
+      content: SizedBox(
+        width: 420,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                widget.clinic.name,
+                style: const TextStyle(fontSize: 12.5, color: AppColors.sub),
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 6,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  const Text('Сейчас:', style: TextStyle(fontSize: 13)),
+                  StatusBadge(current.label, kind: current.kind),
+                ],
+              ),
+              if (widget.clinic.paidUntilUnreadable) ...[
+                const SizedBox(height: 6),
+                const Text(
+                  'В поле оплаты записано значение, которое не читается как '
+                  'дата (вписано руками в консоли). Правила на нём закрывают '
+                  'клинике внесение записей. Выберите дату или «Без '
+                  'ограничения» и сохраните — значение будет перезаписано.',
+                  style: TextStyle(fontSize: 12, color: AppColors.red),
+                ),
+              ],
+              const SizedBox(height: 8),
+              SwitchListTile(
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Без ограничения'),
+                subtitle: const Text(
+                  'Срок не задан: ни предупреждений, ни блокировки.',
+                ),
+                value: _unlimited,
+                onChanged: _saving
+                    ? null
+                    : (v) => setState(() => _unlimited = v),
+              ),
+              if (!_unlimited) ...[
+                const SizedBox(height: 4),
+                OutlinedButton.icon(
+                  onPressed: _saving ? null : _pickDate,
+                  icon: const Icon(Icons.event_outlined, size: 18),
+                  label: Text(
+                    lastDay == null
+                        ? 'Выбрать дату «оплачено по»'
+                        : 'Оплачено по ${_dmy(lastDay)} включительно',
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  extendsFromCurrent
+                      ? 'Продлить от текущего срока:'
+                      : 'Оплатить с сегодняшнего дня:',
+                  style: const TextStyle(fontSize: 12, color: AppColors.sub),
+                ),
+                const SizedBox(height: 4),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  children: [
+                    for (final m in const [1, 3, 6, 12])
+                      ActionChip(
+                        label: Text('+$m мес.'),
+                        onPressed: _saving ? null : () => _extend(m),
+                      ),
+                  ],
+                ),
+              ],
+              if (previewBadge != null) ...[
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    const Text(
+                      'После сохранения:',
+                      style: TextStyle(fontSize: 13),
+                    ),
+                    StatusBadge(previewBadge.label, kind: previewBadge.kind),
+                  ],
+                ),
+              ],
+              const SizedBox(height: 12),
+              const Text(
+                'Клиника работает по выбранный день включительно (до полуночи '
+                'по Бишкеку). За '
+                '$kPaymentWarnDays дн. до конца её сотрудники видят '
+                'предупреждение, после конца — $kPaymentGraceDays дн. '
+                'льготного периода, затем только просмотр и печать: новые '
+                'записи не вносятся. Данные не удаляются.',
+                style: TextStyle(fontSize: 12, color: AppColors.sub),
+              ),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _saving ? null : () => Navigator.pop(context),
+          child: const Text('Отмена'),
+        ),
+        FilledButton(
+          onPressed: (_saving || preview == null) ? null : _save,
           child: _saving
               ? const SizedBox(
                   width: 18,

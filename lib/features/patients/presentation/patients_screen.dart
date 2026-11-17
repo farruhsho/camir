@@ -4,6 +4,16 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../../core/auth/clinic_types.dart'
+    show
+        kModAnalyses,
+        kModAttachments,
+        kModEncounters,
+        kModFibroscan,
+        kModMessaging,
+        kModReception,
+        kModTherapy;
+import '../../../core/auth/module_access.dart';
 import '../../../core/navigation/patient_intents.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
@@ -77,6 +87,9 @@ final patientsListProvider = FutureProvider.autoDispose<PatientSearchResult>((
 /// `uncounted` — коды, которые посчитать не удалось: их когорт на полосе нет,
 /// и экран обязан об этом сказать, а не выдать отсутствие чипа за ноль.
 final cohortsProvider = FutureProvider.autoDispose<CohortRegistry>((ref) async {
+  // Модуль «Противовирусная терапия» — до первого await: смена тарифа
+  // клиники пересчитывает регистр.
+  final therapyOn = ref.watch(moduleOnProvider(kModTherapy));
   final codes = await ref.watch(activeIcdCodesProvider.future);
   if (codes.isEmpty) {
     return (lines: const <CohortLine>[], uncounted: const <String>[]);
@@ -88,11 +101,17 @@ final cohortsProvider = FutureProvider.autoDispose<CohortRegistry>((ref) async {
 
   // Курсы — необязательный разрез: без них регистр показывает размеры когорт,
   // а колонка «на терапии» честно молчит вместо того, чтобы показать ноль.
+  //
+  // У клиники без модуля терапии курсы НЕ запрашиваем вовсе: правила закрыли
+  // бы коллекцию, и каждый пересчёт регистра писал бы в консоль отказ.
+  // Колонка остаётся `null` — функции нет в тарифе, это не ноль и не сбой.
   Map<String, int>? courses;
-  try {
-    courses = await ref.watch(coursesRepositoryProvider).activeCountByIcd();
-  } catch (e) {
-    debugPrint('cohorts: курсы недоступны: $e');
+  if (therapyOn) {
+    try {
+      courses = await ref.watch(coursesRepositoryProvider).activeCountByIcd();
+    } catch (e) {
+      debugPrint('cohorts: курсы недоступны: $e');
+    }
   }
 
   final lines = buildCohorts(
@@ -342,8 +361,12 @@ class _PatientsScreenState extends ConsumerState<PatientsScreen> {
         ? AsyncData<PatientSearchResult>(patients.valueOrNull!)
         : patients;
     final query = ref.watch(patientsQueryProvider);
+    // Новая карта заводится в Регистратуре: без её модуля кнопка вела бы на
+    // скрытый раздел, без права — к отказу правил.
     final canRegister =
-        ref.watch(authControllerProvider).user?.can('visits.create') ?? false;
+        (ref.watch(authControllerProvider).user?.can('visits.create') ??
+            false) &&
+        ref.watch(moduleOnProvider(kModReception));
 
     return Scaffold(
       backgroundColor: AppColors.bg,
@@ -1002,9 +1025,22 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
   Widget build(BuildContext context) {
     final user = ref.watch(authControllerProvider).user;
     final canEdit = user?.can('patients.update') ?? false;
-    final canBook = user?.can('visits.create') ?? false;
-    final fibroscan = ref.watch(_fibroscanForPatientProvider(_key));
-    final analyses = ref.watch(_analysesForPatientProvider(_key));
+    // Запись идёт через Регистратуру — нужны и право, и её модуль.
+    final canBook =
+        (user?.can('visits.create') ?? false) &&
+        ref.watch(moduleOnProvider(kModReception));
+    final messagingOn = ref.watch(moduleOnProvider(kModMessaging));
+    final attachmentsOn = ref.watch(moduleOnProvider(kModAttachments));
+    // Журналы соседних модулей читаем, ТОЛЬКО если модуль подключён клинике.
+    // Выключенный модуль закрыт в правилах: запрос дал бы отказ, и карта
+    // показала бы красную ошибку там, где функции просто нет в тарифе.
+    // `null` — модуль не подключён: ни секции, ни рядов динамики из него.
+    final fibroscan = ref.watch(moduleOnProvider(kModFibroscan))
+        ? ref.watch(_fibroscanForPatientProvider(_key))
+        : null;
+    final analyses = ref.watch(moduleOnProvider(kModAnalyses))
+        ? ref.watch(_analysesForPatientProvider(_key))
+        : null;
 
     return Scaffold(
       backgroundColor: AppColors.bg,
@@ -1017,7 +1053,7 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
               icon: const Icon(Icons.event_available_outlined),
               onPressed: _bookVisit,
             ),
-          if (canMessage(_patient.phone))
+          if (messagingOn && canMessage(_patient.phone))
             IconButton(
               tooltip: 'Написать в WhatsApp',
               icon: const Icon(Icons.chat_outlined),
@@ -1042,7 +1078,8 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
             _trendSection(analyses, fibroscan),
             _encountersSection(),
             // Курсы терапии — над файлами и журналами: у гепатологического
-            // пациента текущая ПВТ важнее истории отдельных анализов.
+            // пациента текущая ПВТ важнее истории отдельных анализов. Модуль
+            // «Противовирусная терапия» карточка проверяет сама.
             CoursesCard(
               patientId: _patient.id,
               patientName: _patient.fullName,
@@ -1050,10 +1087,12 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
             ),
             // Файлы — до журналов исследований: выписка из другой клиники часто
             // и есть то, ради чего карту открыли.
-            AttachmentsCard(patientId: _patient.id),
-            _fibroscanSection(fibroscan),
-            const SizedBox(height: 16),
-            _analysesSection(analyses),
+            if (attachmentsOn) AttachmentsCard(patientId: _patient.id),
+            if (fibroscan != null) ...[
+              _fibroscanSection(fibroscan),
+              const SizedBox(height: 16),
+            ],
+            if (analyses != null) _analysesSection(analyses),
           ],
         ),
       ),
@@ -1062,14 +1101,24 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
 
   /// График динамики по объединённым данным анализов и фиброскана.
   ///
-  /// Рисуется, только когда ОБА источника загружены: смешивать загруженное с
-  /// ещё не пришедшим — значит показать врачу неполный ряд как полный.
+  /// Рисуется, только когда загружены ВСЕ подключённые источники: смешивать
+  /// загруженное с ещё не пришедшим — значит показать врачу неполный ряд как
+  /// полный.
+  ///
+  /// Источник `null` — его модуль клинике не подключён. Тогда его рядов нет
+  /// вовсе, а график строится из оставшегося. РАНЬШЕ график ждал оба журнала,
+  /// и у клиники без фиброскана пропала бы и динамика анализов.
   Widget _trendSection(
-    AsyncValue<List<AnalysisRecord>> analyses,
-    AsyncValue<List<FibroscanRecord>> fibroscan,
+    AsyncValue<List<AnalysisRecord>>? analyses,
+    AsyncValue<List<FibroscanRecord>>? fibroscan,
   ) {
-    final a = analyses.valueOrNull;
-    final f = fibroscan.valueOrNull;
+    if (analyses == null && fibroscan == null) return const SizedBox.shrink();
+    final a = analyses == null
+        ? const <AnalysisRecord>[]
+        : analyses.valueOrNull;
+    final f = fibroscan == null
+        ? const <FibroscanRecord>[]
+        : fibroscan.valueOrNull;
     if (a == null || f == null) return const SizedBox.shrink();
     final series = buildTrendSeries(analyses: a, fibroscans: f);
     if (series.every((s) => !s.hasDynamics)) return const SizedBox.shrink();
@@ -1084,6 +1133,11 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
   /// До неё «историей» пациента были два плоских журнала: анализы и фиброскан.
   /// Осмотра, жалоб, анамнеза и диагноза не существовало вовсе.
   Widget _encountersSection() {
+    // Модуль «Приёмы врача» не подключён — ни секции, ни запроса: коллекцию
+    // приёмов правила тогда закрывают, и секция показала бы отказ.
+    if (!ref.watch(moduleOnProvider(kModEncounters))) {
+      return const SizedBox.shrink();
+    }
     final user = ref.watch(authControllerProvider).user;
     if (!(user?.can('encounters.read') ?? false)) {
       return const SizedBox.shrink();
@@ -1810,6 +1864,22 @@ class _EmptyRow extends StatelessWidget {
   }
 }
 
+/// Пункты «Направления» в форме карты.
+///
+/// [referralOn] — подключены ли разделы, куда ведут направления (ключ —
+/// направление); направления без своего раздела в карту не входят и
+/// показываются всегда. Пункт выключенного раздела убирается: иначе
+/// регистратор направил бы пациента туда, где исследование не делают. Кроме
+/// значений из [keep] — записанного в карту и выбранного сейчас: первое — это
+/// история, а выпадашка, чьего значения нет среди пунктов, падает.
+List<MapEntry<String, String>> referralChoices({
+  required Map<String, bool> referralOn,
+  required Set<String?> keep,
+}) => <MapEntry<String, String>>[
+  for (final e in kReferralLabels.entries)
+    if ((referralOn[e.key] ?? true) || keep.contains(e.key)) e,
+];
+
 /// Диалог редактирования карты пациента (гейтинг — `patients.update`).
 /// Использует [PatientsRepository.update] и возвращает обновлённого [Patient].
 class _PatientEditDialog extends ConsumerStatefulWidget {
@@ -1957,6 +2027,16 @@ class _PatientEditDialogState extends ConsumerState<_PatientEditDialog> {
 
   @override
   Widget build(BuildContext context) {
+    // Та же карта «направление → модуль», что в форме регистратуры. Раньше
+    // здесь фильтровался только «Фиброскан», и клинике без «Лаборатории»
+    // форма карты предлагала «Анализы», хотя регистратура их скрывает.
+    final referrals = referralChoices(
+      referralOn: <String, bool>{
+        kReferralAnalyses: ref.watch(moduleOnProvider(kModAnalyses)),
+        kReferralFibroscan: ref.watch(moduleOnProvider(kModFibroscan)),
+      },
+      keep: <String?>{widget.patient.referral, _referral},
+    );
     return AlertDialog(
       title: const Text('Редактирование карты'),
       content: SizedBox(
@@ -2215,13 +2295,13 @@ class _PatientEditDialogState extends ConsumerState<_PatientEditDialog> {
                 DropdownButtonFormField<String>(
                   // Защита от краша: если у карты направление вне справочника
                   // (старые/чужие данные), не передаём его как initialValue.
-                  initialValue: kReferralLabels.containsKey(_referral)
+                  initialValue: referrals.any((e) => e.key == _referral)
                       ? _referral
                       : null,
                   isExpanded: true,
                   decoration: const InputDecoration(labelText: 'Направление'),
                   items: [
-                    for (final e in kReferralLabels.entries)
+                    for (final e in referrals)
                       DropdownMenuItem(value: e.key, child: Text(e.value)),
                   ],
                   onChanged: (v) => setState(() => _referral = v),

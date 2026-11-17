@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/auth/clinic_types.dart' show kModAttachments, kModNotices;
+import '../../../core/auth/module_access.dart';
 import '../../../core/navigation/leave_guard.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
@@ -269,13 +271,16 @@ class _EncounterScreenState extends ConsumerState<EncounterScreen> {
                     // Файлы приёма: снимок, выписка, распечатка со стороннего
                     // прибора. Доступны и после подписи — приложить документ к
                     // уже подписанному приёму можно, изменить сам приём нельзя.
-                    AttachmentsCard(
-                      patientId: _enc.patientId,
-                      ownerKind: Attachment.kOwnerEncounter,
-                      ownerId: _enc.id,
-                      title: 'Файлы приёма',
-                      dense: true,
-                    ),
+                    // Без модуля «Вложения» блока нет: коллекцию вложений
+                    // тогда закрывают правила.
+                    if (ref.watch(moduleOnProvider(kModAttachments)))
+                      AttachmentsCard(
+                        patientId: _enc.patientId,
+                        ownerKind: Attachment.kOwnerEncounter,
+                        ownerId: _enc.id,
+                        title: 'Файлы приёма',
+                        dense: true,
+                      ),
                     if (!readOnly) ...[const SizedBox(height: 16), _actions()],
                   ],
                 ),
@@ -329,7 +334,14 @@ class _EncounterScreenState extends ConsumerState<EncounterScreen> {
   /// САМА не создаёт: «впервые выявлено» — врачебное суждение, пациент мог
   /// быть диагностирован в другом месте, и вывод из нашей истории был бы
   /// догадкой с юридическими последствиями. Поэтому подсказка, а не действие.
+  ///
+  /// Подсказка и кнопка — модуль «Экстренные извещения». Без него нет ни
+  /// раздела, где извещение потом подают, ни права создать его в правилах:
+  /// кнопка привела бы к отказу, а подсказка — в тупик.
   Widget _noticeHint(bool canWrite) {
+    if (!ref.watch(moduleOnProvider(kModNotices))) {
+      return const SizedBox.shrink();
+    }
     if (!isNotifiable(_icd)) return const SizedBox.shrink();
     return Padding(
       padding: const EdgeInsets.only(bottom: 16),

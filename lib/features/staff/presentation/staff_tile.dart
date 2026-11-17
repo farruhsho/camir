@@ -1,12 +1,16 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/auth/clinic_scope.dart';
+import '../../../core/auth/clinic_types.dart';
+import '../../../core/auth/module_access.dart';
 import '../../../core/auth/role_catalog.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
 import '../../../core/widgets/confirm_dialog.dart';
 import '../../../core/widgets/detail_sheet.dart';
 import '../../../core/widgets/koz_widgets.dart';
+import '../../auth/application/auth_controller.dart';
 import '../data/staff_repository.dart';
 import '../domain/staff_member.dart';
 
@@ -71,6 +75,9 @@ const Map<String, String> kPermissionLabels = <String, String>{
 ///
 /// Защита от самоблокировки: у СВОЕГО аккаунта ([isSelf]) меню действий не
 /// показывается — владелец не может понизить/отключить/урезать себя.
+///
+/// Профиль владельца платформы ([StaffMember.isPlatformAdmin]) меню тоже не
+/// получает, если смотрит не владелец платформы (см. [staffActionsAllowed]).
 class StaffTile extends ConsumerWidget {
   const StaffTile({
     super.key,
@@ -88,6 +95,22 @@ class StaffTile extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    // Ставка процента — модуль «Выработка»: без него процент некому считать,
+    // а пункт меню обещал бы начисление, которого не будет.
+    //
+    // Модули известны только у АКТИВНОЙ клиники. В смешанном списке
+    // владельца платформы сотрудник бывает из другой — судить о ней по своей
+    // нечем, а владельца платформы модули не ограничивают: пункт оставляем.
+    final payrollOn =
+        ref.watch(moduleOnProvider(kModPayroll)) ||
+        staff.clinicId != ClinicScope.current;
+    final viewerIsPlatform =
+        ref.watch(authControllerProvider).user?.isPlatformAdmin ?? false;
+    final showActions = staffActionsAllowed(
+      staff,
+      isSelf: isSelf,
+      viewerIsPlatformAdmin: viewerIsPlatform,
+    );
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
       child: AppCard(
@@ -149,6 +172,13 @@ class StaffTile extends ConsumerWidget {
                                   ? BadgeKind.neutral
                                   : BadgeKind.success),
                       ),
+                      // Без отметки директор видел бы у владельца пустое
+                      // место вместо меню и не понимал бы почему.
+                      if (staff.isPlatformAdmin)
+                        const StatusBadge(
+                          'Владелец платформы',
+                          kind: BadgeKind.info,
+                        ),
                       if (staff.disabled)
                         const StatusBadge('Отключён', kind: BadgeKind.danger),
                       if (clinicLabel != null && clinicLabel!.isNotEmpty)
@@ -159,8 +189,9 @@ class StaffTile extends ConsumerWidget {
               ),
             ),
             // Свой аккаунт нельзя понизить/отключить/урезать — защита от
-            // самоблокировки: меню действий скрыто.
-            if (!isSelf)
+            // самоблокировки; профиль владельца платформы правит только
+            // владелец. В обоих случаях меню действий скрыто.
+            if (showActions)
               PopupMenuButton<String>(
                 icon: const Icon(Icons.more_vert, color: AppColors.sub),
                 onSelected: (v) {
@@ -184,10 +215,11 @@ class StaffTile extends ConsumerWidget {
                     value: 'permissions',
                     child: Text('Права'),
                   ),
-                  const PopupMenuItem(
-                    value: 'percent',
-                    child: Text('Ставка процента'),
-                  ),
+                  if (payrollOn)
+                    const PopupMenuItem(
+                      value: 'percent',
+                      child: Text('Ставка процента'),
+                    ),
                   PopupMenuItem(
                     value: 'disabled',
                     child: Text(staff.disabled ? 'Включить' : 'Отключить'),
@@ -199,6 +231,26 @@ class StaffTile extends ConsumerWidget {
       ),
     );
   }
+}
+
+/// Показывать ли меню действий над сотрудником [staff].
+///
+/// Меню скрыто у своего аккаунта: понизить, отключить или урезать себя —
+/// верный способ остаться без доступа. И у владельца платформы, если смотрит
+/// не владелец. Его профиль лежит в домашней клинике (обычно `default`), и
+/// супер-админ этой клиники видит его в списке. Раньше меню предлагало ему
+/// «Отключить» владельца. Правила это теперь отклоняют: стоит отключить
+/// профиль владельца — и тот теряет реестр клиник и персонал, а вернуть
+/// профиль можно только через консоль Firebase. Пункт, который заведомо
+/// кончится отказом «Недостаточно прав», хуже его отсутствия.
+bool staffActionsAllowed(
+  StaffMember staff, {
+  required bool isSelf,
+  required bool viewerIsPlatformAdmin,
+}) {
+  if (isSelf) return false;
+  if (staff.isPlatformAdmin && !viewerIsPlatformAdmin) return false;
+  return true;
 }
 
 /// Ставка процента от выработки.
@@ -434,6 +486,11 @@ void showStaffDetail(
       // Пустое значение скрывается — строка видна только в смешанном списке.
       DetailRow('Клиника', clinicLabel ?? ''),
       DetailRow('Супер-админ', s.isSuperuser ? 'Да' : 'Нет'),
+      if (s.isPlatformAdmin)
+        const DetailRow(
+          'Владелец платформы',
+          'Да — профиль меняет только владелец платформы',
+        ),
       DetailRow('Доступ', s.disabled ? 'Отключён' : 'Активен'),
       DetailRow('Права', _permissionsSummary(s)),
       if (isSelf) DetailRow('Это вы', 'Да'),

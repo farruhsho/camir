@@ -1,14 +1,19 @@
-/// Типы (профили) клиник для мульти-профильной платформы «Цадмир».
+/// Типы (профили) клиник и модули (функции) платформы «Цадмир».
 ///
-/// Тип задаёт: русскую подпись, подзаголовок в сайдбаре и ШАБЛОН включённых
-/// модулей (функций). Платформенный админ выбирает тип при создании клиники —
-/// приложение «подстраивается»: показывает подзаголовок специальности и только
-/// включённые модули. Далее модули можно точечно включать/выключать на каждую
-/// клинику (экран «Клиники»).
+/// Платформа продаётся многим клиникам разных профилей. Владелец платформы
+/// (платформенный админ) заводит клинику, выбирает профиль — он задаёт ШАБЛОН
+/// включённых модулей, — а затем точечно включает и выключает модули каждой
+/// клинике на экране «Клиники».
+///
+/// Модуль — единица продажи: раздел меню, встроенная функция другого экрана
+/// или и то и другое. Выключенный модуль скрыт в интерфейсе И закрыт в
+/// firestore.rules (`moduleOn`): скрытие кнопки — не защита.
 library;
 
-/// Ключи модулей (функций) — совпадают с маршрутами навигации. По ним же
-/// строится карта «модуль → пункт меню» в app_shell.
+// ── Ключи модулей ──────────────────────────────────────────────────────────
+// Строки — те же, что в firestore.rules (moduleOn('…')) и в документах
+// clinics/{id}.modules. Переименовывать нельзя: это данные клиентов.
+
 const String kModDashboard = 'dashboard';
 const String kModReception = 'reception';
 const String kModPatients = 'patients';
@@ -17,35 +22,298 @@ const String kModFibroscan = 'fibroscan';
 const String kModInventory = 'inventory';
 const String kModPayments = 'payments';
 const String kModAudit = 'audit';
+
+/// Устарел с версии 2 списка модулей: справочник следует за своим модулем
+/// (виды анализов — за «Лабораторией», пороги фиброскана — за «Фибросканом»,
+/// МКБ — за «Картотекой»). Иначе возможно бессмысленное состояние «анализы
+/// включены, а справочник анализов выключен». В старых документах ключ
+/// остаётся и ни на что не влияет.
 const String kModCatalog = 'catalog';
 
-/// Все модули, которыми можно управлять на уровне клиники (для редактора
-/// тумблеров и валидации). Структурные разделы (Сотрудники, Клиники) сюда НЕ
-/// входят — они гейтятся правами платформы/супера, а не модулями клиники.
-const Map<String, String> kModuleLabels = <String, String>{
-  kModDashboard: 'Дашборд',
-  kModReception: 'Регистратура',
-  kModPatients: 'Пациенты',
-  kModAnalyses: 'Анализы',
-  kModFibroscan: 'Фиброскан',
-  kModInventory: 'Склад',
-  kModPayments: 'Касса',
-  kModAudit: 'Журнал',
-  kModCatalog: 'Справочники',
+// Добавлены в версии 2. До неё эти разделы модулями не были и работали у
+// ВСЕХ клиник — см. [kModulesAddedInV2].
+const String kModCabinets = 'cabinets';
+const String kModDebts = 'debts';
+const String kModPayroll = 'payroll';
+const String kModEncounters = 'encounters';
+const String kModOrders = 'orders';
+const String kModCosting = 'service_costing';
+const String kModDevices = 'devices';
+const String kModAttachments = 'attachments';
+const String kModMessaging = 'messaging';
+const String kModFibrosisIndices = 'fibrosis_indices';
+const String kModTherapy = 'therapy';
+const String kModFollowup = 'followup';
+const String kModNotices = 'notices';
+const String kModReports = 'reports';
+
+/// Версия схемы списка модулей, которую пишет этот клиент (`modules_v`).
+const int kModulesSchemaVersion = 2;
+
+/// Модули, появившиеся в версии 2.
+///
+/// ЗАЧЕМ ОТДЕЛЬНЫЙ СПИСОК. У клиник, заведённых раньше, в документе явный
+/// список из старых ключей. Прочитай его буквально — и у действующей клиники
+/// в момент выкатки пропали бы приёмы врача, назначения, долги и т.д., хотя
+/// она ими пользуется. Поэтому документ без `modules_v: 2` трактуется так:
+/// сохранённые ключи ПЛЮС все эти. То же правило — в firestore.rules
+/// (`modulesV2()`): клиент и правила обязаны совпадать.
+const Set<String> kModulesAddedInV2 = <String>{
+  kModCabinets,
+  kModDebts,
+  kModPayroll,
+  kModEncounters,
+  kModOrders,
+  kModCosting,
+  kModDevices,
+  kModAttachments,
+  kModMessaging,
+  kModFibrosisIndices,
+  kModTherapy,
+  kModFollowup,
+  kModNotices,
+  kModReports,
 };
 
-/// Полный набор ключей модулей (порядок = порядок в редакторе).
-const List<String> kAllModules = <String>[
-  kModDashboard,
-  kModReception,
-  kModPatients,
-  kModAnalyses,
-  kModFibroscan,
-  kModInventory,
-  kModPayments,
-  kModAudit,
-  kModCatalog,
+/// Модули, которые выключить нельзя: на карте пациента держится всё
+/// остальное. Тумблер показывается, но заблокирован.
+const Set<String> kCoreModules = <String>{kModPatients};
+
+/// Описание модуля для экрана «Клиники».
+class ModuleInfo {
+  const ModuleInfo({
+    required this.key,
+    required this.label,
+    required this.hint,
+    required this.group,
+    this.requires = const <String>{},
+    this.requiresAny = const <String>{},
+  });
+
+  final String key;
+  final String label;
+
+  /// Одна строка: что именно включает модуль (владелец продаёт по ней).
+  final String hint;
+
+  /// Группа в редакторе модулей.
+  final String group;
+
+  /// Работает только вместе со ВСЕМИ этими модулями.
+  final Set<String> requires;
+
+  /// Работает, если включён ХОТЯ БЫ ОДИН из этих модулей.
+  final Set<String> requiresAny;
+
+  bool get isCore => kCoreModules.contains(key);
+}
+
+const String kGroupCore = 'Основа';
+const String kGroupFront = 'Регистратура и деньги';
+const String kGroupMedical = 'Медицина';
+const String kGroupStock = 'Склад';
+const String kGroupHepatology = 'Гепатология';
+const String kGroupManagement = 'Управление';
+
+/// Группы в порядке показа.
+const List<String> kModuleGroups = <String>[
+  kGroupCore,
+  kGroupFront,
+  kGroupMedical,
+  kGroupStock,
+  kGroupHepatology,
+  kGroupManagement,
 ];
+
+/// Каталог модулей в порядке показа. Единственный источник подписей,
+/// групп и зависимостей.
+const List<ModuleInfo> kModuleCatalog = <ModuleInfo>[
+  ModuleInfo(
+    key: kModPatients,
+    label: 'Картотека пациентов',
+    hint: 'Карты, поиск, когорты по МКБ, справочник МКБ — всегда включена',
+    group: kGroupCore,
+  ),
+  ModuleInfo(
+    key: kModReception,
+    label: 'Регистратура',
+    hint: 'Приём пациентов, очередь дня, запись из карты',
+    group: kGroupFront,
+  ),
+  ModuleInfo(
+    key: kModCabinets,
+    label: 'Кабинеты и табло',
+    hint: 'Вызов пациента в кабинет, табло ожидания',
+    group: kGroupFront,
+    requires: <String>{kModReception},
+  ),
+  ModuleInfo(
+    key: kModPayments,
+    label: 'Касса',
+    hint: 'Оплата, смены, изъятия, расходы, прайс, чеки ККМ, история кассы',
+    group: kGroupFront,
+  ),
+  ModuleInfo(
+    key: kModDebts,
+    label: 'Долги',
+    hint: 'Продажа в долг, счета и погашение',
+    group: kGroupFront,
+    requires: <String>{kModPayments},
+  ),
+  ModuleInfo(
+    key: kModPayroll,
+    label: 'Выработка и процент врачам',
+    hint: 'Расчёт процента специалистов и выплата из кассы',
+    group: kGroupFront,
+    requires: <String>{kModPayments},
+  ),
+  ModuleInfo(
+    key: kModEncounters,
+    label: 'Приёмы врача (ЭМК)',
+    hint: 'Осмотр, диагноз по МКБ, план, подпись приёма',
+    group: kGroupMedical,
+  ),
+  ModuleInfo(
+    key: kModAnalyses,
+    label: 'Лаборатория',
+    hint: 'Анализы и панели, нормы, бланки, справочник видов анализов',
+    group: kGroupMedical,
+  ),
+  ModuleInfo(
+    key: kModOrders,
+    label: 'Назначения',
+    hint: 'Рабочий список лаборатории, этикетки пробирок',
+    group: kGroupMedical,
+    requires: <String>{kModAnalyses},
+  ),
+  ModuleInfo(
+    key: kModAttachments,
+    label: 'Вложения',
+    hint: 'Файлы к карте и приёму (нужен Firebase Storage)',
+    group: kGroupMedical,
+  ),
+  ModuleInfo(
+    key: kModMessaging,
+    label: 'Сообщения пациентам',
+    hint: 'Кнопки WhatsApp в карте и в листе обзвона',
+    group: kGroupMedical,
+  ),
+  ModuleInfo(
+    key: kModInventory,
+    label: 'Склад',
+    hint: 'Товары, партии, сроки годности, движения',
+    group: kGroupStock,
+  ),
+  ModuleInfo(
+    key: kModCosting,
+    label: 'Нормы расхода и себестоимость',
+    hint: 'Списание расходников по услугам, маржа в отчётах',
+    group: kGroupStock,
+    requires: <String>{kModInventory},
+  ),
+  ModuleInfo(
+    key: kModDevices,
+    label: 'Оборудование',
+    hint: 'Учёт приборов, поверки и обслуживание',
+    group: kGroupStock,
+  ),
+  ModuleInfo(
+    key: kModFibroscan,
+    label: 'Фиброскан',
+    hint: 'Эластометрия LSM/CAP, стадии F и S, заключения',
+    group: kGroupHepatology,
+  ),
+  ModuleInfo(
+    key: kModFibrosisIndices,
+    label: 'Индексы фиброза',
+    hint: 'FIB-4 и APRI в анализах',
+    group: kGroupHepatology,
+    requires: <String>{kModAnalyses},
+  ),
+  ModuleInfo(
+    key: kModTherapy,
+    label: 'Противовирусная терапия',
+    hint: 'Курсы ПВТ и контроль SVR12 в карте пациента',
+    group: kGroupHepatology,
+  ),
+  ModuleInfo(
+    key: kModFollowup,
+    label: 'Диспансерное наблюдение',
+    hint: 'Лист обзвона: кого звать на контроль по протоколу',
+    group: kGroupHepatology,
+    requiresAny: <String>{kModAnalyses, kModFibroscan, kModTherapy},
+  ),
+  ModuleInfo(
+    key: kModNotices,
+    label: 'Экстренные извещения ф.058/у',
+    hint: 'Извещения о вирусных гепатитах из приёма врача',
+    group: kGroupHepatology,
+    requires: <String>{kModEncounters},
+  ),
+  ModuleInfo(
+    key: kModDashboard,
+    label: 'Дашборд',
+    hint: 'Сводка директора: выручка, приёмы, склад',
+    group: kGroupManagement,
+  ),
+  ModuleInfo(
+    key: kModReports,
+    label: 'Отчёты',
+    hint: 'Отчёт за период: деньги, приёмы, назначения, маржа',
+    group: kGroupManagement,
+  ),
+  ModuleInfo(
+    key: kModAudit,
+    label: 'Журнал изменений',
+    hint: 'Кто, что и когда менял (запись журнала идёт всегда)',
+    group: kGroupManagement,
+  ),
+];
+
+/// Подписи модулей (для строк вида «Включены: …»).
+final Map<String, String> kModuleLabels = <String, String>{
+  for (final m in kModuleCatalog) m.key: m.label,
+};
+
+/// Все управляемые модули в каноническом порядке.
+final List<String> kAllModules = <String>[
+  for (final m in kModuleCatalog) m.key,
+];
+
+/// Описание модуля по ключу (`null` — неизвестный ключ, например устаревший
+/// `catalog` или ключ из будущей версии).
+ModuleInfo? moduleInfo(String key) {
+  for (final m in kModuleCatalog) {
+    if (m.key == key) return m;
+  }
+  return null;
+}
+
+/// Какие модули реально работают при сохранённом наборе [stored].
+///
+/// Добавляет обязательные ([kCoreModules]) и снимает те, чьи зависимости
+/// выключены: «Долги» без «Кассы» или «Назначения» без «Лаборатории» —
+/// кнопки, которые ведут в никуда. Правила Firestore закрывают коллекцию
+/// модуля-источника, поэтому зависимый модуль без него всё равно не работал
+/// бы — здесь это становится видно в интерфейсе.
+Set<String> effectiveModules(Set<String> stored) {
+  final out = <String>{...stored, ...kCoreModules};
+  var changed = true;
+  while (changed) {
+    changed = false;
+    for (final m in kModuleCatalog) {
+      if (!out.contains(m.key)) continue;
+      final missingAll = !m.requires.every(out.contains);
+      final missingAny =
+          m.requiresAny.isNotEmpty && !m.requiresAny.any(out.contains);
+      if (missingAll || missingAny) {
+        out.remove(m.key);
+        changed = true;
+      }
+    }
+  }
+  return out;
+}
 
 /// Профиль (тип) клиники.
 class ClinicType {
@@ -69,36 +337,50 @@ class ClinicType {
   final Set<String> modules;
 }
 
-/// Все универсальные модули, кроме фиброскана (он профильный —
-/// эластометрия печени, нужна гепатологии и гематологии).
+/// Модули, нужные любой клинике независимо от профиля.
 const Set<String> _kUniversalModules = <String>{
-  kModDashboard,
-  kModReception,
   kModPatients,
-  kModAnalyses,
-  kModInventory,
+  kModReception,
+  kModCabinets,
   kModPayments,
+  kModDebts,
+  kModPayroll,
+  kModEncounters,
+  kModAnalyses,
+  kModOrders,
+  kModAttachments,
+  kModMessaging,
+  kModInventory,
+  kModCosting,
+  kModDevices,
+  kModDashboard,
+  kModReports,
   kModAudit,
-  kModCatalog,
 };
 
-/// Каталог типов клиник. Фиброскан включён только там, где он клинически
-/// уместен (гепатология, гематология, общий). Любой модуль можно после создания
-/// включить или выключить вручную на конкретную клинику.
-///
-/// ГЕПАТОЛОГИЯ ИДЁТ ПЕРВОЙ, и это не вопрос вкуса. [clinicTypeFor] отдаёт
+/// Гепатологические модули. Протоколы наблюдения, пороги FIB-4/APRI, курсы
+/// ПВТ с SVR12 и извещения ф.058/у (коды B15–B19) написаны под гепатологию —
+/// глазной клинике они не нужны и по умолчанию у неё выключены.
+const Set<String> _kHepatologyModules = <String>{
+  kModFibroscan,
+  kModFibrosisIndices,
+  kModTherapy,
+  kModFollowup,
+  kModNotices,
+};
+
+/// Каталог типов клиник. ГЕПАТОЛОГИЯ ИДЁТ ПЕРВОЙ: [clinicTypeFor] отдаёт
 /// `kClinicTypes.first` для клиники с неизвестным или незаданным профилем —
-/// а это сам «Цадмир», гепатологический центр, под который написаны и
-/// справочник МКБ (B15–B19, K70–K77, C22), и эластометрия, и курсы ПВТ с
-/// контролем SVR12, и экстренные извещения ф.058/у. Раньше профиля
-/// «Гепатология» в этом списке не было вовсе, и своя же клиника подписывалась
-/// «Гематологический центр».
+/// а это сам «Цадмир», гепатологический центр.
+///
+/// Гематологии и «Общему профилю» фиброскан оставлен включённым, как было
+/// до версии 2: владелец выключит его клинике сам, если не нужен.
 const List<ClinicType> kClinicTypes = <ClinicType>[
   ClinicType(
     key: 'hepatology',
     label: 'Гепатология',
     subtitle: 'Гепатологический центр',
-    modules: <String>{..._kUniversalModules, kModFibroscan},
+    modules: <String>{..._kUniversalModules, ..._kHepatologyModules},
   ),
   ClinicType(
     key: 'hematology',
@@ -156,3 +438,225 @@ ClinicType clinicTypeFor(String? key) {
   }
   return kClinicTypes.first; // hepatology (все модули)
 }
+
+// ── Оплата и доступ клиники ────────────────────────────────────────────────
+
+/// Часовой пояс клиник платформы: Asia/Bishkek, UTC+6 круглый год (перехода
+/// на летнее время в Кыргызстане нет, поэтому хватает постоянного сдвига).
+///
+/// ЗАЧЕМ. Граница «оплачено по» раньше считалась полуночью по поясу
+/// УСТРОЙСТВА владельца: из браузера, который сообщает UTC (Firefox с
+/// resistFingerprinting, машина с неверным поясом), «оплачено по 30.11»
+/// превращалось в 01.12 06:00 по Бишкеку, а у владельца в UTC+5 — в 01:00.
+/// Правила сравнивают с этим моментом сразу, а клиника видела «последний
+/// день льготы» и читала «Недостаточно прав» вместо причины. Дата оплаты —
+/// календарная дата КЛИНИКИ, и считается она по Бишкеку, где бы ни стоял
+/// компьютер владельца или регистратуры.
+const Duration kClinicUtcOffset = Duration(hours: 6);
+
+/// Календарная дата без часов и пояса — в виде `DateTime.utc(г, м, д)`.
+///
+/// UTC — потому что у UTC нет перехода на летнее время: `+ 1 день` к такой
+/// дате всегда даёт следующую дату, а `.day`/`.month` читаются одинаково на
+/// любом устройстве.
+DateTime clinicDate(DateTime d) => DateTime.utc(d.year, d.month, d.day);
+
+/// «Сегодня» по Бишкеку на момент [now] (по умолчанию — сейчас).
+DateTime clinicToday([DateTime? now]) =>
+    clinicDate((now ?? DateTime.now()).toUtc().add(kClinicUtcOffset));
+
+/// Граница оплаты для «оплачено по [lastPaidDay] включительно»: начало
+/// следующего дня по Бишкеку, момент в UTC. Берутся только год, месяц и день
+/// [lastPaidDay] — пояс устройства, на котором его выбрали, роли не играет.
+DateTime paidBoundaryFor(DateTime lastPaidDay) => DateTime.utc(
+  lastPaidDay.year,
+  lastPaidDay.month,
+  lastPaidDay.day + 1,
+).subtract(kClinicUtcOffset);
+
+/// Последний оплаченный день (календарная дата по Бишкеку, см. [clinicDate])
+/// по исключающей границе [paidUntil].
+///
+/// Не `paidUntil - 1 день` в местном времени: на устройстве в UTC граница
+/// 01.12 00:00 по Бишкеку — это 30.11 18:00, и полоса писала «оплата истекла
+/// 29.11» на день раньше настоящего. Граница, вписанная не ровно в полночь
+/// (руками в консоли), округляется вниз: клинике обещаем не больше, чем
+/// оплачено.
+DateTime lastPaidDayOf(DateTime paidUntil) {
+  final local = paidUntil.toUtc().add(kClinicUtcOffset);
+  return DateTime.utc(local.year, local.month, local.day - 1);
+}
+
+/// За сколько дней до конца оплаты клиника видит предупреждение.
+const int kPaymentWarnDays = 7;
+
+/// Льготный период после конца оплаты: записи ещё вносятся, на экране красное
+/// предупреждение. Нужен и технически — платёж, принятый офлайн ДО конца
+/// оплаты, долетает до сервера позже. То же окно — в firestore.rules
+/// (`clinicPaid()`): клиент и правила обязаны совпадать.
+const int kPaymentGraceDays = 3;
+
+/// Режим доступа клиники.
+enum ClinicAccessLevel {
+  /// Оплачено (или срок не задан), предупреждать не о чем.
+  full,
+
+  /// До конца оплаты осталось не больше [kPaymentWarnDays] дней.
+  expiringSoon,
+
+  /// Оплата закончилась, идёт льготный период: работа ещё возможна.
+  grace,
+
+  /// Льготный период прошёл: только просмотр и печать, новые записи не
+  /// вносятся (правила Firestore их отклоняют).
+  readOnly,
+
+  /// Клиника приостановлена владельцем платформы: работа закрыта целиком.
+  suspended,
+}
+
+/// Доступ клиники на момент [now].
+class ClinicAccess {
+  const ClinicAccess(
+    this.level, {
+    this.lastPaidDay,
+    this.days,
+    this.paidUntilUnreadable = false,
+  });
+
+  final ClinicAccessLevel level;
+
+  /// Последний оплаченный день (для текста «оплачено по 30.11.2026»):
+  /// календарная дата по Бишкеку, см. [lastPaidDayOf].
+  final DateTime? lastPaidDay;
+
+  /// Сколько дней осталось: до конца оплаты ([ClinicAccessLevel.expiringSoon])
+  /// или до конца льготного периода ([ClinicAccessLevel.grace]).
+  final int? days;
+
+  /// `paid_until` в документе есть, но это не отметка времени (вписано руками
+  /// в консоли не тем типом). Уровень при этом [ClinicAccessLevel.readOnly]:
+  /// правила на таком значении не могут сравнить срок и отклоняют любую
+  /// запись клиники, чтение проходит. Текст должен называть причину —
+  /// «срок оплаты не распознан», а не «оплата истекла»: оплачена клиника или
+  /// нет, по этому полю не узнать.
+  final bool paidUntilUnreadable;
+
+  bool get canWrite =>
+      level != ClinicAccessLevel.readOnly &&
+      level != ClinicAccessLevel.suspended;
+
+  /// Вычисляет доступ.
+  ///
+  /// [paidUntil] — ИСКЛЮЧАЮЩАЯ граница: начало дня, следующего за последним
+  /// оплаченным (так хранится `paid_until` в документе клиники и так его
+  /// сравнивают правила: `request.time < paid_until + 3 дня`). Сравнение —
+  /// моментов времени, поэтому пояс устройства на уровень не влияет; дата
+  /// для текста — по Бишкеку ([lastPaidDayOf]).
+  ///
+  /// [paidUntilUnreadable] — см. одноимённое поле. Раньше нераспознанное
+  /// значение разбиралось в `null` и выдавалось за «без ограничения»: экран
+  /// обещал полный доступ, а правила отклоняли каждую запись, и сотрудник
+  /// читал «Недостаточно прав».
+  static ClinicAccess of({
+    required bool active,
+    required DateTime? paidUntil,
+    required DateTime now,
+    bool paidUntilUnreadable = false,
+  }) {
+    if (!active) return const ClinicAccess(ClinicAccessLevel.suspended);
+    if (paidUntilUnreadable) {
+      return const ClinicAccess(
+        ClinicAccessLevel.readOnly,
+        paidUntilUnreadable: true,
+      );
+    }
+    if (paidUntil == null) return const ClinicAccess(ClinicAccessLevel.full);
+    final lastPaid = lastPaidDayOf(paidUntil);
+    // Дни округляем вверх: «осталось 0 дней» в последний оплаченный день
+    // читалось бы как «уже всё». Считаем по микросекундам, а не по часам или
+    // минутам: при усечении до часов с 23:00 до 24:00 «последний день»
+    // наступал бы на день раньше, при усечении до минут — счётчик менялся бы
+    // за минуту до полуночи, раньше, чем его пересчитает таймер
+    // ([nextChange]).
+    int daysUntil(DateTime end) =>
+        (end.difference(now).inMicroseconds / Duration.microsecondsPerDay)
+            .ceil();
+    if (now.isBefore(paidUntil)) {
+      final days = daysUntil(paidUntil);
+      return ClinicAccess(
+        days <= kPaymentWarnDays
+            ? ClinicAccessLevel.expiringSoon
+            : ClinicAccessLevel.full,
+        lastPaidDay: lastPaid,
+        days: days,
+      );
+    }
+    final graceEnd = paidUntil.add(const Duration(days: kPaymentGraceDays));
+    if (now.isBefore(graceEnd)) {
+      return ClinicAccess(
+        ClinicAccessLevel.grace,
+        lastPaidDay: lastPaid,
+        days: daysUntil(graceEnd),
+      );
+    }
+    return ClinicAccess(ClinicAccessLevel.readOnly, lastPaidDay: lastPaid);
+  }
+
+  /// Ближайший момент после [now], когда [of] даст другой результат
+  /// (уровень или число дней), или `null` — больше ничего не изменится само.
+  ///
+  /// Все такие моменты — `paidUntil + k дней` при k от −[kPaymentWarnDays]
+  /// (начало предупреждения) до +[kPaymentGraceDays] (конец льготы): уровни
+  /// меняются на этих границах, а счётчик дней — ровно раз в сутки на них же.
+  static DateTime? nextChange({
+    required bool active,
+    required DateTime? paidUntil,
+    required DateTime now,
+    bool paidUntilUnreadable = false,
+  }) {
+    if (!active || paidUntilUnreadable || paidUntil == null) return null;
+    for (var k = -kPaymentWarnDays; k <= kPaymentGraceDays; k++) {
+      final t = paidUntil.add(Duration(days: k));
+      if (t.isAfter(now)) return t;
+    }
+    return null;
+  }
+
+  /// Через сколько пересчитать доступ, чтобы режим сменился сам на границе
+  /// оплаты, а не при следующем снимке документа или перезаходе. `null` —
+  /// пересчитывать нечего.
+  ///
+  /// Раньше режим пересчитывался только при новом снимке документа клиники
+  /// или в местную полночь устройства: льгота кончалась, правила уже
+  /// отклоняли запись, а клиент до своей полуночи держал «льготный период» —
+  /// и сотрудник читал «Недостаточно прав» вместо причины.
+  ///
+  /// Секунда запаса — чтобы пересчёт пришёлся уже ПОСЛЕ границы. Задержка
+  /// ограничена [kAccessRecheckMax]: в вебе таймер — это прямой
+  /// `setTimeout`, и задержку больше 2^31−1 мс (~24,8 сут) браузер выполняет
+  /// СРАЗУ. Без ограничения оплата на два месяца вперёд дала бы бесконечный
+  /// цикл «пересчитать → новый таймер → сработал мгновенно», и вкладка
+  /// повисла бы.
+  static Duration? recheckIn({
+    required bool active,
+    required DateTime? paidUntil,
+    required DateTime now,
+    bool paidUntilUnreadable = false,
+  }) {
+    final next = nextChange(
+      active: active,
+      paidUntil: paidUntil,
+      now: now,
+      paidUntilUnreadable: paidUntilUnreadable,
+    );
+    if (next == null) return null;
+    final wait = next.difference(now) + const Duration(seconds: 1);
+    return wait > kAccessRecheckMax ? kAccessRecheckMax : wait;
+  }
+}
+
+/// Самая долгая задержка пересчёта доступа клиники — см.
+/// [ClinicAccess.recheckIn]. Сутки: далеко от предела `setTimeout`, а
+/// лишний пересчёт раз в день ничего не стоит.
+const Duration kAccessRecheckMax = Duration(days: 1);

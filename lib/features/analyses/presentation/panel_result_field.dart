@@ -25,6 +25,7 @@ class PanelResultField extends StatefulWidget {
     super.key,
     required this.type,
     required this.onChanged,
+    required this.showFibrosisIndexes,
     this.patientSex,
     this.age,
     this.initial = const <AnalysisValue>[],
@@ -32,6 +33,11 @@ class PanelResultField extends StatefulWidget {
   });
 
   final AnalysisType type;
+
+  /// Показывать ли FIB-4/APRI (модуль «Индексы фиброза»). Обязательный, а не
+  /// со значением по умолчанию: пороги заданы для вирусных гепатитов, и новый
+  /// вызов, забывший про модуль, не должен молча показать их глазной клинике.
+  final bool showFibrosisIndexes;
 
   /// Пол пациента ([kSexMale]/[kSexFemale]) или `null` — «не указан».
   final String? patientSex;
@@ -119,10 +125,15 @@ class _PanelResultFieldState extends State<PanelResultField> {
     final filled = values.where((v) => v.hasValue).toList();
     final abnormal = filled.where((v) => v.isAbnormal).toList();
     final critical = filled.where((v) => v.isCritical).toList();
-    final indexes = calcFibrosisIndexes(values: filled, age: widget.age);
+    // Без модуля «Индексы фиброза» нет ни индекса, ни подписи «чего не
+    // хватает»: функция не подключена, и объяснять её отсутствие незачем.
+    final fibOn = widget.showFibrosisIndexes;
+    final indexes = fibOn
+        ? calcFibrosisIndexes(values: filled, age: widget.age)
+        : const <FibrosisIndex>[];
     // Почему индекса нет — говорим словами. Раньше блок просто исчезал, и
     // врач не мог отличить «не посчитан» от «у пациента всё хорошо».
-    final gaps = indexes.isEmpty
+    final gaps = fibOn && indexes.isEmpty
         ? fibrosisIndexGaps(values: filled, age: widget.age)
         : const <String>[];
 

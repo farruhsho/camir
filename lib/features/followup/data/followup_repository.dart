@@ -1,6 +1,9 @@
 import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/auth/clinic_types.dart'
+    show kModAnalyses, kModFibroscan, kModTherapy;
+import '../../../core/auth/module_access.dart';
 import '../../../core/utils/date_range.dart';
 import '../../analyses/data/analyses_repository.dart';
 import '../../analyses/domain/analysis_record.dart';
@@ -26,6 +29,17 @@ final followUpRepositoryProvider = Provider<FollowUpRepository>(
   (ref) => FollowUpRepository(ref),
 );
 
+/// Какие источники recall-листа подключены клинике: модули «Лаборатория»,
+/// «Фиброскан» и «Противовирусная терапия».
+typedef FollowUpSources = ({bool analyses, bool fibroscan, bool therapy});
+
+/// Все источники подключены — как у гепатологического центра.
+const FollowUpSources kAllFollowUpSources = (
+  analyses: true,
+  fibroscan: true,
+  therapy: true,
+);
+
 /// Recall-лист: кого звать на контроль.
 ///
 /// Читает журналы анализов и фиброскана за [kFollowUpLookbackMonths] и считает
@@ -37,7 +51,17 @@ class FollowUpRepository {
 
   final Ref _ref;
 
-  Future<FollowUpList> tasks({DateTime? now}) async {
+  /// [sources] — подключённые модули-источники. Не подключённый источник НЕ
+  /// читается и сбоем НЕ считается: его коллекцию закрывают правила, и
+  /// раньше отказ по ней ронял весь список (анализы, фибросканы) или вешал
+  /// красную плашку «не прочитано» (курсы, справочник стадий) — у клиники,
+  /// которая эту функцию просто не покупала. Задач из такого источника нет,
+  /// и это не «все в срок по нему», а «этот контроль клиника не ведёт».
+  /// Сбой ПОДКЛЮЧЁННОГО источника по-прежнему делает список неполным.
+  Future<FollowUpList> tasks({
+    DateTime? now,
+    FollowUpSources sources = kAllFollowUpSources,
+  }) async {
     final today = now ?? DateTime.now();
     final range = DateRange(
       DateTime(today.year, today.month - kFollowUpLookbackMonths, today.day),
@@ -61,23 +85,37 @@ class FollowUpRepository {
     // отбрасываются самые старые, то есть пациенты, которых не видели дольше
     // всех — именно те, ради кого список и существует. Молчать нельзя: пустая
     // строка читается как «все контроли в срок».
-    final sources = await Future.wait<Object?>(<Future<Object?>>[
-      _ref.read(analysesRepositoryProvider).listForPeriod(range),
-      _ref
-          .read(fibroscanRepositoryProvider)
-          .listForPeriod(range.fromIso, range.toIso),
-      _ref.read(fibroscanRefsRepositoryProvider).list().catchError((Object e) {
-        unawaited(reportError(e, module: 'followup', operation: 'fibro_refs'));
-        return <FibroRef>[];
-      }),
-      _readCourses(),
+    //
+    // Не подключённый модуль подставляет пустую выборку, а не запрос:
+    // справочник стадий — часть модуля «Фиброскан» и без него не нужен.
+    final read = await Future.wait<Object?>(<Future<Object?>>[
+      sources.analyses
+          ? _ref.read(analysesRepositoryProvider).listForPeriod(range)
+          : Future.value(AnalysisRecordList(<AnalysisRecord>[])),
+      sources.fibroscan
+          ? _ref
+                .read(fibroscanRepositoryProvider)
+                .listForPeriod(range.fromIso, range.toIso)
+          : Future.value(FibroscanRecordList(<FibroscanRecord>[])),
+      sources.fibroscan
+          ? _ref.read(fibroscanRefsRepositoryProvider).list().catchError((
+              Object e,
+            ) {
+              unawaited(
+                reportError(e, module: 'followup', operation: 'fibro_refs'),
+              );
+              return <FibroRef>[];
+            })
+          : Future.value(const <FibroRef>[]),
+      sources.therapy ? _readCourses() : Future.value(null),
     ]);
 
-    final analyses = sources[0] as AnalysisRecordList;
-    final fibroscans = sources[1] as FibroscanRecordList;
-    final refs = sources[2] as List<FibroRef>;
-    // null — курсы НЕ прочитались (см. [_readCourses]).
-    final courses = sources[3] as List<TreatmentCourse>?;
+    final analyses = read[0] as AnalysisRecordList;
+    final fibroscans = read[1] as FibroscanRecordList;
+    final refs = read[2] as List<FibroRef>;
+    // null — курсы НЕ прочитались (см. [_readCourses]) или модуль терапии не
+    // подключён; различаем ниже по [sources].
+    final courses = read[3] as List<TreatmentCourse>?;
 
     // Упор в потолок — по признаку выборки, а не по длине разобранного
     // списка: если хоть один документ не разобрался, длина меньше потолка,
@@ -119,7 +157,11 @@ class FollowUpRepository {
       for (final r in fibroscans)
         if (!r.voided && (r.patientId ?? '').isEmpty) r,
     ];
-    if (refs.isEmpty) failed.add('справочник стадий фиброза');
+    // Пустой справочник — сбой, только если фиброскан подключён: без модуля
+    // справочник не читали, и стадии считать не из чего.
+    if (sources.fibroscan && refs.isEmpty) {
+      failed.add('справочник стадий фиброза');
+    }
 
     final observations = collectObservations(
       analyses: analyses,
@@ -138,9 +180,12 @@ class FollowUpRepository {
     // ронять весь recall-лист — остальные задачи остаются на месте, — но
     // обязан попасть в перечень непрочитанного: иначе пустой список без
     // единой задачи SVR12 выглядит как «все контроли в срок».
-    if (courses == null) {
+    //
+    // Модуль терапии не подключён — курсы не читались (`null`), задач SVR12
+    // нет, и это не сбой.
+    if (sources.therapy && courses == null) {
       failed.add('курсы терапии (контроль SVR12)');
-    } else {
+    } else if (courses != null) {
       try {
         final points =
             <
@@ -249,6 +294,14 @@ class FollowUpList {
 /// Задачи наблюдения на сегодня. keep-alive: экран обновляется кнопкой, а
 /// пересчёт стоит нескольких запросов — дёргать его на каждую перерисовку
 /// незачем.
-final followUpTasksProvider = FutureProvider<FollowUpList>(
-  (ref) => ref.watch(followUpRepositoryProvider).tasks(),
-);
+///
+/// Источники — по модулям клиники (см. [FollowUpRepository.tasks]); смена
+/// модулей пересчитывает список.
+final followUpTasksProvider = FutureProvider<FollowUpList>((ref) {
+  final FollowUpSources sources = (
+    analyses: ref.watch(moduleOnProvider(kModAnalyses)),
+    fibroscan: ref.watch(moduleOnProvider(kModFibroscan)),
+    therapy: ref.watch(moduleOnProvider(kModTherapy)),
+  );
+  return ref.watch(followUpRepositoryProvider).tasks(sources: sources);
+});

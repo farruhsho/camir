@@ -11,9 +11,14 @@ import '../../../core/auth/clinic_types.dart';
 /// `clinic_id` во всех прочих коллекциях (см. `core/auth/clinic_scope.dart`).
 /// Id документа `clinics/{id}` — это и есть значение `clinic_id` данных клиники.
 ///
-/// Мульти-профильность: у клиники есть [type] (профиль — гематология/ЛОР/…),
+/// Мульти-профильность: у клиники есть [type] (профиль — гепатология/ЛОР/…),
 /// [subtitle] (специальность под названием в сайдбаре) и [modules] — набор
-/// включённых модулей (функций), по которому app_shell строит навигацию.
+/// РАБОТАЮЩИХ модулей (функций), по которому строятся меню, роутер и
+/// встроенные кнопки. Владелец платформы правит [storedModules].
+///
+/// Продажа: [active] (приостановка) и [paidUntil] (оплачено до) задают
+/// [access] — полный доступ, предупреждение, льготный период, только
+/// просмотр или приостановка. Те же поля проверяет firestore.rules.
 class Clinic {
   const Clinic({
     required this.id,
@@ -21,13 +26,17 @@ class Clinic {
     required this.type,
     required this.subtitle,
     required this.modules,
+    Set<String>? storedModules,
+    this.modulesVersion = kModulesSchemaVersion,
+    this.paidUntil,
+    this.paidUntilUnreadable = false,
     this.address,
     this.phone,
     this.licenseNo,
     this.stampPng,
     this.active = true,
     this.createdAt,
-  });
+  }) : storedModules = storedModules ?? modules;
 
   /// Id документа `clinics/{id}` — он же `clinic_id` в данных этой клиники.
   final String id;
@@ -39,8 +48,29 @@ class Clinic {
   /// Подзаголовок (специальность) в сайдбаре, например «Гематологический центр».
   final String subtitle;
 
-  /// Включённые модули (ключи `kMod*`). Навигация показывает ТОЛЬКО их.
+  /// РАБОТАЮЩИЕ модули (ключи `kMod*`): сохранённые, приведённые к текущей
+  /// версии схемы, плюс обязательные, минус те, чьи зависимости выключены
+  /// (см. [effectiveModules]). Навигация и встроенные функции смотрят СЮДА.
   final Set<String> modules;
+
+  /// Модули так, как их выбрал владелец (после приведения версии), — для
+  /// редактора тумблеров. Может содержать модуль с выключенной зависимостью:
+  /// редактор покажет его как «не работает без …».
+  final Set<String> storedModules;
+
+  /// Версия схемы списка модулей в документе (`modules_v`, по умолчанию 1).
+  final int modulesVersion;
+
+  /// Исключающая граница оплаты: начало дня, следующего за последним
+  /// оплаченным, по Бишкеку (см. [paidBoundaryFor]). `null` — срок не задан
+  /// (без ограничения) ИЛИ не распознан — различает [paidUntilUnreadable].
+  final DateTime? paidUntil;
+
+  /// В документе есть `paid_until`, но это не отметка времени (вписано руками
+  /// в консоли строкой или числом). Правила на таком значении отклоняют любую
+  /// запись клиники, поэтому выдать его за «без ограничения» значило бы
+  /// сказать «оплачено» там, где запись закрыта, — см. [ClinicAccess.of].
+  final bool paidUntilUnreadable;
 
   /// Реквизиты для шапки печатных бланков (все необязательные). Пока их не
   /// заполнили, бланк печатает только название и специальность — как раньше,
@@ -64,6 +94,25 @@ class Clinic {
   /// Справочный профиль клиники (метка, шаблон модулей и т.п.).
   ClinicType get typeInfo => clinicTypeFor(type);
 
+  /// Работает ли модуль [key] у этой клиники.
+  bool has(String key) => modules.contains(key);
+
+  /// Режим доступа на момент [now] (по умолчанию — сейчас).
+  ClinicAccess access([DateTime? now]) => ClinicAccess.of(
+    active: active,
+    paidUntil: paidUntil,
+    paidUntilUnreadable: paidUntilUnreadable,
+    now: now ?? DateTime.now(),
+  );
+
+  /// Через сколько режим доступа сменится сам (см. [ClinicAccess.recheckIn]).
+  Duration? accessRecheckIn([DateTime? now]) => ClinicAccess.recheckIn(
+    active: active,
+    paidUntil: paidUntil,
+    paidUntilUnreadable: paidUntilUnreadable,
+    now: now ?? DateTime.now(),
+  );
+
   factory Clinic.fromMap(Map<String, dynamic> map) {
     DateTime? readTs(dynamic v) {
       if (v is Timestamp) return v.toDate();
@@ -73,15 +122,39 @@ class Clinic {
 
     // Back-compat: клиники, заведённые ДО появления профилей (`default`,
     // `clinic-b`), не имеют полей type/subtitle/modules — подставляем
-    // гематологию (исторический профиль «Цадмир») и её шаблон модулей.
+    // гепатологию (профиль «Цадмир», см. clinicTypeFor) и её шаблон модулей.
     final typeInfo = clinicTypeFor(map['type']?.toString());
     final rawSubtitle = map['subtitle']?.toString();
     final rawModules = map['modules'];
+
+    // Приведение списка модулей к текущей схеме.
+    //  * modules_v ≥ 2 — список берётся как есть: его сохранил новый клиент.
+    //  * Старый явный список — сохранённые ключи ПЛЮС все модули версии 2:
+    //    до неё эти разделы работали у всех, и выкатка не должна отнять у
+    //    действующей клиники приёмы врача или назначения. Так же считают
+    //    правила (`modulesV2()` в firestore.rules).
+    //  * Списка нет — шаблон профиля.
+    final version = (map['modules_v'] as num?)?.toInt() ?? 1;
+    final Set<String> stored;
+    if (rawModules is List) {
+      final listed = rawModules.map((e) => e.toString()).toSet();
+      stored = version >= kModulesSchemaVersion
+          ? listed
+          : <String>{...listed, ...kModulesAddedInV2};
+    } else {
+      stored = typeInfo.modules;
+    }
 
     String? str(dynamic v) {
       final s = v?.toString().trim();
       return (s == null || s.isEmpty) ? null : s;
     }
+
+    // Явный null — «без ограничения» (так его читают и правила:
+    // `get('paid_until', null) == null`). Любое другое значение, которое не
+    // разобралось в момент времени, — нераспознанный срок, а не его отсутствие.
+    final rawPaid = map['paid_until'];
+    final paidUntil = readTs(rawPaid);
 
     return Clinic(
       id: map['id']?.toString() ?? '',
@@ -90,9 +163,11 @@ class Clinic {
       subtitle: (rawSubtitle == null || rawSubtitle.trim().isEmpty)
           ? typeInfo.subtitle
           : rawSubtitle,
-      modules: rawModules is List
-          ? rawModules.map((e) => e.toString()).toSet()
-          : typeInfo.modules,
+      modules: effectiveModules(stored),
+      storedModules: stored,
+      modulesVersion: version,
+      paidUntil: paidUntil,
+      paidUntilUnreadable: rawPaid != null && paidUntil == null,
       address: str(map['address']),
       phone: str(map['phone']),
       licenseNo: str(map['license_no']),

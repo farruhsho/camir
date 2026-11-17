@@ -25,23 +25,34 @@ final clinicsProvider = FutureProvider<List<Clinic>>(
 /// показывает название + специальность в сайдбаре и фильтрует пункты меню по
 /// включённым модулям. `null`, пока не выполнен вход / клиника не назначена.
 ///
-/// Точечный doc-get (НЕ query) — правила Firestore разрешают любому вошедшему
-/// сотруднику читать документ СВОЕЙ клиники (проверка isActive()), тогда как
-/// листинг реестра доступен только платформенному админу.
+/// Точечное чтение документа (НЕ query) — правила Firestore разрешают любому
+/// вошедшему сотруднику читать документ СВОЕЙ клиники, даже приостановленной
+/// (staffOk), тогда как листинг реестра доступен только платформенному
+/// админу.
 ///
-/// keep-alive: перечитывается через `ref.invalidate(currentClinicProvider)` —
-/// APP-агент дёргает его в auth-потоках (после входа/выхода), CLINICS-экран —
-/// после изменения модулей/типа/названия.
-final currentClinicProvider = FutureProvider<Clinic?>((ref) async {
+/// ЖИВАЯ ПОДПИСКА, а не разовое чтение: владелец платформы приостанавливает
+/// клинику, выключает модуль или продлевает оплату — и это должно дойти до
+/// уже открытых сессий сразу, а не при следующем входе. Иначе приостановленная
+/// клиника работала бы до конца дня, а только что включённый модуль не
+/// появлялся бы до перезахода.
+///
+/// keep-alive: пересоздаётся через `ref.invalidate(currentClinicProvider)`
+/// при входе, выходе и смене клиники (ClinicScope.current меняется).
+final currentClinicProvider = StreamProvider<Clinic?>((ref) {
   final id = ClinicScope.current;
-  if (id == null) return null;
-  final doc = await FirebaseFirestore.instance
+  if (id == null) return Stream<Clinic?>.value(null);
+  return FirebaseFirestore.instance
       .collection('clinics')
       .doc(id)
-      .get();
-  final data = doc.data();
-  if (!doc.exists || data == null) return null;
-  return Clinic.fromMap(<String, dynamic>{...data, 'id': doc.id});
+      .snapshots()
+      .map((doc) {
+        final data = doc.data();
+        // Нет документа (или офлайн с пустым кэшем) — «клиника неизвестна»:
+        // меню и модули без фильтра, как до появления реестра. Защита при
+        // этом не слабеет — её держат правила.
+        if (!doc.exists || data == null) return null;
+        return Clinic.fromMap(<String, dynamic>{...data, 'id': doc.id});
+      });
 });
 
 /// Управление реестром клиник в **Firestore** (коллекция `clinics`) и
@@ -56,6 +67,13 @@ final currentClinicProvider = FutureProvider<Clinic?>((ref) async {
 /// создать чужой Auth-аккаунт, не разлогинив платформенного администратора,
 /// используется ВТОРИЧНОЕ Firebase-приложение (`clinicProvisioner`). Профиль
 /// `staff/{uid}` пишется уже из ОСНОВНОЙ сессии.
+///
+/// ЖУРНАЛ — КЛИНИКИ, О КОТОРОЙ ЗАПИСЬ. Каждое `logAudit` здесь передаёт
+/// `clinicId` целевой клиники. Без него запись брала клинику ТЕКУЩЕЙ сессии
+/// владельца: переключившись в клинику C и продлив оплату клинике B, он
+/// оставлял «Оплата клиники «B»: …», «Клиника «B» приостановлена», ФИО и
+/// email её администратора в журнале C — их читал директор чужой клиники, а
+/// в журнале самой B следа не было. Сторож — test/clinic_modules_test.dart.
 class ClinicsRepository {
   ClinicsRepository(this._db, this._auth);
 
@@ -92,7 +110,10 @@ class ClinicsRepository {
   ///
   /// [type] — ключ профиля из `kClinicTypes`; вместе с ним сохраняются
   /// подзаголовок специальности и ШАБЛОН включённых модулей этого профиля
-  /// (дальше модули можно точечно менять через [setModules]).
+  /// (дальше модули можно точечно менять через [setModules]). `modules_v`
+  /// пишется сразу: без него список прочитали бы как старый и включили бы
+  /// поверх шаблона все модули версии 2 — глазная клиника получила бы
+  /// гепатологию.
   Future<String> create({required String name, required String type}) async {
     final normName = name.trim();
     final typeInfo = clinicTypeFor(type);
@@ -100,7 +121,7 @@ class ClinicsRepository {
       'name': normName,
       'type': typeInfo.key,
       'subtitle': typeInfo.subtitle,
-      'modules': _orderedModules(typeInfo.modules),
+      ..._modulesFields(typeInfo.modules, null),
       'active': true,
       'created_at': FieldValue.serverTimestamp(),
       'created_by': _auth.currentUser?.uid,
@@ -111,6 +132,8 @@ class ClinicsRepository {
       entityId: ref.id,
       action: 'create',
       summary: 'Создана клиника «$normName» (${typeInfo.label})',
+      // Журнал той клиники, о которой запись, — см. описание класса.
+      clinicId: ref.id,
     );
     return ref.id;
   }
@@ -186,10 +209,12 @@ class ClinicsRepository {
       final oldKey = clinicTypeFor(snap.data()?['type']?.toString()).key;
       final typeInfo = clinicTypeFor(type);
       if (typeInfo.key != oldKey) {
+        final fields = _modulesFields(typeInfo.modules, snap.data());
         data['type'] = typeInfo.key;
         data['subtitle'] = typeInfo.subtitle;
-        data['modules'] = _orderedModules(typeInfo.modules);
+        data.addAll(fields);
         changes['type'] = typeInfo.key;
+        changes['modules'] = fields['modules'];
         parts.add('тип: ${typeInfo.label} (модули сброшены на шаблон)');
       }
     }
@@ -203,39 +228,61 @@ class ClinicsRepository {
       action: 'update',
       summary: 'Изменена клиника — ${parts.join('; ')}',
       changes: changes,
+      clinicId: id,
     );
   }
 
   /// Точечно включает/выключает модули клиники (тумблеры экрана «Клиники»).
+  ///
+  /// [modules] — выбор владельца (редактор работает по `storedModules`).
+  /// Ключи, которых этот клиент не знает, сохраняются из документа — см.
+  /// [_modulesFields]. Аудит пишет РАЗНИЦУ («включены …; выключены …»):
+  /// полный список из двадцати модулей в журнале не читается.
+  ///
+  /// Ничего не изменилось — ничего не пишем.
   Future<void> setModules(String id, Set<String> modules) async {
-    final ordered = _orderedModules(modules);
+    final snap = await _clinics.doc(id).get();
+    final current = snap.data();
+    final fields = _modulesFields(modules, current);
+    final before = _storedOf(id, current);
+    final after = (fields['modules'] as List<String>).toSet();
+    final diff = _modulesDiff(before, after);
+    if (diff == null) return;
     await _clinics.doc(id).update(<String, dynamic>{
-      'modules': ordered,
+      ...fields,
       'updated_by': _auth.currentUser?.uid,
       'updated_at': FieldValue.serverTimestamp(),
     });
-    final labels = ordered.map((m) => kModuleLabels[m] ?? m).join(', ');
     await logAudit(
       module: 'clinics',
       entity: 'clinic',
       entityId: id,
       action: 'update',
-      summary: labels.isEmpty
-          ? 'Модули клиники: все выключены'
-          : 'Модули клиники: $labels',
-      changes: <String, dynamic>{'modules': ordered},
+      summary: 'Модули клиники${_nameOf(current)}: $diff',
+      changes: <String, dynamic>{'modules': fields['modules']},
+      clinicId: id,
     );
   }
 
-  /// Набор модулей → список в каноническом порядке [kAllModules] (стабильный
-  /// вид в Firestore/аудите; неизвестные ключи отбрасываются).
-  List<String> _orderedModules(Set<String> modules) =>
-      kAllModules.where(modules.contains).toList();
-
-  /// Активирует / деактивирует клинику (флаг `active`). Данные сохраняются.
-  Future<void> setActive(String id, bool active) async {
+  /// «Привести к шаблону профиля»: модули клиники становятся шаблоном её
+  /// текущего профиля (как при создании). Ключи, неизвестные этому клиенту,
+  /// сохраняются — см. [_modulesFields].
+  ///
+  /// Возвращает `false`, если модули уже совпадают с шаблоном (ничего не
+  /// записано).
+  Future<bool> applyTemplate(String id) async {
+    final snap = await _clinics.doc(id).get();
+    final current = snap.data();
+    if (!snap.exists || current == null) {
+      throw const ClinicException('Клиника не найдена в реестре.');
+    }
+    final typeInfo = clinicTypeFor(current['type']?.toString());
+    final fields = _modulesFields(typeInfo.modules, current);
+    final after = (fields['modules'] as List<String>).toSet();
+    final diff = _modulesDiff(_storedOf(id, current), after);
+    if (diff == null) return false;
     await _clinics.doc(id).update(<String, dynamic>{
-      'active': active,
+      ...fields,
       'updated_by': _auth.currentUser?.uid,
       'updated_at': FieldValue.serverTimestamp(),
     });
@@ -243,11 +290,174 @@ class ClinicsRepository {
       module: 'clinics',
       entity: 'clinic',
       entityId: id,
-      action: 'status_change',
-      summary: active ? 'Клиника активирована' : 'Клиника деактивирована',
-      changes: <String, dynamic>{'active': active},
+      action: 'update',
+      summary:
+          'Модули клиники${_nameOf(current)} приведены к шаблону '
+          '«${typeInfo.label}»: $diff',
+      changes: <String, dynamic>{'modules': fields['modules']},
+      clinicId: id,
+    );
+    return true;
+  }
+
+  /// «Оплачено по»: [lastPaidDay] — последний оплаченный день ВКЛЮЧИТЕЛЬНО
+  /// (так его выбирает владелец), `null` — без ограничения (поле удаляется).
+  ///
+  /// В документ пишется ИСКЛЮЧАЮЩАЯ граница — начало следующего дня ПО
+  /// БИШКЕКУ ([paidBoundaryFor]), Timestamp. Так её сравнивают и правила
+  /// (`request.time < paid_until + льготные дни`), и [ClinicAccess.of]:
+  /// «оплачено по 30.11» = работает до 01.12 00:00 по Бишкеку. Хранить сам
+  /// последний день было бы неоднозначно: правило не знает, до какого часа
+  /// этого дня клиника оплачена.
+  ///
+  /// Раньше граница была полуночью по поясу УСТРОЙСТВА владельца: из
+  /// браузера в UTC она уезжала на 06:00 по Бишкеку, и в последний день
+  /// льготы правила с утра отклоняли запись, а клиника до полуночи видела
+  /// «льготный период». Из [lastPaidDay] берутся только год, месяц и день.
+  Future<void> setPaidUntil(String id, DateTime? lastPaidDay) async {
+    final boundary = lastPaidDay == null ? null : paidBoundaryFor(lastPaidDay);
+    final snap = await _clinics.doc(id).get();
+    final current = snap.data();
+    final raw = current?['paid_until'];
+    final wasBoundary = raw is Timestamp ? raw.toDate() : null;
+    // Сравниваем с сырым полем, а не с разобранным: значение, вписанное
+    // руками в консоли не тем типом, разбирается в null — и выбор «без
+    // ограничения» иначе оставил бы мусор, на котором споткнутся правила.
+    final same = boundary == null
+        ? raw == null
+        : wasBoundary != null && wasBoundary.isAtSameMomentAs(boundary);
+    if (same) return;
+    await _clinics.doc(id).update(<String, dynamic>{
+      'paid_until': boundary == null
+          ? FieldValue.delete()
+          : Timestamp.fromDate(boundary),
+      'updated_by': _auth.currentUser?.uid,
+      'updated_at': FieldValue.serverTimestamp(),
+    });
+    // Дата — по Бишкеку, а не `граница - 1 день` в поясе устройства: иначе
+    // владелец в UTC записал бы в журнал «по 29.11» вместо «по 30.11».
+    String describe(DateTime? b) =>
+        b == null ? 'без ограничения' : 'по ${_dmy(lastPaidDayOf(b))}';
+    final wasText = raw != null && wasBoundary == null
+        ? 'нераспознанное значение'
+        : describe(wasBoundary);
+    await logAudit(
+      module: 'clinics',
+      entity: 'clinic',
+      entityId: id,
+      action: 'update',
+      summary:
+          'Оплата клиники${_nameOf(current)}: $wasText → '
+          '${describe(boundary)}',
+      changes: <String, dynamic>{
+        // Последний оплаченный день — по-человечески; граница — в документе.
+        'paid_until': lastPaidDay == null ? null : _iso(lastPaidDay),
+      },
+      clinicId: id,
     );
   }
+
+  /// Активирует / приостанавливает клинику (флаг `active`). Данные
+  /// сохраняются; у приостановленной клиники сотрудники не работают (правила
+  /// закрывают им чтение и запись), владелец платформы — работает.
+  /// [name] — только для понятной строки журнала.
+  Future<void> setActive(String id, bool active, {String? name}) async {
+    await _clinics.doc(id).update(<String, dynamic>{
+      'active': active,
+      'updated_by': _auth.currentUser?.uid,
+      'updated_at': FieldValue.serverTimestamp(),
+    });
+    final who = (name == null || name.trim().isEmpty)
+        ? ''
+        : ' «${name.trim()}»';
+    await logAudit(
+      module: 'clinics',
+      entity: 'clinic',
+      entityId: id,
+      action: 'status_change',
+      summary: active
+          ? 'Клиника$who снова работает'
+          : 'Клиника$who приостановлена: сотрудники не могут работать, '
+                'данные сохранены',
+      changes: <String, dynamic>{'active': active},
+      clinicId: id,
+    );
+  }
+
+  /// Поля модулей для записи в документ клиники.
+  ///
+  /// * Ключи этого клиента — в каноническом порядке [kAllModules], вместе с
+  ///   обязательными ([kCoreModules]).
+  /// * Ключи, которых этот клиент НЕ знает (устаревший `catalog`, модули
+  ///   будущих версий), берутся из [current] документа как есть. Раньше они
+  ///   отбрасывались, и сохранение тумблеров из закешированной старой сборки
+  ///   молча выключило бы модули, о которых она не знает.
+  /// * `modules_v` — версия этого клиента, но не ниже уже записанной.
+  ///   Понизить её значило бы заставить более новую сборку снова
+  ///   «доприбавить» модули своей версии — включить то, что владелец там
+  ///   выключил. Чужие ключи при этом сохранены, так что список для неё
+  ///   остаётся верным.
+  Map<String, dynamic> _modulesFields(
+    Set<String> known,
+    Map<String, dynamic>? current,
+  ) {
+    final chosen = <String>{...known, ...kCoreModules};
+    final raw = current?['modules'];
+    final foreign = <String>{
+      if (raw is List)
+        for (final e in raw)
+          if (!kAllModules.contains(e.toString())) e.toString(),
+    };
+    final rawV = current?['modules_v'];
+    final v = rawV is num ? rawV.toInt() : 0;
+    return <String, dynamic>{
+      'modules': <String>[...kAllModules.where(chosen.contains), ...foreign],
+      'modules_v': v > kModulesSchemaVersion ? v : kModulesSchemaVersion,
+      // Метка «состав модулей записан этой сборкой». Правила требуют её при
+      // любой смене состава: старая открытая вкладка, не знающая про
+      // modules_v, иначе записала бы список без модулей версии 2 — и у
+      // клиники молча выключились бы четырнадцать модулей.
+      'modules_at': FieldValue.serverTimestamp(),
+    };
+  }
+
+  /// Модули так, как их читает клиент (приведение старой схемы — в
+  /// [Clinic.fromMap]): база для разницы в журнале.
+  Set<String> _storedOf(String id, Map<String, dynamic>? data) =>
+      Clinic.fromMap(<String, dynamic>{...?data, 'id': id}).storedModules;
+
+  /// «включены — «А», «Б»; выключены — «В»» по известным модулям или `null`,
+  /// если состав не изменился.
+  String? _modulesDiff(Set<String> before, Set<String> after) {
+    String names(Iterable<String> keys) =>
+        keys.map((k) => '«${kModuleLabels[k] ?? k}»').join(', ');
+    final on = kAllModules.where(
+      (k) => after.contains(k) && !before.contains(k),
+    );
+    final off = kAllModules.where(
+      (k) => before.contains(k) && !after.contains(k),
+    );
+    if (on.isEmpty && off.isEmpty) return null;
+    return <String>[
+      if (on.isNotEmpty) 'включены — ${names(on)}',
+      if (off.isNotEmpty) 'выключены — ${names(off)}',
+    ].join('; ');
+  }
+
+  /// Название клиники в кавычках с ведущим пробелом — для строки журнала
+  /// (пусто, если названия нет).
+  String _nameOf(Map<String, dynamic>? data) {
+    final n = data?['name']?.toString().trim() ?? '';
+    return n.isEmpty ? '' : ' «$n»';
+  }
+
+  static String _two(int v) => v.toString().padLeft(2, '0');
+
+  static String _dmy(DateTime d) =>
+      '${_two(d.day)}.${_two(d.month)}.${d.year.toString().padLeft(4, '0')}';
+
+  static String _iso(DateTime d) =>
+      '${d.year.toString().padLeft(4, '0')}-${_two(d.month)}-${_two(d.day)}';
 
   /// Заводит ПЕРВОГО администратора клиники [clinicId] — клинического
   /// супер-админа (`is_superuser: true`, `is_platform_admin: false`), чьи данные
@@ -310,6 +520,9 @@ class ClinicsRepository {
         entityId: uid,
         action: 'create',
         summary: 'Заведён администратор клиники «$normName» ($normEmail)',
+        // ФИО и email администратора — в журнал ЕГО клиники, а не той, где
+        // сейчас сидит владелец.
+        clinicId: clinicId,
       );
     } on FirebaseAuthException catch (e) {
       throw ClinicException(_mapAuthError(e));

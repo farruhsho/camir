@@ -1,8 +1,11 @@
 import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../../../core/auth/module_access.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../../core/auth/clinic_types.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/formatters.dart';
 import '../../../core/widgets/async_value_widget.dart';
@@ -75,22 +78,32 @@ class DashboardScreen extends ConsumerWidget {
                         const SizedBox(height: 12),
                       ],
                       KpiGrid(cards: _kpiCards(d)),
-                      const SizedBox(height: 16),
-                      _RevenueChartCard(
-                        days: d.last7,
-                        failed: d.failed(DashboardRepository.sRevenue),
-                      ),
-                      const SizedBox(height: 16),
-                      _MethodsCard(data: d),
-                      const SizedBox(height: 16),
-                      _VisitsCard(data: d),
-                      const SizedBox(height: 16),
-                      _InventoryCard(
-                        low: d.inventoryLowCount,
-                        expiring: d.inventoryExpiryCount,
-                        failed: d.failed(DashboardRepository.sInventory),
-                        onTap: () => context.go('/inventory'),
-                      ),
+                      // Карточки выключенных модулей не рисуются вовсе:
+                      // их данные не запрашивались (см. offModules), и
+                      // пустой график или «Сегодня приёмов ещё не было»
+                      // утверждали бы то, чего никто не проверял.
+                      if (!d.off(kModPayments)) ...[
+                        const SizedBox(height: 16),
+                        _RevenueChartCard(
+                          days: d.last7,
+                          failed: d.failed(DashboardRepository.sRevenue),
+                        ),
+                        const SizedBox(height: 16),
+                        _MethodsCard(data: d),
+                      ],
+                      if (!d.off(kModReception)) ...[
+                        const SizedBox(height: 16),
+                        _VisitsCard(data: d),
+                      ],
+                      if (!d.off(kModInventory)) ...[
+                        const SizedBox(height: 16),
+                        _InventoryCard(
+                          low: d.inventoryLowCount,
+                          expiring: d.inventoryExpiryCount,
+                          failed: d.failed(DashboardRepository.sInventory),
+                          onTap: () => context.go('/inventory'),
+                        ),
+                      ],
                     ],
                   ),
                 ),
@@ -125,69 +138,78 @@ List<Widget> _kpiCards(DashboardData data) {
   // Значение раздела, который не загрузился.
   String money(num v, String section) => data.failed(section) ? '—' : _som(v);
 
+  // Плитки выключенного модуля не показываются: ни «0 сом», ни прочерк —
+  // клиника эту функцию не подключала, данных по ней нет и быть не может.
+  final paymentsOn = !data.off(kModPayments);
+
   return <Widget>[
-    KpiCard(
-      icon: Icons.payments_outlined,
-      // ПРИХОД, а не «оплаченное»: та же величина, что «Приход» в отчёте за
-      // период. С экраном кассы совпадает, пока смена за день одна: касса
-      // при открытой смене показывает смену, а дашборд — весь день. Раньше здесь
-      // показывалась сумма только неотменённых платежей, а «Чистая выручка»
-      // ниже считалась от ВАЛОВОГО прихода минус возвраты — две разные базы
-      // рядом. Директор видел «3 000», кассир за тот же день «8 000», и
-      // сверить их было нельзя.
-      value: money(data.grossToday, DashboardRepository.sRevenue),
-      label: 'Приход сегодня',
-      accent: true,
-    ),
-    // Эти три показателя тоже считаются из выручки и кассы. Плашка внизу
-    // обещает дословно: «показатели по этим разделам помечены прочерком —
-    // это НЕ ноль», а прочерк стоял только у прихода: остальные печатали
-    // число по непрочитанным данным и тем самым обесценивали саму плашку.
-    // Остаток в кассе считается и из платежей с возвратами дня (CashSummary),
-    // а не только из смены и изъятий: при упавшей выручке он выходил
-    // заниженным ровно на непрочитанный приход, хотя касса «загрузилась».
-    KpiCard(
-      icon: Icons.account_balance_wallet_outlined,
-      value: data.failed(DashboardRepository.sRevenue)
-          ? '—'
-          : money(data.inDrawer, DashboardRepository.sCash),
-      label: data.hasOpenShift ? 'В кассе (наличные)' : 'Наличные за день',
-    ),
-    KpiCard(
-      icon: Icons.receipt_long_outlined,
-      value: data.failed(DashboardRepository.sRevenue)
-          ? '—'
-          : formatInt(data.paymentsCountToday),
-      label: 'Платежей',
-    ),
-    KpiCard(
-      icon: Icons.calculate_outlined,
-      value: money(data.averageCheck, DashboardRepository.sRevenue),
-      label: 'Средний чек',
-    ),
+    if (paymentsOn) ...[
+      KpiCard(
+        icon: Icons.payments_outlined,
+        // ПРИХОД, а не «оплаченное»: та же величина, что «Приход» в отчёте за
+        // период. С экраном кассы совпадает, пока смена за день одна: касса
+        // при открытой смене показывает смену, а дашборд — весь день. Раньше здесь
+        // показывалась сумма только неотменённых платежей, а «Чистая выручка»
+        // ниже считалась от ВАЛОВОГО прихода минус возвраты — две разные базы
+        // рядом. Директор видел «3 000», кассир за тот же день «8 000», и
+        // сверить их было нельзя.
+        value: money(data.grossToday, DashboardRepository.sRevenue),
+        label: 'Приход сегодня',
+        accent: true,
+      ),
+      // Эти три показателя тоже считаются из выручки и кассы. Плашка внизу
+      // обещает дословно: «показатели по этим разделам помечены прочерком —
+      // это НЕ ноль», а прочерк стоял только у прихода: остальные печатали
+      // число по непрочитанным данным и тем самым обесценивали саму плашку.
+      // Остаток в кассе считается и из платежей с возвратами дня (CashSummary),
+      // а не только из смены и изъятий: при упавшей выручке он выходил
+      // заниженным ровно на непрочитанный приход, хотя касса «загрузилась».
+      KpiCard(
+        icon: Icons.account_balance_wallet_outlined,
+        value: data.failed(DashboardRepository.sRevenue)
+            ? '—'
+            : money(data.inDrawer, DashboardRepository.sCash),
+        label: data.hasOpenShift ? 'В кассе (наличные)' : 'Наличные за день',
+      ),
+      KpiCard(
+        icon: Icons.receipt_long_outlined,
+        value: data.failed(DashboardRepository.sRevenue)
+            ? '—'
+            : formatInt(data.paymentsCountToday),
+        label: 'Платежей',
+      ),
+      KpiCard(
+        icon: Icons.calculate_outlined,
+        value: money(data.averageCheck, DashboardRepository.sRevenue),
+        label: 'Средний чек',
+      ),
+    ],
     KpiCard(
       icon: Icons.person_add_alt_1_outlined,
       value: count(data.newPatientsToday),
       label: 'Новых пациентов',
       trend: '∑ ${count(data.totalPatients)}',
     ),
-    KpiCard(
-      icon: Icons.event_available_outlined,
-      value: data.failed(DashboardRepository.sVisits)
-          ? '—'
-          : formatInt(data.visitsCountToday),
-      label: 'Приёмов',
-    ),
-    KpiCard(
-      icon: Icons.bloodtype_outlined,
-      value: count(data.analysesToday),
-      label: 'Анализов',
-    ),
-    KpiCard(
-      icon: Icons.monitor_heart_outlined,
-      value: count(data.fibroscanToday),
-      label: 'Фибросканов',
-    ),
+    if (!data.off(kModReception))
+      KpiCard(
+        icon: Icons.event_available_outlined,
+        value: data.failed(DashboardRepository.sVisits)
+            ? '—'
+            : formatInt(data.visitsCountToday),
+        label: 'Приёмов',
+      ),
+    if (!data.off(kModAnalyses))
+      KpiCard(
+        icon: Icons.bloodtype_outlined,
+        value: count(data.analysesToday),
+        label: 'Анализов',
+      ),
+    if (!data.off(kModFibroscan))
+      KpiCard(
+        icon: Icons.monitor_heart_outlined,
+        value: count(data.fibroscanToday),
+        label: 'Фибросканов',
+      ),
   ];
 }
 
@@ -366,13 +388,16 @@ class _MethodsCard extends StatelessWidget {
 }
 
 /// «Приёмы сегодня»: количество по статусам приёма.
-class _VisitsCard extends StatelessWidget {
+class _VisitsCard extends ConsumerWidget {
   const _VisitsCard({required this.data});
 
   final DashboardData data;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
+    // Без кассы стадии оплаты нет: «ждёт оплаты» там значит просто
+    // «зарегистрирован», а «Оплачено» всегда было бы нулём.
+    final paymentsOn = ref.watch(moduleOnProvider(kModPayments));
     return AppCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -393,14 +418,15 @@ class _VisitsCard extends StatelessWidget {
               spacing: 8,
               runSpacing: 8,
               children: [
-                for (final st in const [
+                for (final st in [
                   kVisitAwaitingPayment,
-                  kVisitPaid,
+                  if (paymentsOn) kVisitPaid,
                   kVisitDone,
                 ])
                   Pill(
                     label:
-                        '${kVisitStatusLabels[st]}: ${data.visitsByStatus[st] ?? 0}',
+                        '${st == kVisitAwaitingPayment && !paymentsOn ? 'Зарегистрирован' : kVisitStatusLabels[st]}: '
+                        '${data.visitsByStatus[st] ?? 0}',
                   ),
               ],
             ),

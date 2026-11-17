@@ -116,6 +116,15 @@ class AuditRepository {
 ///
 /// [action]: create|update|delete|void|refund|status_change|role_change|
 /// disable|archive.
+///
+/// [clinicId] — в журнал КАКОЙ клиники запись; по умолчанию — клиники
+/// текущей сессии ([ClinicScope.current]). Указывать явно, когда действие
+/// касается другой клиники: владелец платформы продлевает оплату,
+/// приостанавливает или заводит администратора клинике B, сидя в клинике C.
+/// Раньше такие записи («Оплата клиники «B»: …», ФИО и email её
+/// администратора) ложились в журнал C — их читал директор чужой клиники,
+/// а в журнале самой B следа не оставалось. Правило `audit create` владельца
+/// пускает в журнал любой клиники (`createSameClinic() || isPlatform()`).
 Future<void> logAudit({
   required String module,
   required String entity,
@@ -123,13 +132,14 @@ Future<void> logAudit({
   required String action,
   String? summary,
   Map<String, dynamic>? changes,
+  String? clinicId,
 }) async {
   try {
     final db = FirebaseFirestore.instance;
     final uid = FirebaseAuth.instance.currentUser?.uid;
     final name = await _resolveName(db, uid);
     await db.collection('audit').add(<String, dynamic>{
-      'clinic_id': ClinicScope.current,
+      'clinic_id': clinicId ?? ClinicScope.current,
       'module': module,
       'entity': entity,
       if (entityId != null && entityId.isNotEmpty) 'entity_id': entityId,

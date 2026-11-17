@@ -28,7 +28,7 @@ import {
   uploadBytes,
   deleteObject,
 } from 'firebase/storage';
-import { doc, setDoc, setLogLevel } from 'firebase/firestore';
+import { doc, setDoc, setLogLevel, Timestamp } from 'firebase/firestore';
 
 setLogLevel('error');
 
@@ -79,6 +79,69 @@ const STAFF = {
     disabled: true,
     permissions: ['attachments.read', 'attachments.write'],
   },
+  // Клиники с модулем, приостановкой и оплатой — см. блок в конце файла.
+  st_doc_noatt: {
+    clinic_id: 'st-noatt',
+    role: 'Врач',
+    permissions: ['attachments.read', 'attachments.write'],
+  },
+  st_doc_v1: {
+    clinic_id: 'st-v1',
+    role: 'Врач',
+    permissions: ['attachments.read', 'attachments.write'],
+  },
+  st_doc_off: {
+    clinic_id: 'st-off',
+    role: 'Врач',
+    permissions: ['attachments.read', 'attachments.write'],
+  },
+  st_doc_late: {
+    clinic_id: 'st-late',
+    role: 'Врач',
+    permissions: ['attachments.read', 'attachments.write'],
+  },
+  st_doc_paid: {
+    clinic_id: 'st-paid',
+    role: 'Врач',
+    permissions: ['attachments.read', 'attachments.write'],
+  },
+  st_root_late: {
+    clinic_id: 'st-late',
+    role: 'Супер-админ',
+    is_superuser: true,
+    permissions: [],
+  },
+  st_platform_off: {
+    clinic_id: 'st-off',
+    role: 'Владелец платформы',
+    is_superuser: true,
+    is_platform_admin: true,
+    permissions: [],
+  },
+};
+
+const DAY_MS = 864e5;
+const tsIn = (days) => Timestamp.fromDate(new Date(Date.now() + days * DAY_MS));
+
+/// Клиники для проверки модуля «Вложения», приостановки и оплаты. Префикс
+/// `st-` — по той же причине, что и у сотрудников: база эмулятора общая с
+/// rules.test.js, и clinic-a/clinic-b трогать нельзя.
+const ST_CLINICS = {
+  'st-noatt': {
+    name: 'Без вложений',
+    modules_v: 2,
+    modules: ['patients', 'reception', 'payments', 'encounters', 'analyses'],
+  },
+  // Старый список без modules_v: «вложения» — модуль версии 2, включены.
+  'st-v1': { name: 'Старый список', modules: ['patients', 'reception'] },
+  'st-off': { name: 'Приостановлена', active: false },
+  'st-late': { name: 'Просрочена', paid_until: tsIn(-10) },
+  'st-paid': {
+    name: 'Оплачена',
+    modules_v: 2,
+    modules: ['patients', 'attachments'],
+    paid_until: tsIn(30),
+  },
 };
 
 let testEnv;
@@ -113,6 +176,9 @@ before(async () => {
     for (const [uid, data] of Object.entries(STAFF)) {
       await setDoc(doc(db, 'staff', uid), data);
     }
+    for (const [id, data] of Object.entries(ST_CLINICS)) {
+      await setDoc(doc(db, 'clinics', id), data);
+    }
   });
 
   // Готовый файл для проверок чтения и удаления.
@@ -122,6 +188,9 @@ before(async () => {
     await uploadBytes(ref(s, pathOf(CLINIC_A, 'pat-1', 'att-del')), pdf, meta);
     await uploadBytes(ref(s, pathOf(CLINIC_A, 'pat-1', 'att-del2')), pdf, meta);
     await uploadBytes(ref(s, pathOf(CLINIC_A, 'pat-1', 'att-upd')), pdf, meta);
+    for (const c of Object.keys(ST_CLINICS)) {
+      await uploadBytes(ref(s, pathOf(c, 'pat-1', 'att-r')), pdf, meta);
+    }
   });
 });
 
@@ -277,5 +346,47 @@ describe('Storage: вложения к карте пациента', () => {
       deployed.emulators.storage,
       'эмулятор Storage должен быть объявлен, иначе правила не загрузятся',
     );
+  });
+});
+
+describe('Storage: модуль «Вложения», приостановка и оплата клиники', () => {
+  // Карточка вложения закрыта в firestore.rules — но без той же проверки
+  // здесь файл по прямой ссылке оставался бы доступен.
+  const fileOf = (uid, clinic, id = 'att-r') =>
+    ref(storageOf(uid), pathOf(clinic, 'pat-1', id));
+
+  it('выключенный модуль закрывает файлы: ни чтения, ни загрузки', async () => {
+    await assertFails(getBytes(fileOf('st_doc_noatt', 'st-noatt')));
+    await assertFails(
+      uploadBytes(fileOf('st_doc_noatt', 'st-noatt', 'att-new'), pdf, meta),
+    );
+    // Зеркало: модуль включён, оплачено.
+    await assertSucceeds(getBytes(fileOf('st_doc_paid', 'st-paid')));
+    await assertSucceeds(
+      uploadBytes(fileOf('st_doc_paid', 'st-paid', 'att-new'), pdf, meta),
+    );
+  });
+
+  it('старый список модулей без modules_v: вложения включены', async () => {
+    await assertSucceeds(getBytes(fileOf('st_doc_v1', 'st-v1')));
+  });
+
+  it('приостановленная клиника: ни чтения, ни загрузки', async () => {
+    await assertFails(getBytes(fileOf('st_doc_off', 'st-off')));
+    await assertFails(
+      uploadBytes(fileOf('st_doc_off', 'st-off', 'att-new'), pdf, meta),
+    );
+  });
+
+  it('после льготного окна: файл открывается, загрузки и удаления нет', async () => {
+    await assertSucceeds(getBytes(fileOf('st_doc_late', 'st-late')));
+    await assertFails(
+      uploadBytes(fileOf('st_doc_late', 'st-late', 'att-new'), pdf, meta),
+    );
+    await assertFails(deleteObject(fileOf('st_root_late', 'st-late')));
+  });
+
+  it('владелец платформы не блокируется приостановкой своей клиники', async () => {
+    await assertSucceeds(getBytes(fileOf('st_platform_off', 'st-off')));
   });
 });

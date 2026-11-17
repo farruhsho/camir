@@ -196,6 +196,24 @@ class PeriodReport {
       paidRevenue == 0 ? 1 : (paidRevenue - unlinkedRevenue) / paidRevenue;
 }
 
+/// Подписи статусов приёма для отчёта.
+///
+/// Без «Кассы» приём создаётся в `awaiting_payment` и закрывается «Завершить»
+/// прямо оттуда: оплаты в этой системе никто не ждёт. Регистратура
+/// (`VisitTile`) и дашборд поэтому пишут «Зарегистрирован». Отчёт этого не
+/// делал: в таблице «Приёмы по статусам» и в выгрузке xlsx стояла строка
+/// «Ожидает оплаты: N». Файл уходит из системы, и директор или бухгалтер
+/// читал её как неоплаченные приёмы, то есть как долг, хотя кассы в системе
+/// нет. Подпись «Оплачено» не меняется: такие приёмы действительно оплатили,
+/// пока касса ещё работала.
+Map<String, String> visitStatusLabelsFor({required bool paymentsOn}) =>
+    paymentsOn
+    ? kVisitStatusLabels
+    : <String, String>{
+        ...kVisitStatusLabels,
+        kVisitAwaitingPayment: 'Зарегистрирован',
+      };
+
 /// Собирает отчёт за период.
 ///
 /// [payments] — платежи, СОЗДАННЫЕ в периоде; [refunds] — платежи, ВОЗВРАЩЁННЫЕ
@@ -220,6 +238,10 @@ PeriodReport buildPeriodReport({
   /// отчёте её не было вовсе — строка «Скидки за период» показывала только то,
   /// что раздали прямой оплатой.
   List<Invoice> invoices = const <Invoice>[],
+
+  /// Работает ли у клиники «Касса». Нужен ради подписи статуса приёма, см.
+  /// [visitStatusLabelsFor].
+  bool paymentsOn = true,
 }) {
   final paid = payments.where((p) => !p.isRefunded).toList();
   final liveInvoices = invoices.where((i) => !i.isCancelled).toList();
@@ -379,7 +401,10 @@ PeriodReport buildPeriodReport({
           amount: e.value.amount,
         ),
     ]..sort((a, b) => b.amount.compareTo(a.amount)),
-    visitsByStatus: countLines(visitStatuses, kVisitStatusLabels),
+    visitsByStatus: countLines(
+      visitStatuses,
+      visitStatusLabelsFor(paymentsOn: paymentsOn),
+    ),
     ordersByStatus: countLines(orderStatuses, kOrderStatusLabels),
     encountersByDoctor: [
       for (final e in doctors.entries)

@@ -7,8 +7,10 @@ import '../../features/auth/domain/auth_user.dart';
 import '../../features/clinics/data/clinics_repository.dart';
 import '../../features/clinics/domain/clinic.dart';
 import '../../features/patients/application/search_index_healer.dart';
+import '../auth/clinic_scope.dart';
 import '../auth/clinic_session.dart';
 import '../auth/clinic_types.dart';
+import '../auth/module_access.dart';
 import '../theme/app_colors.dart';
 import '../theme/app_typography.dart';
 import 'cadmir_logo.dart';
@@ -239,32 +241,94 @@ const kAppDestinations = <AppDestination>[
 ];
 
 /// Карта «маршрут → ключ модуля клиники» — ЕДИНЫЙ источник и для фильтрации
-/// меню (AppShell), и для module-гарда роутера (router.dart). Маршруты БЕЗ
-/// записи здесь (/staff, /clinics) — структурные: гейтятся только правами и не
-/// отключаются модулями клиники. Оба справочника (/analysis-types и
-/// /fibroscan-refs) — один модуль «Справочники» ([kModCatalog]).
+/// меню (AppShell), и для гарда роутера (router.dart). Здесь КАЖДЫЙ маршрут
+/// оболочки, кроме структурных ([kStructuralRoutes]); полноту проверяет
+/// test/route_modules_guard_test.dart.
+///
+/// Справочник следует за своим модулем: виды анализов — за «Лабораторией»,
+/// пороги фиброскана — за «Фибросканом», МКБ — за «Картотекой». Раньше оба
+/// справочника были отдельным модулем «Справочники», а половина разделов
+/// (долги, отчёты, назначения…) модуля не имела вовсе — выключить их клинике
+/// было нельзя.
 const Map<String, String> kRouteModule = <String, String>{
   '/dashboard': kModDashboard,
   '/reception': kModReception,
-  '/patients': kModPatients,
-  '/analyses': kModAnalyses,
-  '/fibroscan': kModFibroscan,
-  '/inventory': kModInventory,
+  '/cabinets': kModCabinets,
+  '/board': kModCabinets,
   '/payments': kModPayments,
   '/cash-history': kModPayments,
+  '/debts': kModDebts,
+  '/payroll': kModPayroll,
+  '/reports': kModReports,
+  '/orders': kModOrders,
+  '/followup': kModFollowup,
+  '/notices': kModNotices,
+  '/devices': kModDevices,
+  '/fibroscan': kModFibroscan,
+  '/fibroscan-refs': kModFibroscan,
+  '/analyses': kModAnalyses,
+  '/analysis-types': kModAnalyses,
+  '/inventory': kModInventory,
   '/audit': kModAudit,
-  '/analysis-types': kModCatalog,
-  '/fibroscan-refs': kModCatalog,
+  '/patients': kModPatients,
+  '/icd': kModPatients,
 };
+
+/// Структурные маршруты оболочки: управление персоналом, реестр клиник и
+/// своя подпись. Модулями не отключаются — гейтятся только правами.
+const Set<String> kStructuralRoutes = <String>{
+  '/staff',
+  '/clinics',
+  '/my-signature',
+};
+
+/// Маршруты оболочки, которых нет в меню, и права на них (любое из; пусто —
+/// любому вошедшему).
+///
+/// ЗАЧЕМ. Гард роутера раньше перебирал только [kAppDestinations], и
+/// '/cash-history' с '/board' по прямой ссылке открывались всегда — без
+/// проверки и прав, и модуля. Табло читает вызовы дня — то же право, что у
+/// кабинетов; история кассы — право кассы.
+const Map<String, List<String>> kOffMenuRoutePermissions =
+    <String, List<String>>{
+      '/board': <String>['visits.read'],
+      '/cash-history': <String>['payments.read'],
+      '/my-signature': <String>[],
+    };
 
 /// Разрешён ли [route] модулями активной клиники. [modules] == null означает
 /// «документ клиники ещё не загружен» — модульный фильтр НЕ применяем (ведём
-/// себя как раньше, чтобы навигация не мигала на время загрузки).
+/// себя как раньше, чтобы навигация не мигала на время загрузки; так же
+/// считает `moduleOnProvider`). Граница от этого не слабеет: коллекции
+/// выключенного модуля закрыты в firestore.rules.
 bool routeEnabledForModules(String route, Set<String>? modules) {
   final module = kRouteModule[route];
   if (module == null) return true; // структурный раздел — не гейтится модулями
   if (modules == null) return true; // клиника не загружена — без фильтра
   return modules.contains(module);
+}
+
+/// Гард маршрута оболочки: права ∧ модули клиники.
+///
+/// [loc] — текущий путь (сам маршрут или вложенный в него путь). `null` —
+/// путь не из оболочки (вход, заставка, приостановка, неизвестный): гард к
+/// нему не применяется.
+bool? shellRouteAllowed(String loc, AuthUser? user, Set<String>? modules) {
+  bool matches(String route) => loc == route || loc.startsWith('$route/');
+  for (final d in kAppDestinations) {
+    if (matches(d.route)) {
+      return d.allowedFor(user) && routeEnabledForModules(d.route, modules);
+    }
+  }
+  for (final e in kOffMenuRoutePermissions.entries) {
+    if (matches(e.key)) {
+      final perms = e.value;
+      final permitted =
+          perms.isEmpty || perms.any((p) => user?.can(p) ?? false);
+      return permitted && routeEnabledForModules(e.key, modules);
+    }
+  }
+  return null;
 }
 
 /// Итоговый список пунктов навигации: права пользователя ∧ модули клиники.
@@ -275,6 +339,117 @@ List<AppDestination> allowedDestinations(AuthUser? user, Set<String>? modules) {
     for (final d in kAppDestinations)
       if (d.allowedFor(user) && routeEnabledForModules(d.route, modules)) d,
   ];
+}
+
+/// Документ клиники ТЕКУЩЕЙ сессии или `null`.
+///
+/// `valueOrNull` во время перезагрузки отдаёт ПРЕЖНЕЕ значение. После смены
+/// клиники владельцем платформы или входа другого сотрудника это чужая
+/// клиника: меню и гард взяли бы её модули, а гард приостановки — её флаг
+/// `active`. Значение, чей id не совпадает с [ClinicScope.current], считаем
+/// незагруженным.
+Clinic? sessionClinicOf(AsyncValue<Clinic?> value) {
+  final c = value.valueOrNull;
+  return (c != null && c.id == ClinicScope.current) ? c : null;
+}
+
+/// Полоса над экраном о доступе клиники: текст и тон.
+class ClinicAccessNotice {
+  const ClinicAccessNotice(this.text, this.kind);
+
+  final String text;
+
+  /// warning — янтарная, danger — красная, info — сведения владельцу
+  /// платформы (его самого режим клиники не ограничивает).
+  final BadgeKind kind;
+}
+
+String _dm(DateTime d) =>
+    '${d.day.toString().padLeft(2, '0')}.${d.month.toString().padLeft(2, '0')}';
+
+/// Текст полосы о доступе клиники или `null` — предупреждать не о чем.
+///
+/// Дата и число дней берутся из [ClinicAccess] как есть. Если их нет, фраза
+/// строится без них: выдуманная дата или «через ? дн.» хуже, чем короче
+/// сказанное.
+///
+/// [platformAdmin] — владелец платформы: правила его не ограничивают, поэтому
+/// он видит не запрет, а сведения о том, в каком режиме сотрудники клиники.
+ClinicAccessNotice? clinicAccessNotice(
+  ClinicAccess? access, {
+  bool platformAdmin = false,
+}) {
+  if (access == null) return null;
+  final last = access.lastPaidDay;
+  final days = access.days;
+  final date = last == null ? '' : ' ${_dm(last)}';
+  switch (access.level) {
+    case ClinicAccessLevel.full:
+      return null;
+    case ClinicAccessLevel.expiringSoon:
+      final left = days == null ? '' : ' (через $days дн.)';
+      return platformAdmin
+          ? ClinicAccessNotice(
+              'Оплата этой клиники заканчивается$date$left.',
+              BadgeKind.info,
+            )
+          : ClinicAccessNotice(
+              'Оплата платформы заканчивается$date$left.',
+              BadgeKind.warning,
+            );
+    case ClinicAccessLevel.grace:
+      if (platformAdmin) {
+        final left = days == null ? '' : ' через $days дн.';
+        return ClinicAccessNotice(
+          'Оплата этой клиники истекла$date: идёт льготный период,$left '
+          'её сотрудники перейдут в режим только просмотра.',
+          BadgeKind.info,
+        );
+      }
+      final when = days == null ? 'Скоро' : 'Через $days дн.';
+      return ClinicAccessNotice(
+        'Оплата истекла$date. $when внесение записей будет закрыто.',
+        BadgeKind.danger,
+      );
+    case ClinicAccessLevel.readOnly when access.paidUntilUnreadable:
+      return platformAdmin
+          ? const ClinicAccessNotice(
+              'Срок оплаты этой клиники не распознан: её сотрудники не могут '
+              'вносить записи. Задайте срок заново: «Клиники» → «Оплата».',
+              BadgeKind.danger,
+            )
+          : const ClinicAccessNotice(
+              'Срок оплаты клиники не распознан — внесение записей закрыто. '
+              'Обратитесь к владельцу платформы.',
+              BadgeKind.danger,
+            );
+    case ClinicAccessLevel.readOnly:
+      return platformAdmin
+          ? const ClinicAccessNotice(
+              'Оплата этой клиники истекла: её сотрудники в режиме только '
+              'просмотра. Вас это не ограничивает.',
+              BadgeKind.info,
+            )
+          : const ClinicAccessNotice(
+              'Оплата истекла — режим только просмотра: новые записи не '
+              'вносятся. Обратитесь к владельцу платформы.',
+              BadgeKind.danger,
+            );
+    case ClinicAccessLevel.suspended:
+      // Сотрудника приостановленной клиники роутер уводит на экран
+      // приостановки; полоса — на тот миг, пока переход не случился.
+      return platformAdmin
+          ? const ClinicAccessNotice(
+              'Клиника приостановлена: её сотрудники не могут работать. Вас '
+              'это не ограничивает.',
+              BadgeKind.info,
+            )
+          : const ClinicAccessNotice(
+              'Доступ клиники приостановлен — обратитесь к владельцу '
+              'платформы.',
+              BadgeKind.danger,
+            );
+  }
 }
 
 String _initialsOf(String name) {
@@ -300,26 +475,89 @@ const double _kNavBreakpoint = 840;
 /// own Scaffold/AppBar (they inherit the new AppBarTheme); on narrow layouts the
 /// body-level Scaffold here only hosts the bottom bar, so there are no nested
 /// AppBars.
-class AppShell extends ConsumerWidget {
+class AppShell extends ConsumerStatefulWidget {
   const AppShell({super.key, required this.location, required this.child});
 
   final String location;
   final Widget child;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<AppShell> createState() => _AppShellState();
+}
+
+class _AppShellState extends ConsumerState<AppShell> {
+  /// Клиника, документ которой в этой оболочке уже пришёл хотя бы раз (или
+  /// не пришёл с ошибкой). Оболочка живёт, пока человек в разделах; выход
+  /// уводит на вход, и при следующем входе состояние новое.
+  String? _resolvedFor;
+
+  @override
+  Widget build(BuildContext context) {
+    final location = widget.location;
+    final child = widget.child;
     final user = ref.watch(authControllerProvider).user;
+    final clinicAsync = ref.watch(currentClinicProvider);
+    final scope = ClinicScope.current;
+    if (!clinicAsync.isLoading) _resolvedFor = scope;
+
+    // ПЕРВАЯ загрузка документа клиники в сессии (вход, восстановление
+    // сессии): экран раздела не строим. Он успел бы запросить данные, и
+    // сотрудник приостановленной клиники увидел бы вспышку отказов правил до
+    // перехода на экран приостановки.
+    //
+    // Только первая: в полночь документ перечитывается (DayRolloverGuard), и
+    // если бы на это время экран сменялся заглушкой, недописанная форма
+    // пропала бы. Смена клиники владельцем платформы (прежнее значение —
+    // другая клиника) тоже не сюда — как раньше. Сбой загрузки не держит:
+    // работа идёт без модульного фильтра, граница — правила.
+    if (scope != null &&
+        _resolvedFor != scope &&
+        clinicAsync.isLoading &&
+        clinicAsync.valueOrNull == null) {
+      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    }
+
     // Активная клиника: имя/подзаголовок для шапки сайдбара + набор включённых
     // модулей. Пока документ не загружен (или клиника не назначена) — null:
     // фильтруем только по правам, как раньше (без мигания меню).
-    final clinic = ref.watch(currentClinicProvider).valueOrNull;
+    final clinic = sessionClinicOf(clinicAsync);
+    final access = ref.watch(clinicAccessProvider);
+    final platformAdmin = user?.isPlatformAdmin ?? false;
 
     final destinations = allowedDestinations(user, clinic?.modules);
 
     // Достроить поисковый индекс картотеки, если в нём есть дыры. Один раз за
     // сессию (провайдер keep-alive); результат экрану не нужен — без этого
     // старые карты не находились бы поиском, пока кто-то не нажмёт кнопку.
-    ref.watch(searchIndexHealerProvider);
+    // Не в клинике, закрытой на запись: правила отклонили бы переиндексацию,
+    // и каждый вход оставлял бы сбой в журнале ошибок. Владельца платформы
+    // правила не ограничивают.
+    if (platformAdmin || (access?.canWrite ?? true)) {
+      ref.watch(searchIndexHealerProvider);
+    }
+
+    // Полоса об оплате и приостановке — над экраном раздела, в обоих
+    // макетах. Табло висит в зале ожидания: пациентам она ни к чему.
+    final notice = location == '/board'
+        ? null
+        : clinicAccessNotice(access, platformAdmin: platformAdmin);
+    // Структура дерева одна и та же с полосой и без: иначе экран раздела
+    // пересоздавался бы, когда полоса появляется (в полночь срок сменился) —
+    // вместе с недописанной формой.
+    final body = Column(
+      children: [
+        _AccessBanner(notice),
+        Expanded(
+          child: MediaQuery.removePadding(
+            context: context,
+            // Отступ под системную строку забирает полоса — иначе AppBar
+            // экрана добавил бы его второй раз.
+            removeTop: notice != null,
+            child: child,
+          ),
+        ),
+      ],
+    );
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -328,7 +566,7 @@ class AppShell extends ConsumerWidget {
           return _MobileScaffold(
             location: location,
             destinations: destinations,
-            child: child,
+            child: body,
           );
         }
         return Scaffold(
@@ -340,11 +578,74 @@ class AppShell extends ConsumerWidget {
                 user: user,
                 clinic: clinic,
               ),
-              Expanded(child: child),
+              Expanded(child: body),
             ],
           ),
         );
       },
+    );
+  }
+}
+
+/// Полоса об оплате и приостановке клиники ([clinicAccessNotice]). Пустая,
+/// когда предупреждать не о чем, — но в дереве стоит всегда (см. AppShell).
+///
+/// Текст — тёмный по светлой подложке, цвет несут значок и кромка: янтарный
+/// и красный текст на своих подложках читаются плохо, а эту строку должны
+/// прочесть, а не только заметить.
+class _AccessBanner extends StatelessWidget {
+  const _AccessBanner(this.notice);
+
+  final ClinicAccessNotice? notice;
+
+  @override
+  Widget build(BuildContext context) {
+    final n = notice;
+    if (n == null) return const SizedBox.shrink();
+    final (Color fg, Color bg, IconData icon) = switch (n.kind) {
+      BadgeKind.danger => (AppColors.red, AppColors.redBg, Icons.error_outline),
+      BadgeKind.warning => (
+        AppColors.amber,
+        AppColors.amberBg,
+        Icons.schedule_outlined,
+      ),
+      _ => (AppColors.blue, AppColors.blueBg, Icons.info_outline),
+    };
+    return Semantics(
+      container: true,
+      liveRegion: true,
+      child: Container(
+        width: double.infinity,
+        decoration: BoxDecoration(
+          color: bg,
+          border: Border(left: BorderSide(color: fg, width: 4)),
+        ),
+        child: SafeArea(
+          bottom: false,
+          left: false,
+          right: false,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(14, 9, 16, 9),
+            child: Row(
+              children: [
+                Icon(icon, size: 19, color: fg),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    n.text,
+                    style: const TextStyle(
+                      color: AppColors.ink,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      height: 1.3,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 }
@@ -722,8 +1023,9 @@ class _Sidebar extends ConsumerWidget {
 }
 
 /// Компактный переключатель активной клиники для владельца платформы. Показан
-/// под идентичностью клиники в сайдбаре (только широкий макет). Список — активные
-/// клиники реестра ([clinicsProvider]); текущая помечается галочкой. Выбор
+/// под идентичностью клиники в сайдбаре (только широкий макет). Список — все
+/// клиники реестра ([clinicsProvider]), приостановленные с пометкой; текущая
+/// помечается галочкой. Выбор
 /// ре-скоупит сессию через [switchActiveClinic] и уводит на «Дашборд» (роутер
 /// сам поправит цель, если у клиники модуль дашборда выключен).
 class _ClinicSwitcher extends ConsumerWidget {
@@ -734,9 +1036,11 @@ class _ClinicSwitcher extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final clinics = (ref.watch(clinicsProvider).valueOrNull ?? const <Clinic>[])
-        .where((c) => c.active)
-        .toList();
+    // Приостановленные клиники — тоже в списке, с пометкой. Владельца
+    // платформы приостановка не ограничивает: он заходит посмотреть данные
+    // клиники, с которой разбирается. Раньше такие клиники из списка
+    // пропадали, и зайти в них было нельзя.
+    final clinics = ref.watch(clinicsProvider).valueOrNull ?? const <Clinic>[];
     // Пока реестр не загрузился (или пуст) — переключать нечего, прячем.
     if (clinics.isEmpty) return const SizedBox.shrink();
 
@@ -783,7 +1087,9 @@ class _ClinicSwitcher extends ConsumerWidget {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
-                        color: AppColors.onDark,
+                        color: c.active
+                            ? AppColors.onDark
+                            : AppColors.sidebarItem,
                         fontSize: 13,
                         fontWeight: c.id == currentId
                             ? FontWeight.w700
@@ -791,6 +1097,18 @@ class _ClinicSwitcher extends ConsumerWidget {
                       ),
                     ),
                   ),
+                  if (!c.active)
+                    const Padding(
+                      padding: EdgeInsets.only(left: 8),
+                      child: Text(
+                        'приостановлена',
+                        style: TextStyle(
+                          color: AppColors.sidebarSub,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
                 ],
               ),
             ),

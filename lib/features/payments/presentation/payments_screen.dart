@@ -5,6 +5,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../../core/auth/clinic_types.dart';
+import '../../../core/auth/module_access.dart';
 import '../../../core/pdf/pdf_brand.dart';
 import '../../../core/search/patient_search_index.dart' show normalizeForSearch;
 import '../../../core/export/xlsx_export.dart';
@@ -3009,6 +3011,9 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
   @override
   Widget build(BuildContext context) {
     final unindexed = _unindexed;
+    // «В долг» — модуль «Долги». Без него коллекция счетов закрыта правилами,
+    // и кнопка отказала бы уже после того, как кассир собрал чек.
+    final debtsOn = ref.watch(moduleOnProvider(kModDebts));
     return AlertDialog(
       title: const Text('Новый платёж'),
       content: SizedBox(
@@ -3243,15 +3248,21 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
                     );
                   }
                   if (specialists.isEmpty) return const SizedBox.shrink();
+                  // Исполнитель — данные самого платежа (их читают и отчёты),
+                  // поэтому поле остаётся и без «Выработки». Подсказка про
+                  // процент — только при ней: иначе она отсылала бы к
+                  // разделу, которого у клиники нет.
+                  final payrollOn = cRef.watch(moduleOnProvider(kModPayroll));
                   return Padding(
                     padding: const EdgeInsets.only(bottom: 12),
                     child: DropdownButtonFormField<String?>(
                       initialValue: _performerId,
                       isExpanded: true,
-                      decoration: const InputDecoration(
+                      decoration: InputDecoration(
                         labelText: 'Кто оказал услуги',
-                        helperText:
-                            'Нужно для выработки и процента специалиста',
+                        helperText: payrollOn
+                            ? 'Нужно для выработки и процента специалиста'
+                            : null,
                         isDense: true,
                       ),
                       items: [
@@ -3289,7 +3300,7 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
         // Счёт вместо оплаты: услугу оказали, деньги придут потом. Кнопка тут
         // же, а не в отдельном разделе, — решение «платит сейчас или в долг»
         // принимается ровно в этот момент, с уже собранным составом услуг.
-        if (_items.isNotEmpty)
+        if (_items.isNotEmpty && debtsOn)
           OutlinedButton(
             onPressed: (_saving || _queuedOffline || _discountError != null)
                 ? null

@@ -3,7 +3,9 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/auth/clinic_scope.dart';
+import '../../../core/auth/clinic_types.dart';
 import '../../../core/utils/error_reporter.dart';
+import '../../clinics/data/clinics_repository.dart';
 import '../../inventory/data/warehouse_repository.dart';
 import '../../payments/domain/cash_expense.dart';
 import '../../payments/domain/cash_shift.dart';
@@ -27,8 +29,13 @@ import '../../visits/domain/visit.dart';
 /// `(clinic_id, day)` / `(clinic_id, created_at)` в firestore.indexes.json
 /// (агрегаты `count()` используют те же индексы). Разбор каждого документа
 /// обёрнут защитно: одна битая запись не роняет весь дашборд, а сбой
-/// второстепенной секции (визиты/касса/склад) деградирует до нулей, но не
-/// прячет основную выручку.
+/// раздела попадает в [DashboardData.failedSections] и показывается прочерком.
+///
+/// Модули клиники: раздел выключенного модуля (касса, регистратура,
+/// лаборатория, фиброскан, склад) НЕ запрашивается вовсе — правила Firestore
+/// такой запрос отклонят, и директор увидел бы «не загрузилось» по функции,
+/// которую клиника просто не покупала. Такой раздел попадает в
+/// [DashboardData.offModules], а не в сбои.
 class DashboardRepository {
   DashboardRepository(this._db, this._warehouse);
 
@@ -45,7 +52,27 @@ class DashboardRepository {
   static const String sInventory = 'inventory';
   static const String sCounts = 'counts';
 
-  Future<DashboardData> load() async {
+  /// Модули, от которых зависят разделы дашборда (картотека — ядро, она
+  /// включена всегда).
+  static const List<String> kSourceModules = <String>[
+    kModPayments,
+    kModReception,
+    kModAnalyses,
+    kModFibroscan,
+    kModInventory,
+  ];
+
+  /// [modules] — работающие модули клиники; `null` — документ клиники не
+  /// прочитан, и тогда спрашиваем всё, как до появления модулей: включённый
+  /// модуль, который не загрузился, обязан показаться сбоем, а не исчезнуть.
+  Future<DashboardData> load({Set<String>? modules}) async {
+    bool on(String m) => modules == null || modules.contains(m);
+    final paymentsOn = on(kModPayments);
+    final receptionOn = on(kModReception);
+    final analysesOn = on(kModAnalyses);
+    final fibroscanOn = on(kModFibroscan);
+    final inventoryOn = on(kModInventory);
+
     // Сюда падают разделы, которые не прочитались. Ноль вместо неизвестности
     // — это цифра, по которой директор делает вывод «день пустой».
     final failed = <String>{};
@@ -77,114 +104,130 @@ class DashboardRepository {
 
     // Запрос защищён try/catch: сбой (напр. индекс `(clinic_id, day)` ещё
     // строится, или транзиентная ошибка) НЕ должен ронять весь дашборд —
-    // секция выручки деградирует до нулей, остальные показатели остаются.
-    try {
-      final rangeSnap = await _db
-          .collection('payments')
-          .where('clinic_id', isEqualTo: ClinicScope.current)
-          .where('day', isGreaterThanOrEqualTo: startDayIso)
-          .get();
-      for (final doc in rangeSnap.docs) {
-        final Payment p;
-        try {
-          p = Payment.fromMap({...doc.data(), 'id': doc.id});
-        } catch (e) {
-          debugPrint('dashboard: пропущен платёж ${doc.id}: $e');
-          continue;
-        }
-        final isPaid = p.status == kPayPaid;
-        if (p.day == todayIso) {
-          todayPayments.add(p);
-          grossToday += p.total;
-          if (isPaid) {
-            revenueToday += p.total;
-            paidCountToday++;
-            // Разбивка по способам: смешанный платёж засчитывается в каждый
-            // способ своей частью (наличные — в «Наличные», карта — в «Карту»).
-            for (final e in p.methodBreakdown().entries) {
-              methodTotals[e.key] = (methodTotals[e.key] ?? 0) + e.value;
+    // секция выручки помечается непрочитанной, остальные показатели остаются.
+    //
+    // Вся касса (платежи, возвраты, смена, изъятия, расходы) — модуль «Касса».
+    // Без него эти коллекции закрыты правилами, и запрос лишь наплодил бы
+    // «не загрузилось» по тому, чего клиника не покупала.
+    if (paymentsOn) {
+      try {
+        final rangeSnap = await _db
+            .collection('payments')
+            .where('clinic_id', isEqualTo: ClinicScope.current)
+            .where('day', isGreaterThanOrEqualTo: startDayIso)
+            .get();
+        for (final doc in rangeSnap.docs) {
+          final Payment p;
+          try {
+            p = Payment.fromMap({...doc.data(), 'id': doc.id});
+          } catch (e) {
+            debugPrint('dashboard: пропущен платёж ${doc.id}: $e');
+            continue;
+          }
+          final isPaid = p.status == kPayPaid;
+          if (p.day == todayIso) {
+            todayPayments.add(p);
+            grossToday += p.total;
+            if (isPaid) {
+              revenueToday += p.total;
+              paidCountToday++;
+              // Разбивка по способам: смешанный платёж засчитывается в каждый
+              // способ своей частью (наличные — в «Наличные», карта — в «Карту»).
+              for (final e in p.methodBreakdown().entries) {
+                methodTotals[e.key] = (methodTotals[e.key] ?? 0) + e.value;
+              }
             }
           }
+          if (isPaid && revByIso.containsKey(p.day)) {
+            revByIso[p.day] = (revByIso[p.day] ?? 0) + p.total;
+          }
         }
-        if (isPaid && revByIso.containsKey(p.day)) {
-          revByIso[p.day] = (revByIso[p.day] ?? 0) + p.total;
-        }
+      } catch (e) {
+        failed.add(sRevenue);
+        await reportError(e, module: 'dashboard', operation: 'payments_range');
       }
-    } catch (e) {
-      failed.add(sRevenue);
-      await reportError(e, module: 'dashboard', operation: 'payments_range');
     }
 
     // ── Возвраты, оформленные сегодня (по `refund_day`) ───────────────────────
     final todayRefunds = <Payment>[];
-    try {
-      final refSnap = await _db
-          .collection('payments')
-          .where('clinic_id', isEqualTo: ClinicScope.current)
-          .where('refund_day', isEqualTo: todayIso)
-          .get();
-      for (final doc in refSnap.docs) {
-        try {
-          todayRefunds.add(Payment.fromMap({...doc.data(), 'id': doc.id}));
-        } catch (e) {
-          debugPrint('dashboard: пропущен возврат ${doc.id}: $e');
+    if (paymentsOn) {
+      try {
+        final refSnap = await _db
+            .collection('payments')
+            .where('clinic_id', isEqualTo: ClinicScope.current)
+            .where('refund_day', isEqualTo: todayIso)
+            .get();
+        for (final doc in refSnap.docs) {
+          try {
+            todayRefunds.add(Payment.fromMap({...doc.data(), 'id': doc.id}));
+          } catch (e) {
+            debugPrint('dashboard: пропущен возврат ${doc.id}: $e');
+          }
         }
+      } catch (e) {
+        failed.add(sRevenue);
+        await reportError(e, module: 'dashboard', operation: 'refunds');
       }
-    } catch (e) {
-      failed.add(sRevenue);
-      await reportError(e, module: 'dashboard', operation: 'refunds');
     }
 
     // ── Касса: открытая смена, изъятия и расходы за сегодня ───────────────────
     CashShift? openShift;
-    try {
-      final shiftSnap = await _db
-          .collection('cash_shifts')
-          .where('clinic_id', isEqualTo: ClinicScope.current)
-          .where('day', isEqualTo: todayIso)
-          .get();
-      for (final d in shiftSnap.docs) {
-        final s = CashShift.fromMap({...d.data(), 'id': d.id});
-        if (s.isOpen) {
-          openShift = s;
-          break;
+    if (paymentsOn) {
+      try {
+        final shiftSnap = await _db
+            .collection('cash_shifts')
+            .where('clinic_id', isEqualTo: ClinicScope.current)
+            .where('day', isEqualTo: todayIso)
+            .get();
+        for (final d in shiftSnap.docs) {
+          final s = CashShift.fromMap({...d.data(), 'id': d.id});
+          if (s.isOpen) {
+            openShift = s;
+            break;
+          }
         }
+      } catch (e) {
+        failed.add(sCash);
+        await reportError(e, module: 'dashboard', operation: 'shift');
       }
-    } catch (e) {
-      failed.add(sCash);
-      await reportError(e, module: 'dashboard', operation: 'shift');
     }
 
     final todayWithdrawals = <CashWithdrawal>[];
-    try {
-      final wSnap = await _db
-          .collection('cash_withdrawals')
-          .where('clinic_id', isEqualTo: ClinicScope.current)
-          .where('day', isEqualTo: todayIso)
-          .get();
-      for (final d in wSnap.docs) {
-        todayWithdrawals.add(CashWithdrawal.fromMap({...d.data(), 'id': d.id}));
+    if (paymentsOn) {
+      try {
+        final wSnap = await _db
+            .collection('cash_withdrawals')
+            .where('clinic_id', isEqualTo: ClinicScope.current)
+            .where('day', isEqualTo: todayIso)
+            .get();
+        for (final d in wSnap.docs) {
+          todayWithdrawals.add(
+            CashWithdrawal.fromMap({...d.data(), 'id': d.id}),
+          );
+        }
+      } catch (e) {
+        failed.add(sCash);
+        await reportError(e, module: 'dashboard', operation: 'withdrawals');
       }
-    } catch (e) {
-      failed.add(sCash);
-      await reportError(e, module: 'dashboard', operation: 'withdrawals');
     }
 
     // Расходы кассы. Раньше дашборд их НЕ читал вовсе, из-за чего KPI «В кассе»
     // был завышен ровно на сумму расходов дня и не сходился с экраном кассы.
     final todayExpenses = <CashExpense>[];
-    try {
-      final eSnap = await _db
-          .collection('cash_expenses')
-          .where('clinic_id', isEqualTo: ClinicScope.current)
-          .where('day', isEqualTo: todayIso)
-          .get();
-      for (final d in eSnap.docs) {
-        todayExpenses.add(CashExpense.fromMap({...d.data(), 'id': d.id}));
+    if (paymentsOn) {
+      try {
+        final eSnap = await _db
+            .collection('cash_expenses')
+            .where('clinic_id', isEqualTo: ClinicScope.current)
+            .where('day', isEqualTo: todayIso)
+            .get();
+        for (final d in eSnap.docs) {
+          todayExpenses.add(CashExpense.fromMap({...d.data(), 'id': d.id}));
+        }
+      } catch (e) {
+        failed.add(sCash);
+        await reportError(e, module: 'dashboard', operation: 'expenses');
       }
-    } catch (e) {
-      failed.add(sCash);
-      await reportError(e, module: 'dashboard', operation: 'expenses');
     }
 
     // Единая формула кассы — та же, что на экране кассы и в дневном отчёте.
@@ -199,20 +242,23 @@ class DashboardRepository {
     // ── Приёмы за сегодня, по статусам ────────────────────────────────────────
     final visitsByStatus = <String, int>{};
     var visitsCount = 0;
-    try {
-      final vSnap = await _db
-          .collection('visits')
-          .where('clinic_id', isEqualTo: ClinicScope.current)
-          .where('day', isEqualTo: todayIso)
-          .get();
-      for (final d in vSnap.docs) {
-        final st = d.data()['status']?.toString() ?? kVisitAwaitingPayment;
-        visitsByStatus[st] = (visitsByStatus[st] ?? 0) + 1;
-        visitsCount++;
+    // Приёмы — модуль «Регистратура».
+    if (receptionOn) {
+      try {
+        final vSnap = await _db
+            .collection('visits')
+            .where('clinic_id', isEqualTo: ClinicScope.current)
+            .where('day', isEqualTo: todayIso)
+            .get();
+        for (final d in vSnap.docs) {
+          final st = d.data()['status']?.toString() ?? kVisitAwaitingPayment;
+          visitsByStatus[st] = (visitsByStatus[st] ?? 0) + 1;
+          visitsCount++;
+        }
+      } catch (e) {
+        failed.add(sVisits);
+        await reportError(e, module: 'dashboard', operation: 'visits');
       }
-    } catch (e) {
-      failed.add(sVisits);
-      await reportError(e, module: 'dashboard', operation: 'visits');
     }
 
     // ── Счётчики и склад: ОДНОВРЕМЕННО ───────────────────────────────────────
@@ -225,6 +271,8 @@ class DashboardRepository {
     //
     // `Future.wait` без `eagerError` — чтобы падение одного запроса не
     // отменяло остальные: каждый уже защищён своим try/catch внутри.
+    //
+    // Выключенный модуль даёт `null` без запроса; ниже он НЕ считается сбоем.
     final counts = await Future.wait<Object?>(<Future<Object?>>[
       _safeCount(
         _db
@@ -237,19 +285,25 @@ class DashboardRepository {
             .collection('patients')
             .where('clinic_id', isEqualTo: ClinicScope.current),
       ),
-      _safeCount(
-        _db
-            .collection('analyses')
-            .where('clinic_id', isEqualTo: ClinicScope.current)
-            .where('created_at', isGreaterThanOrEqualTo: startTs),
-      ),
-      _safeCount(
-        _db
-            .collection('fibroscan')
-            .where('clinic_id', isEqualTo: ClinicScope.current)
-            .where('created_at', isGreaterThanOrEqualTo: startTs),
-      ),
-      _inventoryFlags(),
+      if (analysesOn)
+        _safeCount(
+          _db
+              .collection('analyses')
+              .where('clinic_id', isEqualTo: ClinicScope.current)
+              .where('created_at', isGreaterThanOrEqualTo: startTs),
+        )
+      else
+        Future<Object?>.value(),
+      if (fibroscanOn)
+        _safeCount(
+          _db
+              .collection('fibroscan')
+              .where('clinic_id', isEqualTo: ClinicScope.current)
+              .where('created_at', isGreaterThanOrEqualTo: startTs),
+        )
+      else
+        Future<Object?>.value(),
+      if (inventoryOn) _inventoryFlags() else Future<Object?>.value(),
     ]);
 
     final newPatientsToday = counts[0] as int?;
@@ -259,7 +313,7 @@ class DashboardRepository {
     final inv = counts[4] as ({int low, int expiry})?;
     final inventoryLow = inv?.low ?? 0;
     final inventoryExpiry = inv?.expiry ?? 0;
-    if (inv == null) failed.add(sInventory);
+    if (inventoryOn && inv == null) failed.add(sInventory);
 
     // Чистая выручка = ВАЛОВЫЙ приход дня − возвраты дня.
     //
@@ -278,8 +332,8 @@ class DashboardRepository {
 
     if (newPatientsToday == null ||
         totalPatients == null ||
-        analysesToday == null ||
-        fibroscanToday == null) {
+        (analysesOn && analysesToday == null) ||
+        (fibroscanOn && fibroscanToday == null)) {
       failed.add(sCounts);
     }
 
@@ -308,6 +362,10 @@ class DashboardRepository {
       inventoryLowCount: inventoryLow,
       inventoryExpiryCount: inventoryExpiry,
       failedSections: failed,
+      offModules: <String>{
+        for (final m in kSourceModules)
+          if (!on(m)) m,
+      },
     );
   }
 
@@ -384,9 +442,26 @@ final dashboardRepositoryProvider = Provider<DashboardRepository>(
 
 /// Агрегаты дашборда (keep-alive: считаются один раз и переиспользуются между
 /// заходами на экран; обновляются через `ref.invalidate(dashboardProvider)`).
-final dashboardProvider = FutureProvider<DashboardData>(
-  (ref) => ref.watch(dashboardRepositoryProvider).load(),
-);
+///
+/// Сначала ЖДЁМ документ клиники, потом спрашиваем данные. Если начать
+/// раньше (как `moduleOnProvider`, который до загрузки считает всё
+/// включённым), запросы выключенных модулей ушли бы к правилам, получили
+/// отказ и легли в журнал ошибок. Смена модулей у клиники (перечитанный
+/// `currentClinicProvider`) пересобирает дашборд сама.
+final dashboardProvider = FutureProvider<DashboardData>((ref) async {
+  final repo = ref.watch(dashboardRepositoryProvider);
+  final clinic = ref.watch(currentClinicProvider.future);
+  Set<String>? modules;
+  try {
+    modules = (await clinic)?.modules;
+  } catch (_) {
+    // Документ клиники не прочитался — спрашиваем всё. Выключенный модуль
+    // тогда честно покажется «не загрузилось», а не исчезнет молча. Сам
+    // сбой чтения клиники сообщает оболочка приложения.
+    modules = null;
+  }
+  return repo.load(modules: modules);
+});
 
 /// Выручка за один день графика (оплаченные платежи, созданные в этот день).
 class DayRevenue {
@@ -419,7 +494,15 @@ class DashboardData {
     required this.inventoryLowCount,
     required this.inventoryExpiryCount,
     this.failedSections = const <String>{},
+    this.offModules = const <String>{},
   });
+
+  /// Модули клиники (ключи `kMod*`), разделы которых дашборд НЕ запрашивал:
+  /// функция не подключена. Экран их не показывает вовсе — ни нулём (его
+  /// прочли бы как «сегодня пусто»), ни «не загрузилось» (это не сбой).
+  final Set<String> offModules;
+
+  bool off(String module) => offModules.contains(module);
 
   /// Разделы, которые загрузить НЕ УДАЛОСЬ.
   ///

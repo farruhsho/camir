@@ -1,0 +1,4 @@
+# Правила Firestore/Storage — всегда LF. В репозитории core.autocrlf=true, и
+# без этого правила выписывались в CRLF: сторож test/rules_modules_guard_test.dart
+# искал в них многострочный фрагмент и краснел при верных правилах.
+*.rules text eol=lf

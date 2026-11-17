@@ -21,6 +21,12 @@ rules_version = '2';
 // персоналом, но не ввод данных за чужую клинику. Изоляцию дублирует клиент
 // (ClinicScope), но граница безопасности — здесь.
 //
+// Продажа платформы: клиника может быть приостановлена (active == false —
+// работа закрыта целиком), просрочена по оплате (paid_until + 3 дня — дальше
+// только чтение) и иметь выключенные модули (moduleOn — коллекции модуля
+// закрыты). Всё это — поля clinics/{id}, которые пишет только владелец
+// платформы; см. блок «клиника: активность, оплата, модули».
+//
 // Локальная разработка: используйте firestore.rules.dev (открытые правила),
 // прод деплоится строго с этого файла (см. firebase.json).
 service cloud.firestore {
@@ -50,18 +56,68 @@ service cloud.firestore {
     // `disabled` (а в README именно ручной bootstrap первого супер-админа),
     // раньше приводил к тому, что сотрудник не мог сделать НИЧЕГО, причём с
     // непрозрачным permission-denied вместо понятной причины.
-    function isActive() {
+    //
+    // staffOk() — профиль есть и не отключён; клинику НЕ смотрит. Через него
+    // идёт только то, что обязано работать и у приостановленной клиники:
+    // чтение своего профиля и своего документа клиники (оттуда экран «Доступ
+    // клиники приостановлен» берёт причину) и отчёт о сбое. Всё остальное —
+    // через isActive(), который смотрит ещё и клинику.
+    function staffOk() {
       return hasStaff() && staffData().get('disabled', false) != true;
+    }
+    // ПОЧЕМУ ДАННЫЕ ПЕРЕДАЮТСЯ АРГУМЕНТОМ (activeAs(staffData()) и т.п.).
+    // У правил есть предел — 1000 вычисленных выражений на запрос, и каждый
+    // вызов помощника разворачивается заново. Первая версия проверок клиники
+    // звала staffData()/get(клиники) внутри каждого помощника, и правка
+    // приёма (два оператора allow update) упиралась в предел: «Unable to
+    // evaluate the expression as the maximum of 1000 expressions» — то есть
+    // отказ сотруднику, у которого есть все права. Документ, вычисленный один
+    // раз и переданный параметром, разворачивается один раз.
+
+    // Сотрудник может работать: профиль в порядке, клиника не приостановлена,
+    // а для ЗАПИСИ ещё и оплачена (с льготным окном, см. clinicStateOk).
+    // Чтение при истёкшей оплате остаётся: режим «только просмотр и печать»,
+    // данные клиники ей по-прежнему видны.
+    //
+    // Встроено именно сюда, потому что isActive() стоит в основании hasPerm()
+    // и isSuper(): одна правка закрывает все коллекции сразу, и новая
+    // коллекция не сможет «забыть» проверку оплаты.
+    //
+    // Владелец платформы не блокируется никогда — даже если его домашнюю
+    // клинику приостановили по ошибке: иначе снять приостановку было бы некому.
+    function isActive() {
+      return staffOk() && activeAs(staffData());
+    }
+    function activeAs(s) {
+      return s.get('is_platform_admin', false) == true
+        || clinicAllows(s.get('clinic_id', ''), !isReadRequest());
+    }
+    // Клиника не приостановлена; оплата при этом НЕ учитывается. Для узкого
+    // круга того, что обязано работать и в режиме «только просмотр»: печать
+    // бланка с номером (счётчик бланков и журнал выдачи) и журнал аудита.
+    // Без этого каждый бланк, напечатанный при истёкшей оплате, выходил бы
+    // с пометкой «номер не присвоен» — без ссылки и без проверки
+    // подлинности, ради которых нумерация и заводилась.
+    function clinicOpen() {
+      return staffOk() && openAs(staffData());
+    }
+    function openAs(s) {
+      return s.get('is_platform_admin', false) == true
+        || clinicAllows(s.get('clinic_id', ''), false);
+    }
+    function hasPermOpen(p) {
+      return clinicOpen() && permAs(staffData(), p);
     }
     function isSuper() {
       return isActive() && staffData().get('is_superuser', false) == true;
     }
     // Есть ли у сотрудника право p (супер-админ имеет все права).
     function hasPerm(p) {
-      return isActive() && (
-        staffData().get('is_superuser', false) == true ||
-        staffData().get('permissions', []).hasAny([p])
-      );
+      return isActive() && permAs(staffData(), p);
+    }
+    function permAs(s, p) {
+      return s.get('is_superuser', false) == true
+        || s.get('permissions', []).hasAny([p]);
     }
 
     // ---- мульти-клиничность ----
@@ -88,8 +144,148 @@ service cloud.firestore {
     // Разграничение теперь такое: is_superuser — полная власть ВНУТРИ своей
     // клиники, is_platform_admin — власть НАД клиниками. Арендатору второй
     // флаг не выдаётся никогда.
+    //
+    // Через staffOk(), а не isActive(): владелец платформы не ограничен ни
+    // приостановкой, ни оплатой, ни модулями своей домашней клиники.
     function isPlatform() {
-      return isActive() && staffData().get('is_platform_admin', false) == true;
+      return staffOk() && staffData().get('is_platform_admin', false) == true;
+    }
+
+    // ---- клиника: активность, оплата, модули ----
+    // Документ clinics/{id} ведёт ТОЛЬКО владелец платформы (см. match
+    // /clinics ниже): клиника не может ни снять себе приостановку, ни
+    // продлить оплату, ни включить модуль.
+    //
+    // Документа клиники может не быть: README → «Bootstrap продакшена»
+    // заводит сотрудника с clinic_id "default" БЕЗ clinics/default, и клиент
+    // такую клинику показывает без модульного фильтра. Нет документа —
+    // «наследие»: клиника активна, оплачена, все модули включены. Иначе
+    // выкатка этих правил остановила бы такую клинику целиком.
+    //
+    // Клиника c пускает сотрудника; needPaid — нужна ли ещё и оплата (для
+    // записи — да, для чтения и печати — нет).
+    function clinicAllows(c, needPaid) {
+      return c == ''
+        || !exists(/databases/$(database)/documents/clinics/$(c))
+        || clinicStateOk(
+             get(/databases/$(database)/documents/clinics/$(c)).data, needPaid);
+    }
+    // d — данные clinics/{id}.
+    //
+    // Приостановленная владельцем платформы клиника (active == false): её
+    // сотрудники не работают вовсе — ни запись, ни чтение. Данные при этом не
+    // удаляются. Поля нет — клиника активна (заведённые до появления флага).
+    //
+    // Оплачено: срок не задан или ещё не прошло льготное окно. paid_until —
+    // ИСКЛЮЧАЮЩАЯ граница: начало дня, следующего за последним оплаченным
+    // (так его пишет и читает клиент, ClinicAccess.of). Окно в 3 дня —
+    // kPaymentGraceDays (lib/core/auth/clinic_types.dart); сторож
+    // test/rules_modules_guard_test.dart требует, чтобы числа совпадали.
+    // Окно нужно не только для вежливости: платёж, принятый офлайн ДО конца
+    // оплаты, долетает до сервера позже, и без окна он был бы отвергнут при
+    // синхронизации — деньги в ящике, а записи нет (то же окно у isCurrentDay).
+    function clinicStateOk(d, needPaid) {
+      return d.get('active', true) != false
+        && (!needPaid
+            || d.get('paid_until', null) == null
+            || request.time < d.get('paid_until', null) + duration.value(3, 'd'));
+    }
+    // Клиника сотрудника не приостановлена (оплату не смотрит).
+    function clinicEnabled() {
+      return clinicAllows(myClinic(), false);
+    }
+    function isReadRequest() {
+      return request.method == 'get' || request.method == 'list';
+    }
+    // Модули, которые ДО версии 2 списка модулями не были: эти разделы
+    // работали у ВСЕХ клиник. Ровно kModulesAddedInV2 из clinic_types.dart —
+    // сверяет сторож test/rules_modules_guard_test.dart.
+    //
+    // ЗАЧЕМ. У клиник, заведённых раньше, в документе явный список из старых
+    // ключей. Прочитай его буквально — и выкатка этих правил мгновенно отняла
+    // бы у ВСЕХ действующих клиник приёмы врача, назначения, долги и всё
+    // остальное, чем они пользуются. Поэтому документ без modules_v: 2 —
+    // это «сохранённые ключи ПЛЮС все эти»; так же считает клиент
+    // (Clinic.fromMap).
+    function modulesV2() {
+      return ['cabinets', 'debts', 'payroll', 'encounters', 'orders',
+              'service_costing', 'devices', 'attachments', 'messaging',
+              'fibrosis_indices', 'therapy', 'followup', 'notices', 'reports'];
+    }
+    // Включён ли модуль m у клиники сотрудника.
+    //
+    // Модуль — единица продажи: выключенный скрыт в интерфейсе И закрыт здесь,
+    // потому что скрытая кнопка не защита — коллекция по-прежнему доступна
+    // прямым запросом. Ставится ОТДЕЛЬНЫМ условием в каждом allow коллекций
+    // модуля (не внутри hasPerm): право не определяет модуль —
+    // `encounters.write` пишет и приёмы, и курсы терапии, и извещения.
+    // Супер-админ клиники модулем НЕ освобождается: модуль — ограничение над
+    // клиникой, а не над ролью. Освобождён только владелец платформы.
+    //
+    // moduleOn — НЕ проверка доступа: профиль и клинику он не смотрит и
+    // всегда стоит через && после hasPerm/isActive/isSuper (они и
+    // гарантируют, что staff/{uid} существует).
+    //
+    // Новые ключи версии 3 и дальше (будущие платные модули) в modulesV2() не
+    // попадут и потому у старых документов по умолчанию выключены.
+    function moduleOn(m) {
+      return moduleOnAs(staffData(), m);
+    }
+    function moduleOnAs(s, m) {
+      return s.get('is_platform_admin', false) == true
+        || clinicHasModule(s.get('clinic_id', ''), m);
+    }
+    function clinicHasModule(c, m) {
+      return c == ''
+        || !exists(/databases/$(database)/documents/clinics/$(c))
+        || modulesHave(
+             get(/databases/$(database)/documents/clinics/$(c)).data, m);
+    }
+    function modulesHave(d, m) {
+      return d.get('modules', null) == null
+        || (rawHave(d, m) && moduleDepsOk(d, m));
+    }
+    // Ключ k в сохранённом списке так, как его понимает клиент
+    // (Clinic.fromMap): документ без modules_v: 2 — «ключи ПЛЮС модули
+    // версии 2» (см. modulesV2() выше), с версии 2 — буквально.
+    function rawHave(d, k) {
+      return d.get('modules', []).hasAny([k])
+        || (d.get('modules_v', 1) < 2 && k in modulesV2());
+    }
+    // ЗАВИСИМОСТИ МОДУЛЕЙ — ровно requires / requiresAny из kModuleCatalog
+    // (lib/core/auth/clinic_types.dart); сверяет сторож
+    // test/rules_modules_guard_test.dart. Модуль работает, только если
+    // включены и его модули-источники.
+    //
+    // ЗАЧЕМ. Клиент снимает зависимый модуль без источника (effectiveModules):
+    // «Долги» без «Кассы», «Назначения» без «Лаборатории». Владелец видит
+    // «Не работают: Долги (нет «Касса»)», а переключатель «Долгов» при этом
+    // остаётся включённым — и раньше правила смотрели только на него. Прямым
+    // запросом кассир читал начисления зарплаты и выставлял счета в клинике,
+    // где кассы нет; то же с назначениями без лаборатории и извещениями
+    // ф.058 (ФИО и диагноз) без приёмов врача. У старого документа без
+    // modules_v это случалось и без участия владельца: modulesV2() сам
+    // добавлял «Долги» и «Выработку» к списку без «Кассы».
+    //
+    // ЦЕНА. Граф закодирован здесь один раз, а не вторым moduleOn в каждом
+    // allow: каждый лишний moduleOn заново разворачивает профиль и документ
+    // клиники. Предел в 1000 выражений на запрос у правки приёма почти
+    // исчерпан, поэтому для модуля БЕЗ источников (регистратура, касса,
+    // лаборатория — их спрашивают чаще всего) граф не разбирается вовсе:
+    // одна проверка «m in [...]». Список в ней — ровно ключи клауз ниже
+    // (сверяет тот же сторож).
+    function moduleDepsOk(d, m) {
+      return !(m in ['cabinets', 'debts', 'payroll', 'orders', 'service_costing',
+                     'fibrosis_indices', 'followup', 'notices'])
+        || ((m != 'cabinets' || rawHave(d, 'reception'))
+          && (m != 'debts' || rawHave(d, 'payments'))
+          && (m != 'payroll' || rawHave(d, 'payments'))
+          && (m != 'orders' || rawHave(d, 'analyses'))
+          && (m != 'service_costing' || rawHave(d, 'inventory'))
+          && (m != 'fibrosis_indices' || rawHave(d, 'analyses'))
+          && (m != 'followup' || rawHave(d, 'analyses')
+              || rawHave(d, 'fibroscan') || rawHave(d, 'therapy'))
+          && (m != 'notices' || rawHave(d, 'encounters')));
     }
     // Существующий документ принадлежит клинике сотрудника (read/update/delete).
     // Документ без `clinic_id` (наследие до мультиарендности) не принадлежит
@@ -157,22 +353,48 @@ service cloud.firestore {
     // День, номер талона и автор создания при этом неизменны — иначе приём
     // можно было бы перенести в чужой день или перебить номер очереди.
     match /visits/{id} {
-      allow read: if hasPerm('visits.read') && (sameClinic() || isPlatform());
+      allow read: if hasPerm('visits.read') && moduleOn('reception')
+        && (sameClinic() || isPlatform());
       // Вызов в кабинет — событие, а не смена состояния приёма: пациент может
       // отойти, и звать придётся снова. Поэтому это ОТДЕЛЬНАЯ узкая правка, а
       // не переход по маршруту статусов: список ключей закрыт, статус, день и
       // номер талона ею не затрагиваются.
-      allow update: if hasPerm('visits.update')
-        && sameClinic() && createSameClinic()
-        && request.resource.data.diff(resource.data).affectedKeys()
+      //
+      // Вызов — функция модуля «Кабинеты и табло», поэтому здесь нужны ОБА
+      // модуля: правка приёма (reception) и сам вызов (cabinets).
+      //
+      // Состав ключей проверяется ПЕРВЫМ, до прав и модулей, — ради предела
+      // в 1000 выражений на запрос. Он общий для обоих allow update, а этот
+      // оператор вычисляется и при каждой смене статуса. Раньше смена
+      // статуса сначала платила здесь за права и два модуля и лишь потом
+      // узнавала, что это не вызов в кабинет; с проверкой зависимостей
+      // модулей это перешло предел, и оплата приёма получала отказ у
+      // сотрудника со всеми правами. Перестановка условий через && смысла
+      // не меняет.
+      allow update: if request.resource.data.diff(resource.data).affectedKeys()
              .hasOnly(['cabinet_id', 'cabinet_name', 'called_at',
                        'called_by', 'called_specialist'])
-        && request.resource.data.get('cabinet_id', '') != '';
-      allow create: if hasPerm('visits.create') && createSameClinic();
-      allow update: if hasPerm('visits.update')
+        && request.resource.data.get('cabinet_id', '') != ''
+        && hasPerm('visits.update')
+        && moduleOn('reception') && moduleOn('cabinets')
+        && sameClinic() && createSameClinic();
+      allow create: if hasPerm('visits.create') && moduleOn('reception')
+        && createSameClinic();
+      allow update: if hasPerm('visits.update') && moduleOn('reception')
         && sameClinic() && createSameClinic()
         && ((resource.data.status == 'awaiting_payment'
-              && request.resource.data.status in ['paid', 'cancelled', 'no_show'])
+              && (request.resource.data.status in ['cancelled', 'no_show']
+                  // «Оплачен» — только там, где есть касса: без неё отметка
+                  // «оплачен» означала бы деньги, которых никто не принимал.
+                  || (request.resource.data.status == 'paid'
+                      && moduleOn('payments'))
+                  // Клиника без «Кассы»: оплаты здесь нет, и приём закрывается
+                  // сразу из «ждёт оплаты». Проверяется модуль САМОЙ клиники,
+                  // без исключения для владельца платформы (moduleOn его
+                  // пропускает): иначе у владельца в клинике с кассой приём
+                  // закрывался бы мимо оплаты.
+                  || (request.resource.data.status == 'done'
+                      && !clinicHasModule(myClinic(), 'payments'))))
             || (resource.data.status == 'paid'
               && request.resource.data.status == 'done'))
         && request.resource.data.day == resource.data.day
@@ -180,7 +402,7 @@ service cloud.firestore {
         && request.resource.data.mrn == resource.data.mrn
         && request.resource.data.get('created_by', '')
              == resource.data.get('created_by', '');
-      allow delete: if isSuper() && sameClinic();
+      allow delete: if isSuper() && moduleOn('reception') && sameClinic();
     }
 
     // ---- врачебные приёмы (ЭМК) ----
@@ -193,14 +415,14 @@ service cloud.firestore {
     // Пациент и день приёма неизменны: иначе запись можно было бы «перевесить»
     // на другого пациента или в другой день уже после осмотра.
     match /encounters/{id} {
-      allow read: if hasPerm('encounters.read')
+      allow read: if hasPerm('encounters.read') && moduleOn('encounters')
         && (sameClinic() || isPlatform());
-      allow create: if hasPerm('encounters.write')
+      allow create: if hasPerm('encounters.write') && moduleOn('encounters')
         && request.resource.data.status == 'draft'
         && request.resource.data.patient_id is string
         && request.resource.data.patient_id != ''
         && createSameClinic();
-      allow update: if hasPerm('encounters.write')
+      allow update: if hasPerm('encounters.write') && moduleOn('encounters')
         && sameClinic() && createSameClinic()
         && resource.data.status == 'draft'
         && request.resource.data.status in ['draft', 'signed']
@@ -234,12 +456,12 @@ service cloud.firestore {
     // граница для карточки вложения. Оба файла обязаны совпадать по правам:
     // читать метаданные без права читать файл бессмысленно, и наоборот.
     match /attachments/{id} {
-      allow read: if hasPerm('attachments.read')
+      allow read: if hasPerm('attachments.read') && moduleOn('attachments')
         && (sameClinic() || isPlatform());
       // Пациент обязателен: по нему проверяется доступ и строится путь файла.
       // storage_path фиксируется на создании и дальше неизменен — иначе
       // карточку можно было бы перевесить на чужой файл.
-      allow create: if hasPerm('attachments.write')
+      allow create: if hasPerm('attachments.write') && moduleOn('attachments')
         && request.resource.data.patient_id is string
         && request.resource.data.patient_id != ''
         && request.resource.data.storage_path is string
@@ -248,7 +470,7 @@ service cloud.firestore {
       // Единственная разрешённая правка — скрыть вложение, обязательно с
       // причиной. Подменить файл, имя или пациента нельзя: карточка вложения
       // такая же медицинская запись, как результат анализа.
-      allow update: if hasPerm('attachments.write')
+      allow update: if hasPerm('attachments.write') && moduleOn('attachments')
         && sameClinic() && createSameClinic()
         && resource.data.get('deleted', false) == false
         && request.resource.data.deleted == true
@@ -272,13 +494,14 @@ service cloud.firestore {
     // Пациент, вид исследования и день назначения неизменны — иначе заказ
     // можно было бы переписать на другого пациента уже после оплаты.
     match /orders/{id} {
-      allow read: if hasPerm('orders.read') && (sameClinic() || isPlatform());
-      allow create: if hasPerm('orders.write')
+      allow read: if hasPerm('orders.read') && moduleOn('orders')
+        && (sameClinic() || isPlatform());
+      allow create: if hasPerm('orders.write') && moduleOn('orders')
         && request.resource.data.status == 'ordered'
         && request.resource.data.patient_id is string
         && request.resource.data.patient_id != ''
         && createSameClinic();
-      allow update: if hasPerm('orders.write')
+      allow update: if hasPerm('orders.write') && moduleOn('orders')
         && sameClinic() && createSameClinic()
         && ((resource.data.status == 'ordered'
               && request.resource.data.status in ['paid', 'in_progress', 'cancelled'])
@@ -290,7 +513,7 @@ service cloud.firestore {
         && request.resource.data.day == resource.data.day
         && request.resource.data.analysis_type_name
              == resource.data.analysis_type_name;
-      allow delete: if isSuper() && sameClinic();
+      allow delete: if isSuper() && moduleOn('orders') && sameClinic();
     }
 
     // Ключи мягкого гашения результата исследования. Гасят одним переходом:
@@ -313,11 +536,13 @@ service cloud.firestore {
 
     // ---- анализы ----
     match /analyses/{id} {
-      allow read: if hasPerm('analyses.read') && (sameClinic() || isPlatform());
-      allow create: if hasPerm('analyses.write') && createSameClinic();
+      allow read: if hasPerm('analyses.read') && moduleOn('analyses')
+        && (sameClinic() || isPlatform());
+      allow create: if hasPerm('analyses.write') && moduleOn('analyses')
+        && createSameClinic();
       // Обычная правка — только живой записи и не трогая поля гашения:
       // проставить `voided` мимо обязательной причины нельзя.
-      allow update: if hasPerm('analyses.write')
+      allow update: if hasPerm('analyses.write') && moduleOn('analyses')
         && sameClinic() && createSameClinic()
         && notVoided()
         && !touched().hasAny(voidKeys());
@@ -325,7 +550,7 @@ service cloud.firestore {
       // может вносить результаты, мог стереть чужой анализ бесследно: строка
       // аудита оставалась, но само значение — по которому считали FIB-4 и
       // назначали терапию — исчезало без возможности восстановить.
-      allow update: if hasPerm('analyses.write')
+      allow update: if hasPerm('analyses.write') && moduleOn('analyses')
         && sameClinic() && createSameClinic()
         && isVoiding();
       allow delete: if false;
@@ -333,13 +558,15 @@ service cloud.firestore {
 
     // ---- фиброскан ----
     match /fibroscan/{id} {
-      allow read: if hasPerm('fibroscan.read') && (sameClinic() || isPlatform());
-      allow create: if hasPerm('fibroscan.write') && createSameClinic();
-      allow update: if hasPerm('fibroscan.write')
+      allow read: if hasPerm('fibroscan.read') && moduleOn('fibroscan')
+        && (sameClinic() || isPlatform());
+      allow create: if hasPerm('fibroscan.write') && moduleOn('fibroscan')
+        && createSameClinic();
+      allow update: if hasPerm('fibroscan.write') && moduleOn('fibroscan')
         && sameClinic() && createSameClinic()
         && notVoided()
         && !touched().hasAny(voidKeys());
-      allow update: if hasPerm('fibroscan.write')
+      allow update: if hasPerm('fibroscan.write') && moduleOn('fibroscan')
         && sameClinic() && createSameClinic()
         && isVoiding();
       allow delete: if false;
@@ -347,9 +574,12 @@ service cloud.firestore {
 
     // ---- склад: номенклатура ----
     match /products/{id} {
-      allow read: if hasPerm('inventory.read') && (sameClinic() || isPlatform());
-      allow create: if hasPerm('inventory.manage') && createSameClinic();
-      allow update: if sameClinic() && createSameClinic() && (
+      allow read: if hasPerm('inventory.read') && moduleOn('inventory')
+        && (sameClinic() || isPlatform());
+      allow create: if hasPerm('inventory.manage') && moduleOn('inventory')
+        && createSameClinic();
+      allow update: if moduleOn('inventory')
+        && sameClinic() && createSameClinic() && (
           hasPerm('inventory.manage')
           // Списывающий (медсестра, лаборант) правит ТОЛЬКО остаток: движение и
           // новое значение `stock` пишутся одной транзакцией, поэтому без этого
@@ -358,45 +588,54 @@ service cloud.firestore {
           || (hasPerm('inventory.write_off')
               && request.resource.data.diff(resource.data).affectedKeys()
                    .hasOnly(['stock', 'updated_by', 'updated_at'])));
-      allow delete: if isSuper() && sameClinic();
+      allow delete: if isSuper() && moduleOn('inventory') && sameClinic();
     }
 
     // ---- склад: движения (приход/списание) ----
     match /stock_movements/{id} {
-      allow read: if hasPerm('inventory.read') && (sameClinic() || isPlatform());
+      allow read: if hasPerm('inventory.read') && moduleOn('inventory')
+        && (sameClinic() || isPlatform());
       allow create: if (hasPerm('inventory.write_off')
           || hasPerm('inventory.manage'))
+        && moduleOn('inventory')
         && createSameClinic();
-      allow update: if isSuper() && sameClinic() && createSameClinic();
-      allow delete: if isSuper() && sameClinic();
+      allow update: if isSuper() && moduleOn('inventory')
+        && sameClinic() && createSameClinic();
+      allow delete: if isSuper() && moduleOn('inventory') && sameClinic();
     }
 
     // ---- склад: партии (приход со своей ценой и своим сроком годности) ----
     // Партия создаётся приходом и расходуется в порядке FEFO; `remaining`
     // уменьшается в той же транзакции, что и движение расхода.
     match /stock_batches/{id} {
-      allow read: if hasPerm('inventory.read') && (sameClinic() || isPlatform());
+      allow read: if hasPerm('inventory.read') && moduleOn('inventory')
+        && (sameClinic() || isPlatform());
       // Право то же, что на создание движения: партию заводит именно приход,
       // отдельной возможности «создать партию» в системе нет.
       allow create: if (hasPerm('inventory.write_off')
           || hasPerm('inventory.manage'))
+        && moduleOn('inventory')
         && createSameClinic();
-      allow update: if sameClinic() && createSameClinic() && (
+      allow update: if moduleOn('inventory')
+        && sameClinic() && createSameClinic() && (
           hasPerm('inventory.manage')
           // Списывающему разрешено менять только остаток партии: цену, срок
           // годности и поставщика расход править не должен.
           || (hasPerm('inventory.write_off')
               && request.resource.data.diff(resource.data).affectedKeys()
                    .hasOnly(['remaining', 'updated_at'])));
-      allow delete: if isSuper() && sameClinic();
+      allow delete: if isSuper() && moduleOn('inventory') && sameClinic();
     }
 
     // ---- касса: платежи (append-only; возврат = единственная правка) ----
+    // Модуль — «Касса» (payments), откуда бы ни шла запись: оплата приёма в
+    // регистратуре и погашение долга пишут сюда же, и без кассы их нет.
     match /payments/{id} {
-      allow read: if hasPerm('payments.read') && (sameClinic() || isPlatform());
+      allow read: if hasPerm('payments.read') && moduleOn('payments')
+        && (sameClinic() || isPlatform());
       // Создаёт кассир; фиксируем автора, стартовый статус и текущий день
       // (см. isCurrentDay — защита от проведения выручки задним числом).
-      allow create: if hasPerm('payments.create')
+      allow create: if hasPerm('payments.create') && moduleOn('payments')
         && request.resource.data.status == 'paid'
         && request.resource.data.created_by == request.auth.uid
         && isCurrentDay(request.resource.data.get('day', ''))
@@ -404,7 +643,8 @@ service cloud.firestore {
         && validDiscount()
         && createSameClinic();
       // Правок ровно две, и обе узкие: возврат и одноразовая привязка чека ККМ.
-      allow update: if refundUpdate() || fiscalAttachUpdate();
+      allow update: if (refundUpdate() || fiscalAttachUpdate())
+        && moduleOn('payments');
       // УДАЛЕНИЕ ЗАКРЫТО ВСЕМ, включая супер-админа клиники. Заголовок блока
       // объявляет кассу append-only, и `allow update` сведён к двум узким
       // переходам — но delete оставался открытым, то есть весь append-only
@@ -587,18 +827,19 @@ service cloud.firestore {
     // Читают все с доступом к складу: телефон поставщика нужен тому, кто
     // увидел «мало на складе». Ведёт — кладовщик.
     match /suppliers/{id} {
-      allow read: if hasPerm('inventory.read') && (sameClinic() || isPlatform());
-      allow create: if hasPerm('inventory.manage')
+      allow read: if hasPerm('inventory.read') && moduleOn('inventory')
+        && (sameClinic() || isPlatform());
+      allow create: if hasPerm('inventory.manage') && moduleOn('inventory')
         && request.resource.data.name is string
         && request.resource.data.name != ''
         && createSameClinic();
-      allow update: if hasPerm('inventory.manage')
+      allow update: if hasPerm('inventory.manage') && moduleOn('inventory')
         && sameClinic() && createSameClinic()
         // Название неизменно: в партиях лежит его СНИМОК, и правка здесь
         // создала бы расхождение между справочником и историей приходов.
         // Ошибочное название убирают архивом и заводят верное.
         && request.resource.data.name == resource.data.name;
-      allow delete: if isSuper() && sameClinic();
+      allow delete: if isSuper() && moduleOn('inventory') && sameClinic();
     }
 
     // ---- реестр оборудования (поверка и ТО) ----
@@ -606,12 +847,13 @@ service cloud.firestore {
     // Читают все с доступом к складу — лаборанту нужно знать, поверен ли
     // анализатор, на котором он работает.
     match /devices/{id} {
-      allow read: if hasPerm('inventory.read') && (sameClinic() || isPlatform());
-      allow create: if hasPerm('inventory.manage')
+      allow read: if hasPerm('inventory.read') && moduleOn('devices')
+        && (sameClinic() || isPlatform());
+      allow create: if hasPerm('inventory.manage') && moduleOn('devices')
         && request.resource.data.name is string
         && request.resource.data.name != ''
         && createSameClinic();
-      allow update: if hasPerm('inventory.manage')
+      allow update: if hasPerm('inventory.manage') && moduleOn('devices')
         && sameClinic() && createSameClinic();
       // Прибор списывают статусом, а не удалением: по нему есть история
       // поверок, и результаты прошлых лет должны оставаться объяснимыми.
@@ -622,14 +864,15 @@ service cloud.firestore {
     // Справочник, не медданные: читают все сотрудники клиники, ведёт тот, кто
     // ведёт прайс и настройки.
     match /cabinets/{id} {
-      allow read: if isActive() && (sameClinic() || isPlatform());
-      allow create: if hasPerm('services.manage')
+      allow read: if isActive() && moduleOn('cabinets')
+        && (sameClinic() || isPlatform());
+      allow create: if hasPerm('services.manage') && moduleOn('cabinets')
         && request.resource.data.name is string
         && request.resource.data.name != ''
         && createSameClinic();
-      allow update: if hasPerm('services.manage')
+      allow update: if hasPerm('services.manage') && moduleOn('cabinets')
         && sameClinic() && createSameClinic();
-      allow delete: if isSuper() && sameClinic();
+      allow delete: if isSuper() && moduleOn('cabinets') && sameClinic();
     }
 
     // ---- экстренные извещения (ф. 058/у) ----
@@ -637,9 +880,9 @@ service cloud.firestore {
     // 12-часовой срок. Поэтому момент выявления и отправки неизменны, а сама
     // запись не удаляется — иначе просрочку можно было бы стереть.
     match /emergency_notices/{id} {
-      allow read: if hasPerm('encounters.read')
+      allow read: if hasPerm('encounters.read') && moduleOn('notices')
         && (sameClinic() || isPlatform());
-      allow create: if hasPerm('encounters.write')
+      allow create: if hasPerm('encounters.write') && moduleOn('notices')
         && request.resource.data.status == 'draft'
         && request.resource.data.patient_id is string
         && request.resource.data.patient_id != ''
@@ -649,7 +892,7 @@ service cloud.firestore {
       // Единственная правка — отметка об отправке. Момент выявления при этом
       // НЕ трогается: сдвинув его вперёд, можно было бы задним числом убрать
       // нарушение срока.
-      allow update: if hasPerm('encounters.write')
+      allow update: if hasPerm('encounters.write') && moduleOn('notices')
         && sameClinic() && createSameClinic()
         && resource.data.status == 'draft'
         && request.resource.data.status == 'sent'
@@ -680,10 +923,10 @@ service cloud.firestore {
       // найти карту и сверить ФИО, а не для истории лечения. Соседняя секция
       // карты — врачебные приёмы — закрыта именно `encounters.read`, и курсы
       // выпадали из этого правила.
-      allow read: if hasPerm('encounters.read')
+      allow read: if hasPerm('encounters.read') && moduleOn('therapy')
         && (sameClinic() || isPlatform());
       // Назначает врач — терапию не выписывает регистратура.
-      allow create: if hasPerm('encounters.write')
+      allow create: if hasPerm('encounters.write') && moduleOn('therapy')
         && request.resource.data.status == 'planned'
         && request.resource.data.patient_id is string
         && request.resource.data.patient_id != ''
@@ -693,7 +936,7 @@ service cloud.firestore {
         && request.resource.data.regimen is string
         && request.resource.data.regimen != ''
         && createSameClinic();
-      allow update: if hasPerm('encounters.write')
+      allow update: if hasPerm('encounters.write') && moduleOn('therapy')
         && sameClinic() && createSameClinic()
         && request.resource.data.regimen == resource.data.regimen
         && request.resource.data.weeks == resource.data.weeks
@@ -725,7 +968,8 @@ service cloud.firestore {
     // расчёт обязан оставаться воспроизводимым. Единственная разрешённая
     // правка — отметка о фактической выплате.
     match /payroll_runs/{id} {
-      allow read: if hasPerm('payments.read') && (sameClinic() || isPlatform());
+      allow read: if hasPerm('payments.read') && moduleOn('payroll')
+        && (sameClinic() || isPlatform());
       // Начисляет тот, кто видит деньги целиком, — право дашборда директора.
       //
       // ТРЕБОВАТЬ ЗДЕСЬ ЕЩЁ И `payments.create` НЕЛЬЗЯ, хотя соблазн есть:
@@ -737,7 +981,7 @@ service cloud.firestore {
       // лечится с другой стороны: см. `payrollPayout()` в cash_expenses, где
       // ВЫПЛАТНОЙ расход разрешён держателю `dashboard.view` — узко, по
       // ссылке на существующее начисление и ровно на его сумму.
-      allow create: if hasPerm('dashboard.view')
+      allow create: if hasPerm('dashboard.view') && moduleOn('payroll')
         // ИДЕМПОТЕНТНОСТЬ — в имени документа, и правило её ПРОВЕРЯЕТ.
         //
         // `payoutDocId` складывает клинику, исполнителя и период: второй раз
@@ -760,7 +1004,7 @@ service cloud.firestore {
         && request.resource.data.performer_id is string
         && request.resource.data.performer_id != ''
         && createSameClinic();
-      allow update: if hasPerm('dashboard.view')
+      allow update: if hasPerm('dashboard.view') && moduleOn('payroll')
         && sameClinic() && createSameClinic()
         && request.resource.data.diff(resource.data).affectedKeys()
              .hasOnly(['paid_at', 'paid_by', 'paid_by_name']);
@@ -775,8 +1019,9 @@ service cloud.firestore {
     // попадает, поэтому проверки дня здесь нет: выставить счёт задним числом
     // безвредно, деньги от этого не появятся.
     match /invoices/{id} {
-      allow read: if hasPerm('payments.read') && (sameClinic() || isPlatform());
-      allow create: if hasPerm('payments.create')
+      allow read: if hasPerm('payments.read') && moduleOn('debts')
+        && (sameClinic() || isPlatform());
+      allow create: if hasPerm('payments.create') && moduleOn('debts')
         && request.resource.data.status == 'open'
         && request.resource.data.created_by == request.auth.uid
         && request.resource.data.total is number
@@ -786,7 +1031,7 @@ service cloud.firestore {
       // правка суммы задним числом либо создала бы долг из ничего, либо
       // списала бы существующий. Меняется только статус — по маршруту
       // open → paid | cancelled, из которых выхода нет.
-      allow update: if hasPerm('payments.create')
+      allow update: if hasPerm('payments.create') && moduleOn('debts')
         && sameClinic() && createSameClinic()
         && resource.data.status == 'open'
         && request.resource.data.status in ['paid', 'cancelled']
@@ -813,13 +1058,17 @@ service cloud.firestore {
     }
 
     // ---- касса: прайс-лист услуг (кассир читает, чтобы собрать чек) ----
+    // Чтение — без модуля: прайс нужен и регистратуре (выбор услуги при
+    // записи), и тем клиникам, что работают без кассы. Ведут его в кассе,
+    // поэтому запись — под модулем «Касса».
     match /services/{id} {
       allow read: if (hasPerm('services.read') || hasPerm('payments.create'))
         && (sameClinic() || isPlatform());
-      allow create: if hasPerm('services.manage') && createSameClinic();
-      allow update: if hasPerm('services.manage')
+      allow create: if hasPerm('services.manage') && moduleOn('payments')
+        && createSameClinic();
+      allow update: if hasPerm('services.manage') && moduleOn('payments')
         && sameClinic() && createSameClinic();
-      allow delete: if isSuper() && sameClinic();
+      allow delete: if isSuper() && moduleOn('payments') && sameClinic();
     }
 
     // ---- нормы расхода на услугу (себестоимость и маржа) ----
@@ -832,8 +1081,9 @@ service cloud.firestore {
     // значит гарантировать расхождение.
     match /service_materials/{id} {
       allow read: if (hasPerm('services.read') || hasPerm('inventory.read'))
+        && moduleOn('service_costing')
         && (sameClinic() || isPlatform());
-      allow create: if hasPerm('services.manage')
+      allow create: if hasPerm('services.manage') && moduleOn('service_costing')
         && request.resource.data.service_id is string
         && request.resource.data.service_id != ''
         && request.resource.data.product_id is string
@@ -844,7 +1094,7 @@ service cloud.firestore {
         && createSameClinic();
       // Услугу и товар менять нельзя: это была бы уже ДРУГАЯ норма, а история
       // правок связала бы её со старой парой.
-      allow update: if hasPerm('services.manage')
+      allow update: if hasPerm('services.manage') && moduleOn('service_costing')
         && sameClinic() && createSameClinic()
         && request.resource.data.service_id == resource.data.service_id
         && request.resource.data.product_id == resource.data.product_id
@@ -852,14 +1102,16 @@ service cloud.firestore {
         && request.resource.data.qty_per_service > 0;
       // Норму можно удалить: в отличие от медицинских записей это настройка,
       // а не факт о пациенте. Удаление пишется в аудит.
-      allow delete: if hasPerm('services.manage') && sameClinic();
+      allow delete: if hasPerm('services.manage') && moduleOn('service_costing')
+        && sameClinic();
     }
 
     // ---- касса: смены (открытие/закрытие; учёт append-only) ----
     match /cash_shifts/{id} {
-      allow read: if hasPerm('payments.read') && (sameClinic() || isPlatform());
+      allow read: if hasPerm('payments.read') && moduleOn('payments')
+        && (sameClinic() || isPlatform());
       // Открывает кассир; фиксируем автора, стартовый статус `open` и день.
-      allow create: if hasPerm('payments.create')
+      allow create: if hasPerm('payments.create') && moduleOn('payments')
         && request.resource.data.status == 'open'
         && request.resource.data.opened_by == request.auth.uid
         && isCurrentDay(request.resource.data.get('day', ''))
@@ -867,7 +1119,7 @@ service cloud.firestore {
       // Единственная правка — закрытие смены: open -> closed, при этом
       // начальный остаток/день/автор открытия НЕ меняются (реконсиляция
       // должна сходиться; повторное закрытие отсекается — из closed нельзя).
-      allow update: if hasPerm('payments.create')
+      allow update: if hasPerm('payments.create') && moduleOn('payments')
         && resource.data.status == 'open'
         && request.resource.data.status == 'closed'
         && request.resource.data.opening_amount == resource.data.opening_amount
@@ -890,43 +1142,63 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    // ---- касса: выплата процента специалисту (общая для изъятий и расходов) ----
+    // Выплата процента специалисту — расход кассы, который заводит ТОТ ЖЕ,
+    // кто начислил.
+    //
+    // Без этой ветки начисление разрывалось пополам: директор (право
+    // `dashboard.view`) создавал документ начисления, а на расходе кассы
+    // получал отказ — и оставался с суммой, навсегда висящей как
+    // «начислено, не выплачено»: повторить нельзя (идентификатор занят),
+    // закрыть нечем. Он при этом уже подтвердил диалог «сумма уйдёт
+    // расходом из кассы, переиграть будет нельзя».
+    //
+    // Послабление УЗКОЕ, и каждое условие здесь не формальность:
+    //  * статья расхода — ровно выплатная, другие сюда не попадут;
+    //  * расход ссылается на СУЩЕСТВУЮЩЕЕ начисление своей клиники, то есть
+    //    произвольный расход этим правом не завести;
+    //  * сумма совпадает с суммой начисления — иначе через выплату можно
+    //    было бы вынуть из кассы больше, чем начислено;
+    //  * начисление ещё не оплачено (`paid_at` отсутствует) — вторая
+    //    выплата по тому же начислению не пройдёт;
+    //  * модуль «Выработка» включён: выплата — его функция, и без него
+    //    ветка не должна открывать кассу держателю `dashboard.view`.
+    //
+    // Раньше функция стояла ДВУМЯ дословными копиями — в cash_withdrawals и
+    // в cash_expenses, и любую правку легко было внести только в одну.
+    //
+    // Дешёвые проверки (статья, ссылка) стоят ПЕРВЫМИ, а документ начисления
+    // читается один раз и передаётся аргументом: это самый дорогой по
+    // пределу в 1000 выражений путь кассы (права дважды, модуль с
+    // зависимостью, начисление, текущий день), и у обычного расхода кассира
+    // он теперь обрывается на первом же сравнении.
+    function payrollPayout() {
+      let runId = request.resource.data.get('payroll_run_id', '');
+      return request.resource.data.category == 'Зарплата (процент)'
+        && runId != ''
+        && hasPerm('dashboard.view')
+        && moduleOn('payroll')
+        && exists(/databases/$(database)/documents/payroll_runs/$(runId))
+        && payoutMatchesRun(
+             get(/databases/$(database)/documents/payroll_runs/$(runId)).data);
+    }
+    function payoutMatchesRun(run) {
+      return run.clinic_id == myClinic()
+        && run.amount == request.resource.data.amount
+        && !('paid_at' in run);
+    }
+
     // ---- касса: изъятия наличных (append-only, только создание) ----
     match /cash_withdrawals/{id} {
-      allow read: if hasPerm('payments.read') && (sameClinic() || isPlatform());
+      allow read: if hasPerm('payments.read') && moduleOn('payments')
+        && (sameClinic() || isPlatform());
       // Оформляет кассир; фиксируем автора и день. Правка запрещена
-      // (append-only), удалить ошибочную запись может только супер-админ.
-      // Выплата процента специалисту — расход кассы, который заводит ТОТ ЖЕ,
-      // кто начислил.
-      //
-      // Без этой ветки начисление разрывалось пополам: директор (право
-      // `dashboard.view`) создавал документ начисления, а на расходе кассы
-      // получал отказ — и оставался с суммой, навсегда висящей как
-      // «начислено, не выплачено»: повторить нельзя (идентификатор занят),
-      // закрыть нечем. Он при этом уже подтвердил диалог «сумма уйдёт
-      // расходом из кассы, переиграть будет нельзя».
-      //
-      // Послабление УЗКОЕ, и каждое условие здесь не формальность:
-      //  * статья расхода — ровно выплатная, другие сюда не попадут;
-      //  * расход ссылается на СУЩЕСТВУЮЩЕЕ начисление своей клиники, то есть
-      //    произвольный расход этим правом не завести;
-      //  * сумма совпадает с суммой начисления — иначе через выплату можно
-      //    было бы вынуть из кассы больше, чем начислено;
-      //  * начисление ещё не оплачено (`paid_at` отсутствует) — вторая
-      //    выплата по тому же начислению не пройдёт.
-      function payrollPayout() {
-        let runId = request.resource.data.get('payroll_run_id', '');
-        return hasPerm('dashboard.view')
-          && runId != ''
-          && exists(/databases/$(database)/documents/payroll_runs/$(runId))
-          && get(/databases/$(database)/documents/payroll_runs/$(runId))
-               .data.clinic_id == myClinic()
-          && get(/databases/$(database)/documents/payroll_runs/$(runId))
-               .data.amount == request.resource.data.amount
-          && !('paid_at' in get(
-               /databases/$(database)/documents/payroll_runs/$(runId)).data)
-          && request.resource.data.category == 'Зарплата (процент)';
-      }
-      allow create: if (hasPerm('payments.create') || payrollPayout())
+      // (append-only). Ветка выплаты процента — см. payrollPayout() выше;
+      // она стоит первой: у расхода кассира она обрывается на сравнении
+      // статьи, а директору не приходится платить за отказ
+      // hasPerm('payments.create') из предела в 1000 выражений.
+      allow create: if (payrollPayout() || hasPerm('payments.create'))
+        && moduleOn('payments')
         && request.resource.data.created_by == request.auth.uid
         && isCurrentDay(request.resource.data.get('day', ''))
         && createSameClinic();
@@ -942,42 +1214,14 @@ service cloud.firestore {
 
     // ---- касса: расходы наличных (append-only, только создание) ----
     // Зеркалит cash_withdrawals: оформляет кассир, фиксируем автора и день;
-    // правка запрещена (append-only), удалить ошибочную запись может только
-    // супер-админ.
+    // правка запрещена (append-only).
     match /cash_expenses/{id} {
-      allow read: if hasPerm('payments.read') && (sameClinic() || isPlatform());
-      // Выплата процента специалисту — расход кассы, который заводит ТОТ ЖЕ,
-      // кто начислил.
-      //
-      // Без этой ветки начисление разрывалось пополам: директор (право
-      // `dashboard.view`) создавал документ начисления, а на расходе кассы
-      // получал отказ — и оставался с суммой, навсегда висящей как
-      // «начислено, не выплачено»: повторить нельзя (идентификатор занят),
-      // закрыть нечем. Он при этом уже подтвердил диалог «сумма уйдёт
-      // расходом из кассы, переиграть будет нельзя».
-      //
-      // Послабление УЗКОЕ, и каждое условие здесь не формальность:
-      //  * статья расхода — ровно выплатная, другие сюда не попадут;
-      //  * расход ссылается на СУЩЕСТВУЮЩЕЕ начисление своей клиники, то есть
-      //    произвольный расход этим правом не завести;
-      //  * сумма совпадает с суммой начисления — иначе через выплату можно
-      //    было бы вынуть из кассы больше, чем начислено;
-      //  * начисление ещё не оплачено (`paid_at` отсутствует) — вторая
-      //    выплата по тому же начислению не пройдёт.
-      function payrollPayout() {
-        let runId = request.resource.data.get('payroll_run_id', '');
-        return hasPerm('dashboard.view')
-          && runId != ''
-          && exists(/databases/$(database)/documents/payroll_runs/$(runId))
-          && get(/databases/$(database)/documents/payroll_runs/$(runId))
-               .data.clinic_id == myClinic()
-          && get(/databases/$(database)/documents/payroll_runs/$(runId))
-               .data.amount == request.resource.data.amount
-          && !('paid_at' in get(
-               /databases/$(database)/documents/payroll_runs/$(runId)).data)
-          && request.resource.data.category == 'Зарплата (процент)';
-      }
-      allow create: if (hasPerm('payments.create') || payrollPayout())
+      allow read: if hasPerm('payments.read') && moduleOn('payments')
+        && (sameClinic() || isPlatform());
+      // Ветка выплаты процента — см. payrollPayout() выше (первой — по той
+      // же причине, что в cash_withdrawals).
+      allow create: if (payrollPayout() || hasPerm('payments.create'))
+        && moduleOn('payments')
         && request.resource.data.created_by == request.auth.uid
         && isCurrentDay(request.resource.data.get('day', ''))
         && createSameClinic();
@@ -1045,6 +1289,10 @@ service cloud.firestore {
       // важнее нумерации) — и бланк выходил БЕЗ номера и без QR, причём никто
       // об этом не узнавал. Номер и заводился ради того, чтобы на выданный
       // документ можно было сослаться и проверить его подлинность.
+      //
+      // Запись — через hasPermOpen, а не hasPerm: при истёкшей оплате
+      // клиника остаётся в режиме «только просмотр И ПЕЧАТЬ», и бланк обязан
+      // выходить с номером. Приостановленной клинике не положено и это.
       allow read: if doc.split('__')[0] == myClinic()
         && doc.split('__')[1].matches('docs-[0-9]{4}')
         && (hasPerm('analyses.read')
@@ -1052,15 +1300,15 @@ service cloud.firestore {
             || hasPerm('encounters.read'));
       allow create: if doc.split('__')[0] == myClinic()
         && doc.split('__')[1].matches('docs-[0-9]{4}')
-        && (hasPerm('analyses.read')
-            || hasPerm('fibroscan.read')
-            || hasPerm('encounters.read'))
+        && (hasPermOpen('analyses.read')
+            || hasPermOpen('fibroscan.read')
+            || hasPermOpen('encounters.read'))
         && counterStart();
       allow update: if doc.split('__')[0] == myClinic()
         && doc.split('__')[1].matches('docs-[0-9]{4}')
-        && (hasPerm('analyses.read')
-            || hasPerm('fibroscan.read')
-            || hasPerm('encounters.read'))
+        && (hasPermOpen('analyses.read')
+            || hasPermOpen('fibroscan.read')
+            || hasPermOpen('encounters.read'))
         && counterStep();
       // Удаление счётчика обнулило бы нумерацию так же, как запись нуля.
       allow delete: if false;
@@ -1078,6 +1326,23 @@ service cloud.firestore {
       allow write: if (isSuper() || isPlatform())
         && (request.resource.data.get('clinic_id', myClinic()) == myClinic()
             || isPlatform());
+      // Зеркало ОТКЛЮЧЕНИЯ — то же узкое исключение режима «только
+      // просмотр», что у staff ниже. Без него при истёкшей оплате запись
+      // staff/{uid} {disabled: true} проходила, а зеркало получало отказ
+      // (isSuper() требует оплату): уволенный оставался «работает» в списке
+      // исполнителей, и после продления оплаты кассир мог провести на него
+      // услугу и процент, пока супер не откроет «Сотрудники» и самолечение
+      // зеркала не сработает. Узко: своя клиника, только disabled → true и
+      // отметка времени; включить обратно, переименовать или сменить роль
+      // этим путём нельзя. Отдельный allow update, а не ИЛИ в allow write: на
+      // delete request.resource нет.
+      allow update: if staffOk()
+        && staffData().get('is_superuser', false) == true
+        && clinicEnabled()
+        && resource.data.get('clinic_id', '') == myClinic()
+        && request.resource.data.get('disabled', false) == true
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['disabled', 'updated_at']);
     }
 
     // ---- журнал выдачи печатных бланков ----
@@ -1089,14 +1354,18 @@ service cloud.firestore {
     // Пишет тот, кто печатает (лаборант, врач, оператор приёмов). Правка и
     // удаление закрыты всем: журнал выдачи, который можно переписать, не
     // подтверждает ничего.
+    //
+    // Создание — через hasPermOpen: печать работает и при истёкшей оплате
+    // (см. счётчик бланков выше), а номер без записи о выдаче не с чем
+    // сверить.
     match /document_issues/{id} {
       allow read: if (hasPerm('analyses.read')
             || hasPerm('fibroscan.read')
             || hasPerm('encounters.read'))
         && (sameClinic() || isPlatform());
-      allow create: if (hasPerm('analyses.read')
-            || hasPerm('fibroscan.read')
-            || hasPerm('encounters.read'))
+      allow create: if (hasPermOpen('analyses.read')
+            || hasPermOpen('fibroscan.read')
+            || hasPermOpen('encounters.read'))
         && createSameClinic()
         && request.resource.data.number is string
         && request.resource.data.number != ''
@@ -1112,9 +1381,12 @@ service cloud.firestore {
     // Читать — только супер-админ своей клиники и платформенный владелец.
     // Правка и удаление закрыты всем: журнал сбоев, который можно подчистить,
     // не журнал.
+    //
+    // Создание — через staffOk(), без проверки клиники: сбой экрана
+    // «Доступ клиники приостановлен» тоже должен доходить до владельца.
     match /client_errors/{id} {
       allow read: if (isSuper() && sameClinic()) || isPlatform();
-      allow create: if isActive()
+      allow create: if staffOk()
         && request.resource.data.clinic_id == myClinic()
         && request.resource.data.uid == request.auth.uid
         && request.resource.data.message is string;
@@ -1156,9 +1428,21 @@ service cloud.firestore {
             && request.resource.data.get('is_platform_admin', false) != true);
       // Правка супером: только своя клиника; платформенный флаг и клиника
       // сотрудника при этом НЕ меняются (get с дефолтом — поля могло не быть).
+      //
+      // ПРОФИЛЬ ВЛАДЕЛЬЦА ПЛАТФОРМЫ супер клиники не трогает ни одной из своих
+      // веток — ни правкой, ни отключением при просрочке, ни удалением.
+      // Владелец обычно числится в домашней клинике ('default'), где работает
+      // и её собственный супер-админ (директор), и раньше проверялось только,
+      // что флаг is_platform_admin не меняется, — а не то, ЧЕЙ это профиль.
+      // Супер мог поставить владельцу disabled: true или удалить профиль:
+      // staffOk() у владельца становился ложным, isPlatform() вместе с ним, и
+      // реестр клиник и персонал всех клиник оставались без управляющего —
+      // вернуть его можно было только через консоль Firebase. Свою подпись
+      // владелец правит сам (ветка ниже), остальное — isPlatform().
       allow update: if isPlatform()
         || (isSuper()
             && resource.data.clinic_id == myClinic()
+            && resource.data.get('is_platform_admin', false) != true
             && request.resource.data.get('is_platform_admin', false)
                  == resource.data.get('is_platform_admin', false)
             && request.resource.data.get('clinic_id', '')
@@ -1181,15 +1465,41 @@ service cloud.firestore {
             // `signature_png: null`, когда факсимиле стирают: врач не мог ни
             // стереть подпись, ни сохранить должность для бланка.
             && (request.resource.data.get('signature_png', null) == null
-                || request.resource.data.signature_png.size() < 262144));
+                || request.resource.data.signature_png.size() < 262144))
+        // ОТКЛЮЧИТЬ сотрудника супер-админ клиники может и при истёкшей
+        // оплате (режим «только просмотр»), хотя прочая запись закрыта.
+        // Иначе уволенный на всё время неоплаты сохранял бы чтение карт
+        // пациентов, и закрыть ему доступ мог бы только владелец платформы.
+        // Узко: своя клиника, только disabled → true и служебные поля;
+        // ВКЛЮЧИТЬ обратно этим путём нельзя. Приостановленной клинике
+        // (active == false) и это закрыто — её сотрудники не работают вовсе.
+        || (staffOk()
+            && staffData().get('is_superuser', false) == true
+            && clinicEnabled()
+            && resource.data.get('clinic_id', '') == myClinic()
+            && resource.data.get('is_platform_admin', false) != true
+            && request.resource.data.get('disabled', false) == true
+            && request.resource.data.diff(resource.data).affectedKeys()
+                 .hasOnly(['disabled', 'updated_at', 'updated_by']));
       allow delete: if isPlatform()
-        || (isSuper() && resource.data.clinic_id == myClinic());
+        || (isSuper()
+            && resource.data.clinic_id == myClinic()
+            && resource.data.get('is_platform_admin', false) != true);
     }
 
     // ---- аудит (append-only) ----
     // Создавать может только активный сотрудник, от своего имени и в свою
     // клинику; читать — держатель audit.read/супер-админ в рамках своей
     // клиники; редактировать/удалять нельзя (append-only журнал).
+    //
+    // Модуль «Журнал изменений» (audit) закрывает ТОЛЬКО чтение. Запись идёт
+    // всегда: logAudit по контракту best-effort и ошибку глотает, так что
+    // выключенный журнал тихо прекратил бы запись — и после включения
+    // модуля в нём зияла бы дыра, о которой никто не узнал бы.
+    //
+    // Создание — через clinicOpen(), без проверки оплаты: в режиме «только
+    // просмотр» разрешённые действия (отключение сотрудника, печать,
+    // сообщение пациенту) должны оставлять след, как и всё остальное.
     match /audit/{doc} {
       // Имя автора сверяется с ЖИВЫМ профилем, а не принимается на слово.
       //
@@ -1203,7 +1513,7 @@ service cloud.firestore {
       //
       // Пустое имя допускается: профиль без заполненного ФИО встречается, и
       // тогда клиент пишет uid. Врать можно только ЧУЖИМ именем.
-      allow create: if isActive()
+      allow create: if clinicOpen()
         && request.resource.data.created_by == request.auth.uid
         // Сравниваем с ОБРЕЗАННЫМ именем: клиент пишет `full_name.trim()`
         // (audit_repository), а в профиле строка может лежать с пробелами по
@@ -1220,7 +1530,8 @@ service cloud.firestore {
         // требовал его домашнюю клинику. Действия самого привилегированного
         // аккаунта не оставляли следов.
         && (createSameClinic() || isPlatform());
-      allow read: if (hasPerm('audit.read') || isSuper()) && (sameClinic() || isPlatform());
+      allow read: if (hasPerm('audit.read') || isSuper()) && moduleOn('audit')
+        && (sameClinic() || isPlatform());
       allow update, delete: if false;
     }
 
@@ -1228,12 +1539,19 @@ service cloud.firestore {
     // Читать может любой активный сотрудник своей клиники (нужно везде, где
     // выбирают тип анализа); править — держатель catalog.manage (супер-админ
     // неявно), только в своей клинике.
+    //
+    // Справочник следует за своим модулем: правка — под «Лабораторией»
+    // (отдельный ключ catalog с версии 2 модулей устарел). Чтение — без
+    // модуля: название вида анализа нужно и тем, кто только читает старые
+    // записи.
     match /analysis_types/{id} {
       allow read: if isActive() && (sameClinic() || isPlatform());
-      allow create: if hasPerm('catalog.manage') && createSameClinic();
-      allow update: if hasPerm('catalog.manage')
+      allow create: if hasPerm('catalog.manage') && moduleOn('analyses')
+        && createSameClinic();
+      allow update: if hasPerm('catalog.manage') && moduleOn('analyses')
         && sameClinic() && createSameClinic();
-      allow delete: if hasPerm('catalog.manage') && sameClinic();
+      allow delete: if hasPerm('catalog.manage') && moduleOn('analyses')
+        && sameClinic();
     }
 
     // ---- справочник МКБ-10 (каталог, свой на клинику) ----
@@ -1248,12 +1566,15 @@ service cloud.firestore {
     }
 
     // ---- справочник референсов фиброскана (каталог, свой на клинику) ----
+    // Правка — под модулем «Фиброскан» (справочник следует за модулем).
     match /fibroscan_refs/{id} {
       allow read: if isActive() && (sameClinic() || isPlatform());
-      allow create: if hasPerm('catalog.manage') && createSameClinic();
-      allow update: if hasPerm('catalog.manage')
+      allow create: if hasPerm('catalog.manage') && moduleOn('fibroscan')
+        && createSameClinic();
+      allow update: if hasPerm('catalog.manage') && moduleOn('fibroscan')
         && sameClinic() && createSameClinic();
-      allow delete: if hasPerm('catalog.manage') && sameClinic();
+      allow delete: if hasPerm('catalog.manage') && moduleOn('fibroscan')
+        && sameClinic();
     }
 
     // ---- склад: справочник категорий товаров (каталог, свой на клинику) ----
@@ -1262,10 +1583,12 @@ service cloud.firestore {
     // неявно), только в своей клинике.
     match /product_categories/{id} {
       allow read: if isActive() && (sameClinic() || isPlatform());
-      allow create: if hasPerm('inventory.manage') && createSameClinic();
-      allow update: if hasPerm('inventory.manage')
+      allow create: if hasPerm('inventory.manage') && moduleOn('inventory')
+        && createSameClinic();
+      allow update: if hasPerm('inventory.manage') && moduleOn('inventory')
         && sameClinic() && createSameClinic();
-      allow delete: if hasPerm('inventory.manage') && sameClinic();
+      allow delete: if hasPerm('inventory.manage') && moduleOn('inventory')
+        && sameClinic();
     }
 
     // ---- касса: справочник категорий расходов (каталог, свой на клинику) ----
@@ -1274,10 +1597,11 @@ service cloud.firestore {
     // любой активный сотрудник своей клиники; удалять — только супер-админ.
     match /expense_categories/{id} {
       allow read: if isActive() && (sameClinic() || isPlatform());
-      allow create: if hasPerm('payments.create') && createSameClinic();
-      allow update: if hasPerm('payments.create')
+      allow create: if hasPerm('payments.create') && moduleOn('payments')
+        && createSameClinic();
+      allow update: if hasPerm('payments.create') && moduleOn('payments')
         && sameClinic() && createSameClinic();
-      allow delete: if isSuper() && sameClinic();
+      allow delete: if isSuper() && moduleOn('payments') && sameClinic();
     }
 
     // ---- клиники (реестр тенантов) ----
@@ -1287,10 +1611,53 @@ service cloud.firestore {
     // платформенный администратор: раньше `allow read: if isActive()` отдавал
     // любому активному сотруднику любой клиники названия, типы и наборы модулей
     // ВСЕХ арендаторов — UI это скрывал, правила нет.
-    // Заводить/править/удалять клиники — только платформенный администратор.
+    // Заводить/править клиники — только платформенный администратор.
+    //
+    // Типы полей проверяются: по ним работают moduleOn/clinicAllows/
+    // clinicStateOk. Строка вместо списка modules или вместо отметки времени
+    // paid_until дала бы ошибку вычисления в КАЖДОМ правиле — то есть
+    // клиника встала бы целиком из-за опечатки в одном поле.
+    function clinicFieldsOk() {
+      return request.resource.data.get('modules', []) is list
+        && request.resource.data.get('modules_v', 1) is int
+        && request.resource.data.get('active', true) is bool
+        && (request.resource.data.get('paid_until', null) == null
+            || request.resource.data.paid_until is timestamp);
+    }
     match /clinics/{id} {
-      allow read: if isActive() && (id == myClinic() || isPlatform());
-      allow create, update, delete: if isPlatform();
+      // Через staffOk(), а не isActive(): сотрудник приостановленной или
+      // просроченной клиники обязан прочитать СВОЙ документ — из него экран
+      // «Доступ клиники приостановлен» и баннер оплаты берут причину и срок.
+      allow read: if staffOk() && (id == myClinic() || isPlatform());
+      allow create: if isPlatform() && clinicFieldsOk();
+      // СОСТАВ МОДУЛЕЙ МЕНЯЕТ ТОЛЬКО КЛИЕНТ, ЗНАЮЩИЙ modules_v. Признак —
+      // modules_at, серверное время ЭТОЙ записи (request.time): его пишет
+      // _modulesFields (clinics_repository.dart) вместе с modules и
+      // modules_v, а прежняя сборка о нём не знает.
+      //
+      // Зачем. Сборка до версии 2 списка (44fb290) пишет modules только из
+      // своих девяти ключей и modules_v не трогает. Открытая у владельца
+      // вкладка такой сборки, переключив «Склад» у клиники с modules_v: 2,
+      // молча выключила бы ей все четырнадцать модулей версии 2 — приёмы
+      // врача, долги, назначения, извещения: список v2 читается буквально.
+      // Отличить её запись по самим полям нельзя: modules_v: 2 новый клиент
+      // пишет тем же значением, что уже лежит в документе, и в diff его нет.
+      // Поэтому нужен признак, который меняется при КАЖДОЙ записи состава, —
+      // устаревший modules_at из документа тоже не пройдёт.
+      //
+      // На создании признак не требуется: старая сборка заводит документ без
+      // modules_v, а это безвредная семантика версии 1 (ключи + модули v2).
+      // Правка без modules/modules_v (название, приостановка, оплата) идёт
+      // как раньше — из любой сборки.
+      allow update: if isPlatform() && clinicFieldsOk()
+        && (!request.resource.data.diff(resource.data).affectedKeys()
+               .hasAny(['modules', 'modules_v'])
+            || request.resource.data.get('modules_at', null) == request.time);
+      // Удаление закрыто даже владельцу платформы: документа нет — значит
+      // «наследие: активна, оплачена, все модули». Удаление стало бы способом
+      // снять приостановку и оплату. Клиент клиники не удаляет вовсе;
+      // работу клиники прекращают флагом active.
+      allow delete: if false;
     }
 
     // ---- deny-by-default: всё остальное закрыто ----

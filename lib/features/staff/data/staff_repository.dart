@@ -6,6 +6,7 @@ import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/auth/clinic_scope.dart';
+import '../../../core/auth/clinic_types.dart';
 import '../../../core/auth/role_catalog.dart';
 import '../../../firebase_options.dart';
 import '../../audit/data/audit_repository.dart';
@@ -105,9 +106,17 @@ class StaffRepository {
   /// `staff` доступны только супер-админу — у обычного сотрудника она молча
   /// падает, и расхождение живёт вечно. Поэтому его показывают тому, кто может
   /// починить.
+  ///
+  /// ВЛАДЕЛЕЦ ПЛАТФОРМЫ СЮДА НЕ ПОПАДАЕТ. Его права каталог ролей не задаёт:
+  /// `clinics.manage` ему выдаётся при входе, роли у него может не быть вовсе,
+  /// а супер-флаг ставят в консоли. «Привести к роли» записало бы ему
+  /// `is_superuser: isSuperRole(role)`, то есть при пустой роли сняло бы
+  /// супер-флаг. Клиническому супер-админу правила его профиль не отдают
+  /// вообще: отказ на нём в последовательном цикле [resyncPermissions]
+  /// обрывал бы синхронизацию всех, кто шёл в списке после него.
   List<StaffMember> withStalePermissions(List<StaffMember> all) => [
     for (final m in all)
-      if (!_permsMatchRole(m)) m,
+      if (!m.isPlatformAdmin && !_permsMatchRole(m)) m,
   ];
 
   bool _permsMatchRole(StaffMember m) {
@@ -127,7 +136,10 @@ class StaffRepository {
     for (final m in stale) {
       await _staff.doc(m.uid).update(<String, dynamic>{
         'permissions': permissionsForRole(m.role),
-        'is_superuser': isSuperRole(m.role),
+        // Супер-флаг здесь только СТАВИТСЯ, но не снимается: это приведение
+        // прав, а не смена роли. Супер-админ, заведённый в консоли без роли,
+        // иначе снял бы флаг сам с себя — он тоже в списке расхождений.
+        'is_superuser': isSuperRole(m.role) || m.isSuperuser,
         'updated_by': _auth.currentUser?.uid,
         'updated_at': FieldValue.serverTimestamp(),
       });
@@ -176,6 +188,14 @@ class StaffRepository {
   /// Сравнивает имя, роль, клинику и отключение — ровно то, что зеркало
   /// хранит. Сбой не роняет экран «Сотрудники»: он уходит в журнал ошибок.
   Future<void> _syncSpecialistsMirror(List<StaffMember> all) async {
+    // Неоплаченная или приостановленная клиника: правила отклонят запись, и
+    // каждое открытие «Сотрудников» писало бы в журнал ошибок одно и то же.
+    // Зеркало догонится само после продления оплаты.
+    final level = ClinicScope.accessLevel;
+    if (level == ClinicAccessLevel.readOnly ||
+        level == ClinicAccessLevel.suspended) {
+      return;
+    }
     try {
       final snap = await _specialists
           .where('clinic_id', isEqualTo: ClinicScope.current)
@@ -183,6 +203,13 @@ class StaffRepository {
       final have = {for (final d in snap.docs) d.id: d.data()};
       for (final m in all) {
         if (m.clinicId != ClinicScope.current) continue;
+        // Владелец платформы — не исполнитель услуг клиники, и его профиль
+        // клиника не ведёт: правка staff владельца открыта только владельцу
+        // платформы. Без пропуска супер-админ домашней клиники при каждом
+        // открытии «Сотрудников» дописывал бы владельца в список исполнителей
+        // кассы. Уже существующую запись зеркала не трогаем: удалять её
+        // молча — решение не этого цикла.
+        if (m.isPlatformAdmin) continue;
         final cur = have[m.uid];
         final same =
             cur != null &&

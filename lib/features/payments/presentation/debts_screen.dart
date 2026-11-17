@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/auth/clinic_types.dart';
+import '../../../core/auth/module_access.dart';
 import '../../../core/constants/period_scan.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
@@ -28,16 +30,25 @@ class DebtsScreen extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final user = ref.watch(authControllerProvider).user;
-    if (!(user?.can('payments.read') ?? false)) {
+    // Модуль проверяем здесь же, а не только в роутере: экран, открытый без
+    // «Долгов», запросил бы счета, правила отказали бы, и человек увидел бы
+    // ошибку загрузки вместо простого «не подключено».
+    final message = !ref.watch(moduleOnProvider(kModDebts))
+        ? 'Раздел «Долги» у клиники не подключён.'
+        : !(user?.can('payments.read') ?? false)
+        ? 'Недостаточно прав.'
+        : null;
+    if (message != null) {
       return Scaffold(
         backgroundColor: AppColors.bg,
         appBar: AppBar(title: const Text('Задолженности')),
-        body: const Center(
+        body: Center(
           child: Padding(
-            padding: EdgeInsets.all(24),
+            padding: const EdgeInsets.all(24),
             child: Text(
-              'Недостаточно прав.',
-              style: TextStyle(color: AppColors.sub),
+              message,
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: AppColors.sub),
             ),
           ),
         ),

@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/auth/clinic_types.dart';
+import '../../../core/auth/module_access.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
 import '../../../core/utils/formatters.dart';
@@ -15,14 +17,20 @@ import '../domain/service_item.dart';
 
 /// Стандартный набор услуг клиники «Цадмир» для быстрого наполнения прайса.
 /// Цены — ориентировочные (KGS «сом»), после вставки редактируются как обычно.
-/// Формат записи: (название, цена, категория).
-const List<(String, num, String)> _kStandardServices = <(String, num, String)>[
-  ('Консультация гематолога', 800, 'Консультации'),
-  ('Фиброскан печени (эластометрия)', 2500, 'Диагностика'),
-  ('ОАК', 350, 'Лаборатория'),
-  ('Биохимия крови', 900, 'Лаборатория'),
-  ('ПЦР', 1200, 'Лаборатория'),
-];
+/// Формат записи: (название, цена, категория, модуль).
+///
+/// Модуль — раздел клиники, без которого услугу не оказать (`null` —
+/// универсальная). Платформу продают клиникам разных профилей, и кнопка
+/// наполнения заливала глазной клинике «Фиброскан печени». Лабораторные
+/// услуги к «Лаборатории» не привязаны: кровь берут и для сторонней лаборатории.
+const List<(String, num, String, String?)> _kStandardServices =
+    <(String, num, String, String?)>[
+      ('Консультация гематолога', 800, 'Консультации', null),
+      ('Фиброскан печени (эластометрия)', 2500, 'Диагностика', kModFibroscan),
+      ('ОАК', 350, 'Лаборатория', null),
+      ('Биохимия крови', 900, 'Лаборатория', null),
+      ('ПЦР', 1200, 'Лаборатория', null),
+    ];
 
 /// Экран «Прайс-лист» — управление услугами и ценами (KGS «сом»). Доступ —
 /// у кого есть право `services.manage` (Ресепшен / супер-админ).
@@ -50,6 +58,9 @@ class PriceListScreen extends ConsumerWidget {
     }
 
     final services = ref.watch(allServicesProvider);
+    // Нормы расхода — модуль «Нормы расхода и себестоимость»: без него
+    // коллекция норм закрыта правилами, и лист норм открывался бы ошибкой.
+    final costingOn = ref.watch(moduleOnProvider(kModCosting));
     return Scaffold(
       backgroundColor: AppColors.bg,
       appBar: AppBar(
@@ -123,15 +134,16 @@ class PriceListScreen extends ConsumerWidget {
                                   // Нормы расхода — рядом с ценой, а не в
                                   // отдельном разделе: себестоимость правят
                                   // тогда же, когда смотрят на цену.
-                                  IconButton(
-                                    tooltip: 'Нормы расхода',
-                                    icon: const Icon(
-                                      Icons.science_outlined,
-                                      size: 18,
+                                  if (costingOn)
+                                    IconButton(
+                                      tooltip: 'Нормы расхода',
+                                      icon: const Icon(
+                                        Icons.science_outlined,
+                                        size: 18,
+                                      ),
+                                      onPressed: () =>
+                                          showServiceMaterialsSheet(context, s),
                                     ),
-                                    onPressed: () =>
-                                        showServiceMaterialsSheet(context, s),
-                                  ),
                                   Expanded(
                                     child: Column(
                                       crossAxisAlignment:
@@ -219,19 +231,31 @@ class PriceListScreen extends ConsumerWidget {
     );
     if (!ok || !context.mounted) return;
     final repo = ref.read(servicesRepositoryProvider);
+    // Модули — ДО первого await. `ref` экрана живёт, пока жив экран: уйди
+    // кассир с «Прайс-листа», пока идут записи, и `ref.read` в цикле бросил
+    // бы StateError («Cannot use ref after the widget was disposed»). catch
+    // его глотал, а сообщить было уже некуда — заполнение обрывалось на
+    // «Фиброскане» молча, и ОАК, биохимия и ПЦР не добавлялись.
+    final moduleOn = <String, bool>{
+      for (final s in _kStandardServices)
+        if (s.$4 != null) s.$4!: ref.read(moduleOnProvider(s.$4!)),
+    };
+    // Контейнер переживает экран, `ref` — нет. Кэш прайса держится всю
+    // сессию, и если сбросить его только при открытом экране, ушедший
+    // кассир увидел бы в регистратуре прайс без только что добавленных услуг.
+    final container = ProviderScope.containerOf(context, listen: false);
+    var added = 0;
     try {
       // Читаем текущий список, чтобы не плодить дубли по названию.
       final existing = await repo.list();
       final names = existing.map((s) => s.name.trim().toLowerCase()).toSet();
-      var added = 0;
-      for (final (name, price, category) in _kStandardServices) {
+      for (final (name, price, category, module) in _kStandardServices) {
+        if (module != null && moduleOn[module] != true) continue;
         if (names.contains(name.toLowerCase())) continue;
         await repo.add(name: name, price: price, category: category);
         added++;
       }
       if (context.mounted) {
-        ref.invalidate(allServicesProvider);
-        ref.invalidate(activeServicesProvider);
         _snack(
           context,
           added == 0
@@ -241,6 +265,13 @@ class PriceListScreen extends ConsumerWidget {
       }
     } catch (e) {
       if (context.mounted) _snack(context, friendlyError(e), error: true);
+    } finally {
+      // И после сбоя на середине: то, что успело записаться, уже в прайсе.
+      if (added > 0) {
+        container
+          ..invalidate(allServicesProvider)
+          ..invalidate(activeServicesProvider);
+      }
     }
   }
 

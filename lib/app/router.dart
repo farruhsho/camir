@@ -4,6 +4,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../core/auth/clinic_session.dart';
 import '../core/auth/role_catalog.dart';
 import '../core/navigation/leave_guard.dart';
 import '../core/widgets/app_shell.dart';
@@ -14,6 +15,8 @@ import '../features/auth/application/auth_controller.dart';
 import '../features/auth/domain/auth_user.dart';
 import '../features/auth/presentation/login_screen.dart';
 import '../features/clinics/data/clinics_repository.dart';
+import '../features/clinics/domain/clinic.dart';
+import '../features/clinics/presentation/clinic_suspended_screen.dart';
 import '../features/clinics/presentation/clinics_screen.dart';
 import '../features/dashboard/presentation/dashboard_screen.dart';
 import '../features/fibroscan/presentation/fibroscan_screen.dart';
@@ -45,7 +48,13 @@ final routerProvider = Provider<GoRouter>((ref) {
   // Если сессии уже нет (выход, истёкший вход), спрашивать «остаться?»
   // бессмысленно: остаться без пользователя некуда.
   FutureOr<bool> confirmLeave(BuildContext _, GoRouterState _) {
-    if (ref.read(authControllerProvider).user == null) return true;
+    final user = ref.read(authControllerProvider).user;
+    if (user == null) return true;
+    // Клиника приостановлена — уход на экран приостановки принудительный:
+    // «остаться» значило бы работать в разделе, данные которого правила уже
+    // закрыли.
+    final clinic = sessionClinicOf(ref.read(currentClinicProvider));
+    if (clinicSuspendedFor(user, clinic)) return true;
     return LeaveGuards.confirmLeave();
   }
 
@@ -56,6 +65,12 @@ final routerProvider = Provider<GoRouter>((ref) {
     routes: [
       GoRoute(path: '/splash', builder: (_, _) => const SplashScreen()),
       GoRoute(path: '/login', builder: (_, _) => const LoginScreen()),
+      // Вне оболочки: у сотрудника приостановленной клиники нет ни меню, ни
+      // разделов — только объяснение и выход.
+      GoRoute(
+        path: '/suspended',
+        builder: (_, _) => const ClinicSuspendedScreen(),
+      ),
       ShellRoute(
         builder: (context, state, child) =>
             AppShell(location: state.matchedLocation, child: child),
@@ -215,13 +230,18 @@ const Map<String, String> kRoleHome = <String, String>{
 /// Role-aware home: the first shell destination this user may see —
 /// permissions ∧ clinic modules (kAppDestinations order = priority), i.e. the
 /// same list AppShell renders in the nav. [modules] == null (clinic doc not
-/// loaded yet) skips the module filter. Falls back to /reception so an account
-/// with no nav permissions still lands somewhere harmless.
+/// loaded yet) skips the module filter.
+///
+/// Нет ни одного разрешённого раздела — «Моя подпись»: структурный маршрут,
+/// открытый любому вошедшему. Раньше запасным была Регистратура; когда
+/// модулем стал каждый раздел, она могла оказаться выключенной у клиники, и
+/// гард оставлял сотрудника на закрытом экране, запросы которого правила
+/// отклоняют.
 ///
 /// Для ролей из [kRoleHome] дом — их рабочий экран, если он разрешён.
 String homeFor(AuthUser? user, [Set<String>? modules]) {
   final allowed = allowedDestinations(user, modules);
-  if (allowed.isEmpty) return '/reception';
+  if (allowed.isEmpty) return '/my-signature';
   return _roleHome(user, allowed) ?? allowed.first.route;
 }
 
@@ -244,17 +264,76 @@ String? _roleHome(AuthUser? user, List<AppDestination> allowed) {
   return null;
 }
 
+/// Работа [user] в клинике [clinic] закрыта приостановкой.
+///
+/// Только по ЗАГРУЖЕННОМУ документу клиники этой сессии ([sessionClinicOf]):
+/// незагруженный или неполученный документ — не повод выгонять человека
+/// (граница всё равно — правила). Владельца платформы приостановка не
+/// касается никогда: иначе, приостановив свою же клинику, он закрыл бы себе
+/// реестр клиник и снять приостановку стало бы некому.
+bool clinicSuspendedFor(AuthUser? user, Clinic? clinic) =>
+    user != null && !user.isPlatformAdmin && clinic != null && !clinic.active;
+
+/// Куда вести ВОШЕДШЕГО [user] с пути [loc]; `null` — оставить на месте.
+///
+/// [clinic] — документ клиники сессии или `null`, пока он не загружен.
+/// Порядок: приостановка, затем вход/заставка/экран приостановки → домой,
+/// затем права ∧ модули для КАЖДОГО маршрута оболочки — и вне меню тоже
+/// ([shellRouteAllowed]). Раньше гард перебирал только пункты меню, и
+/// '/cash-history' с '/board' по прямой ссылке проходили мимо прав и модулей.
+///
+/// Петель нет: дом ([homeFor]) всегда пропускается гардом, а редирект на
+/// самого себя гасится. Проверено test/route_modules_guard_test.dart.
+String? authenticatedRedirect(String loc, AuthUser? user, Clinic? clinic) {
+  if (clinicSuspendedFor(user, clinic)) {
+    return loc == '/suspended' ? null : '/suspended';
+  }
+  final modules = clinic?.modules;
+  if (loc == '/login' || loc == '/splash' || loc == '/suspended') {
+    return homeFor(user, modules);
+  }
+  // Permission ∧ module guard: navigating to a screen the user may not see or
+  // the clinic has disabled (deep link, stale bookmark) sends them home
+  // instead of a 403 page.
+  final allowed = shellRouteAllowed(loc, user, modules);
+  if (allowed == null || allowed) return null;
+  final home = homeFor(user, modules);
+  // Никогда не редиректим сами в себя: остаёмся на месте вместо цикла.
+  return home == loc ? null : home;
+}
+
 /// Bridges Riverpod auth state into GoRouter: re-evaluates redirects whenever
-/// the auth status changes OR the active clinic doc (name/modules) resolves —
-/// so a user sitting on a module-disabled route is bounced as soon as the
-/// clinic loads, not only on the next manual navigation.
+/// the auth status changes OR the active clinic doc (name/modules/active)
+/// resolves — so a user sitting on a module-disabled route is bounced as soon
+/// as the clinic loads, not only on the next manual navigation.
 class _RouterNotifier extends ChangeNotifier {
   _RouterNotifier(this._ref) {
     _ref.listen(authControllerProvider, (_, _) => notifyListeners());
-    _ref.listen(currentClinicProvider, (_, _) => notifyListeners());
+    _ref.listen<AsyncValue<Clinic?>>(currentClinicProvider, (prev, next) {
+      final user = _ref.read(authControllerProvider).user;
+      final was =
+          prev != null && clinicSuspendedFor(user, sessionClinicOf(prev));
+      final now = clinicSuspendedFor(user, sessionClinicOf(next));
+      // Вход в приостановку и выход из неё сбрасывают данные клиники. На
+      // входе — чтобы живые подписки (очередь, касса) не висели в памяти и
+      // не сыпали отказами правил в журнал ошибок. На выходе — чтобы
+      // подписки, успевшие получить отказ, не показывали его после
+      // возобновления. Сам документ клиники не сбрасываем: его перезагрузка
+      // снова дала бы переход, и так по кругу. Микрозадача — не трогать
+      // провайдеры посреди уведомления слушателей.
+      if (was != now) Future.microtask(_resetClinicData);
+      notifyListeners();
+    });
   }
 
   final Ref _ref;
+
+  void _resetClinicData() {
+    for (final p in kClinicScopedProviders) {
+      if (identical(p, currentClinicProvider)) continue;
+      _ref.invalidate(p);
+    }
+  }
 
   String? redirect(BuildContext context, GoRouterState state) {
     final auth = _ref.read(authControllerProvider);
@@ -266,26 +345,11 @@ class _RouterNotifier extends ChangeNotifier {
       case AuthStatus.unauthenticated:
         return loc == '/login' ? null : '/login';
       case AuthStatus.authenticated:
-        final user = auth.user;
-        // Модули активной клиники: null, пока clinics/{id} не загружен —
-        // тогда модульный гард не применяется (только права, как раньше).
-        final modules = _ref.read(currentClinicProvider).valueOrNull?.modules;
-        if (loc == '/login' || loc == '/splash') return homeFor(user, modules);
-        // Permission ∧ module guard: navigating to a screen the user may not
-        // see or the clinic has disabled (deep link, stale bookmark) sends
-        // them home instead of a 403 page.
-        for (final d in kAppDestinations) {
-          if (loc == d.route || loc.startsWith('${d.route}/')) {
-            final allowed =
-                d.allowedFor(user) && routeEnabledForModules(d.route, modules);
-            if (allowed) return null;
-            final home = homeFor(user, modules);
-            // Никогда не редиректим сами в себя (пустой набор прав/модулей):
-            // остаёмся на месте вместо цикла редиректов.
-            return home == loc ? null : home;
-          }
-        }
-        return null;
+        // Документ клиники сессии: null, пока clinics/{id} не загружен —
+        // тогда модульный гард не применяется (только права, как раньше),
+        // а приостановка не проверяется.
+        final clinic = sessionClinicOf(_ref.read(currentClinicProvider));
+        return authenticatedRedirect(loc, auth.user, clinic);
     }
   }
 }

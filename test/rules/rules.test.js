@@ -29,6 +29,8 @@ import {
   where,
   setLogLevel,
   serverTimestamp,
+  Timestamp,
+  writeBatch,
 } from 'firebase/firestore';
 
 setLogLevel('error');
@@ -3237,5 +3239,1068 @@ describe('Журнал: владелец платформы в чужой кли
     await assertFails(
       setDoc(doc(ctx('cashierA'), 'audit', 'pl-2'), entry('cashierA', CLINIC_B)),
     );
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Продажа платформы: модули клиники, приостановка и «оплачено до».
+//
+// Владелец платформы решает, какие функции у какой клиники включены, может
+// приостановить клинику целиком и задаёт срок оплаты. Всё это — поля
+// clinics/{id}, и граница — здесь: скрытая в меню кнопка не мешает прямому
+// запросу к коллекции.
+//
+// Фикстуры — СВОИ клиники с префиксом gt-, а не clinic-a/clinic-b: на тех
+// держится весь файл и параллельный storage.test.js (одна база эмулятора), и
+// любой флаг на них перевернул бы чужие тесты. Наборы прав — ровно из
+// lib/core/auth/role_catalog.dart.
+// ─────────────────────────────────────────────────────────────────────────────
+const DAY_MS = 864e5;
+const tsIn = (days) => Timestamp.fromDate(new Date(Date.now() + days * DAY_MS));
+
+// kAllModules (lib/core/auth/clinic_types.dart).
+const ALL_MODULES = [
+  'patients', 'reception', 'cabinets', 'payments', 'debts', 'payroll',
+  'encounters', 'analyses', 'orders', 'attachments', 'messaging', 'inventory',
+  'service_costing', 'devices', 'fibroscan', 'fibrosis_indices', 'therapy',
+  'followup', 'notices', 'dashboard', 'reports', 'audit',
+];
+// Девять ключей, которые были модулями до версии 2.
+const V1_MODULES = [
+  'dashboard', 'reception', 'patients', 'analyses', 'fibroscan', 'inventory',
+  'payments', 'audit', 'catalog',
+];
+
+const ROLE_DOCTOR = [
+  'patients.read', 'patients.update', 'analyses.read', 'fibroscan.read',
+  'fibroscan.write', 'visits.read', 'followup.view', 'orders.read',
+  'orders.write', 'encounters.read', 'encounters.write', 'attachments.read',
+  'attachments.write',
+];
+const ROLE_REGISTRAR = [
+  'patients.read', 'patients.create', 'patients.update', 'visits.create',
+  'visits.read', 'visits.update', 'services.read', 'orders.read',
+  'orders.write', 'attachments.read', 'attachments.write',
+];
+const ROLE_DIRECTOR = [
+  'dashboard.view', 'patients.read', 'visits.read', 'analyses.read',
+  'fibroscan.read', 'inventory.read', 'payments.read', 'services.read',
+  'audit.read', 'followup.view', 'orders.read', 'encounters.read',
+  'reports.view', 'attachments.read',
+];
+const ROLE_CASHIER = [
+  'payments.read', 'payments.create', 'payments.refund', 'services.read',
+  'patients.read', 'visits.read', 'visits.update', 'orders.read',
+];
+const ROLE_RECEPTION = [
+  'patients.read', 'patients.create', 'patients.update', 'visits.create',
+  'visits.read', 'visits.update', 'inventory.read', 'inventory.manage',
+  'inventory.write_off', 'analyses.read', 'analyses.write', 'fibroscan.read',
+  'fibroscan.write', 'payments.read', 'payments.create', 'payments.refund',
+  'payments.discount', 'services.read', 'services.manage', 'audit.read',
+  'followup.view', 'orders.read', 'orders.write', 'encounters.read',
+  'reports.view', 'attachments.read', 'attachments.write', 'catalog.manage',
+];
+
+const GT_CLINICS = {
+  // Урезанная клиника: четыре модуля выключены явно (схема версии 2).
+  'gt-lite': {
+    name: 'Без фиброскана, кабинетов, выработки и журнала',
+    modules_v: 2,
+    modules: ALL_MODULES.filter(
+      (m) => !['fibroscan', 'cabinets', 'payroll', 'audit'].includes(m),
+    ),
+  },
+  // Всё включено и оплачено вперёд — зеркало для каждого отказа.
+  'gt-paid': {
+    name: 'Оплачена', active: true, modules_v: 2, modules: ALL_MODULES,
+    paid_until: tsIn(30),
+  },
+  // Заведена ДО версии 2: старый явный список без фиброскана, без modules_v.
+  'gt-v1': {
+    name: 'Старый список',
+    modules: V1_MODULES.filter((m) => m !== 'fibroscan'),
+  },
+  // Тот же старый список, но уже сохранённый новым клиентом (modules_v: 2):
+  // теперь он буквальный, и ЭМК в нём нет.
+  'gt-v2old': { name: 'v2 без ЭМК', modules_v: 2, modules: V1_MODULES },
+  // Клиника без кассы: оплаты нет, приём закрывается сразу из «ждёт оплаты».
+  'gt-nocash': {
+    name: 'Без кассы',
+    modules_v: 2,
+    modules: ALL_MODULES.filter(
+      (m) => !['payments', 'debts', 'payroll'].includes(m),
+    ),
+  },
+  'gt-off': { name: 'Приостановлена', active: false },
+  'gt-late': { name: 'Просрочена', paid_until: tsIn(-10) },
+  'gt-grace': { name: 'Льготное окно', paid_until: tsIn(-1) },
+  // Для проверки типов полей: её правит владелец платформы.
+  'gt-types': { name: 'Типы полей' },
+  // Модули-ИСТОЧНИКИ выключены, а переключатели зависимых остались включены
+  // — ровно так остаётся после выключения «Кассы»: диалог владельца прямо
+  // пишет, что переключатели зависимых модулей не трогаются.
+  'gt-deps': {
+    name: 'Зависимые без источников',
+    modules_v: 2,
+    modules: ALL_MODULES.filter(
+      (m) => !['payments', 'analyses', 'inventory', 'encounters', 'reception']
+        .includes(m),
+    ),
+  },
+  // Старый документ без modules_v и без кассы: modulesV2() сам добавляет к
+  // нему «Долги» и «Выработку» — владелец их не включал.
+  'gt-v1nocash': {
+    name: 'Старый список без кассы',
+    modules: V1_MODULES.filter((m) => m !== 'payments'),
+  },
+  // Состав модулей правит владелец платформы (признак modules_at).
+  'gt-mods': { name: 'Состав модулей v2', modules_v: 2, modules: ALL_MODULES },
+  'gt-mods-v1': { name: 'Состав модулей v1', modules: V1_MODULES },
+  // Самый дорогой для правил документ клиники — так выглядят действующие
+  // клиники в проде: старый список (модули версии 2 добавляются правилом),
+  // срок оплаты задан, флаг активности есть.
+  'gt-v1paid': {
+    name: 'Старый список, оплачена', active: true, modules: V1_MODULES,
+    paid_until: tsIn(30),
+  },
+};
+
+const GT_STAFF = {
+  gt_doc_lite: { clinic_id: 'gt-lite', role: 'Врач', permissions: ROLE_DOCTOR },
+  gt_doc_paid: { clinic_id: 'gt-paid', role: 'Врач', permissions: ROLE_DOCTOR },
+  gt_doc_v1: { clinic_id: 'gt-v1', role: 'Врач', permissions: ROLE_DOCTOR },
+  gt_doc_v2old: { clinic_id: 'gt-v2old', role: 'Врач', permissions: ROLE_DOCTOR },
+  // Документа clinics/gt-ghost НЕТ — как у bootstrap-клиники "default".
+  gt_doc_ghost: { clinic_id: 'gt-ghost', role: 'Врач', permissions: ROLE_DOCTOR },
+  gt_doc_off: { clinic_id: 'gt-off', role: 'Врач', permissions: ROLE_DOCTOR },
+  gt_doc_late: { clinic_id: 'gt-late', role: 'Врач', permissions: ROLE_DOCTOR },
+  gt_reg_lite: { clinic_id: 'gt-lite', role: 'Регистратор', permissions: ROLE_REGISTRAR },
+  gt_reg_paid: { clinic_id: 'gt-paid', role: 'Регистратор', permissions: ROLE_REGISTRAR },
+  gt_reg_off: { clinic_id: 'gt-off', role: 'Регистратор', permissions: ROLE_REGISTRAR },
+  gt_reg_nocash: { clinic_id: 'gt-nocash', role: 'Регистратор', permissions: ROLE_REGISTRAR },
+  gt_reg_late: { clinic_id: 'gt-late', role: 'Регистратор', permissions: ROLE_REGISTRAR },
+  gt_reg_grace: { clinic_id: 'gt-grace', role: 'Регистратор', permissions: ROLE_REGISTRAR },
+  gt_dir_lite: { clinic_id: 'gt-lite', role: 'Директор', permissions: ROLE_DIRECTOR },
+  gt_dir_paid: { clinic_id: 'gt-paid', role: 'Директор', permissions: ROLE_DIRECTOR },
+  gt_root_lite: { clinic_id: 'gt-lite', role: 'Супер-админ', is_superuser: true, permissions: [] },
+  gt_root_paid: { clinic_id: 'gt-paid', role: 'Супер-админ', is_superuser: true, permissions: [] },
+  gt_root_off: { clinic_id: 'gt-off', role: 'Супер-админ', is_superuser: true, permissions: [] },
+  gt_root_late: { clinic_id: 'gt-late', role: 'Супер-админ', is_superuser: true, permissions: [] },
+  // Владельцы платформы с «неудачной» домашней клиникой.
+  gt_platform_lite: {
+    clinic_id: 'gt-lite', role: 'Владелец платформы',
+    is_superuser: true, is_platform_admin: true, permissions: [],
+  },
+  gt_platform_off: {
+    clinic_id: 'gt-off', role: 'Владелец платформы',
+    is_superuser: true, is_platform_admin: true, permissions: [],
+  },
+  // Кого отключают: у каждого теста свой, чтобы порядок не влиял.
+  gt_victim_off: { clinic_id: 'gt-off', role: 'Кассир', permissions: ['payments.read'] },
+  gt_victim_late: { clinic_id: 'gt-late', role: 'Кассир', permissions: ['payments.read'] },
+  gt_victim_late2: { clinic_id: 'gt-late', role: 'Кассир', permissions: ['payments.read'] },
+  gt_victim_late_dis: {
+    clinic_id: 'gt-late', role: 'Кассир', disabled: true, permissions: ['payments.read'],
+  },
+  gt_victim_paid: { clinic_id: 'gt-paid', role: 'Кассир', permissions: ['payments.read'] },
+  gt_victim_paid2: { clinic_id: 'gt-paid', role: 'Кассир', permissions: ['payments.read'] },
+  gt_victim_paid3: { clinic_id: 'gt-paid', role: 'Кассир', permissions: ['payments.read'] },
+  gt_victim_late3: { clinic_id: 'gt-late', role: 'Кассир', permissions: ['payments.read'] },
+  // Владелец платформы, числящийся в клинике, где работает её СОБСТВЕННЫЙ
+  // супер-админ (как владелец в 'default' по README → Bootstrap).
+  gt_platform_paid: {
+    clinic_id: 'gt-paid', role: 'Владелец платформы',
+    is_superuser: true, is_platform_admin: true, permissions: [],
+  },
+  gt_platform_late: {
+    clinic_id: 'gt-late', role: 'Владелец платформы',
+    is_superuser: true, is_platform_admin: true, permissions: [],
+  },
+  // Зависимости модулей: те же роли в клинике без источников и в полной.
+  gt_cash_deps: { clinic_id: 'gt-deps', role: 'Кассир', permissions: ROLE_CASHIER },
+  gt_cash_paid: { clinic_id: 'gt-paid', role: 'Кассир', permissions: ROLE_CASHIER },
+  gt_cash_v1nocash: {
+    clinic_id: 'gt-v1nocash', role: 'Кассир', permissions: ROLE_CASHIER,
+  },
+  gt_cash_v1: { clinic_id: 'gt-v1', role: 'Кассир', permissions: ROLE_CASHIER },
+  gt_dir_deps: { clinic_id: 'gt-deps', role: 'Директор', permissions: ROLE_DIRECTOR },
+  gt_doc_deps: { clinic_id: 'gt-deps', role: 'Врач', permissions: ROLE_DOCTOR },
+  gt_rec_deps: { clinic_id: 'gt-deps', role: 'Ресепшен', permissions: ROLE_RECEPTION },
+  gt_rec_paid: { clinic_id: 'gt-paid', role: 'Ресепшен', permissions: ROLE_RECEPTION },
+  gt_reg_v1paid: {
+    clinic_id: 'gt-v1paid', role: 'Регистратор', permissions: ROLE_REGISTRAR,
+  },
+  gt_dir_v1paid: {
+    clinic_id: 'gt-v1paid', role: 'Директор', permissions: ROLE_DIRECTOR,
+  },
+};
+
+const GT_FROM = '2026-08-01';
+const GT_TO = '2026-08-31';
+const gtRunId = (clinic) => `${clinic}__gt_doc_${clinic.slice(3)}__${GT_FROM}_${GT_TO}`;
+
+const gtVisit = (clinic) => ({
+  clinic_id: clinic,
+  mrn: '77',
+  patient_name: 'Петров',
+  status: 'awaiting_payment',
+  day: dayKey(),
+  queue_number: 3,
+  created_by: `gt_reg_${clinic.slice(3)}`,
+});
+
+describe('Продажа платформы: модули, приостановка, оплата', () => {
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      for (const [id, data] of Object.entries(GT_CLINICS)) {
+        await setDoc(doc(db, 'clinics', id), data);
+      }
+      for (const [uid, data] of Object.entries(GT_STAFF)) {
+        await setDoc(doc(db, 'staff', uid), data);
+      }
+      for (const c2 of ['gt-lite', 'gt-paid', 'gt-v1', 'gt-v2old']) {
+        await setDoc(doc(db, 'fibroscan', `fib-${c2}`), {
+          clinic_id: c2, patient_id: 'p1', lsm_kpa: 7.1,
+        });
+      }
+      await setDoc(doc(db, 'analyses', 'an-gt-lite'), {
+        clinic_id: 'gt-lite', patient_id: 'p1', analysis_type_name: 'АЛТ',
+      });
+      for (const c2 of ['gt-nocash', 'gt-paid']) {
+        await setDoc(doc(db, 'visits', `vis3-${c2}`), gtVisit(c2));
+        await setDoc(doc(db, 'visits', `vis4-${c2}`), gtVisit(c2));
+      }
+      for (const c2 of ['gt-lite', 'gt-paid']) {
+        await setDoc(doc(db, 'audit', `au-${c2}`), {
+          clinic_id: c2, created_by: 'x', action: 'update',
+        });
+        await setDoc(doc(db, 'visits', `vis-${c2}`), gtVisit(c2));
+        await setDoc(doc(db, 'visits', `vis2-${c2}`), gtVisit(c2));
+        await setDoc(doc(db, 'payroll_runs', gtRunId(c2)), {
+          clinic_id: c2,
+          performer_id: `gt_doc_${c2.slice(3)}`,
+          from_iso: GT_FROM,
+          to_iso: GT_TO,
+          percent: 10,
+          amount: 7000,
+          created_by: `gt_dir_${c2.slice(3)}`,
+        });
+      }
+      for (const c2 of ['gt-off', 'gt-late', 'gt-paid']) {
+        await setDoc(doc(db, 'patients', `pat-${c2}`), {
+          clinic_id: c2, last_name: 'Иванов', first_name: 'Пётр',
+        });
+      }
+      // Зависимости модулей: по документу каждой зависимой коллекции в
+      // клинике без источников и в полной (зеркало).
+      for (const c2 of ['gt-deps', 'gt-paid', 'gt-v1nocash', 'gt-v1']) {
+        await setDoc(doc(db, 'invoices', `inv-${c2}`), {
+          clinic_id: c2, status: 'open', total: 900, items: [], day: dayKey(),
+          created_by: 'x',
+        });
+      }
+      for (const c2 of ['gt-deps', 'gt-paid']) {
+        await setDoc(doc(db, 'payroll_runs', gtRunId(c2)), {
+          clinic_id: c2,
+          performer_id: `gt_doc_${c2.slice(3)}`,
+          from_iso: GT_FROM,
+          to_iso: GT_TO,
+          percent: 10,
+          amount: 7000,
+          created_by: `gt_dir_${c2.slice(3)}`,
+        });
+        await setDoc(doc(db, 'orders', `ord-${c2}`), {
+          clinic_id: c2, status: 'ordered', patient_id: 'p1', day: dayKey(),
+          analysis_type_name: 'АЛТ',
+        });
+        await setDoc(doc(db, 'emergency_notices', `en-${c2}`), {
+          clinic_id: c2, status: 'draft', patient_id: 'p1', icd_code: 'B18.2',
+        });
+        await setDoc(doc(db, 'service_materials', `sm-${c2}`), {
+          clinic_id: c2, service_id: 's1', product_id: 'pr1', qty_per_service: 1,
+        });
+        await setDoc(doc(db, 'cabinets', `cab-${c2}`), {
+          clinic_id: c2, name: 'Кабинет 1',
+        });
+      }
+      // Зеркало исполнителей (specialists) для отключения при просрочке.
+      const spec = (clinic, disabled = false) => ({
+        clinic_id: clinic, full_name: 'Уволенный Кассир', role: 'Кассир', disabled,
+      });
+      await setDoc(doc(db, 'specialists', 'gt_spec_late'), spec('gt-late'));
+      await setDoc(doc(db, 'specialists', 'gt_spec_late2'), spec('gt-late'));
+      await setDoc(doc(db, 'specialists', 'gt_spec_late3'), spec('gt-late'));
+      await setDoc(doc(db, 'specialists', 'gt_spec_late_dis'), spec('gt-late', true));
+      await setDoc(doc(db, 'specialists', 'gt_spec_off'), spec('gt-off'));
+      await setDoc(doc(db, 'specialists', 'gt_spec_paid'), spec('gt-paid'));
+      // Пределы правил на дорогом документе клиники.
+      await setDoc(doc(db, 'visits', 'vis-gt-v1paid'), gtVisit('gt-v1paid'));
+      await setDoc(doc(db, 'payroll_runs', gtRunId('gt-v1paid')), {
+        clinic_id: 'gt-v1paid',
+        performer_id: 'gt_doc_v1paid',
+        from_iso: GT_FROM,
+        to_iso: GT_TO,
+        percent: 10,
+        amount: 7000,
+        created_by: 'gt_dir_v1paid',
+      });
+    });
+  });
+
+  describe('Модули клиники', () => {
+    it('выключенный модуль закрыт: фиброскан не читается и не пишется', async () => {
+      await assertFails(getDoc(doc(ctx('gt_doc_lite'), 'fibroscan', 'fib-gt-lite')));
+      await assertFails(
+        setDoc(doc(ctx('gt_doc_lite'), 'fibroscan', 'fib-new-lite'), {
+          clinic_id: 'gt-lite', patient_id: 'p1',
+        }),
+      );
+      // Зеркало: тот же набор прав в клинике с модулем.
+      await assertSucceeds(getDoc(doc(ctx('gt_doc_paid'), 'fibroscan', 'fib-gt-paid')));
+      await assertSucceeds(
+        setDoc(doc(ctx('gt_doc_paid'), 'fibroscan', 'fib-new-paid'), {
+          clinic_id: 'gt-paid', patient_id: 'p1',
+        }),
+      );
+    });
+
+    it('тот же врач работает с включёнными модулями своей клиники', async () => {
+      // Отказ выше — именно из-за модуля, а не из-за фикстуры врача.
+      await assertSucceeds(getDoc(doc(ctx('gt_doc_lite'), 'analyses', 'an-gt-lite')));
+      await assertSucceeds(
+        setDoc(doc(ctx('gt_doc_lite'), 'encounters', 'enc-gt-lite'), {
+          clinic_id: 'gt-lite', status: 'draft', patient_id: 'p1',
+        }),
+      );
+    });
+
+    it('супер-админ клиники модулем НЕ освобождается', async () => {
+      // Модуль — ограничение над клиникой, а не над ролью: иначе выключенная
+      // функция оставалась бы доступна любому супер-админу арендатора.
+      await assertFails(getDoc(doc(ctx('gt_root_lite'), 'fibroscan', 'fib-gt-lite')));
+      await assertSucceeds(getDoc(doc(ctx('gt_root_lite'), 'analyses', 'an-gt-lite')));
+    });
+
+    it('владелец платформы модулем не ограничен — даже в домашней клинике', async () => {
+      await assertSucceeds(
+        getDoc(doc(ctx('gt_platform_lite'), 'fibroscan', 'fib-gt-lite')),
+      );
+      await assertSucceeds(
+        setDoc(doc(ctx('gt_platform_lite'), 'fibroscan', 'fib-plat-lite'), {
+          clinic_id: 'gt-lite', patient_id: 'p1',
+        }),
+      );
+    });
+
+    it('журнал: выключенный модуль закрывает ЧТЕНИЕ, запись идёт', async () => {
+      // logAudit глотает ошибки: закрой модуль запись — и журнал тихо
+      // перестал бы вестись, а после включения в нём зияла бы дыра.
+      await assertFails(getDoc(doc(ctx('gt_dir_lite'), 'audit', 'au-gt-lite')));
+      await assertSucceeds(
+        setDoc(doc(ctx('gt_dir_lite'), 'audit', 'au-new-lite'), {
+          clinic_id: 'gt-lite', created_by: 'gt_dir_lite', action: 'update',
+        }),
+      );
+      await assertSucceeds(getDoc(doc(ctx('gt_dir_paid'), 'audit', 'au-gt-paid')));
+    });
+
+    it('вызов в кабинет — функция модуля «Кабинеты»', async () => {
+      const call = {
+        cabinet_id: 'cab-1', cabinet_name: 'Кабинет 1', called_at: new Date(),
+      };
+      await assertFails(updateDoc(doc(ctx('gt_reg_lite'), 'visits', 'vis-gt-lite'), call));
+      // Регистратура в этой клинике включена — приём ведётся как обычно.
+      await assertSucceeds(
+        updateDoc(doc(ctx('gt_reg_lite'), 'visits', 'vis2-gt-lite'), {
+          status: 'cancelled',
+        }),
+      );
+      await assertSucceeds(updateDoc(doc(ctx('gt_reg_paid'), 'visits', 'vis-gt-paid'), call));
+    });
+
+    it('без кассы приём закрывается из «ждёт оплаты», «оплачен» — нельзя', async () => {
+      // Клиника без кассы: оплаты нет, приём завершают сразу.
+      await assertSucceeds(
+        updateDoc(doc(ctx('gt_reg_nocash'), 'visits', 'vis3-gt-nocash'), {
+          status: 'done',
+        }),
+      );
+      // «Оплачен» без кассы — деньги, которых никто не принимал.
+      await assertFails(
+        updateDoc(doc(ctx('gt_reg_nocash'), 'visits', 'vis4-gt-nocash'), {
+          status: 'paid',
+        }),
+      );
+      // Зеркало: с кассой — наоборот, мимо оплаты приём не закрыть.
+      await assertFails(
+        updateDoc(doc(ctx('gt_reg_paid'), 'visits', 'vis3-gt-paid'), {
+          status: 'done',
+        }),
+      );
+      await assertSucceeds(
+        updateDoc(doc(ctx('gt_reg_paid'), 'visits', 'vis4-gt-paid'), {
+          status: 'paid',
+        }),
+      );
+    });
+
+    it('выплата процента — функция модуля «Выработка»', async () => {
+      const payout = (clinic, uid) => ({
+        clinic_id: clinic,
+        amount: 7000,
+        category: 'Зарплата (процент)',
+        method: 'cash',
+        day: dayKey(),
+        payroll_run_id: gtRunId(clinic),
+        created_by: uid,
+        created_at: serverTimestamp(),
+      });
+      // Без модуля ветка payrollPayout не открывает кассу держателю
+      // dashboard.view, хотя касса в этой клинике включена.
+      await assertFails(
+        setDoc(doc(ctx('gt_dir_lite'), 'cash_expenses', 'ex-gt-lite'),
+          payout('gt-lite', 'gt_dir_lite')),
+      );
+      await assertFails(
+        getDoc(doc(ctx('gt_dir_lite'), 'payroll_runs', gtRunId('gt-lite'))),
+      );
+      await assertSucceeds(
+        setDoc(doc(ctx('gt_dir_paid'), 'cash_expenses', 'ex-gt-paid'),
+          payout('gt-paid', 'gt_dir_paid')),
+      );
+      await assertSucceeds(
+        getDoc(doc(ctx('gt_dir_paid'), 'payroll_runs', gtRunId('gt-paid'))),
+      );
+    });
+
+    it('старый список без modules_v: модули версии 2 включены, старые — по списку', async () => {
+      // Главная гарантия выкатки: у действующей клиники ничего не пропадает.
+      await assertSucceeds(
+        setDoc(doc(ctx('gt_doc_v1'), 'encounters', 'enc-gt-v1'), {
+          clinic_id: 'gt-v1', status: 'draft', patient_id: 'p1',
+        }),
+      );
+      // Старый ключ, которого нет в списке, по-прежнему выключен.
+      await assertFails(getDoc(doc(ctx('gt_doc_v1'), 'fibroscan', 'fib-gt-v1')));
+    });
+
+    it('modules_v: 2 — список буквальный: ЭМК в нём нет, значит выключена', async () => {
+      await assertFails(
+        setDoc(doc(ctx('gt_doc_v2old'), 'encounters', 'enc-gt-v2old'), {
+          clinic_id: 'gt-v2old', status: 'draft', patient_id: 'p1',
+        }),
+      );
+      await assertSucceeds(getDoc(doc(ctx('gt_doc_v2old'), 'fibroscan', 'fib-gt-v2old')));
+    });
+
+    it('нет документа клиники — всё включено (bootstrap-клиника «default»)', async () => {
+      await assertSucceeds(
+        setDoc(doc(ctx('gt_doc_ghost'), 'fibroscan', 'fib-gt-ghost'), {
+          clinic_id: 'gt-ghost', patient_id: 'p1',
+        }),
+      );
+      await assertSucceeds(
+        setDoc(doc(ctx('gt_doc_ghost'), 'encounters', 'enc-gt-ghost'), {
+          clinic_id: 'gt-ghost', status: 'draft', patient_id: 'p1',
+        }),
+      );
+    });
+
+    it('супер клиники не включает себе модули, не продлевает оплату, не снимает приостановку', async () => {
+      await assertFails(
+        updateDoc(doc(ctx('gt_root_lite'), 'clinics', 'gt-lite'), {
+          modules: ALL_MODULES,
+        }),
+      );
+      await assertFails(
+        updateDoc(doc(ctx('gt_root_paid'), 'clinics', 'gt-paid'), {
+          paid_until: tsIn(365),
+        }),
+      );
+      await assertFails(
+        updateDoc(doc(ctx('gt_root_off'), 'clinics', 'gt-off'), { active: true }),
+      );
+    });
+
+    it('реестр клиник: типы полей продажи проверяются', async () => {
+      // Строка вместо отметки времени или списка дала бы ошибку вычисления в
+      // КАЖДОМ правиле — клиника встала бы целиком из-за опечатки в одном поле.
+      // Состав модулей пишется с признаком modules_at, как его пишет клиент:
+      // отказ ниже — из-за типа, а не из-за отсутствия признака.
+      const ref = doc(ctx('platform'), 'clinics', 'gt-types');
+      await assertFails(updateDoc(ref, { paid_until: '2030-01-01' }));
+      await assertFails(
+        updateDoc(ref, { modules: 'all', modules_at: serverTimestamp() }),
+      );
+      await assertFails(
+        updateDoc(ref, { modules_v: '2', modules_at: serverTimestamp() }),
+      );
+      await assertFails(updateDoc(ref, { active: 'нет' }));
+      await assertSucceeds(
+        updateDoc(ref, {
+          modules: ALL_MODULES, modules_v: 2, modules_at: serverTimestamp(),
+          active: true, paid_until: tsIn(30),
+        }),
+      );
+      // Снять срок оплаты — тоже штатная правка.
+      await assertSucceeds(updateDoc(ref, { paid_until: null }));
+    });
+
+    it('клинику не удалить даже владельцу платформы', async () => {
+      // Нет документа — значит «наследие: всё включено и оплачено»: удаление
+      // было бы способом снять приостановку и оплату.
+      await assertFails(deleteDoc(doc(ctx('platform'), 'clinics', 'gt-types')));
+    });
+  });
+
+  // Зависимый модуль без модуля-источника не работает — и в интерфейсе
+  // (effectiveModules), и в правилах (moduleDepsOk). Раньше правила смотрели
+  // только на переключатель самого зависимого модуля: экран владельца писал
+  // «Не работают: Долги (нет «Касса»)», а прямой запрос кассира выставлял
+  // счета и читал начисления зарплаты.
+  describe('Зависимости модулей', () => {
+    const invoice = (clinic, uid) => ({
+      clinic_id: clinic, status: 'open', total: 1200, items: [], day: dayKey(),
+      created_by: uid,
+    });
+
+    it('фикстура рабочая: включённое в клинике без источников работает', async () => {
+      // Иначе отказы ниже могли бы быть из-за клиники или роли, а не из-за
+      // зависимостей.
+      await assertSucceeds(
+        setDoc(doc(ctx('gt_doc_deps'), 'fibroscan', 'fib-new-deps'), {
+          clinic_id: 'gt-deps', patient_id: 'p1',
+        }),
+      );
+      await assertSucceeds(
+        setDoc(doc(ctx('gt_doc_deps'), 'treatment_courses', 'tc-new-deps'), {
+          clinic_id: 'gt-deps', patient_id: 'p1', status: 'planned', weeks: 12,
+          regimen: 'SOF/VEL', start_iso: dayKey(),
+        }),
+      );
+    });
+
+    it('«Долги» без «Кассы»: счета закрыты, хотя переключатель «Долгов» включён', async () => {
+      await assertFails(getDoc(doc(ctx('gt_cash_deps'), 'invoices', 'inv-gt-deps')));
+      await assertFails(
+        setDoc(doc(ctx('gt_cash_deps'), 'invoices', 'inv-new-deps'),
+          invoice('gt-deps', 'gt_cash_deps')),
+      );
+      // Зеркало: та же роль там, где касса есть.
+      await assertSucceeds(getDoc(doc(ctx('gt_cash_paid'), 'invoices', 'inv-gt-paid')));
+      await assertSucceeds(
+        setDoc(doc(ctx('gt_cash_paid'), 'invoices', 'inv-new-paid'),
+          invoice('gt-paid', 'gt_cash_paid')),
+      );
+    });
+
+    it('«Выработка» без «Кассы»: начисления зарплаты закрыты', async () => {
+      const run = (clinic, uid, performer) => ({
+        clinic_id: clinic, performer_id: performer, from_iso: '2026-07-01',
+        to_iso: '2026-07-31', percent: 10, amount: 5000, created_by: uid,
+      });
+      await assertFails(
+        getDoc(doc(ctx('gt_dir_deps'), 'payroll_runs', gtRunId('gt-deps'))),
+      );
+      await assertFails(
+        setDoc(
+          doc(ctx('gt_dir_deps'), 'payroll_runs',
+            'gt-deps__gt_rec_deps__2026-07-01_2026-07-31'),
+          run('gt-deps', 'gt_dir_deps', 'gt_rec_deps'),
+        ),
+      );
+      await assertSucceeds(
+        getDoc(doc(ctx('gt_dir_paid'), 'payroll_runs', gtRunId('gt-paid'))),
+      );
+      await assertSucceeds(
+        setDoc(
+          doc(ctx('gt_dir_paid'), 'payroll_runs',
+            'gt-paid__gt_rec_paid__2026-07-01_2026-07-31'),
+          run('gt-paid', 'gt_dir_paid', 'gt_rec_paid'),
+        ),
+      );
+    });
+
+    it('«Назначения» без «Лаборатории» закрыты', async () => {
+      const order = (clinic) => ({
+        clinic_id: clinic, status: 'ordered', patient_id: 'p1', day: dayKey(),
+        analysis_type_name: 'АСТ',
+      });
+      await assertFails(getDoc(doc(ctx('gt_doc_deps'), 'orders', 'ord-gt-deps')));
+      await assertFails(
+        setDoc(doc(ctx('gt_doc_deps'), 'orders', 'ord-new-deps'), order('gt-deps')),
+      );
+      await assertSucceeds(getDoc(doc(ctx('gt_doc_paid'), 'orders', 'ord-gt-paid')));
+      await assertSucceeds(
+        setDoc(doc(ctx('gt_doc_paid'), 'orders', 'ord-new-paid'), order('gt-paid')),
+      );
+    });
+
+    it('извещения ф.058 без «Приёмов врача» закрыты', async () => {
+      const notice = (clinic) => ({
+        clinic_id: clinic, status: 'draft', patient_id: 'p1', icd_code: 'B18.2',
+      });
+      await assertFails(
+        getDoc(doc(ctx('gt_doc_deps'), 'emergency_notices', 'en-gt-deps')),
+      );
+      await assertFails(
+        setDoc(doc(ctx('gt_doc_deps'), 'emergency_notices', 'en-new-deps'),
+          notice('gt-deps')),
+      );
+      await assertSucceeds(
+        getDoc(doc(ctx('gt_doc_paid'), 'emergency_notices', 'en-gt-paid')),
+      );
+      await assertSucceeds(
+        setDoc(doc(ctx('gt_doc_paid'), 'emergency_notices', 'en-new-paid'),
+          notice('gt-paid')),
+      );
+    });
+
+    it('нормы расхода без «Склада» закрыты', async () => {
+      const norm = (clinic) => ({
+        clinic_id: clinic, service_id: 's2', product_id: 'pr2', qty_per_service: 2,
+      });
+      await assertFails(
+        getDoc(doc(ctx('gt_rec_deps'), 'service_materials', 'sm-gt-deps')),
+      );
+      await assertFails(
+        setDoc(doc(ctx('gt_rec_deps'), 'service_materials', 'sm-new-deps'),
+          norm('gt-deps')),
+      );
+      await assertSucceeds(
+        getDoc(doc(ctx('gt_rec_paid'), 'service_materials', 'sm-gt-paid')),
+      );
+      await assertSucceeds(
+        setDoc(doc(ctx('gt_rec_paid'), 'service_materials', 'sm-new-paid'),
+          norm('gt-paid')),
+      );
+    });
+
+    it('кабинеты без «Регистратуры» закрыты', async () => {
+      await assertFails(getDoc(doc(ctx('gt_doc_deps'), 'cabinets', 'cab-gt-deps')));
+      await assertSucceeds(getDoc(doc(ctx('gt_doc_paid'), 'cabinets', 'cab-gt-paid')));
+    });
+
+    it('старый документ без modules_v и без кассы: «Долги» версии 2 счета не открывают', async () => {
+      await assertFails(
+        getDoc(doc(ctx('gt_cash_v1nocash'), 'invoices', 'inv-gt-v1nocash')),
+      );
+      await assertFails(
+        setDoc(doc(ctx('gt_cash_v1nocash'), 'invoices', 'inv-new-v1nocash'),
+          invoice('gt-v1nocash', 'gt_cash_v1nocash')),
+      );
+      // Зеркало: старый список С кассой — «Долги» из modulesV2() работают.
+      await assertSucceeds(getDoc(doc(ctx('gt_cash_v1'), 'invoices', 'inv-gt-v1')));
+      await assertSucceeds(
+        setDoc(doc(ctx('gt_cash_v1'), 'invoices', 'inv-new-v1'),
+          invoice('gt-v1', 'gt_cash_v1')),
+      );
+    });
+  });
+
+  // Сборка до версии 2 списка модулей (44fb290) пишет modules только из своих
+  // девяти ключей и modules_v не трогает. Её запись в документ с modules_v: 2
+  // молча выключила бы клинике все модули версии 2. Новый клиент пишет вместе
+  // с составом modules_at — серверное время записи; без него состав не
+  // меняется.
+  describe('Состав модулей: только клиент, знающий modules_v', () => {
+    it('прежняя сборка (без modules_at) состав клиники v2 не меняет', async () => {
+      const ref = doc(ctx('platform'), 'clinics', 'gt-mods');
+      // Ровно так пишет setModules сборки 44fb290.
+      await assertFails(
+        updateDoc(ref, {
+          modules: V1_MODULES, updated_by: 'platform', updated_at: serverTimestamp(),
+        }),
+      );
+      // Признак, скопированный из документа (устаревший), — тоже нет.
+      await assertFails(
+        updateDoc(ref, {
+          modules: V1_MODULES, modules_v: 2,
+          modules_at: Timestamp.fromDate(new Date(Date.now() - DAY_MS)),
+        }),
+      );
+      // Сменить одну только версию без признака тоже нельзя: понижение до 1
+      // «доприбавило» бы модули версии 2.
+      await assertFails(updateDoc(ref, { modules_v: 1 }));
+      // Зеркало: новый клиент (_modulesFields) — modules, modules_v и признак.
+      await assertSucceeds(
+        updateDoc(ref, {
+          modules: ALL_MODULES.filter((m) => m !== 'inventory'),
+          modules_v: 2,
+          modules_at: serverTimestamp(),
+          updated_by: 'platform',
+          updated_at: serverTimestamp(),
+        }),
+      );
+    });
+
+    it('старый документ без modules_v: первая запись нового клиента идёт с признаком', async () => {
+      const ref = doc(ctx('platform'), 'clinics', 'gt-mods-v1');
+      await assertFails(
+        updateDoc(ref, { modules: V1_MODULES.filter((m) => m !== 'inventory') }),
+      );
+      await assertSucceeds(
+        updateDoc(ref, {
+          modules: ALL_MODULES, modules_v: 2, modules_at: serverTimestamp(),
+        }),
+      );
+    });
+
+    it('правка без состава модулей (название, приостановка, оплата) идёт из любой сборки', async () => {
+      const ref = doc(ctx('platform'), 'clinics', 'gt-mods');
+      await assertSucceeds(
+        updateDoc(ref, {
+          name: 'Переименована', active: true, paid_until: tsIn(60),
+          updated_by: 'platform', updated_at: serverTimestamp(),
+        }),
+      );
+      // Повтор того же состава (в diff его нет) признака не требует.
+      let same;
+      await testEnv.withSecurityRulesDisabled(async (c) => {
+        same = (await getDoc(doc(c.firestore(), 'clinics', 'gt-mods'))).data().modules;
+      });
+      await assertSucceeds(updateDoc(ref, { modules: same, name: 'Снова' }));
+    });
+
+    it('создание клиники признака не требует (семантика версии 1 безвредна)', async () => {
+      await assertSucceeds(
+        setDoc(doc(ctx('platform'), 'clinics', 'gt-mods-new'), {
+          name: 'Заведена старой сборкой', modules: V1_MODULES, active: true,
+        }),
+      );
+    });
+  });
+
+  describe('Приостановленная клиника (active: false)', () => {
+    it('сотрудник не читает и не пишет ничего', async () => {
+      await assertFails(getDoc(doc(ctx('gt_reg_off'), 'patients', 'pat-gt-off')));
+      await assertFails(
+        setDoc(doc(ctx('gt_reg_off'), 'patients', 'pat-new-off'), {
+          clinic_id: 'gt-off', last_name: 'Новый',
+        }),
+      );
+      // Зеркало: та же роль в действующей клинике.
+      await assertSucceeds(getDoc(doc(ctx('gt_reg_paid'), 'patients', 'pat-gt-paid')));
+      await assertSucceeds(
+        setDoc(doc(ctx('gt_reg_paid'), 'patients', 'pat-new-paid'), {
+          clinic_id: 'gt-paid', last_name: 'Новый',
+        }),
+      );
+    });
+
+    it('но видит свой профиль и документ клиники и сообщает о сбое', async () => {
+      // Иначе экран «Доступ клиники приостановлен» не узнал бы причину, а
+      // его собственный сбой не дошёл бы до владельца.
+      await assertSucceeds(getDoc(doc(ctx('gt_reg_off'), 'staff', 'gt_reg_off')));
+      await assertSucceeds(getDoc(doc(ctx('gt_reg_off'), 'clinics', 'gt-off')));
+      await assertSucceeds(
+        setDoc(doc(ctx('gt_reg_off'), 'client_errors', 'ce-gt-off'), {
+          clinic_id: 'gt-off', uid: 'gt_reg_off', message: 'нет доступа',
+        }),
+      );
+      // Чужой документ клиники — по-прежнему нет.
+      await assertFails(getDoc(doc(ctx('gt_reg_off'), 'clinics', 'gt-paid')));
+    });
+
+    it('супер-админ приостановленной клиники тоже остановлен', async () => {
+      await assertFails(getDoc(doc(ctx('gt_root_off'), 'staff', 'gt_reg_off')));
+      await assertFails(
+        setDoc(doc(ctx('gt_root_off'), 'staff', 'gt_new_off'), {
+          clinic_id: 'gt-off', role: 'Кассир', permissions: [],
+        }),
+      );
+      // Исключение «отключить сотрудника» — только для просрочки, не для
+      // приостановки: здесь закрыто всё.
+      await assertFails(
+        updateDoc(doc(ctx('gt_root_off'), 'staff', 'gt_victim_off'), {
+          disabled: true, updated_by: 'gt_root_off', updated_at: serverTimestamp(),
+        }),
+      );
+      await assertSucceeds(getDoc(doc(ctx('gt_root_paid'), 'staff', 'gt_reg_paid')));
+    });
+
+    it('печать тоже закрыта', async () => {
+      await assertFails(
+        setDoc(doc(ctx('gt_doc_off'), 'counters', 'gt-off__docs-2026'), { seq: 1 }),
+      );
+    });
+
+    it('владелец платформы не блокируется, даже если приостановлена его домашняя клиника', async () => {
+      await assertSucceeds(getDoc(doc(ctx('gt_platform_off'), 'patients', 'pat-gt-off')));
+      await assertSucceeds(getDoc(doc(ctx('gt_platform_off'), 'patients', 'pat-gt-paid')));
+      await assertSucceeds(
+        setDoc(doc(ctx('gt_platform_off'), 'patients', 'pat-plat-off'), {
+          clinic_id: 'gt-off', last_name: 'Платформа',
+        }),
+      );
+      // Иначе снять приостановку было бы некому.
+      await assertSucceeds(
+        updateDoc(doc(ctx('gt_platform_off'), 'clinics', 'gt-off'), {
+          name: 'Приостановлена',
+        }),
+      );
+    });
+  });
+
+  describe('Оплата клиники (paid_until)', () => {
+    it('после льготного окна — только просмотр: чтение есть, записи нет', async () => {
+      await assertSucceeds(getDoc(doc(ctx('gt_reg_late'), 'patients', 'pat-gt-late')));
+      await assertFails(
+        setDoc(doc(ctx('gt_reg_late'), 'patients', 'pat-new-late'), {
+          clinic_id: 'gt-late', last_name: 'Новый',
+        }),
+      );
+      await assertFails(
+        updateDoc(doc(ctx('gt_reg_late'), 'patients', 'pat-gt-late'), {
+          last_name: 'Сидоров',
+        }),
+      );
+    });
+
+    it('внутри льготного окна (3 дня) запись ещё идёт', async () => {
+      await assertSucceeds(
+        setDoc(doc(ctx('gt_reg_grace'), 'patients', 'pat-new-grace'), {
+          clinic_id: 'gt-grace', last_name: 'Новый',
+        }),
+      );
+    });
+
+    it('печать при просрочке работает: номер бланка, запись о выдаче, журнал', async () => {
+      // «Только просмотр И ПЕЧАТЬ»: без этого бланк выходил бы без номера.
+      await assertSucceeds(
+        setDoc(doc(ctx('gt_doc_late'), 'counters', 'gt-late__docs-2026'), { seq: 1 }),
+      );
+      await assertSucceeds(
+        setDoc(doc(ctx('gt_doc_late'), 'document_issues', 'di-gt-late'), {
+          clinic_id: 'gt-late',
+          number: '2026-000001',
+          kind: 'analysis',
+          issued_by: 'gt_doc_late',
+          issued_at: serverTimestamp(),
+        }),
+      );
+      await assertSucceeds(
+        setDoc(doc(ctx('gt_doc_late'), 'audit', 'au-gt-late'), {
+          clinic_id: 'gt-late', created_by: 'gt_doc_late', action: 'print',
+        }),
+      );
+      // Счётчик талонов — это уже новая запись приёма, он закрыт.
+      await assertFails(
+        setDoc(doc(ctx('gt_reg_late'), 'counters', `gt-late__queue-${dayKey()}`), {
+          seq: 1,
+        }),
+      );
+    });
+
+    it('супер-админ при просрочке ОТКЛЮЧАЕТ сотрудника', async () => {
+      // Иначе уволенный на всё время неоплаты сохранял бы чтение карт.
+      await assertSucceeds(
+        updateDoc(doc(ctx('gt_root_late'), 'staff', 'gt_victim_late'), {
+          disabled: true, updated_by: 'gt_root_late', updated_at: serverTimestamp(),
+        }),
+      );
+    });
+
+    it('…но ничего больше: ни права, ни лишние поля, ни включение обратно', async () => {
+      await assertFails(
+        updateDoc(doc(ctx('gt_root_late'), 'staff', 'gt_victim_late2'), {
+          permissions: ['payments.read', 'payments.create'],
+        }),
+      );
+      await assertFails(
+        updateDoc(doc(ctx('gt_root_late'), 'staff', 'gt_victim_late2'), {
+          disabled: true, role: 'Директор',
+        }),
+      );
+      await assertFails(
+        updateDoc(doc(ctx('gt_root_late'), 'staff', 'gt_victim_late_dis'), {
+          disabled: false,
+        }),
+      );
+      // Чужую клинику это исключение не открывает.
+      await assertFails(
+        updateDoc(doc(ctx('gt_root_late'), 'staff', 'gt_victim_paid'), {
+          disabled: true,
+        }),
+      );
+      // Зеркало: при оплаченной клинике супер правит права как обычно.
+      await assertSucceeds(
+        updateDoc(doc(ctx('gt_root_paid'), 'staff', 'gt_victim_paid'), {
+          permissions: ['payments.read', 'payments.create'],
+        }),
+      );
+    });
+
+    // StaffRepository.setDisabled пишет staff, а затем зеркало specialists.
+    // Раньше при просрочке первое проходило, а второе получало отказ:
+    // уволенный оставался «работает» в списке исполнителей кассы.
+    it('при просрочке отключение доходит и до зеркала исполнителей', async () => {
+      const off = { disabled: true, updated_at: serverTimestamp() };
+      await assertSucceeds(
+        setDoc(doc(ctx('gt_root_late'), 'specialists', 'gt_spec_late'), off,
+          { merge: true }),
+      );
+      // Самолечение зеркала пишет все поля разом — имя, роль и клиника те же.
+      await assertSucceeds(
+        setDoc(doc(ctx('gt_root_late'), 'specialists', 'gt_spec_late2'), {
+          clinic_id: 'gt-late', full_name: 'Уволенный Кассир', role: 'Кассир',
+          ...off,
+        }, { merge: true }),
+      );
+    });
+
+    it('…но зеркало при просрочке не переименовать, не сменить роль, не включить обратно', async () => {
+      const db = ctx('gt_root_late');
+      const ref = doc(db, 'specialists', 'gt_spec_late3');
+      await assertFails(
+        setDoc(ref, { full_name: 'Другое имя', disabled: true }, { merge: true }),
+      );
+      await assertFails(
+        setDoc(ref, { role: 'Директор', disabled: true }, { merge: true }),
+      );
+      await assertFails(
+        setDoc(doc(db, 'specialists', 'gt_spec_late_dis'), {
+          disabled: false, updated_at: serverTimestamp(),
+        }, { merge: true }),
+      );
+      // Чужая клиника — нет.
+      await assertFails(
+        setDoc(doc(db, 'specialists', 'gt_spec_paid'), {
+          disabled: true, updated_at: serverTimestamp(),
+        }, { merge: true }),
+      );
+      // Не супер — нет.
+      await assertFails(
+        setDoc(doc(ctx('gt_reg_late'), 'specialists', 'gt_spec_late3'), {
+          disabled: true, updated_at: serverTimestamp(),
+        }, { merge: true }),
+      );
+      // Приостановленной клинике закрыто и это.
+      await assertFails(
+        setDoc(doc(ctx('gt_root_off'), 'specialists', 'gt_spec_off'), {
+          disabled: true, updated_at: serverTimestamp(),
+        }, { merge: true }),
+      );
+    });
+  });
+
+  // Владелец платформы числится в домашней клинике, где может работать её
+  // собственный супер-админ. Раньше ветки супера в staff проверяли только,
+  // что платформенный флаг не меняется, — а не то, чей это профиль: супер
+  // мог отключить или удалить владельца, и isPlatform() становился ложным.
+  describe('Профиль владельца платформы', () => {
+    it('супер-админ клиники не отключает, не правит и не удаляет владельца', async () => {
+      const ref = doc(ctx('gt_root_paid'), 'staff', 'gt_platform_paid');
+      await assertFails(
+        updateDoc(ref, {
+          disabled: true, updated_by: 'gt_root_paid', updated_at: serverTimestamp(),
+        }),
+      );
+      await assertFails(updateDoc(ref, { full_name: 'Кто-то другой' }));
+      await assertFails(deleteDoc(ref));
+      // Зеркало: рядового сотрудника той же клиники — может.
+      await assertSucceeds(
+        updateDoc(doc(ctx('gt_root_paid'), 'staff', 'gt_victim_paid2'), {
+          disabled: true, updated_by: 'gt_root_paid', updated_at: serverTimestamp(),
+        }),
+      );
+      await assertSucceeds(deleteDoc(doc(ctx('gt_root_paid'), 'staff', 'gt_victim_paid3')));
+    });
+
+    it('…и при просрочке: исключение «отключить» владельца не касается', async () => {
+      await assertFails(
+        updateDoc(doc(ctx('gt_root_late'), 'staff', 'gt_platform_late'), {
+          disabled: true, updated_by: 'gt_root_late', updated_at: serverTimestamp(),
+        }),
+      );
+      await assertSucceeds(
+        updateDoc(doc(ctx('gt_root_late'), 'staff', 'gt_victim_late3'), {
+          disabled: true, updated_by: 'gt_root_late', updated_at: serverTimestamp(),
+        }),
+      );
+    });
+
+    it('владелец сам правит свою подпись и свой профиль', async () => {
+      await assertSucceeds(
+        updateDoc(doc(ctx('gt_platform_paid'), 'staff', 'gt_platform_paid'), {
+          position: 'Владелец платформы',
+          updated_by: 'gt_platform_paid',
+          updated_at: serverTimestamp(),
+        }),
+      );
+      await assertSucceeds(
+        updateDoc(doc(ctx('gt_platform_late'), 'staff', 'gt_platform_late'), {
+          full_name: 'Владелец',
+        }),
+      );
+    });
+  });
+
+  describe('Пределы правил: пакеты записей', () => {
+    // Проверка клиники и модуля добавила к каждой записи чтение clinics/{id}
+    // и десятки выражений. У правил есть пределы: 1000 выражений и 20
+    // обращений к документам на запрос. Первая версия этих проверок
+    // упиралась в предел выражений уже на ОДНОЙ правке приёма. Клиент же
+    // пишет пакетами: заполнение справочников (до 26 записей) и
+    // переиндексация поиска (до 200 карт за раз). Если бы предел считался
+    // на пакет целиком, эти кнопки молча перестали бы работать у клиник с
+    // документом clinics/{id} — то есть у всех, кроме «default».
+    it('пакет из 26 записей справочника под модулем проходит', async () => {
+      const db = ctx('gt_root_paid');
+      const batch = writeBatch(db);
+      for (let i = 0; i < 26; i++) {
+        batch.set(doc(db, 'analysis_types', `at-batch-${i}`), {
+          clinic_id: 'gt-paid', name: `Вид ${i}`, active: true,
+        });
+      }
+      await assertSucceeds(batch.commit());
+    });
+
+    // Оплата приёма — самый дорогой запрос правил: оба allow update
+    // приёма, права, регистратура и касса. Проверка зависимостей модулей
+    // однажды перевела его за предел (сотрудник со всеми правами получал
+    // отказ), а тесты выше ходят по документам версии 2, где дешевле.
+    // Здесь — документ, как у действующих клиник в проде.
+    it('оплата приёма и выплата процента у клиники со старым списком модулей', async () => {
+      await assertSucceeds(
+        updateDoc(doc(ctx('gt_reg_v1paid'), 'visits', 'vis-gt-v1paid'), {
+          status: 'paid',
+        }),
+      );
+      await assertSucceeds(
+        setDoc(doc(ctx('gt_dir_v1paid'), 'cash_expenses', 'ex-gt-v1paid'), {
+          clinic_id: 'gt-v1paid',
+          amount: 7000,
+          category: 'Зарплата (процент)',
+          method: 'cash',
+          day: dayKey(-3),
+          payroll_run_id: gtRunId('gt-v1paid'),
+          created_by: 'gt_dir_v1paid',
+          created_at: serverTimestamp(),
+        }),
+      );
+    });
+
+    it('переиндексация: пакет из 200 правок карт проходит', async () => {
+      await testEnv.withSecurityRulesDisabled(async (c) => {
+        const wb = writeBatch(c.firestore());
+        for (let i = 0; i < 200; i++) {
+          wb.set(doc(c.firestore(), 'patients', `pat-reidx-${i}`), {
+            clinic_id: 'gt-paid', last_name: `Карта ${i}`,
+          });
+        }
+        await wb.commit();
+      });
+      const db = ctx('gt_reg_paid');
+      const batch = writeBatch(db);
+      for (let i = 0; i < 200; i++) {
+        batch.update(doc(db, 'patients', `pat-reidx-${i}`), {
+          search_prefixes: ['кар'], search_v: 2,
+        });
+      }
+      await assertSucceeds(batch.commit());
+    });
   });
 });

@@ -3,6 +3,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../../core/auth/clinic_types.dart';
+import '../../../core/auth/module_access.dart';
 import '../../../core/navigation/patient_intents.dart';
 import '../../../core/search/patient_search_index.dart' show normalizeForSearch;
 import '../../../core/theme/app_colors.dart';
@@ -61,6 +63,13 @@ const String _kNoServiceMatch = '__no_match__';
 /// ([VisitRepository.markDone]). Сразу после регистрации, если есть право
 /// оплаты и в очереди в этот момент не открыто другое окно, открывается окно
 /// оплаты нового приёма.
+///
+/// Встроенные функции других модулей клиники видны, только пока модуль
+/// подключён: оплата, окно оплаты после регистрации и чек — «Касса»;
+/// «Вызвать» — «Кабинеты»; направления «Анализы»/«Фиброскан» — их разделы.
+/// Выключенный модуль закрыт и в firestore.rules: кнопка, оставленная на
+/// экране, падала бы на отказе правил. Без кассы регистратура только
+/// регистрирует и вызывает — см. [VisitTile.paymentsOn].
 class ReceptionScreen extends ConsumerStatefulWidget {
   const ReceptionScreen({super.key});
 
@@ -194,9 +203,22 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
   @override
   void initState() {
     super.initState();
+    _serviceText.addListener(_onServiceTextChanged);
     // Намерение «записать этого пациента» из карты пациента. Через microtask:
     // в initState менять провайдер (обнулять намерение) Riverpod не даёт.
     Future.microtask(_consumePrefill);
+  }
+
+  /// Стёртое поле «Услуга» — услуга не выбрана.
+  ///
+  /// Выпадашка о стирании не сообщает (onSelected молчит), и прежний выбор
+  /// оставался бы висеть невидимым. Без кассы, где услуга необязательна (см.
+  /// [_validateService]), приём ушёл бы с услугой, которую регистратор только
+  /// что стёр.
+  void _onServiceTextChanged() {
+    if (mounted && _serviceId != null && _serviceText.text.trim().isEmpty) {
+      setState(() => _serviceId = null);
+    }
   }
 
   /// Забирает пациента из [receptionPrefillProvider] (один раз) и переводит
@@ -312,7 +334,10 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
     }
     final catalog =
         ref.read(activeServicesProvider).valueOrNull ?? const <ServiceItem>[];
-    final serviceErr = _validateService(catalog);
+    final serviceErr = _validateService(
+      catalog,
+      required: ref.read(moduleOnProvider(kModPayments)),
+    );
     setState(() => _serviceError = serviceErr);
     if (!formOk ||
         serviceErr != null ||
@@ -321,7 +346,10 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
     }
 
     final (serviceId, serviceName, servicePrice) = _resolveService(catalog);
-    if (serviceName == null || servicePrice == null) {
+    // Услугу могли не выбрать только без кассы (см. [_validateService]).
+    // Выбранная же обязана определиться целиком: полуопределённая ушла бы в
+    // приём названием без цены или ценой без названия.
+    if (_serviceId != null && (serviceName == null || servicePrice == null)) {
       setState(() => _error = 'Не удалось определить услугу');
       return;
     }
@@ -404,7 +432,15 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
     final ticket = created.queueNumber > 0
         ? 'Приём № ${created.queueNumber}'
         : 'Приём';
-    if (!_canPayFor(ref.read(authControllerProvider).user)) {
+    if (!ref.read(moduleOnProvider(kModPayments))) {
+      // Кассы у клиники нет: окна оплаты не будет, а «ждёт оплаты в кассе»
+      // отправило бы регистратора к кассе, которой в системе нет.
+      _snack(
+        wasExisting
+            ? '$ticket создан'
+            : 'Пациент зарегистрирован. $ticket создан',
+      );
+    } else if (!_canPayFor(ref.read(authControllerProvider).user)) {
       _snack(
         wasExisting
             ? '$ticket создан — ждёт оплаты в кассе'
@@ -448,9 +484,24 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
   /// Сверяем ещё и текст: в поле с поиском можно выбрать услугу, а потом
   /// дописать в него что-то другое — тогда на экране одно, а в приём ушло бы
   /// другое.
-  String? _validateService(List<ServiceItem> catalog) {
+  ///
+  /// [required] — есть ли у клиники «Касса». Услуга в приёме — то, за что
+  /// пациент платит здесь же; без кассы платить в системе не за что, а прайс
+  /// правят в Кассе, и без неё его не завести вовсе. Обязательное поле
+  /// заставляло бы на каждого пациента выдумывать «свою услугу» с ценой.
+  String? _validateService(
+    List<ServiceItem> catalog, {
+    required bool required,
+  }) {
     final id = _serviceId;
-    if (id == null) return 'Выберите услугу';
+    if (id == null) {
+      if (required) return 'Выберите услугу';
+      // Необязательная — не значит «молча без неё»: начатый и не выбранный
+      // поиск говорит, что услугу хотели указать.
+      return _serviceText.text.trim().isEmpty
+          ? null
+          : 'Выберите услугу из списка или очистите поле';
+    }
     final label = id == _kCustomService
         ? _kCustomServiceLabel
         : catalog.where((s) => s.id == id).map(_serviceLabel).firstOrNull;
@@ -827,6 +878,10 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
     String? performerId = (v.doctorId?.isNotEmpty ?? false) ? v.doctorId : null;
     final specialists =
         ref.read(specialistsProvider).valueOrNull ?? const <StaffMember>[];
+    // Исполнитель — данные самого платежа (их читают и отчёты), поэтому поле
+    // остаётся и без «Выработки». Подсказка про процент — только при ней:
+    // иначе она отсылала бы к разделу, которого у клиники нет.
+    final payrollOn = ref.read(moduleOnProvider(kModPayroll));
     final sum = formatMoney((v.servicePrice ?? 0).toString());
     return showDialog<_PayChoice>(
       context: context,
@@ -878,9 +933,11 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
                   DropdownButtonFormField<String?>(
                     initialValue: performerId,
                     isExpanded: true,
-                    decoration: const InputDecoration(
+                    decoration: InputDecoration(
                       labelText: 'Кто оказал услугу',
-                      helperText: 'Нужно для выработки и процента специалиста',
+                      helperText: payrollOn
+                          ? 'Нужно для выработки и процента специалиста'
+                          : null,
                       isDense: true,
                     ),
                     items: [
@@ -1161,7 +1218,15 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
   Widget build(BuildContext context) {
     final user = ref.watch(authControllerProvider).user;
     final canCreate = user?.can('visits.create') ?? false;
-    final canPay = _canPayFor(user);
+    // Модули клиники — здесь, в build, а не в построителях ниже: форма и
+    // очередь строятся внутри LayoutBuilder, уже после build.
+    final paymentsOn = ref.watch(moduleOnProvider(kModPayments));
+    final cabinetsOn = ref.watch(moduleOnProvider(kModCabinets));
+    final referralOn = <String, bool>{
+      kReferralAnalyses: ref.watch(moduleOnProvider(kModAnalyses)),
+      kReferralFibroscan: ref.watch(moduleOnProvider(kModFibroscan)),
+    };
+    final canPay = paymentsOn && _canPayFor(user);
     // Закрыть, отменить, отметить неявку, позвать в кабинет — правки приёма,
     // а не заведение нового. Раньше все они висели на visits.create, и кассир
     // не мог закрыть приём, который сам же оплатил.
@@ -1179,8 +1244,10 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
 
     final list = _queueCard(
       queue,
+      paymentsOn: paymentsOn,
       canPay: canPay,
       canUpdate: canUpdate,
+      canCall: canUpdate && cabinetsOn,
       canOpenCard: canOpenCard,
     );
 
@@ -1195,7 +1262,10 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
             // «Недостаточно прав…», и кассир на телефоне каждый раз
             // пролистывал её до кнопки «Оплатить».
             if (!canCreate) return _scrollPage(list);
-            final form = _formCard();
+            final form = _formCard(
+              paymentsOn: paymentsOn,
+              referralOn: referralOn,
+            );
             // Две колонки — по ширине ОБЛАСТИ экрана, а не окна: 248 px
             // занимает боковое меню, и на ноутбуке с окном 1000–1200 px
             // очередь сжималась до ~280 px, а фамилия рядом с бейджем
@@ -1263,7 +1333,13 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
   /// Приём ещё в работе: ждёт оплаты или оплачен и ждёт специалиста.
   static bool _isActive(Visit v) => v.isAwaitingPayment || v.isPaid;
 
-  Widget _formCard() {
+  /// [referralOn] — подключены ли разделы, куда ведут направления (ключ —
+  /// значение направления). Направления без своего раздела (консультация) в
+  /// [referralOn] не входят и показываются всегда.
+  Widget _formCard({
+    required bool paymentsOn,
+    required Map<String, bool> referralOn,
+  }) {
     final existing = _existingPatient;
     return AppCard(
       child: Form(
@@ -1412,13 +1488,19 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
               ),
               items: [
                 for (final e in kReferralLabels.entries)
-                  DropdownMenuItem(value: e.key, child: Text(e.value)),
+                  // Направление в раздел, которого у клиники нет, отправило бы
+                  // пациента в никуда — в фиброскан клиники без фиброскана.
+                  // Уже выбранное значение оставляем, даже если модуль
+                  // выключили при открытой форме: выпадашка, чьего значения
+                  // нет среди пунктов, падает с ошибкой.
+                  if ((referralOn[e.key] ?? true) || e.key == _referral)
+                    DropdownMenuItem(value: e.key, child: Text(e.value)),
               ],
               onChanged: (v) => setState(() => _referral = v),
               validator: (v) => v == null ? 'Выберите направление' : null,
             ),
             const SizedBox(height: 12),
-            _serviceSelector(),
+            _serviceSelector(paymentsOn: paymentsOn),
             const SizedBox(height: 12),
             TextFormField(
               controller: _note,
@@ -1624,7 +1706,10 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
   ///
   /// Раньше здесь была выпадашка всего прайса без поиска: её листали на
   /// каждого пациента. Теперь услугу находят набором части названия.
-  Widget _serviceSelector() {
+  ///
+  /// Без кассы ([paymentsOn] == false) поле необязательно — см.
+  /// [_validateService].
+  Widget _serviceSelector({required bool paymentsOn}) {
     final services = ref.watch(activeServicesProvider);
     return AsyncValueWidget<List<ServiceItem>>(
       value: services,
@@ -1645,7 +1730,9 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
                 initialSelection: _serviceId,
                 enableFilter: true,
                 requestFocusOnTap: true,
-                label: const Text('Услуга (оплата)'),
+                label: Text(
+                  paymentsOn ? 'Услуга (оплата)' : 'Услуга (необязательно)',
+                ),
                 hintText: 'Начните вводить название',
                 errorText: _serviceError,
                 inputDecorationTheme: Theme.of(context).inputDecorationTheme,
@@ -1691,10 +1778,15 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
     );
   }
 
+  /// Очередь «Приёмы сегодня». [canCall] — право правки приёма И подключённые
+  /// «Кабинеты»: без них вызывать некуда, а коллекция кабинетов закрыта
+  /// правилами.
   Widget _queueCard(
     AsyncValue<List<Visit>> queue, {
+    required bool paymentsOn,
     required bool canPay,
     required bool canUpdate,
+    required bool canCall,
     required bool canOpenCard,
   }) {
     return AppCard(
@@ -1734,7 +1826,13 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
               }
               final awaiting = items.where((v) => v.isAwaitingPayment).length;
               final active = items.where(_isActive).length;
-              final shown = switch (_queueFilter) {
+              // Без кассы «Ждут оплаты» нет: оплаты здесь никто не ждёт (см.
+              // [VisitTile.paymentsOn]). Если кассу выключили, пока был выбран
+              // этот фильтр, показываем активные.
+              final filter = (!paymentsOn && _queueFilter == _kFilterAwaiting)
+                  ? _kFilterActive
+                  : _queueFilter;
+              final shown = switch (filter) {
                 _kFilterAwaiting =>
                   items.where((v) => v.isAwaitingPayment).toList(),
                 _kFilterActive => items.where(_isActive).toList(),
@@ -1753,9 +1851,15 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
                     spacing: 8,
                     runSpacing: 8,
                     children: [
-                      _filterChip(_kFilterAwaiting, 'Ждут оплаты', awaiting),
-                      _filterChip(_kFilterActive, 'Активные', active),
-                      _filterChip(_kFilterAll, 'Все', items.length),
+                      if (paymentsOn)
+                        _filterChip(
+                          _kFilterAwaiting,
+                          'Ждут оплаты',
+                          awaiting,
+                          filter,
+                        ),
+                      _filterChip(_kFilterActive, 'Активные', active, filter),
+                      _filterChip(_kFilterAll, 'Все', items.length, filter),
                     ],
                   ),
                   const SizedBox(height: 12),
@@ -1785,6 +1889,7 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
                     VisitTile(
                       visit: v,
                       busy: _busyId == v.id || _writing.contains(v.id),
+                      paymentsOn: paymentsOn,
                       onPay:
                           (v.isAwaitingPayment &&
                               canPay &&
@@ -1795,7 +1900,12 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
                       // предлагается кнопкой в снэке после оплаты (см.
                       // _paidSnack) и не уводит кассира из очереди сам.
                       onRoute: null,
-                      onDone: (v.isPaid && canUpdate)
+                      // Без кассы оплаты нет, и приём закрывают прямо из
+                      // «зарегистрирован» — правила это разрешают только
+                      // клинике с выключенной кассой (firestore.rules, visits).
+                      onDone:
+                          ((v.isPaid || (!paymentsOn && v.isAwaitingPayment)) &&
+                              canUpdate)
                           ? () => _markDone(v)
                           : null,
                       onCancel: (v.canCancel && canUpdate)
@@ -1804,7 +1914,7 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
                       onNoShow: (v.canCancel && canUpdate)
                           ? () => _closeVisit(v, status: kVisitNoShow)
                           : null,
-                      onCall: canUpdate ? () => _callToCabinet(v) : null,
+                      onCall: canCall ? () => _callToCabinet(v) : null,
                       // Карта прямо из очереди: раньше врач шёл «Пациенты» →
                       // фамилия заново → карта.
                       onOpenCard:
@@ -1825,12 +1935,14 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
     );
   }
 
-  /// Фильтр очереди «Подпись · N».
-  Widget _filterChip(String value, String label, int count) => ChoiceChip(
-    label: Text('$label · $count'),
-    selected: _queueFilter == value,
-    onSelected: (_) => setState(() => _queueFilter = value),
-  );
+  /// Фильтр очереди «Подпись · N». [current] — действующий фильтр (он может
+  /// отличаться от выбранного, см. `_queueCard`).
+  Widget _filterChip(String value, String label, int count, String current) =>
+      ChoiceChip(
+        label: Text('$label · $count'),
+        selected: current == value,
+        onSelected: (_) => setState(() => _queueFilter = value),
+      );
 }
 
 /// Держит вкладку [TabBarView] живой, когда она не на экране.

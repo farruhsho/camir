@@ -4,6 +4,8 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/auth/clinic_types.dart';
+import '../../../core/auth/module_access.dart';
 import '../../../core/pdf/document_number.dart';
 import '../../../core/pdf/pdf_brand.dart';
 import '../../../core/export/xlsx_export.dart';
@@ -283,9 +285,15 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
       // исследования — результат закрывает именно его. Несколько одинаковых
       // назначений не разрешаем автоматически: угадывать, какое из них закрыл
       // документ, нельзя, иначе связь молча уйдёт не туда.
+      //
+      // Без модуля «Назначения» коллекция orders закрыта правилами, и поиск в
+      // ней лишь отправлял бы на сервер заведомо отклоняемый запрос при
+      // каждом сохранении. Назначений у такой клиники нет — искать нечего.
+      final ordersOn = ref.read(moduleOnProvider(kModOrders));
+      final writeOffOn = ref.read(moduleOnProvider(kModCosting));
       final ordersRepo = ref.read(ordersRepositoryProvider);
       LabOrder? match;
-      if (_patientId != null && _patientId!.isNotEmpty) {
+      if (ordersOn && _patientId != null && _patientId!.isNotEmpty) {
         try {
           match = await ordersRepo.findOpenMatch(
             patientId: _patientId!,
@@ -318,9 +326,10 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
       WriteOffOutcome? writeOff;
       if (match != null) {
         try {
-          writeOff = await ordersRepo.closeWithResult(
+          writeOff = await _closeOrder(
             match,
             resultId: created.id,
+            writeOff: writeOffOn,
           );
           closed = true;
         } catch (e) {
@@ -368,6 +377,36 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
     } finally {
       if (mounted) setState(() => _saving = false);
     }
+  }
+
+  /// Закрывает назначение [order] результатом [resultId].
+  ///
+  /// Автосписание расходников по нормам — модуль «Нормы расхода» (он требует
+  /// «Склад»). Без него closeWithResult всё равно читал бы нормы и писал
+  /// движения склада, правила бы это отклонили, и КАЖДОЕ сохранение анализа
+  /// заканчивалось бы красным «списание не прошло» — по функции, которую
+  /// клиника не подключала. Поэтому без модуля назначение закрывается теми же
+  /// шагами маршрута, но без списания.
+  Future<WriteOffOutcome?> _closeOrder(
+    LabOrder order, {
+    required String resultId,
+    required bool writeOff,
+  }) async {
+    final repo = ref.read(ordersRepositoryProvider);
+    if (writeOff) return repo.closeWithResult(order, resultId: resultId);
+    // Те же недостающие шаги, что в closeWithResult: лаборант вносит
+    // результат, не нажимая «В работу», а маршрут статусов проверяют правила.
+    var current = order;
+    if (current.status == kOrderOrdered || current.status == kOrderPaid) {
+      await repo.takeInWork(current);
+      current = LabOrder.fromMap({
+        ...current.toMap(),
+        'id': current.id,
+        'status': kOrderInProgress,
+      });
+    }
+    await repo.attachResult(current, resultId: resultId);
+    return null;
   }
 
   /// Итоговая строка результата с учётом вида: для качественного — выбранный
@@ -451,9 +490,15 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
     // Опорная дата — дата ПОКАЗЫВАЕМОЙ записи: архивный анализ не должен
     // дособираться сегодняшними значениями, иначе его индекс менялся бы со
     // временем сам по себе.
+    //
+    // Индексы — модуль «Индексы фиброза». Без него нет ни индекса, ни строк
+    // «чего не хватает для индекса», и историю пациента ради них не читаем:
+    // пороги FIB-4/APRI заданы для вирусных гепатитов, и клинике другого
+    // профиля такая строка в карточке анализа только мешала бы.
+    final fibOn = ref.read(moduleOnProvider(kModFibrosisIndices));
     var fib = FibrosisInputs(values: r.results, sources: const {});
     final pid = r.patientId;
-    if (pid != null && pid.isNotEmpty) {
+    if (fibOn && pid != null && pid.isNotEmpty) {
       try {
         final history = await ref
             .read(analysesRepositoryProvider)
@@ -473,8 +518,12 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
     // по себе, меняя трактовку уже выданного результата.
     final asOf = DateTime.tryParse(r.date) ?? DateTime.now();
     final age = approximateAge(birthYear: r.birthYear, now: asOf);
-    final indexes = calcFibrosisIndexes(values: fib.values, age: age);
-    final gaps = fibrosisIndexGaps(values: fib.values, age: age);
+    final indexes = fibOn
+        ? calcFibrosisIndexes(values: fib.values, age: age)
+        : const <FibrosisIndex>[];
+    final gaps = fibOn
+        ? fibrosisIndexGaps(values: fib.values, age: age)
+        : const <String>[];
 
     final flag = resultFlag(r.result, type);
     final reference = referenceRange(type);
@@ -994,8 +1043,11 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
       _invalidateAfterMutation();
       // Привязанная запись входит в контроль наблюдения и уходит из его
       // перечня «без карты» — recall-лист держится в памяти и без этого
-      // показывал бы её непривязанной до ручного обновления.
-      ref.invalidate(followUpTasksProvider);
+      // показывал бы её непривязанной до ручного обновления. Без модуля
+      // «Наблюдение» листа нет, и будить его запросы незачем.
+      if (ref.read(moduleOnProvider(kModFollowup))) {
+        ref.invalidate(followUpTasksProvider);
+      }
       if (mounted) _snack('Анализ привязан к карте ${p.fullName}');
     } on StateError catch (e) {
       if (mounted) _snack(e.message, error: true);
@@ -1071,6 +1123,20 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
   }
 
   Widget _formCard(List<AnalysisType> activeTypes) {
+    // Подсказка о том, чего лишится анализ без карты, называет только
+    // подключённые функции: у клиники без «Назначений» и «Наблюдения»
+    // обещание «не закроет назначение» было бы о том, чего у неё нет.
+    final ordersOn = ref.watch(moduleOnProvider(kModOrders));
+    final followupOn = ref.watch(moduleOnProvider(kModFollowup));
+    final noCardHint = ordersOn && followupOn
+        ? 'Без карты анализ не закроет назначение и не попадёт в контроль '
+              'наблюдения.'
+        : ordersOn
+        ? 'Без карты анализ не закроет назначение.'
+        : followupOn
+        ? 'Без карты анализ не попадёт в контроль наблюдения.'
+        : 'Без карты анализ попадёт в карту пациента только при совпадении '
+              'ФИО.';
     // Имена для выпадашки: из справочника, иначе — стандартный список. Текущее
     // выбранное значение всегда включаем, чтобы dropdown не упал.
     final names = activeTypes.isNotEmpty
@@ -1101,12 +1167,11 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
               icon: const Icon(Icons.search, size: 18),
               label: const Text('Найти пациента в картотеке'),
             ),
-            const Padding(
-              padding: EdgeInsets.only(top: 4),
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
               child: Text(
-                'По ФИО, телефону или № карты. Без карты анализ не закроет '
-                'назначение и не попадёт в контроль наблюдения.',
-                style: TextStyle(fontSize: 11.5, color: AppColors.sub),
+                'По ФИО, телефону или № карты. $noCardHint',
+                style: const TextStyle(fontSize: 11.5, color: AppColors.sub),
               ),
             ),
             // Плашка видна и у пациента, введённого вручную, когда он остался
@@ -1291,6 +1356,7 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
         // Enter в последнем показателе — сохранить. Пока идёт сохранение,
         // второй Enter не должен завести дубликат.
         onSubmitLast: _saving ? null : () => _save(type),
+        showFibrosisIndexes: ref.watch(moduleOnProvider(kModFibrosisIndices)),
       );
     }
 
@@ -1481,6 +1547,10 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
   /// пометками; отличается только выборка.
   Widget _unlinkedJournal(List<AnalysisType> allTypes) {
     final unlinked = ref.watch(_unlinkedAnalysesProvider);
+    // Про «Наблюдение» говорим, только если оно у клиники подключено.
+    final followupNote = ref.watch(moduleOnProvider(kModFollowup))
+        ? 'В контроль наблюдения они не попадают. '
+        : '';
     return AsyncValueWidget<AnalysisRecordList>(
       value: unlinked,
       onRetry: () => ref.invalidate(_unlinkedAnalysesProvider),
@@ -1531,10 +1601,10 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
             ...notices,
             _JournalNotice(
               'Записей без карты за $kFollowUpLookbackMonths мес.: '
-              '${items.length}${notices.isEmpty ? '' : ' (не меньше)'}. В '
-              'контроль наблюдения они не попадают. Если это пациент '
-              'клиники — «⋮ → Привязать к карте»; разовым пациентам привязка '
-              'не нужна.',
+              '${items.length}${notices.isEmpty ? '' : ' (не меньше)'}. '
+              '$followupNote'
+              'Если это пациент клиники — «⋮ → Привязать к карте»; разовым '
+              'пациентам привязка не нужна.',
               color: AppColors.sub,
             ),
             for (final r in items)

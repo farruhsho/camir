@@ -58,6 +58,55 @@ service firebase.storage {
       return staffData().get('clinic_id', '');
     }
 
+    // Владелец платформы: не блокируется ни приостановкой, ни оплатой, ни
+    // модулями своей домашней клиники — как и в firestore.rules.
+    function isPlatform() {
+      return activeStaff()
+        && staffData().get('is_platform_admin', false) == true;
+    }
+
+    // ── Клиника: активность, модуль «Вложения», оплата ────────────────────
+    // Те же правила, что clinicEnabled/moduleOn/clinicPaid в firestore.rules:
+    // выключенный модуль, приостановленная клиника и истёкшая оплата закрыты
+    // и для самих файлов, иначе карточка вложения была бы закрыта, а файл по
+    // прямой ссылке — нет.
+    //
+    // ЛИМИТ. Правила Storage читают из Firestore не больше ДВУХ документов за
+    // одну оценку. Первый — staff/{uid}, второй — этот, clinics/{clinicId}.
+    // Запаса больше нет: третий документ (например, сверка с карточкой
+    // вложения) сюда уже не добавить.
+    //
+    // Клиника берётся из ПУТИ файла: путь уже сверен с myClinic() в каждом
+    // allow, так что это та же клиника. `let` с get не используем: get по
+    // несуществующему документу — ошибка, а ленивость let не гарантирована.
+    //
+    // Нет документа клиники — «наследие», всё разрешено (как в
+    // firestore.rules). Документ без modules_v: 2 — «вложения» включены:
+    // это модуль версии 2, до неё раздел работал у всех. Окно оплаты —
+    // 3 дня, kPaymentGraceDays; совпадение сверяет
+    // test/rules_modules_guard_test.dart.
+    //
+    // Документ клиники передаётся АРГУМЕНТОМ (clinicDocOk(get(...).data)),
+    // а не перечитывается в каждом условии: так он вычисляется один раз, и
+    // проверка не упирается в предел числа выражений на запрос — в
+    // firestore.rules именно это уже случалось.
+    function clinicOk(c, isWrite) {
+      return isPlatform()
+        || !firestore.exists(/databases/(default)/documents/clinics/$(c))
+        || clinicDocOk(
+             firestore.get(/databases/(default)/documents/clinics/$(c)).data,
+             isWrite);
+    }
+    function clinicDocOk(d, isWrite) {
+      return d.get('active', true) != false
+        && (d.get('modules', null) == null
+            || d.get('modules_v', 1) < 2
+            || d.get('modules', []).hasAny(['attachments']))
+        && (!isWrite
+            || d.get('paid_until', null) == null
+            || request.time < d.get('paid_until', null) + duration.value(3, 'd'));
+    }
+
     // ── Вложения к карте пациента ─────────────────────────────────────────
     // Путь: clinics/{clinicId}/patients/{patientId}/{attachmentId}
     //
@@ -65,7 +114,8 @@ service firebase.storage {
     // ссылки. Человеческое имя лежит метаданными в Firestore.
     match /clinics/{clinicId}/patients/{patientId}/{attachmentId} {
 
-      allow read: if hasPerm('attachments.read') && clinicId == myClinic();
+      allow read: if hasPerm('attachments.read') && clinicId == myClinic()
+        && clinicOk(clinicId, false);
 
       // Загрузка. Перезапись существующего объекта тем же путём запрещена
       // (`!exists`): id вложения генерируется клиентом заново на каждую
@@ -73,6 +123,7 @@ service firebase.storage {
       // подменить уже показанный врачу файл.
       allow create: if hasPerm('attachments.write')
         && clinicId == myClinic()
+        && clinicOk(clinicId, true)
         // Перезапись существующего объекта запрещена ЯВНО. Комментарий выше
         // обещал это «через !exists» — а проверки в правиле не было вовсе, и
         // файл можно было подменить загрузкой по тому же пути: врач видел уже
@@ -107,7 +158,8 @@ service firebase.storage {
       // зачистка нужна при ошибочной загрузке персональных данных чужого
       // пациента (требование о минимизации ПДн), но это ручная операция,
       // а не рядовая кнопка «удалить» в интерфейсе.
-      allow delete: if isSuper() && clinicId == myClinic();
+      allow delete: if isSuper() && clinicId == myClinic()
+        && clinicOk(clinicId, true);
     }
 
     // ── Всё остальное ─────────────────────────────────────────────────────

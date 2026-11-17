@@ -17,11 +17,15 @@ import '../domain/visit.dart';
 /// «Карта» ([onOpenCard]) — при любом статусе. [busy] блокирует кнопки во
 /// время запроса. Тап по плитке открывает единый детальный просмотр со ВСЕМИ
 /// полями приёма.
+///
+/// Без «Кассы» стадии оплаты нет: «Вызвать» доступно уже у `awaiting_payment`
+/// (см. [paymentsOn]).
 class VisitTile extends StatelessWidget {
   const VisitTile({
     super.key,
     required this.visit,
     this.busy = false,
+    this.paymentsOn = true,
     this.onPay,
     this.onRoute,
     this.onDone,
@@ -33,6 +37,16 @@ class VisitTile extends StatelessWidget {
 
   final Visit visit;
   final bool busy;
+
+  /// Подключена ли у клиники «Касса».
+  ///
+  /// Без неё приём так и остаётся в `awaiting_payment`: переходы статусов
+  /// задают правила Firestore, и другого начального статуса там нет. Но
+  /// «Ожидает оплаты» на экране было бы неправдой — оплату в системе здесь
+  /// никто не ждёт и провести её негде. Поэтому такой приём подписан
+  /// «Зарегистрирован», а «Вызвать» доступно сразу, без стадии оплаты, —
+  /// иначе в клинике без кассы пациента нельзя было бы вызвать вовсе.
+  final bool paymentsOn;
 
   /// Провести оплату приёма (только для `awaiting_payment`).
   final VoidCallback? onPay;
@@ -60,6 +74,16 @@ class VisitTile extends StatelessWidget {
   /// фамилию заново → карта, хотя пациент уже был перед глазами.
   final VoidCallback? onOpenCard;
 
+  /// Приём без кассы: в документе `awaiting_payment`, но оплаты не ждёт (см.
+  /// [paymentsOn]).
+  bool get _registeredOnly => !paymentsOn && visit.isAwaitingPayment;
+
+  String get _statusLabel =>
+      _registeredOnly ? 'Зарегистрирован' : visit.statusLabel;
+
+  BadgeKind get _statusKind =>
+      _registeredOnly ? BadgeKind.info : visit.statusKind;
+
   /// Открывает единый детальный просмотр «список → деталь» со ВСЕМИ полями приёма.
   void _showDetail(BuildContext context) {
     final v = visit;
@@ -84,7 +108,7 @@ class VisitTile extends StatelessWidget {
       ],
       rows: [
         DetailRow('№ приёма', '${v.queueNumber}', strong: true),
-        DetailRow('Статус', v.statusLabel, strong: true),
+        DetailRow('Статус', _statusLabel, strong: true),
         DetailRow.section('Пациент'),
         DetailRow('ФИО', v.patientName),
         DetailRow('№ карты', v.mrn),
@@ -174,7 +198,7 @@ class VisitTile extends StatelessWidget {
                     Column(
                       crossAxisAlignment: CrossAxisAlignment.end,
                       children: [
-                        StatusBadge(visit.statusLabel, kind: visit.statusKind),
+                        StatusBadge(_statusLabel, kind: _statusKind),
                         if (visit.referralLabel != null) ...[
                           const SizedBox(height: 6),
                           Pill(
@@ -225,8 +249,24 @@ class VisitTile extends StatelessWidget {
   /// Кнопки действий для текущего статуса приёма (только те, для которых
   /// передан колбэк).
   List<Widget> _stageActions() {
+    final call = onCall;
+    // Вызов — первым: пациент ждёт в зале ровно одного — когда назовут его
+    // номер и скажут кабинет.
+    final callButton = call == null
+        ? null
+        : _ActionButton(
+            label: visit.calledAt == null
+                ? 'Вызвать'
+                : 'Вызвать снова${visit.cabinetName == null ? '' : ' · ${visit.cabinetName}'}',
+            icon: Icons.campaign_outlined,
+            style: _ActionStyle.primary,
+            busy: busy,
+            onTap: call,
+          );
     if (visit.isAwaitingPayment) {
       return [
+        // Без кассы стадии оплаты нет — звать можно сразу (см. [paymentsOn]).
+        if (_registeredOnly && callButton != null) callButton,
         if (onPay != null)
           _ActionButton(
             label: 'Оплатить',
@@ -253,22 +293,21 @@ class VisitTile extends StatelessWidget {
             busy: busy,
             onTap: onCancel!,
           ),
+        // Без кассы приём закрывают сразу после визита: иначе он до конца дня
+        // висел бы в «Активных» как незавершённый.
+        if (_registeredOnly && onDone != null)
+          _ActionButton(
+            label: 'Завершить',
+            icon: Icons.check_circle_outline,
+            style: _ActionStyle.neutral,
+            busy: busy,
+            onTap: onDone!,
+          ),
       ];
     }
     if (visit.isPaid) {
       return [
-        // Вызов — первым: пациент уже заплатил и ждёт в зале ровно одного —
-        // когда назовут его номер и скажут кабинет.
-        if (onCall != null)
-          _ActionButton(
-            label: visit.calledAt == null
-                ? 'Вызвать'
-                : 'Вызвать снова${visit.cabinetName == null ? '' : ' · ${visit.cabinetName}'}',
-            icon: Icons.campaign_outlined,
-            style: _ActionStyle.primary,
-            busy: busy,
-            onTap: onCall!,
-          ),
+        ?callButton,
         if (onRoute != null)
           _ActionButton(
             label: 'Направить: ${visit.referralLabel}',

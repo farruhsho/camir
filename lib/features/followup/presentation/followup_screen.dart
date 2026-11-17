@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/auth/clinic_types.dart' show kModMessaging;
+import '../../../core/auth/module_access.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
 import '../../../core/widgets/async_value_widget.dart';
@@ -364,6 +366,9 @@ class _TaskTile extends ConsumerWidget {
         : (AppColors.amber, AppColors.amberBg);
     final canOpenCard =
         ref.watch(authControllerProvider).user?.can('patients.read') ?? false;
+    // Кнопка WhatsApp — модуль «Сообщения пациентам». Без него остаётся
+    // копирование телефона: обзвон идёт и без мессенджера.
+    final messagingOn = ref.watch(moduleOnProvider(kModMessaging));
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
@@ -433,7 +438,7 @@ class _TaskTile extends ConsumerWidget {
                 ],
               ),
             ),
-            if (canMessage(task.phone))
+            if (messagingOn && canMessage(task.phone))
               IconButton(
                 tooltip: 'Написать в WhatsApp',
                 icon: const Icon(Icons.chat_outlined, size: 18),

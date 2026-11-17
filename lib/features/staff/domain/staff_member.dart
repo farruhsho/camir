@@ -14,6 +14,7 @@ class StaffMember {
     required this.role,
     this.clinicId = '',
     this.isSuperuser = false,
+    this.isPlatformAdmin = false,
     this.disabled = false,
     this.permissions = const <String>[],
     this.signaturePng,
@@ -36,6 +37,19 @@ class StaffMember {
 
   /// Полный доступ (проставляется только супер-админом/в консоли).
   final bool isSuperuser;
+
+  /// Владелец платформы (`is_platform_admin`): ведёт реестр клиник, и его не
+  /// останавливают ни модули, ни оплата, ни приостановка.
+  ///
+  /// ЗАЧЕМ ПОЛЕ В СПИСКЕ СОТРУДНИКОВ. Профиль владельца лежит в его домашней
+  /// клинике (обычно `default`), и супер-админ этой клиники видит его в
+  /// «Сотрудниках» наравне с остальными. Раньше модель флага не знала, и
+  /// меню предлагало директору «Отключить» владельца: правила это пропускали,
+  /// после чего у владельца пропадали и реестр клиник, и персонал, а вернуть
+  /// профиль можно было только через консоль Firebase. Теперь правила
+  /// профиль владельца клиническому супер-админу не отдают, а интерфейс по
+  /// этому полю не предлагает действий, которые правила отклонят.
+  final bool isPlatformAdmin;
 
   /// Доступ отозван: такой сотрудник не пускается в приложение (проверка при
   /// входе в `AuthRepository._userFromUid`).
@@ -104,6 +118,7 @@ class StaffMember {
       role: map['role']?.toString() ?? '',
       clinicId: map['clinic_id']?.toString() ?? '',
       isSuperuser: map['is_superuser'] == true,
+      isPlatformAdmin: map['is_platform_admin'] == true,
       disabled: map['disabled'] == true,
       permissions: rawPerms is List
           ? rawPerms.map((e) => e.toString()).toList()

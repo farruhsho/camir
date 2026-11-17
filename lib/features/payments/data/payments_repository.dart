@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/utils/server_ack.dart';
 import '../../../core/auth/clinic_scope.dart';
+import '../../../core/auth/clinic_types.dart';
 import '../../../core/utils/date_range.dart';
 import '../../../core/utils/formatters.dart';
 import '../../audit/data/audit_repository.dart';
@@ -188,6 +189,15 @@ class PaymentsRepository {
       rethrow;
     } on FirebaseException catch (e) {
       if (e.code != 'permission-denied') rethrow;
+      // Клиника в режиме «только просмотр» или приостановлена: отказ — из-за
+      // оплаты платформы, а не из-за смены. Перечитывать смену и повторять
+      // бессмысленно, а сообщение должно назвать настоящую причину
+      // (friendlyError знает уровень доступа клиники).
+      final level = ClinicScope.accessLevel;
+      if (level == ClinicAccessLevel.readOnly ||
+          level == ClinicAccessLevel.suspended) {
+        rethrow;
+      }
       // Единственная штатная причина отказа здесь — смена закрылась между
       // чтением и записью. Перечитываем С СЕРВЕРА (кэш показал бы прежнюю,
       // уже закрытую) и повторяем ОДИН раз: платёж принадлежит той смене,

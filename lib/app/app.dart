@@ -2,6 +2,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../core/auth/clinic_scope.dart';
+import '../core/auth/clinic_types.dart';
+import '../core/auth/module_access.dart';
 import '../core/theme/theme_controller.dart';
 import '../core/utils/day_rollover.dart';
 import '../features/auth/application/auth_controller.dart';
@@ -43,6 +46,14 @@ class CadmirApp extends ConsumerWidget {
       if (was != null && next.user?.id != was.id) {
         rootScaffoldMessengerKey.currentState?.clearSnackBars();
       }
+    });
+    // Режим доступа клиники — в статик для friendlyError (чистая функция без
+    // ref): отказ правил при истёкшей оплате должен называться оплатой, а не
+    // «нет прав». Слушает корень приложения, а не оболочка: на экране
+    // приостановки оболочки нет, а сообщения об ошибках там тоже бывают.
+    ref.listen<ClinicAccess?>(clinicAccessProvider, (_, next) {
+      ClinicScope.accessLevel = next?.level;
+      ClinicScope.paidUntilUnreadable = next?.paidUntilUnreadable ?? false;
     });
     return MaterialApp.router(
       title: 'Цадмир',

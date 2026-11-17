@@ -1,7 +1,9 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/auth/clinic_types.dart';
 import '../../../core/constants/period_scan.dart';
 import '../../../core/utils/date_range.dart';
+import '../../clinics/data/clinics_repository.dart';
 import '../../encounters/data/encounters_repository.dart';
 import '../../inventory/data/warehouse_repository.dart';
 import '../../service_costing/data/service_materials_repository.dart';
@@ -27,10 +29,24 @@ final reportsRepositoryProvider = Provider<ReportsRepository>(
 
 /// Отчёт за выбранный период. Семейство по [DateRange] — смена периода
 /// перечитывает данные, повторный выбор того же берётся из кэша.
+///
+/// Сначала ЖДЁМ документ клиники: разделы выключенных модулей не
+/// запрашиваются вовсе (см. [ReportsRepository.build]), а до загрузки
+/// клиники неизвестно, какие из них выключены.
 final periodReportProvider = FutureProvider.autoDispose
-    .family<PeriodReport, DateRange>(
-      (ref, range) => ref.watch(reportsRepositoryProvider).build(range),
-    );
+    .family<PeriodReport, DateRange>((ref, range) async {
+      final repo = ref.watch(reportsRepositoryProvider);
+      final clinic = ref.watch(currentClinicProvider.future);
+      Set<String>? modules;
+      try {
+        modules = (await clinic)?.modules;
+      } catch (_) {
+        // Документ клиники не прочитался — спрашиваем всё: выключенный
+        // раздел тогда честно попадёт в «не загрузилось», а не исчезнет.
+        modules = null;
+      }
+      return repo.build(range, modules: modules);
+    });
 
 /// Сборка отчёта за период из существующих коллекций.
 ///
@@ -55,11 +71,23 @@ class ReportsRepository {
   static const String sMaterials = 'нормы расхода';
   static const String sInvoices = 'счета (скидки)';
 
-  Future<PeriodReport> build(DateRange range) async {
+  /// [modules] — работающие модули клиники; `null` — документ клиники не
+  /// прочитан, и тогда спрашиваем все разделы, как до появления модулей.
+  ///
+  /// Раздел выключенного модуля НЕ запрашивается: правила Firestore закрывают
+  /// его коллекцию, и отчёт кричал бы «не загрузилось» о том, чего клиника не
+  /// покупала. Он возвращается пустым и не попадает ни в `failed`, ни в
+  /// `truncated`; экран его не показывает (см. `ReportsScreen`).
+  Future<PeriodReport> build(DateRange range, {Set<String>? modules}) async {
+    bool on(String m) => modules == null || modules.contains(m);
+    final paymentsOn = on(kModPayments);
+
     // Что не прочиталось и что прочиталось не целиком. Пустой раздел и
     // непрочитанный раздел выглядят на экране одинаково, если об этом молчать.
     final failed = <String>{};
     final truncated = <String>{};
+
+    Future<List<T>> none<T>() async => <T>[];
 
     // ВСЕ РАЗДЕЛЫ ЧИТАЮТСЯ ОДНОВРЕМЕННО.
     //
@@ -69,35 +97,53 @@ class ReportsRepository {
     //
     // Обязательные разделы (деньги) по-прежнему роняют отчёт исключением:
     // отчёт без выручки — не отчёт. Необязательные идут через `_safe` и
-    // называют себя в `failed`, а не подменяются нулями.
+    // называют себя в `failed`, а не подменяются нулями. Без модуля «Касса»
+    // денежных разделов нет вовсе — отчёт состоит из остальных.
     final results = await Future.wait<Object?>(<Future<Object?>>[
-      _ref.read(paymentsRepositoryProvider).listForPeriod(range),
-      _ref.read(paymentsRepositoryProvider).refundsForPeriod(range),
-      _ref.read(expensesRepositoryProvider).listForPeriod(range),
-      _safe<Visit>(
-        () => _ref.read(visitRepositoryProvider).listForPeriod(range),
-        sVisits,
-        failed,
-        truncated,
-      ),
-      _safe<LabOrder>(
-        () => _ref.read(ordersRepositoryProvider).listForPeriod(range),
-        sOrders,
-        failed,
-        truncated,
-      ),
-      _safe<Encounter>(
-        () => _ref.read(encountersRepositoryProvider).listForPeriod(range),
-        sEncounters,
-        failed,
-        truncated,
-      ),
-      _safe<Invoice>(
-        () => _ref.read(invoicesRepositoryProvider).listForPeriod(range),
-        sInvoices,
-        failed,
-        truncated,
-      ),
+      paymentsOn
+          ? _ref.read(paymentsRepositoryProvider).listForPeriod(range)
+          : none<Payment>(),
+      paymentsOn
+          ? _ref.read(paymentsRepositoryProvider).refundsForPeriod(range)
+          : none<Payment>(),
+      paymentsOn
+          ? _ref.read(expensesRepositoryProvider).listForPeriod(range)
+          : none<CashExpense>(),
+      on(kModReception)
+          ? _safe<Visit>(
+              () => _ref.read(visitRepositoryProvider).listForPeriod(range),
+              sVisits,
+              failed,
+              truncated,
+            )
+          : none<Visit>(),
+      on(kModOrders)
+          ? _safe<LabOrder>(
+              () => _ref.read(ordersRepositoryProvider).listForPeriod(range),
+              sOrders,
+              failed,
+              truncated,
+            )
+          : none<LabOrder>(),
+      on(kModEncounters)
+          ? _safe<Encounter>(
+              () =>
+                  _ref.read(encountersRepositoryProvider).listForPeriod(range),
+              sEncounters,
+              failed,
+              truncated,
+            )
+          : none<Encounter>(),
+      // Счета — модуль «Долги»: из них берутся скидки, выданные при
+      // выставлении счёта.
+      on(kModDebts)
+          ? _safe<Invoice>(
+              () => _ref.read(invoicesRepositoryProvider).listForPeriod(range),
+              sInvoices,
+              failed,
+              truncated,
+            )
+          : none<Invoice>(),
     ]);
 
     final payments = results[0] as List<Payment>;
@@ -112,29 +158,39 @@ class ReportsRepository {
     if (refunds.length >= kPeriodScanCeiling) truncated.add(sRefunds);
     if (expenses.length >= kPeriodScanCeiling) truncated.add(sExpenses);
 
-    final stock = await _safe<WarehouseMovement>(
-      () => _ref.read(warehouseRepositoryProvider).listForPeriod(range),
-      sStock,
-      failed,
-      truncated,
-    );
+    // Себестоимость израсходованного — модуль «Склад».
+    final stock = on(kModInventory)
+        ? await _safe<WarehouseMovement>(
+            () => _ref.read(warehouseRepositoryProvider).listForPeriod(range),
+            sStock,
+            failed,
+            truncated,
+          )
+        : const <WarehouseMovement>[];
 
     // Нормы расхода и цены товаров — для маржи по услуге. Разрез
     // необязательный: без склада и норм отчёт по деньгам остаётся полным.
-    final materials = await _safe<ServiceMaterial>(
-      () => _ref.read(serviceMaterialsRepositoryProvider).list(),
-      sMaterials,
-      failed,
-      truncated,
-    );
+    //
+    // Маржа — модуль «Нормы расхода» (он сам требует «Склад»), и считается она
+    // от выручки по услугам: без «Кассы» её не из чего строить, и нормы
+    // читать незачем.
+    var materials = const <ServiceMaterial>[];
     Map<String, num> unitCosts = const <String, num>{};
-    try {
-      unitCosts = await _ref
-          .read(serviceMaterialsRepositoryProvider)
-          .unitCosts();
-    } catch (e) {
-      failed.add(sMaterials);
-      await reportError(e, module: 'reports', operation: 'unit_costs');
+    if (paymentsOn && on(kModCosting)) {
+      materials = await _safe<ServiceMaterial>(
+        () => _ref.read(serviceMaterialsRepositoryProvider).list(),
+        sMaterials,
+        failed,
+        truncated,
+      );
+      try {
+        unitCosts = await _ref
+            .read(serviceMaterialsRepositoryProvider)
+            .unitCosts();
+      } catch (e) {
+        failed.add(sMaterials);
+        await reportError(e, module: 'reports', operation: 'unit_costs');
+      }
     }
 
     return buildPeriodReport(
@@ -151,6 +207,10 @@ class ReportsRepository {
       invoices: invoices,
       failedSections: failed,
       truncatedSections: truncated,
+      // Без «Кассы» приёмы в `awaiting_payment` подписываются
+      // «Зарегистрирован», как в регистратуре и на дашборде: строка «Ожидает
+      // оплаты» уходила в xlsx и читалась как долг.
+      paymentsOn: paymentsOn,
     );
   }
 

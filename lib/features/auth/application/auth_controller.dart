@@ -1,5 +1,6 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/auth/clinic_scope.dart';
 import '../../../core/auth/clinic_session.dart';
 import '../../clinics/data/clinics_repository.dart';
 import '../data/auth_repository.dart';
@@ -56,13 +57,49 @@ class AuthController extends Notifier<AuthState> {
   /// Нужен там, где сотрудник меняет СВОИ данные (реквизиты для бланков):
   /// без этого печать продолжала бы брать реквизиты из сессии, загруженной при
   /// входе. Сбой перечитывания не разлогинивает — остаётся прежний профиль.
+  ///
+  /// Обновляет ПРОФИЛЬ, а не скоуп сессии. `currentUser()` по пути ставит
+  /// `ClinicScope.current` в клинику из профиля, то есть в домашнюю. У
+  /// владельца платформы, переключённого в клинику B, сохранение своей подписи
+  /// молча возвращало скоуп в домашнюю A, а документ клиники и keep-alive
+  /// списки оставались от B. Сайдбар терял клинику («Выберите клинику»), меню
+  /// шло без модульного фильтра, полоса оплаты пропадала, а новые записи
+  /// штамповались `clinic_id` клиники A поверх данных B на экране. Клинику
+  /// сессии меняют только вход, восстановление и [switchActiveClinic], и
+  /// каждый из них сбрасывает кэши под новую клинику; здесь сброса нет,
+  /// поэтому прежний скоуп возвращается.
   Future<void> refresh() async {
+    final scope = ClinicScope.current;
+    final AuthUser? user;
     try {
-      final user = await _repo.currentUser();
-      if (user != null) state = AuthState(AuthStatus.authenticated, user);
+      user = await _repo.currentUser();
     } catch (_) {
       // Сеть/права — оставляем текущее состояние, экран покажет свою ошибку.
+      // Профиль не собрался раньше, чем `_userFromUid` дошёл до скоупа, —
+      // возвращать нечего.
+      return;
     }
+    // Нет сессии Firebase — профиль не читали и скоуп не трогали.
+    if (user == null) return;
+
+    final session = state.isAuthenticated ? state.user : null;
+    if (session == null) {
+      // Пока читали профиль, нажали «Выйти». Раньше refresh всё равно
+      // записывал прежнего сотрудника в state, и выход, нажатый во время
+      // сохранения подписи, молча отменялся, а скоуп возвращался в клинику
+      // вышедшего. Выход уже очистил скоуп — чистим то, что поставило чтение.
+      ClinicScope.clear();
+      return;
+    }
+    if (session.id != user.id) {
+      // За это время вошёл другой сотрудник: его вход уже выставил скоуп по
+      // своему профилю, а наше чтение затёрло его клиникой прежнего.
+      ClinicScope.current = session.clinicId;
+      ClinicScope.isPlatformAdmin = session.isPlatformAdmin;
+      return;
+    }
+    ClinicScope.current = scope;
+    state = AuthState(AuthStatus.authenticated, user);
   }
 
   /// Throws [AuthException] on failure (handled by the login screen).
