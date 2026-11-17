@@ -4,7 +4,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/auth/clinic_scope.dart';
 import '../../../core/constants/search.dart';
-import '../../../core/network/page.dart';
 import '../../../core/utils/input_formatters.dart';
 import '../../audit/data/audit_repository.dart';
 import '../../../core/search/patient_search_index.dart';
@@ -18,6 +17,8 @@ class PatientSearchResult {
     required this.truncated,
     required this.tooShort,
     this.scanIncomplete = false,
+    this.offline = false,
+    this.mrnUnchecked = false,
   });
 
   final List<Patient> items;
@@ -29,13 +30,35 @@ class PatientSearchResult {
   /// Запрос короче минимума. Это НЕ «не найдено», и ответ должен быть другим.
   final bool tooShort;
 
-  /// Проверены не все однофамильцы: по первому слову их больше, чем потолок
-  /// выгрузки. Отдельно от [truncated] — «показали не всё найденное» и
-  /// «искали не везде» требуют разных действий от человека.
+  /// Искали НЕ ВЕЗДЕ — пустой список не даёт права сказать «такого пациента
+  /// нет». Общий признак для всех причин: однофамильцев больше потолка
+  /// выгрузки, не выполнился поиск по номеру карты ([mrnUnchecked]), ответ
+  /// пришёл из офлайн-кэша ([offline]). Экран, который не различает причины,
+  /// всё равно обязан не утверждать полноту по одному этому флагу.
+  ///
+  /// Отдельно от [truncated] — «показали не всё найденное» и «искали не
+  /// везде» требуют разных действий от человека.
   final bool scanIncomplete;
+
+  /// Сервер недоступен, ответ собран из кэша ЭТОГО устройства. В кэше лежат
+  /// только карты, которые здесь уже открывались, поэтому пустой ответ —
+  /// «на этом устройстве нет», а не «в картотеке нет». Всегда вместе со
+  /// [scanIncomplete]. Отдельный флаг — чтобы экран мог назвать причину:
+  /// «уточните запрос» тут не поможет, поможет связь.
+  final bool offline;
+
+  /// Точный поиск по номеру карты не выполнился (сбой запроса). Всегда
+  /// вместе со [scanIncomplete].
+  final bool mrnUnchecked;
 
   bool get isEmpty => items.isEmpty && !tooShort;
 }
+
+/// Счётчики пациентов по кодам МКБ.
+///
+/// [failed] — коды, которые посчитать НЕ удалось. Их нет в [counts], и это
+/// не ноль: экран обязан назвать их, а не молча убрать когорту.
+typedef IcdCounts = ({Map<String, int> counts, List<String> failed});
 
 /// Результат одной пачки переиндексации.
 class ReindexPage {
@@ -55,8 +78,22 @@ class ReindexPage {
   final bool exhausted;
 }
 
+/// Совпадения точного поиска по номеру карты; `fromCache` — ответ из
+/// офлайн-кэша, а не с сервера.
+typedef _MrnHits = ({List<Patient> items, bool fromCache});
+
 final patientsRepositoryProvider = Provider<PatientsRepository>(
   (ref) => PatientsRepository(FirebaseFirestore.instance),
+);
+
+/// Сколько карт ещё не попало в поисковый индекс (`null` — посчитать не
+/// удалось).
+///
+/// Сторож против тихой лжи: карта без индекса серверным поиском не находится,
+/// и без этого счётчика поиск выглядел бы полным, будучи слепым к части
+/// картотеки. Читают плашка на экране «Пациенты» и окно поиска пациента.
+final unindexedCountProvider = FutureProvider.autoDispose<int?>(
+  (ref) => ref.watch(patientsRepositoryProvider).unindexedCount(),
 );
 
 /// Картотека пациентов в **Firestore** (коллекция `patients`) — без бэкенда,
@@ -95,7 +132,30 @@ class PatientsRepository {
     int limit = 8,
   }) async {
     final needle = searchNeedle(query);
+
+    // Номер карты в индекс префиксов не кладётся (см.
+    // [buildPatientSearchPrefixes]) и ищется ТОЧНЫМ запросом по полю `mrn`.
+    // Раньше этого запроса не было вовсе, хотя поле поиска обещало «№ карты»:
+    // карта находилась по номеру лишь случайно, если цифры совпадали с
+    // телефоном. Запрос идёт параллельно с поиском по индексу.
+    final candidates = mrnCandidates(query);
+    final mrnFuture = candidates.isEmpty
+        ? Future<_MrnHits?>.value((items: const <Patient>[], fromCache: false))
+        : _byMrn(candidates);
+
     if (needle == null) {
+      final byMrn = await mrnFuture;
+      // «5» — коротко для поиска по ФИО и телефону, но номер карты 00005
+      // по нему найти можно и нужно.
+      if (byMrn != null && byMrn.items.isNotEmpty) {
+        return PatientSearchResult(
+          items: byMrn.items,
+          truncated: false,
+          tooShort: false,
+          scanIncomplete: byMrn.fromCache,
+          offline: byMrn.fromCache,
+        );
+      }
       return const PatientSearchResult(
         items: <Patient>[],
         truncated: false,
@@ -125,12 +185,89 @@ class PatientsRepository {
       phoneOf: (p) => p.phone,
     );
 
+    final byMrn = await mrnFuture;
+    // Совпадение по номеру карты — точное, поэтому идёт первым.
+    final seen = <String>{};
+    final merged = <Patient>[
+      for (final p in [...?byMrn?.items, ...batch.items])
+        if (seen.add(p.id)) p,
+    ];
+    // Без связи `.get()` НЕ падает, а молча отвечает из офлайн-кэша
+    // (persistenceEnabled), где лежат только карты, открывавшиеся на этом
+    // устройстве. РАНЬШЕ такой ответ выдавался за поиск по всей картотеке:
+    // пустой список при scanIncomplete=false, и Касса писала «Карта не
+    // найдена», а окно поиска спасал лишь побочный эффект — офлайн падал
+    // count() в стороже индекса.
+    final offline = snap.metadata.isFromCache || (byMrn?.fromCache ?? false);
+    final mrnUnchecked = byMrn == null;
     return PatientSearchResult(
-      items: batch.items,
-      truncated: batch.truncated,
+      items: merged.take(limit).toList(),
+      truncated: batch.truncated || merged.length > limit,
       tooShort: false,
-      scanIncomplete: batch.scanIncomplete,
+      // Не удалось проверить номер карты или ответил кэш — значит, искали не
+      // везде, и пустой список не даёт права сказать «такого пациента нет».
+      scanIncomplete: batch.scanIncomplete || mrnUnchecked || offline,
+      offline: offline,
+      mrnUnchecked: mrnUnchecked,
     );
+  }
+
+  /// Свежие карты для списка «Пациенты» без запроса — первые [limit] по дате
+  /// регистрации, с честными признаками неполноты.
+  ///
+  /// РАНЬШЕ экран брал `list(limit: 300)` и сам ставил `truncated: false`:
+  /// при картотеке больше трёхсот регистратор листал список и не узнавал,
+  /// что старых карт в нём нет. Подпись «Загружено · N» жила только в полосе
+  /// когорт, а полосы нет, пока нет ни одной когорты.
+  Future<PatientSearchResult> recent({int limit = 300}) async {
+    // На одну больше показываемого: лишний документ — единственный дешёвый
+    // способ узнать, что карт больше.
+    final snap = await _col
+        .where('clinic_id', isEqualTo: ClinicScope.current)
+        .orderBy('created_at', descending: true)
+        .limit(limit + 1)
+        .get();
+    final all = snap.docs
+        .map((d) => Patient.fromMap({...d.data(), 'id': d.id}))
+        .toList();
+    final offline = snap.metadata.isFromCache;
+    return PatientSearchResult(
+      items: all.length > limit ? all.sublist(0, limit) : all,
+      truncated: all.length > limit,
+      tooShort: false,
+      // Из кэша — только то, что открывалось на этом устройстве.
+      scanIncomplete: offline,
+      offline: offline,
+    );
+  }
+
+  /// Карты с номером из [candidates] или `null`, если запрос не удался.
+  ///
+  /// Сбой здесь не роняет весь поиск: по ФИО и телефону искать всё ещё можно,
+  /// а неполноту поиска вызывающий код честно показывает. `fromCache` — ответ
+  /// из офлайн-кэша: пустой список тогда значит «на этом устройстве нет».
+  Future<_MrnHits?> _byMrn(List<String> candidates) async {
+    try {
+      final snap = await _col
+          .where('clinic_id', isEqualTo: ClinicScope.current)
+          .where('mrn', whereIn: candidates)
+          .limit(5)
+          .get();
+      return (
+        items: snap.docs
+            .map((d) => Patient.fromMap({...d.data(), 'id': d.id}))
+            .toList(),
+        fromCache: snap.metadata.isFromCache,
+      );
+    } catch (e, st) {
+      await reportError(
+        e,
+        module: 'patients',
+        operation: 'search_mrn',
+        stack: st,
+      );
+      return null;
+    }
   }
 
   /// Сколько пациентов с каждым кодом МКБ.
@@ -143,8 +280,9 @@ class PatientsRepository {
   /// Кодов в профильном справочнике десятки, запрос на каждый — это десятки
   /// дешёвых агрегаций раз в открытие экрана. Полный скан картотеки ради того
   /// же результата обошёлся бы дороже и рос бы с каждой новой картой.
-  Future<Map<String, int>> countByIcd(List<String> codes) async {
+  Future<IcdCounts> countByIcd(List<String> codes) async {
     final out = <String, int>{};
+    final failed = <String>[];
     for (final code in codes) {
       try {
         final agg = await _col
@@ -152,15 +290,23 @@ class PatientsRepository {
             .where('icd_code', isEqualTo: code)
             .count()
             .get();
-        final n = agg.count ?? 0;
-        if (n > 0) out[code] = n;
+        final n = agg.count;
+        // Агрегат без числа — тоже «не посчитали», а не ноль.
+        if (n == null) {
+          failed.add(code);
+        } else if (n > 0) {
+          out[code] = n;
+        }
       } catch (e) {
-        // Один недоступный код не должен обнулять весь регистр: пропускаем
-        // его, остальные считаются.
+        // Один недоступный код не должен обнулять весь регистр: остальные
+        // считаются. Но и пропадать молча он не должен — РАНЬШЕ код просто
+        // пропускался, чип строился только для n > 0, и когорта с
+        // пациентами исчезала с экрана, будто их нет.
+        failed.add(code);
         await reportError(e, module: 'patients', operation: 'cohort_count');
       }
     }
-    return out;
+    return (counts: out, failed: failed);
   }
 
   /// Пациенты одной когорты — серверной выборкой, а не фильтром загруженного.
@@ -200,6 +346,27 @@ class PatientsRepository {
       await reportError(e, module: 'patients', operation: 'index_count');
       return null;
     }
+  }
+
+  /// Переиндексирует ВСЮ картотеку клиники, пачка за пачкой, до конца.
+  /// Возвращает, сколько карт обновлено.
+  ///
+  /// Цикл по КУРСОРУ, а не до первой пустой пачки: остановка по «пачка
+  /// ничего не изменила» выдыхалась на первой же странице, где все карты уже
+  /// проиндексированы, и остальная картотека оставалась вне поиска навсегда.
+  /// Признак завершения — неполная страница.
+  Future<int> reindexAll() async {
+    var total = 0;
+    String? cursor;
+    // Предохранитель от бесконечного цикла, если курсор перестанет двигаться:
+    // 200 страниц по 200 карт — 40 000 карт, больше любой картотеки центра.
+    for (var pages = 0; pages < 200; pages++) {
+      final page = await reindex(startAfterId: cursor);
+      total += page.done;
+      if (page.exhausted || page.lastId == null) break;
+      cursor = page.lastId;
+    }
+    return total;
   }
 
   /// Переиндексирует одну ПАЧКУ карт и отдаёт курсор на следующую.
@@ -252,36 +419,6 @@ class PatientsRepository {
       // всё уже проиндексировано», и останавливаться по нему — как раз та
       // ошибка, из-за которой переиндексация не доходила до конца.
       exhausted: snap.docs.length < batchSize,
-    );
-  }
-
-  Future<Page<Patient>> list({String? q, int limit = 200}) async {
-    final needle = q?.trim().toLowerCase() ?? '';
-    final fetchLimit = needle.isEmpty ? limit : kSearchScanCeiling;
-    final snap = await _col
-        .where('clinic_id', isEqualTo: ClinicScope.current)
-        .orderBy('created_at', descending: true)
-        .limit(fetchLimit)
-        .get();
-    var patients = snap.docs
-        .map((d) => Patient.fromMap({...d.data(), 'id': d.id}))
-        .toList();
-    if (needle.isNotEmpty) {
-      patients = patients
-          .where(
-            (p) =>
-                p.fullName.toLowerCase().contains(needle) ||
-                p.mrn.toLowerCase().contains(needle) ||
-                (p.phone ?? '').toLowerCase().contains(needle),
-          )
-          .take(limit)
-          .toList();
-    }
-    return Page<Patient>(
-      items: patients,
-      total: patients.length,
-      offset: 0,
-      limit: limit,
     );
   }
 

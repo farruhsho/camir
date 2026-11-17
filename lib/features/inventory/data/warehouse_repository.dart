@@ -167,10 +167,11 @@ class WarehouseRepository {
   /// карточка писала «Движения — нет». Для расходника, которым пользуются
   /// редко, это обычное дело, и кладовщик видел пустую историю там, где
   /// операции были. Составной индекс добавлен в firestore.indexes.json.
-  Future<List<WarehouseMovement>> movements({
-    String? productId,
-    int limit = 300,
-  }) async {
+  ///
+  /// Берём на одну запись больше [limit], чтобы знать, есть ли ещё: общий
+  /// журнал «Движения» рисовал последние триста без единого слова об этом, и
+  /// более раннее движение выглядело несуществующим.
+  Future<MovementsPage> movements({String? productId, int limit = 300}) async {
     Query<Map<String, dynamic>> q = _movements.where(
       'clinic_id',
       isEqualTo: ClinicScope.current,
@@ -180,9 +181,15 @@ class WarehouseRepository {
     }
     final snap = await q
         .orderBy('created_at', descending: true)
-        .limit(limit)
+        .limit(limit + 1)
         .get();
-    return snap.docs.map(_movement).toList();
+    final truncated = snap.docs.length > limit;
+    final docs = truncated ? snap.docs.sublist(0, limit) : snap.docs;
+    return MovementsPage(
+      items: docs.map(_movement).toList(),
+      limit: limit,
+      truncated: truncated,
+    );
   }
 
   /// Движения за период — для отчёта о себестоимости.
@@ -653,7 +660,27 @@ final warehouseStockProvider = FutureProvider<List<ProductStock>>(
   (ref) => ref.watch(warehouseRepositoryProvider).listWithStock(),
 );
 
-/// Журнал всех движений склада (свежие сверху).
-final warehouseMovementsProvider = FutureProvider<List<WarehouseMovement>>(
+/// Журнал всех движений склада (свежие сверху, не больше 300).
+final warehouseMovementsProvider = FutureProvider<MovementsPage>(
   (ref) => ref.watch(warehouseRepositoryProvider).movements(),
 );
+
+/// Движения склада вместе с признаком «показаны не все».
+///
+/// Молчание об усечении — это утверждение «раньше движений не было».
+class MovementsPage {
+  const MovementsPage({
+    required this.items,
+    required this.limit,
+    required this.truncated,
+  });
+
+  /// Последние движения, свежие сверху.
+  final List<WarehouseMovement> items;
+
+  /// Сколько запрашивалось.
+  final int limit;
+
+  /// Движений больше, чем [limit]: более ранние не загружены.
+  final bool truncated;
+}

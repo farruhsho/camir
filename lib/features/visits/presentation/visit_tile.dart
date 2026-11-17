@@ -13,9 +13,10 @@ import '../domain/visit.dart';
 ///  * `awaiting_payment` → «Оплатить» ([onPay]);
 ///  * `paid` → «Направить: …» ([onRoute], если у направления есть экран) и
 ///    «Завершить» ([onDone]);
-///  * `done` → действий нет.
-/// [busy] блокирует кнопки во время запроса. Тап по плитке открывает единый
-/// детальный просмотр со ВСЕМИ полями приёма.
+///  * `done` → действий по приёму нет.
+/// «Карта» ([onOpenCard]) — при любом статусе. [busy] блокирует кнопки во
+/// время запроса. Тап по плитке открывает единый детальный просмотр со ВСЕМИ
+/// полями приёма.
 class VisitTile extends StatelessWidget {
   const VisitTile({
     super.key,
@@ -27,6 +28,7 @@ class VisitTile extends StatelessWidget {
     this.onCancel,
     this.onNoShow,
     this.onCall,
+    this.onOpenCard,
   });
 
   final Visit visit;
@@ -51,12 +53,35 @@ class VisitTile extends StatelessWidget {
   /// Вызвать пациента в кабинет — номер загорится на табло в зале ожидания.
   final VoidCallback? onCall;
 
+  /// Открыть карту пациента. `null` — кнопки «Карта» нет (нет права
+  /// `patients.read` или у приёма нет карты).
+  ///
+  /// Раньше из очереди карту было не открыть: врач шёл «Пациенты» → набирал
+  /// фамилию заново → карта, хотя пациент уже был перед глазами.
+  final VoidCallback? onOpenCard;
+
   /// Открывает единый детальный просмотр «список → деталь» со ВСЕМИ полями приёма.
   void _showDetail(BuildContext context) {
     final v = visit;
+    final openCard = onOpenCard;
     showDetailSheet(
       context,
       title: v.patientName.isEmpty ? 'Приём' : v.patientName,
+      extra: [
+        if (openCard != null)
+          // Builder — чтобы закрыть именно лист деталей, а не экран под ним:
+          // его контекст появляется только внутри листа.
+          Builder(
+            builder: (sheetCtx) => OutlinedButton.icon(
+              onPressed: () {
+                Navigator.pop(sheetCtx);
+                openCard();
+              },
+              icon: const Icon(Icons.badge_outlined, size: 18),
+              label: const Text('Открыть карту пациента'),
+            ),
+          ),
+      ],
       rows: [
         DetailRow('№ приёма', '${v.queueNumber}', strong: true),
         DetailRow('Статус', v.statusLabel, strong: true),
@@ -179,9 +204,27 @@ class VisitTile extends StatelessWidget {
     );
   }
 
+  /// Все кнопки плитки: действия по стадии приёма плюс «Карта».
+  List<Widget> _buildActions() {
+    final card = onOpenCard;
+    return [
+      ..._stageActions(),
+      if (card != null)
+        _ActionButton(
+          label: 'Карта',
+          icon: Icons.badge_outlined,
+          style: _ActionStyle.neutral,
+          // Открыть карту можно и во время оплаты соседнего действия: это
+          // только чтение, ничего не проводит повторно.
+          busy: false,
+          onTap: card,
+        ),
+    ];
+  }
+
   /// Кнопки действий для текущего статуса приёма (только те, для которых
   /// передан колбэк).
-  List<Widget> _buildActions() {
+  List<Widget> _stageActions() {
     if (visit.isAwaitingPayment) {
       return [
         if (onPay != null)

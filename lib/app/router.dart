@@ -1,7 +1,11 @@
+import 'dart:async';
+
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../core/auth/role_catalog.dart';
+import '../core/navigation/leave_guard.dart';
 import '../core/widgets/app_shell.dart';
 import '../features/analyses/presentation/analyses_screen.dart';
 import '../features/analysis_types/presentation/analysis_types_screen.dart';
@@ -35,6 +39,16 @@ import '../features/payments/presentation/cash_history_screen.dart';
 
 final routerProvider = Provider<GoRouter>((ref) {
   final notifier = _RouterNotifier(ref);
+
+  // Уход со страницы раздела (меню, «назад» браузера, переход из кода):
+  // сначала спросить экраны с несохранённым вводом — см. [LeaveGuards].
+  // Если сессии уже нет (выход, истёкший вход), спрашивать «остаться?»
+  // бессмысленно: остаться без пользователя некуда.
+  FutureOr<bool> confirmLeave(BuildContext _, GoRouterState _) {
+    if (ref.read(authControllerProvider).user == null) return true;
+    return LeaveGuards.confirmLeave();
+  }
+
   return GoRouter(
     initialLocation: '/splash',
     refreshListenable: notifier,
@@ -47,60 +61,132 @@ final routerProvider = Provider<GoRouter>((ref) {
             AppShell(location: state.matchedLocation, child: child),
         routes: [
           GoRoute(
+            onExit: confirmLeave,
             path: '/dashboard',
             builder: (_, _) => const DashboardScreen(),
           ),
           GoRoute(
+            onExit: confirmLeave,
             path: '/reception',
             builder: (_, _) => const ReceptionScreen(),
           ),
-          GoRoute(path: '/payments', builder: (_, _) => const PaymentsScreen()),
+          GoRoute(
+            onExit: confirmLeave,
+            path: '/payments',
+            builder: (_, _) => const PaymentsScreen(),
+          ),
           // История кассы — отдельный маршрут того же модуля: экран кассы
           // показывает только текущий день, а разбор идёт по периоду.
           GoRoute(
+            onExit: confirmLeave,
             path: '/cash-history',
             builder: (_, _) => const CashHistoryScreen(),
           ),
-          GoRoute(path: '/patients', builder: (_, _) => const PatientsScreen()),
-          GoRoute(path: '/cabinets', builder: (_, _) => const CabinetsScreen()),
-          GoRoute(path: '/notices', builder: (_, _) => const NoticesScreen()),
-          GoRoute(path: '/devices', builder: (_, _) => const DevicesScreen()),
-          GoRoute(path: '/board', builder: (_, _) => const BoardScreen()),
-          GoRoute(path: '/payroll', builder: (_, _) => const PayrollScreen()),
-          GoRoute(path: '/debts', builder: (_, _) => const DebtsScreen()),
-          GoRoute(path: '/reports', builder: (_, _) => const ReportsScreen()),
-          GoRoute(path: '/orders', builder: (_, _) => const OrdersScreen()),
-          GoRoute(path: '/followup', builder: (_, _) => const FollowUpScreen()),
+          GoRoute(
+            onExit: confirmLeave,
+            path: '/patients',
+            builder: (_, _) => const PatientsScreen(),
+          ),
+          GoRoute(
+            onExit: confirmLeave,
+            path: '/cabinets',
+            builder: (_, _) => const CabinetsScreen(),
+          ),
+          GoRoute(
+            onExit: confirmLeave,
+            path: '/notices',
+            builder: (_, _) => const NoticesScreen(),
+          ),
+          GoRoute(
+            onExit: confirmLeave,
+            path: '/devices',
+            builder: (_, _) => const DevicesScreen(),
+          ),
+          GoRoute(
+            onExit: confirmLeave,
+            path: '/board',
+            builder: (_, _) => const BoardScreen(),
+          ),
+          GoRoute(
+            onExit: confirmLeave,
+            path: '/payroll',
+            builder: (_, _) => const PayrollScreen(),
+          ),
+          GoRoute(
+            onExit: confirmLeave,
+            path: '/debts',
+            builder: (_, _) => const DebtsScreen(),
+          ),
+          GoRoute(
+            onExit: confirmLeave,
+            path: '/reports',
+            builder: (_, _) => const ReportsScreen(),
+          ),
+          GoRoute(
+            onExit: confirmLeave,
+            path: '/orders',
+            builder: (_, _) => const OrdersScreen(),
+          ),
+          GoRoute(
+            onExit: confirmLeave,
+            path: '/followup',
+            builder: (_, _) => const FollowUpScreen(),
+          ),
           // Фиброскан (эластография печени) и Анализы (лаборатория) — профильные
           // экраны «Цадмир». Гейтинг по правам fibroscan.write / analyses.write
           // через kAppDestinations + redirect.
           GoRoute(
+            onExit: confirmLeave,
             path: '/fibroscan',
             builder: (_, _) => const FibroscanScreen(),
           ),
-          GoRoute(path: '/analyses', builder: (_, _) => const AnalysesScreen()),
           GoRoute(
+            onExit: confirmLeave,
+            path: '/analyses',
+            builder: (_, _) => const AnalysesScreen(),
+          ),
+          GoRoute(
+            onExit: confirmLeave,
             path: '/inventory',
             builder: (_, _) => const InventoryScreen(),
           ),
           // Управление персоналом — только супер-админ (гейт staff.manage).
-          GoRoute(path: '/staff', builder: (_, _) => const StaffScreen()),
           GoRoute(
+            onExit: confirmLeave,
+            path: '/staff',
+            builder: (_, _) => const StaffScreen(),
+          ),
+          GoRoute(
+            onExit: confirmLeave,
             path: '/my-signature',
             builder: (_, _) => const MySignatureScreen(),
           ),
           // Реестр клиник — только платформенный админ (гейт clinics.manage +
           // жёсткая проверка isPlatformAdmin на самом экране).
-          GoRoute(path: '/clinics', builder: (_, _) => const ClinicsScreen()),
+          GoRoute(
+            onExit: confirmLeave,
+            path: '/clinics',
+            builder: (_, _) => const ClinicsScreen(),
+          ),
           // Журнал аудита (audit.read) и справочники (catalog.manage) —
           // Phase-1 экраны. Гейтинг через kAppDestinations + redirect.
-          GoRoute(path: '/audit', builder: (_, _) => const AuditLogScreen()),
           GoRoute(
+            onExit: confirmLeave,
+            path: '/audit',
+            builder: (_, _) => const AuditLogScreen(),
+          ),
+          GoRoute(
+            onExit: confirmLeave,
             path: '/analysis-types',
             builder: (_, _) => const AnalysisTypesScreen(),
           ),
-          GoRoute(path: '/icd', builder: (_, _) => const IcdScreen()),
           GoRoute(
+            onExit: confirmLeave,
+            path: '/icd',
+            builder: (_, _) => const IcdScreen(),
+          ),
+          GoRoute(
+            onExit: confirmLeave,
             path: '/fibroscan-refs',
             builder: (_, _) => const FibroscanRefsScreen(),
           ),
@@ -110,14 +196,52 @@ final routerProvider = Provider<GoRouter>((ref) {
   );
 });
 
+/// Свой домашний экран для ролей, которым «первый разрешённый пункт меню» чужой.
+///
+/// Раньше после входа все попадали на первый разрешённый пункт, и лаборант
+/// (у него есть visits.read) открывал Регистратуру с выключенной формой
+/// «Недостаточно прав…», а кладовщик — «Оборудование» вместо склада.
+///
+/// Лаборант — на «Анализы», а не на рабочий список назначений: назначения в
+/// приложении пока никто не создаёт (OrdersRepository.create не вызывается
+/// ни одним экраном), и лаборант каждый день открывал бы пустой список.
+/// Когда врач начнёт назначать исследования из приёма, дом лаборанта —
+/// '/orders'.
+const Map<String, String> kRoleHome = <String, String>{
+  roleLabTech: '/analyses',
+  roleStorekeeper: '/inventory',
+};
+
 /// Role-aware home: the first shell destination this user may see —
 /// permissions ∧ clinic modules (kAppDestinations order = priority), i.e. the
 /// same list AppShell renders in the nav. [modules] == null (clinic doc not
 /// loaded yet) skips the module filter. Falls back to /reception so an account
 /// with no nav permissions still lands somewhere harmless.
+///
+/// Для ролей из [kRoleHome] дом — их рабочий экран, если он разрешён.
 String homeFor(AuthUser? user, [Set<String>? modules]) {
   final allowed = allowedDestinations(user, modules);
-  return allowed.isEmpty ? '/reception' : allowed.first.route;
+  if (allowed.isEmpty) return '/reception';
+  return _roleHome(user, allowed) ?? allowed.first.route;
+}
+
+/// Рабочий экран по роли или `null` — тогда действует прежнее правило
+/// «первый разрешённый пункт».
+///
+/// Срабатывает, только если ВСЕ роли сотрудника есть в [kRoleHome] и он не
+/// супер-админ. Роль с более широким доступом (Ресепшен, Директор, Врач…)
+/// рядом с лабораторной или складской означает, что человек не только у
+/// анализатора или на складе — уводить директора на склад нельзя. Маршрут
+/// возвращается, только если он есть среди [allowed]: модуль клиники мог быть
+/// выключен, и тогда редирект на него закольцевался бы.
+String? _roleHome(AuthUser? user, List<AppDestination> allowed) {
+  if (user == null || user.isSuperuser || user.roles.isEmpty) return null;
+  if (!user.roles.every(kRoleHome.containsKey)) return null;
+  for (final role in user.roles) {
+    final route = kRoleHome[role]!;
+    if (allowed.any((d) => d.route == route)) return route;
+  }
+  return null;
 }
 
 /// Bridges Riverpod auth state into GoRouter: re-evaluates redirects whenever

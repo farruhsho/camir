@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:go_router/go_router.dart';
 
 import '../../../core/theme/app_colors.dart';
 import '../../../core/widgets/async_value_widget.dart';
@@ -11,6 +10,7 @@ import '../data/followup_repository.dart';
 import '../../messaging/domain/patient_message.dart';
 import '../../messaging/presentation/send_message_dialog.dart';
 import '../../patients/data/patients_repository.dart';
+import '../../patients/presentation/open_patient_card.dart';
 import '../domain/followup.dart';
 
 /// Экран «Наблюдение» — recall-лист диспансерного наблюдения.
@@ -74,6 +74,13 @@ class _FollowUpScreenState extends ConsumerState<FollowUpScreen> {
           builder: (list) {
             final all = list.tasks;
             final overdue = all.where((t) => t.isOverdue).toList();
+            // После «Обновить» выбранного вида может не остаться. Раньше его
+            // чип пропадал, а фильтр продолжал действовать невидимо — и
+            // пустой экран выдавался за «никого звать не нужно». Сброс прямо
+            // здесь: эта же сборка ниже уже читает обновлённое значение.
+            if (_kind != null && !all.any((t) => t.kind == _kind)) {
+              _kind = null;
+            }
             final filtered = all
                 .where((t) => !_onlyOverdue || t.isOverdue)
                 .where((t) => _kind == null || t.kind == _kind)
@@ -116,19 +123,19 @@ class _FollowUpScreenState extends ConsumerState<FollowUpScreen> {
                               ),
                             ),
                           ),
-                        _summary(all.length, overdue.length),
+                        _summary(
+                          all.length,
+                          overdue.length,
+                          complete: list.isComplete,
+                        ),
                         const SizedBox(height: 12),
                         _filters(all),
                         const SizedBox(height: 16),
                         if (filtered.isEmpty)
-                          const Padding(
-                            padding: EdgeInsets.symmetric(vertical: 40),
-                            child: Center(
-                              child: Text(
-                                'Никого звать не нужно — все контроли в срок.',
-                                style: TextStyle(color: AppColors.sub),
-                              ),
-                            ),
+                          _empty(
+                            total: all.length,
+                            overdue: overdue.length,
+                            complete: list.isComplete,
                           )
                         else
                           for (final t in filtered) _TaskTile(task: t),
@@ -144,36 +151,110 @@ class _FollowUpScreenState extends ConsumerState<FollowUpScreen> {
     );
   }
 
-  Widget _summary(int total, int overdue) => AppCard(
-    child: Row(
-      children: [
-        const Icon(Icons.event_repeat, size: 22, color: AppColors.accent),
-        const SizedBox(width: 10),
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                overdue == 0
-                    ? 'Просроченных контролей нет'
-                    : 'Просрочено контролей: $overdue',
-                style: TextStyle(
-                  fontSize: 16,
-                  fontWeight: FontWeight.w700,
-                  color: overdue == 0 ? AppColors.green : AppColors.red,
+  /// Сводка над списком.
+  ///
+  /// При неполном списке числа — нижняя граница, а «просроченных нет» —
+  /// только среди прочитанного. Раньше под красной плашкой «список НЕПОЛНЫЙ»
+  /// стояло зелёное «Просроченных контролей нет», и глаз читал зелёное.
+  Widget _summary(int total, int overdue, {required bool complete}) {
+    final String headline;
+    final Color color;
+    if (overdue > 0) {
+      headline = complete
+          ? 'Просрочено контролей: $overdue'
+          : 'Просрочено контролей: не меньше $overdue';
+      color = AppColors.red;
+    } else if (complete) {
+      headline = 'Просроченных контролей нет';
+      color = AppColors.green;
+    } else {
+      headline = 'Среди прочитанного просроченных нет — список неполный';
+      color = AppColors.amber;
+    }
+    return AppCard(
+      child: Row(
+        children: [
+          const Icon(Icons.event_repeat, size: 22, color: AppColors.accent),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  headline,
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w700,
+                    color: color,
+                  ),
                 ),
-              ),
-              const SizedBox(height: 2),
-              Text(
-                'Всего в плане на ближайший месяц: $total',
-                style: const TextStyle(fontSize: 12, color: AppColors.sub),
-              ),
-            ],
+                const SizedBox(height: 2),
+                Text(
+                  complete
+                      ? 'Всего в плане на ближайший месяц: $total'
+                      : 'В плане на ближайший месяц: не меньше $total',
+                  style: const TextStyle(fontSize: 12, color: AppColors.sub),
+                ),
+              ],
+            ),
           ),
+        ],
+      ),
+    );
+  }
+
+  /// Пустой список под фильтрами.
+  ///
+  /// ЗАЧЕМ ТРИ ТЕКСТА. Раньше любой пустой результат подписывался «Никого
+  /// звать не нужно — все контроли в срок»: и при фильтре «АФП» рядом с
+  /// просроченным ПЦР, и под плашкой «список НЕПОЛНЫЙ». По этой фразе
+  /// регистратура закрывает обзвон. Теперь она звучит только тогда, когда
+  /// фильтры ничего не прячут и все источники прочитаны.
+  Widget _empty({
+    required int total,
+    required int overdue,
+    required bool complete,
+  }) {
+    final List<Widget> children;
+    if (total > 0) {
+      // Задачи есть — их прячет фильтр. Говорим, сколько скрыто, и даём
+      // показать всё одним нажатием, а не искать, какой чип включён.
+      children = [
+        Text(
+          'По выбранному фильтру задач нет. Всего в списке: $total, '
+          'из них просрочено: $overdue.'
+          '${complete ? '' : ' Список при этом неполный — см. выше.'}',
+          textAlign: TextAlign.center,
+          style: const TextStyle(color: AppColors.sub),
         ),
-      ],
-    ),
-  );
+        const SizedBox(height: 8),
+        TextButton(
+          onPressed: () => setState(() {
+            _onlyOverdue = false;
+            _kind = null;
+          }),
+          child: Text('Показать все ($total)'),
+        ),
+      ];
+    } else {
+      children = [
+        Text(
+          complete
+              ? 'Никого звать не нужно — все контроли в срок.'
+              : 'Среди прочитанного задач нет, но список неполный — это не '
+                    'значит, что все контроли в срок. Обновите экран.',
+          textAlign: TextAlign.center,
+          style: const TextStyle(color: AppColors.sub),
+        ),
+      ];
+    }
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 40),
+      child: Center(
+        child: Column(mainAxisSize: MainAxisSize.min, children: children),
+      ),
+    );
+  }
 
   Widget _filters(List<FollowUpTask> all) {
     // В фильтре показываем только те виды, которые реально встречаются —
@@ -247,14 +328,22 @@ class _TaskTile extends ConsumerWidget {
     final (Color fg, Color bg) = task.isOverdue
         ? (AppColors.red, AppColors.redBg)
         : (AppColors.amber, AppColors.amberBg);
+    final canOpenCard =
+        ref.watch(authControllerProvider).user?.can('patients.read') ?? false;
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
       child: AppCard(
         padding: const EdgeInsets.all(14),
-        // Тап ведёт в карту пациента: оттуда видно динамику и историю, по
-        // которой оператор понимает, о чём говорить.
-        onTap: () => context.go('/patients'),
+        // Тап открывает карту ЭТОГО пациента поверх списка: оттуда видно
+        // динамику и историю, по которой оператор понимает, о чём говорить.
+        // Раньше тап вёл в общий раздел «Пациенты» с пустым поиском —
+        // фамилию набирали заново, а отфильтрованный список обзвона терялся.
+        // Без права читать карты тап не делает ничего: правила всё равно
+        // отказали бы, и человек получил бы ошибку вместо карты.
+        onTap: canOpenCard
+            ? () => openPatientCard(context, ref, task.patientId)
+            : null,
         child: Row(
           children: [
             InitialsAvatar(_initials(task.patientName), size: 42),

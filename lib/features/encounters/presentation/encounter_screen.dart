@@ -1,8 +1,14 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/navigation/leave_guard.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
+import '../../../core/utils/error_reporter.dart';
+import '../../../core/utils/server_ack.dart';
 import '../../../core/widgets/confirm_dialog.dart';
 import '../../../core/widgets/koz_widgets.dart';
 import '../../attachments/domain/attachment.dart';
@@ -44,8 +50,69 @@ class _EncounterScreenState extends ConsumerState<EncounterScreen> {
 
   bool _busy = false;
 
+  /// Есть ли в форме несохранённые правки.
+  ///
+  /// ЗАЧЕМ. Врач набирал жалобы и осмотр, жал «назад», чтобы глянуть анализы
+  /// в карте, — и всё набранное пропадало без вопроса. Флаг включает вопрос
+  /// при выходе и снимается только успешным сохранением или подписью.
+  bool _dirty = false;
+
+  /// Счётчик правок. Сохранение снимает [_dirty], только если за время записи
+  /// врач ничего не допечатал: иначе допечатанное во время сохранения
+  /// считалось бы сохранённым и пропало бы на выходе без вопроса.
+  int _edits = 0;
+
+  /// Идущая запись (черновик или подпись) и номер правки, с которого она
+  /// началась.
+  ///
+  /// ЗАЧЕМ. Врач жал Ctrl+S и сразу «назад»: вопрос при уходе открывался
+  /// поверх идущей записи, а «Сохранить и выйти» натыкалось на занятый [_run]
+  /// и молча оставляло врача на экране. Теперь путь ухода сначала дожидается
+  /// этой записи ([_ask]).
+  Future<bool>? _saving;
+  int _savingEdits = 0;
+
+  /// Вопрос при уходе — один на все пути ухода сразу.
+  ///
+  /// ЗАЧЕМ. Пока висел вопрос после нажатия «Касса» в меню, «назад» браузера
+  /// открывал второй такой же поверх первого. Во втором врач выбирал «Выйти
+  /// без сохранения», экран закрывался, а первый вопрос оставался — и его
+  /// «Остаться» уводило врача в «Кассу». Теперь все пути получают один ответ.
+  Future<bool>? _asking;
+
+  /// Отметить правку. Вызывается внутри setState — тот же setState
+  /// пересчитывает готовность к подписи.
+  void _touch() {
+    _dirty = true;
+    _edits++;
+  }
+
+  /// Может ли сотрудник вносить приёмы.
+  static bool _canWrite(AuthState auth) =>
+      auth.user?.can('encounters.write') ?? false;
+
+  /// Форма только для чтения: приём подписан ИЛИ у сотрудника нет права
+  /// вносить приёмы.
+  ///
+  /// ЗАЧЕМ ПРАВО. Ресепшен и директор открывают приёмы из карты пациента на
+  /// чтение. Раньше черновик открывался им для правки: появлялись иконка
+  /// сохранения, Ctrl+S и вопрос «Приём не сохранён» при уходе, а запись
+  /// отклонялась правилами — и уйти можно было только «без сохранения».
+  ///
+  /// Для колбэков (Ctrl+S, вопрос при уходе) — через `ref.read`; build следит
+  /// за тем же через `ref.watch`.
+  bool get _readOnly =>
+      _enc.isSigned || !_canWrite(ref.read(authControllerProvider));
+
+  @override
+  void initState() {
+    super.initState();
+    LeaveGuards.add(_mayLeave);
+  }
+
   @override
   void dispose() {
+    LeaveGuards.remove(_mayLeave);
     for (final c in [
       _complaints,
       _anamnesis,
@@ -72,13 +139,51 @@ class _EncounterScreenState extends ConsumerState<EncounterScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final readOnly = _enc.isSigned;
+    final signed = _enc.isSigned;
+    final canWrite = _canWrite(ref.watch(authControllerProvider));
+    final readOnly = signed || !canWrite;
 
+    // Подписанный приём не редактируется, а без права на запись не
+    // редактируется и черновик — терять в них нечего, вопроса нет.
+    return PopScope<Object?>(
+      canPop: !_dirty || readOnly,
+      onPopInvokedWithResult: _onBack,
+      // Ctrl+S (на Mac — Cmd+S) сохраняет черновик: кнопка внизу длинной
+      // формы, и тянуться к ней посреди набора неудобно. Focus с autofocus
+      // нужен, чтобы сочетание ловилось и тогда, когда курсор не в поле.
+      child: CallbackShortcuts(
+        bindings: <ShortcutActivator, VoidCallback>{
+          const SingleActivator(LogicalKeyboardKey.keyS, control: true):
+              _saveByShortcut,
+          const SingleActivator(LogicalKeyboardKey.keyS, meta: true):
+              _saveByShortcut,
+        },
+        child: Focus(
+          autofocus: true,
+          child: _scaffold(readOnly, signed: signed, canWrite: canWrite),
+        ),
+      ),
+    );
+  }
+
+  Widget _scaffold(
+    bool readOnly, {
+    required bool signed,
+    required bool canWrite,
+  }) {
     return Scaffold(
       backgroundColor: AppColors.bg,
       appBar: AppBar(
         title: const Text('Приём врача'),
         actions: [
+          // Та же запись черновика, что и кнопкой внизу: на телефоне до неё
+          // приходится долистывать всю форму.
+          if (!readOnly)
+            IconButton(
+              tooltip: 'Сохранить черновик (Ctrl+S)',
+              icon: const Icon(Icons.save_outlined, size: 20),
+              onPressed: _busy ? null : _save,
+            ),
           Padding(
             padding: const EdgeInsets.only(right: 12),
             child: Center(
@@ -99,11 +204,17 @@ class _EncounterScreenState extends ConsumerState<EncounterScreen> {
                   children: [
                     _header(),
                     const SizedBox(height: 16),
-                    if (readOnly) ...[
+                    // «Приём подписан» — только для подписанного: черновик,
+                    // открытый без права на запись, получил бы ложный
+                    // медицинский статус.
+                    if (signed) ...[
                       _signedNotice(),
                       const SizedBox(height: 16),
+                    ] else if (readOnly) ...[
+                      _viewOnlyNotice(),
+                      const SizedBox(height: 16),
                     ],
-                    _noticeHint(),
+                    _noticeHint(canWrite),
                     AppCard(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -201,7 +312,7 @@ class _EncounterScreenState extends ConsumerState<EncounterScreen> {
   /// САМА не создаёт: «впервые выявлено» — врачебное суждение, пациент мог
   /// быть диагностирован в другом месте, и вывод из нашей истории был бы
   /// догадкой с юридическими последствиями. Поэтому подсказка, а не действие.
-  Widget _noticeHint() {
+  Widget _noticeHint(bool canWrite) {
     if (!isNotifiable(_icd)) return const SizedBox.shrink();
     return Padding(
       padding: const EdgeInsets.only(bottom: 16),
@@ -229,12 +340,17 @@ class _EncounterScreenState extends ConsumerState<EncounterScreen> {
               'врач: пациент мог быть диагностирован в другом месте.',
               style: TextStyle(fontSize: 11.5, color: AppColors.amber),
             ),
-            const SizedBox(height: 8),
-            OutlinedButton.icon(
-              icon: const Icon(Icons.report_outlined, size: 18),
-              label: const Text('Оформить извещение'),
-              onPressed: _createNotice,
-            ),
+            // Создать извещение правила разрешают только с правом на приёмы
+            // (emergency_notices: hasPerm('encounters.write')). Без него
+            // кнопка лишь показала бы отказ — не показываем её вовсе.
+            if (canWrite) ...[
+              const SizedBox(height: 8),
+              OutlinedButton.icon(
+                icon: const Icon(Icons.report_outlined, size: 18),
+                label: const Text('Оформить извещение'),
+                onPressed: _createNotice,
+              ),
+            ],
           ],
         ),
       ),
@@ -362,6 +478,29 @@ class _EncounterScreenState extends ConsumerState<EncounterScreen> {
     ),
   );
 
+  /// Черновик, открытый сотрудником без права на запись (ресепшен, директор).
+  Widget _viewOnlyNotice() => Container(
+    padding: const EdgeInsets.all(12),
+    decoration: BoxDecoration(
+      color: AppColors.blueBg,
+      borderRadius: BorderRadius.circular(AppColors.rField),
+    ),
+    child: const Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Icon(Icons.visibility_outlined, size: 18, color: AppColors.blue),
+        SizedBox(width: 8),
+        Expanded(
+          child: Text(
+            'Черновик приёма — только просмотр: у вашей роли нет права '
+            'вносить приёмы. Изменить и подписать его может врач.',
+            style: TextStyle(fontSize: 12, color: AppColors.blue),
+          ),
+        ),
+      ],
+    ),
+  );
+
   Widget _field(
     String label,
     TextEditingController c,
@@ -376,7 +515,7 @@ class _EncounterScreenState extends ConsumerState<EncounterScreen> {
       minLines: lines,
       maxLines: lines + 4,
       textCapitalization: TextCapitalization.sentences,
-      onChanged: (_) => setState(() {}),
+      onChanged: (_) => setState(_touch),
       decoration: InputDecoration(labelText: label, hintText: hint),
     ),
   );
@@ -404,7 +543,12 @@ class _EncounterScreenState extends ConsumerState<EncounterScreen> {
             child: Text(c.display, overflow: TextOverflow.ellipsis),
           ),
       ],
-      onChanged: readOnly ? null : (v) => setState(() => _icd = v),
+      onChanged: readOnly
+          ? null
+          : (v) => setState(() {
+              _icd = v;
+              _touch();
+            }),
     );
   }
 
@@ -444,43 +588,261 @@ class _EncounterScreenState extends ConsumerState<EncounterScreen> {
     );
   }
 
-  Future<void> _run(Future<void> Function() action, String ok) async {
+  /// Выполняет запись и сообщает, удалась ли она: от этого зависит, можно ли
+  /// уходить с экрана после «Сохранить и выйти».
+  ///
+  /// [bounded] — ждать сервер не дольше [kServerAckTimeout] (черновик, см.
+  /// [_write]). Подпись ждёт без ограничения: подпись, «отпущенная» по
+  /// таймауту, могла бы лечь на сервер позже правок, сделанных уже после неё.
+  Future<bool> _run(
+    Future<void> Function() action,
+    String ok, {
+    bool bounded = false,
+  }) {
+    // Повторная запись поверх идущей (Ctrl+S, кнопка в шапке и внизу) ничего
+    // не добавляет, а снимок `_enc` после неё получился бы гонкой. Кнопки на
+    // это время выключены, а путь ухода ждёт идущую запись сам ([_ask]).
+    // Если сюда всё же попали — говорим об этом: раньше здесь был молчаливый
+    // `return false`, и «Сохранить и выйти» просто ничего не делало.
+    if (_busy) {
+      _snack('Предыдущая запись ещё не завершена — подождите.');
+      return Future<bool>.value(false);
+    }
+    final editsBefore = _edits;
+    final write = _write(action, ok, editsBefore, bounded: bounded);
+    _saving = write;
+    _savingEdits = editsBefore;
+    unawaited(
+      write.then((_) {
+        if (identical(_saving, write)) _saving = null;
+      }),
+    );
+    return write;
+  }
+
+  Future<bool> _write(
+    Future<void> Function() action,
+    String ok,
+    int editsBefore, {
+    required bool bounded,
+  }) async {
+    // Мессенджер и контейнер берём до записи: без связи она может завершиться,
+    // когда экрана уже нет, а `ref` после dispose бросает — и карта пациента
+    // не узнала бы о дошедшем черновике.
+    final messenger = ScaffoldMessenger.of(context);
+    final container = ProviderScope.containerOf(context, listen: false);
+    final patientId = _enc.patientId;
     setState(() => _busy = true);
     try {
-      await action();
-      ref.invalidate(patientEncountersProvider(_enc.patientId));
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(ok)));
+      final pending = action();
+      if (bounded && !await _ackedInTime(pending)) {
+        // Нет связи. Firestore с офлайн-персистентностью уже положил черновик
+        // в очередь на этом устройстве и отправит его сам; очистка кэша при
+        // выходе такую очередь не стирает (cache_reset.dart ждёт
+        // неотправленные записи). Раньше экран ждал сервер без конца: кнопки
+        // выключены, ни слова, а «Сохранить и выйти» не уводило никуда.
+        //
+        // Текст свой, а не WriteNotConfirmed: тот написан для кассы («НЕ
+        // печатайте чек»), а повторное сохранение черновика безвредно.
+        unawaited(
+          pending.then(
+            (_) => container.invalidate(patientEncountersProvider(patientId)),
+            onError: (Object e, StackTrace st) {
+              // Сервер отверг запись уже после слов «уйдёт сам». Молчать
+              // нельзя: врач считает черновик сохранённым. Без ФИО — снэк
+              // может всплыть уже на другом экране.
+              unawaited(
+                reportError(
+                  e,
+                  module: 'encounters',
+                  operation: 'saveDraft (отложенная без связи)',
+                  stack: st,
+                ),
+              );
+              messenger.showSnackBar(
+                SnackBar(
+                  content: Text(
+                    'Черновик приёма, отложенный без связи, сервер не '
+                    'принял: ${friendlyError(e)}',
+                  ),
+                  backgroundColor: AppColors.red,
+                ),
+              );
+            },
+          ),
+        );
+        if (_edits == editsBefore) _dirty = false;
+        if (mounted) {
+          messenger.showSnackBar(
+            const SnackBar(
+              content: Text(
+                'Нет связи: черновик сохранён на этом устройстве и уйдёт на '
+                'сервер сам, когда связь появится.',
+              ),
+              backgroundColor: AppColors.amber,
+              duration: Duration(seconds: 8),
+            ),
+          );
+        }
+        return true;
       }
+      await pending;
+      container.invalidate(patientEncountersProvider(patientId));
+      // Допечатанное во время записи в неё не попало — флаг остаётся.
+      if (_edits == editsBefore) _dirty = false;
+      if (mounted) messenger.showSnackBar(SnackBar(content: Text(ok)));
+      return true;
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
+        messenger.showSnackBar(
           SnackBar(
             content: Text(friendlyError(e)),
             backgroundColor: AppColors.red,
           ),
         );
       }
+      return false;
     } finally {
       if (mounted) setState(() => _busy = false);
     }
   }
 
-  Future<void> _save() => _run(() async {
-    await ref
-        .read(encountersRepositoryProvider)
-        .saveDraft(
-          _enc,
-          complaints: _complaints.text,
-          anamnesis: _anamnesis.text,
-          exam: _exam.text,
-          diagnosisText: _diagnosis.text,
-          icdCode: _icd,
-          plan: _plan.text,
-          recommendations: _recommendations.text,
+  /// Подтвердил ли сервер запись за [kServerAckTimeout]. Ошибку записи
+  /// пробрасывает: отказ правил — это не «нет связи».
+  static Future<bool> _ackedInTime(Future<void> write) => write
+      .then((_) => true)
+      .timeout(kServerAckTimeout, onTimeout: () => false);
+
+  void _snack(
+    String text, {
+    Color? color,
+    Duration duration = const Duration(seconds: 4),
+  }) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(text), backgroundColor: color, duration: duration),
+    );
+  }
+
+  /// Ctrl+S. Подписанный приём и приём без права на запись не сохраняют, а
+  /// идущую запись не дублируют.
+  void _saveByShortcut() {
+    if (_readOnly || _busy) return;
+    _save();
+  }
+
+  /// «Назад» при несохранённых правках: спросить, а не терять молча.
+  Future<void> _onBack(bool didPop, Object? result) async {
+    if (didPop) return;
+    if (await _mayLeave() && mounted) Navigator.of(context).pop();
+  }
+
+  /// Можно ли уходить с экрана: при несохранённых правках — спрашивает.
+  ///
+  /// Один вопрос на все пути ухода: «назад» в шапке и системный (PopScope),
+  /// переход в другой раздел и «назад» браузера (через [LeaveGuards] и
+  /// GoRoute.onExit). `true` — правки сохранены или сознательно брошены.
+  /// Пока вопрос открыт, повторный вызов получает тот же ответ ([_asking]).
+  Future<bool> _mayLeave() =>
+      _asking ??= _ask().whenComplete(() => _asking = null);
+
+  Future<bool> _ask() async {
+    if (!mounted || !_dirty || _readOnly) return true;
+
+    // Ctrl+S и сразу «назад»: запись ещё идёт — сначала дождаться её, а не
+    // открывать вопрос поверх. Черновик ждёт сервер не дольше той же
+    // отсрочки и к её концу ответит сам; не ответить может только подпись.
+    final inFlight = _saving;
+    if (inFlight != null) {
+      final editsAtStart = _savingEdits;
+      final settled = await inFlight
+          .then<bool?>((v) => v)
+          .timeout(kServerAckTimeout, onTimeout: () => null);
+      if (!mounted) return false;
+      if (settled == null && _edits == editsAtStart) {
+        // Подпись без связи. Содержимое приёма уже в очереди на этом
+        // устройстве, правок после неё нет — уходя, ничего не теряем. Но
+        // подписи сервер не подтвердил, и врач должен это знать.
+        _dirty = false;
+        _snack(
+          'Нет связи: приём сохранён на этом устройстве и уйдёт на сервер '
+          'сам, когда связь появится. Подпись сервер ещё не подтвердил — '
+          'когда связь вернётся, проверьте в карте пациента, что приём '
+          'подписан.',
+          color: AppColors.amber,
+          duration: const Duration(seconds: 10),
         );
-    _enc = _current;
-  }, 'Черновик сохранён');
+        return true;
+      }
+    }
+    if (!_dirty || _readOnly) return true;
+
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Приём не сохранён'),
+        content: const Text(
+          'В форме есть несохранённые изменения. Без сохранения они '
+          'пропадут.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, 'stay'),
+            child: const Text('Остаться'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, 'discard'),
+            child: const Text('Выйти без сохранения'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, 'save'),
+            child: const Text('Сохранить и выйти'),
+          ),
+        ],
+      ),
+    );
+    // Экран уже закрыт другим переходом — этот вопрос устарел. Раньше здесь
+    // стояло `return true`, и «Остаться» в забытом вопросе уводило врача туда,
+    // куда он передумал идти.
+    if (!mounted) return false;
+    switch (choice) {
+      case 'save':
+        // Запись не удалась — остаёмся на экране: уйти сразу после сообщения
+        // об ошибке значило бы потерять набранное, ради которого и спрашивали.
+        // Без связи запись ждёт сервер не дольше отсрочки и, встав в
+        // очередь, отпускает врача (см. [_write]).
+        final saved = await _save();
+        if (!mounted) return false;
+        return saved;
+      case 'discard':
+        // Брошено сознательно: второй путь ухода (например, onExit после
+        // PopScope) не должен спрашивать то же самое ещё раз.
+        _dirty = false;
+        return true;
+      default:
+        return false; // «Остаться» или диалог закрыт мимо кнопок.
+    }
+  }
+
+  Future<bool> _save() => _run(
+    () async {
+      await ref
+          .read(encountersRepositoryProvider)
+          .saveDraft(
+            _enc,
+            complaints: _complaints.text,
+            anamnesis: _anamnesis.text,
+            exam: _exam.text,
+            diagnosisText: _diagnosis.text,
+            icdCode: _icd,
+            plan: _plan.text,
+            recommendations: _recommendations.text,
+          );
+      if (mounted) _enc = _current;
+    },
+    'Черновик сохранён',
+    bounded: true,
+  );
 
   Future<void> _sign() async {
     final ok = await confirmDialog(

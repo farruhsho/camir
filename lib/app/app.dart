@@ -4,8 +4,21 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/theme/theme_controller.dart';
 import '../core/utils/day_rollover.dart';
+import '../features/auth/application/auth_controller.dart';
 import 'router.dart';
 import 'theme.dart';
+
+/// Ключ корневого ScaffoldMessenger — того, через который показываются все
+/// всплывающие сообщения приложения.
+///
+/// ЗАЧЕМ. Снэк с кнопкой (например, «Запись добавлена · Печать заключения»)
+/// сам не закрывается, а выход из системы страницу не перезагружает. Такой
+/// снэк переживал выход: следующий сотрудник видел его на экране входа и после
+/// входа мог нажать «Печать» — и напечатать заключение чужого пациента с
+/// подписью прежнего специалиста. По этому ключу [CadmirApp] убирает все
+/// снэки в момент выхода.
+final GlobalKey<ScaffoldMessengerState> rootScaffoldMessengerKey =
+    GlobalKey<ScaffoldMessengerState>();
 
 /// Единственная локаль приложения — русский (ru_RU).
 ///
@@ -22,8 +35,18 @@ class CadmirApp extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final router = ref.watch(routerProvider);
+    // Сотрудник вышел (или сессия сменилась на другого) — снэки прежней
+    // сессии, вместе с их кнопками и захваченными в них данными, убираем
+    // сразу, включая стоящие в очереди.
+    ref.listen<AuthState>(authControllerProvider, (prev, next) {
+      final was = prev?.user;
+      if (was != null && next.user?.id != was.id) {
+        rootScaffoldMessengerKey.currentState?.clearSnackBars();
+      }
+    });
     return MaterialApp.router(
       title: 'Цадмир',
+      scaffoldMessengerKey: rootScaffoldMessengerKey,
       debugShowCheckedModeBanner: false,
       // Локаль зафиксирована, а не берётся из системы: приложение
       // одноязычное, и подмена языка ОС не должна ломать интерфейс.

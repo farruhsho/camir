@@ -6,29 +6,52 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../features/patients/data/patients_repository.dart';
 import '../../features/patients/domain/patient.dart';
 import '../theme/app_colors.dart';
+import '../utils/error_reporter.dart';
 import 'koz_widgets.dart';
 
 /// Единый переиспользуемый выбор пациента из картотеки — «поиск перед созданием».
 ///
 /// Открывает модальный диалог, который ищет по коллекции `patients`
-/// (`patientsRepository.list(q, limit: 8)`) с дебаунсом 350 мс по ФИО / № карты
-/// / телефону и возвращает выбранного [Patient] либо `null`, если пользователь
-/// закрыл окно без выбора.
+/// серверным поиском (`patientsRepository.search(query: q, limit: 8)`) с
+/// дебаунсом 350 мс по ФИО / № карты / телефону и возвращает выбранного
+/// [Patient] либо `null`, если пользователь закрыл окно без выбора.
+/// Enter при единственном найденном выбирает его.
 ///
 /// Пример:
 /// ```dart
 /// final p = await pickPatient(context);
 /// if (p != null) { /* подставить ФИО, дату рождения, телефон */ }
 /// ```
-Future<Patient?> pickPatient(BuildContext context) {
-  return showDialog<Patient>(
+Future<Patient?> pickPatient(BuildContext context) async {
+  final pick = await showDialog<PatientPick>(
     context: context,
-    builder: (_) => const _PatientSearchDialog(),
+    builder: (_) => const _PatientSearchDialog(offerNew: false),
+  );
+  return pick?.patient;
+}
+
+/// Итог окна поиска: выбранная карта ЛИБО запрос, с которым заводить новую.
+typedef PatientPick = ({Patient? patient, String? newQuery});
+
+/// То же окно, но когда пациента действительно нет, предлагает «Новый
+/// пациент» и возвращает введённый запрос.
+///
+/// ЗАЧЕМ. Раньше на «Ничего не найдено» оставалось только «Закрыть», и
+/// фамилию, которую регистратор только что набрал, он набирал второй раз — уже
+/// в форме. Кнопка появляется ТОЛЬКО когда искали везде и не нашли: при сбое
+/// связи или неполной проверке однофамильцев она завела бы дубль карты.
+Future<PatientPick?> pickPatientOrNew(BuildContext context) {
+  return showDialog<PatientPick>(
+    context: context,
+    builder: (_) => const _PatientSearchDialog(offerNew: true),
   );
 }
 
 class _PatientSearchDialog extends ConsumerStatefulWidget {
-  const _PatientSearchDialog();
+  const _PatientSearchDialog({required this.offerNew});
+
+  /// Показывать ли «Новый пациент» при честном «не найдено».
+  final bool offerNew;
 
   @override
   ConsumerState<_PatientSearchDialog> createState() =>
@@ -52,21 +75,33 @@ class _PatientSearchDialogState extends ConsumerState<_PatientSearchDialog> {
   // Дебаунс: поиск бьёт по картотеке широким запросом, поэтому не на каждый
   // символ, а через 350 мс после остановки ввода.
   void _onChanged(String q) {
+    // Перерисовка — чтобы «Новый пациент» погас сразу, как только текст
+    // разошёлся с тем, что искали: иначе кнопка завела бы карту по запросу,
+    // который ещё не проверен.
+    if (widget.offerNew) setState(() {});
     _debounce?.cancel();
     _debounce = Timer(const Duration(milliseconds: 350), () => _search(q));
   }
 
   Future<void> _search(String q) async {
     final needle = q.trim();
+    // Номер запроса: ответы приходят не по порядку (дебаунс + Enter + сеть), и
+    // запоздавший ответ на «Ив» не должен затереть свежий на «Иванов».
+    final seq = ++_seq;
     if (needle.isEmpty) {
       setState(() {
         _results = const <Patient>[];
+        _resultsFor = null;
         _searched = false;
+        _failed = false;
         _loading = false;
       });
       return;
     }
-    setState(() => _loading = true);
+    setState(() {
+      _loading = true;
+      _failed = false;
+    });
     try {
       // Серверный поиск по индексу префиксов: находит по ВСЕЙ картотеке
       // независимо от возраста карты. Прежний `list()` тянул последние 2000
@@ -74,29 +109,70 @@ class _PatientSearchDialogState extends ConsumerState<_PatientSearchDialog> {
       final res = await ref
           .read(patientsRepositoryProvider)
           .search(query: needle, limit: 8);
-      if (mounted) {
+      if (mounted && seq == _seq) {
         setState(() {
           _results = res.items;
+          _resultsFor = needle;
           _truncated = res.truncated;
           _tooShort = res.tooShort;
           _scanIncomplete = res.scanIncomplete;
           _searched = true;
         });
       }
-    } catch (_) {
-      if (mounted) {
+    } catch (e, st) {
+      // Сбой — это НЕ «ничего не найдено». Раньше обе ситуации печатали одно
+      // и то же, и регистратор при пропавшей связи уверенно заводил дубль
+      // карты пациента, который в картотеке есть.
+      unawaited(
+        reportError(e, module: 'patients', operation: 'pick_search', stack: st),
+      );
+      if (mounted && seq == _seq) {
         setState(() {
           _results = const <Patient>[];
+          _resultsFor = null;
           _truncated = false;
           _tooShort = false;
           _scanIncomplete = false;
           _searched = true;
+          _failed = true;
         });
       }
     } finally {
-      if (mounted) setState(() => _loading = false);
+      if (mounted && seq == _seq) setState(() => _loading = false);
     }
   }
+
+  /// Enter в поле поиска.
+  ///
+  /// Единственный найденный выбирается сразу — но только если список
+  /// относится ИМЕННО к тексту в поле: пока дебаунс не отработал, на экране
+  /// ещё ответ на прежний запрос, и Enter выбрал бы не того. При неполной
+  /// проверке однофамильцев единственный показанный — не обязательно
+  /// единственный подходящий, поэтому тогда Enter просто ищет заново.
+  void _onSubmitted(String q) {
+    final fresh =
+        !_loading &&
+        !_failed &&
+        !_scanIncomplete &&
+        _resultsFor != null &&
+        _resultsFor == q.trim();
+    if (fresh && _results.length == 1) {
+      Navigator.pop(context, (patient: _results.first, newQuery: null));
+      return;
+    }
+    _debounce?.cancel();
+    _search(q);
+  }
+
+  /// Счётчик запросов — см. [_search].
+  int _seq = 0;
+
+  /// Для какого запроса получен текущий [_results] (`null` — ни для какого).
+  String? _resultsFor;
+
+  /// Последний поиск упал (нет связи, отказ сервера). Результата нет —
+  /// и сказать «не найдено» права тоже нет.
+  bool _failed = false;
 
   /// Совпадений больше, чем показано.
   bool _truncated = false;
@@ -108,16 +184,61 @@ class _PatientSearchDialogState extends ConsumerState<_PatientSearchDialog> {
   /// выгрузки. Пустой список при этом НЕ означает «такого пациента нет».
   bool _scanIncomplete = false;
 
+  /// Честное «не найдено»: искали по всей картотеке ИМЕННО то, что сейчас в
+  /// поле, и ничего нет. Только тогда можно предлагать новую карту.
+  /// Именно `== 0`, а не «не больше нуля»: `null` (подсчёт идёт или не
+  /// удался) — это незнание, и кнопку оно не открывает.
+  bool get _canOfferNew =>
+      widget.offerNew &&
+      _unindexed == 0 &&
+      _searched &&
+      !_loading &&
+      !_failed &&
+      !_tooShort &&
+      !_scanIncomplete &&
+      _results.isEmpty &&
+      _resultsFor != null &&
+      _resultsFor == _q.text.trim();
+
+  /// Сколько карт картотеки ещё вне поискового индекса (`null` — неизвестно:
+  /// подсчёт ещё идёт или не удался). Такие карты серверный поиск не находит,
+  /// поэтому пока они есть, пустой список не означает «пациента нет».
+  int? get _unindexed => ref.watch(unindexedCountProvider).valueOrNull;
+
+  /// Подсчёт [_unindexed] ещё идёт — выводов о полноте пока не делаем ни в
+  /// какую сторону.
+  bool get _indexCheckPending {
+    final s = ref.watch(unindexedCountProvider);
+    return s.valueOrNull == null && s.isLoading && !s.hasError;
+  }
+
+  /// Подсчёт [_unindexed] НЕ удался: без связи агрегатный `count()` не
+  /// работает (офлайн-кэш его не обслуживает, хотя сам поиск из кэша
+  /// отвечает «пусто» без ошибки), отказ правил, квота. Раньше это читалось
+  /// как ноль, и окно писало «Ничего не найдено», не зная, видит ли поиск
+  /// всю картотеку.
+  bool get _indexCheckFailed => _unindexed == null && !_indexCheckPending;
+
   /// Пояснение под списком. Показывается ТОЛЬКО когда есть что сказать: если
   /// печатать его всегда, его перестанут читать ровно к тому моменту, когда
   /// оно станет важным.
   Widget _notice() {
-    if (_tooShort) {
-      return const Padding(
-        padding: EdgeInsets.only(top: 8),
+    // Короткий запрос и сбой поиска объясняет сам список (см. [_body]):
+    // повторять то же под ним — шум.
+    if (_tooShort || _failed) return const SizedBox.shrink();
+    final unindexed = _unindexed;
+    if (unindexed != null && unindexed > 0) {
+      return Padding(
+        padding: const EdgeInsets.only(top: 8),
         child: Text(
-          'Введите не менее двух символов.',
-          style: TextStyle(fontSize: 12, color: AppColors.sub),
+          'Ещё $unindexed карт не в поисковом индексе — поиск их пока не '
+          'находит. Индекс достраивается сам, когда в программу входит '
+          'регистратор.',
+          style: const TextStyle(
+            fontSize: 12,
+            color: AppColors.red,
+            fontWeight: FontWeight.w600,
+          ),
         ),
       );
     }
@@ -148,6 +269,19 @@ class _PatientSearchDialogState extends ConsumerState<_PatientSearchDialog> {
         ),
       );
     }
+    // Подсчёт не удался, а список не пуст: показанные карты настоящие, но
+    // совпадение среди непроиндексированных могло остаться за кадром.
+    // Пустой список объясняет это сам (см. [_emptyText]).
+    if (_indexCheckFailed && _results.isNotEmpty) {
+      return const Padding(
+        padding: EdgeInsets.only(top: 8),
+        child: Text(
+          'Не удалось проверить, все ли карты видны поиску, — список может '
+          'быть неполным.',
+          style: TextStyle(fontSize: 12, color: AppColors.amber),
+        ),
+      );
+    }
     return const SizedBox.shrink();
   }
 
@@ -170,7 +304,7 @@ class _PatientSearchDialogState extends ConsumerState<_PatientSearchDialog> {
                 prefixIcon: Icon(Icons.search),
               ),
               onChanged: _onChanged,
-              onSubmitted: _search,
+              onSubmitted: _onSubmitted,
             ),
             const SizedBox(height: 8),
             Expanded(child: _body()),
@@ -183,6 +317,15 @@ class _PatientSearchDialogState extends ConsumerState<_PatientSearchDialog> {
           onPressed: () => Navigator.pop(context),
           child: const Text('Закрыть'),
         ),
+        if (_canOfferNew)
+          FilledButton.icon(
+            onPressed: () => Navigator.pop(context, (
+              patient: null,
+              newQuery: _q.text.trim(),
+            )),
+            icon: const Icon(Icons.person_add_alt_1, size: 18),
+            label: const Text('Новый пациент'),
+          ),
       ],
     );
   }
@@ -191,18 +334,53 @@ class _PatientSearchDialogState extends ConsumerState<_PatientSearchDialog> {
     if (_loading) {
       return const Center(child: CircularProgressIndicator());
     }
-    if (_results.isEmpty) {
+    if (_failed) {
       return Center(
-        child: Text(
-          // «Ничего не найдено» — утверждение о картотеке. Право его сделать
-          // есть только тогда, когда картотека действительно просмотрена.
-          !_searched
-              ? 'Введите запрос для поиска'
-              : _scanIncomplete
-              ? 'Среди проверенных совпадений нет — но проверены не все'
-              : 'Ничего не найдено',
-          textAlign: TextAlign.center,
-          style: const TextStyle(color: AppColors.sub),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text(
+              'Поиск не выполнен — нет связи. '
+              'Это не значит, что пациента нет.',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                color: AppColors.red,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(height: 12),
+            OutlinedButton.icon(
+              onPressed: () => _search(_q.text),
+              icon: const Icon(Icons.refresh, size: 18),
+              label: const Text('Повторить'),
+            ),
+          ],
+        ),
+      );
+    }
+    if (_results.isEmpty) {
+      final checkFailed =
+          _searched && !_tooShort && !_scanIncomplete && _indexCheckFailed;
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              _emptyText(),
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: AppColors.sub),
+            ),
+            // Без повтора окно застревало бы на «проверить не удалось» до
+            // закрытия, даже когда связь уже вернулась.
+            if (checkFailed) ...[
+              const SizedBox(height: 12),
+              OutlinedButton.icon(
+                onPressed: () => ref.invalidate(unindexedCountProvider),
+                icon: const Icon(Icons.refresh, size: 18),
+                label: const Text('Проверить снова'),
+              ),
+            ],
+          ],
         ),
       );
     }
@@ -222,9 +400,34 @@ class _PatientSearchDialogState extends ConsumerState<_PatientSearchDialog> {
           leading: InitialsAvatar(p.initials, size: 34),
           title: Text(p.fullName),
           subtitle: Text(sub),
-          onTap: () => Navigator.pop(context, p),
+          onTap: () => Navigator.pop(context, (patient: p, newQuery: null)),
         );
       },
     );
+  }
+
+  /// Текст пустого списка.
+  ///
+  /// «Ничего не найдено» — утверждение о картотеке. Право его сделать есть
+  /// только тогда, когда картотека действительно просмотрена. Короткий запрос
+  /// не искали вовсе — раньше он тоже давал «Ничего не найдено» в середине
+  /// окна. А `(_unindexed ?? 0) > 0` превращал незнание о непроиндексированных
+  /// картах в «их нет»: без связи окно писало «Ничего не найдено», хотя
+  /// полноту поиска никто не проверил.
+  String _emptyText() {
+    if (!_searched) return 'Введите запрос для поиска';
+    if (_tooShort) return 'Введите не менее двух символов';
+    final unindexed = _unindexed;
+    if (_scanIncomplete || (unindexed != null && unindexed > 0)) {
+      return 'Среди проверенных совпадений нет — но проверены не все';
+    }
+    if (unindexed == null) {
+      // Пока считается — коротко и без вывода; упало — так и сказать.
+      return _indexCheckPending
+          ? 'Совпадений нет — проверяем полноту поиска…'
+          : 'Среди проверенных совпадений нет — но проверить полноту поиска '
+                'не удалось';
+    }
+    return 'Ничего не найдено';
   }
 }

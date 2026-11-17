@@ -219,5 +219,157 @@ void main() {
       // Платим за широкую выгрузку только там, где сервер сузить не может.
       expect(searchFetchLimit('  иванов  ', 8), 9);
     });
+
+    // S1. Сервер карту по «0700 12 34 56» находил, а досев на клиенте её
+    // выбрасывал: запрос считался четырьмя словами, и слово «0700» не было ни
+    // началом, ни концом «996700123456». Окно писало «Ничего не найдено» и
+    // предлагало завести новую карту.
+    test('телефон, набранный группами цифр, не отсеивается досевом', () {
+      final card = c('Иванов Иван', '+996700123456');
+      for (final q in [
+        '0700 12 34 56',
+        '+996 700 12 34 56',
+        '+996 (700) 12-34-56',
+        '0700-123-456',
+      ]) {
+        final batch = run([card], q);
+        expect(batch.items, [card], reason: q);
+        expect(batch.scanIncomplete, isFalse, reason: q);
+        // Индекс карты содержит иглу — значит, и сервер её вернёт.
+        expect(
+          buildPatientSearchPrefixes(fullName: card.name, phone: card.phone),
+          contains(searchNeedle(q)),
+          reason: q,
+        );
+      }
+    });
+
+    test('номер из одних цифр — одно слово, досев не нужен', () {
+      // Иначе под каждый продиктованный номер выгружалось бы 2001 карта.
+      expect(needsClientRefine('0700 12 34 56'), isFalse);
+      expect(needsClientRefine('+996 700 12 34 56'), isFalse);
+      expect(searchFetchLimit('0700 12 34 56', 8), 9);
+    });
+
+    test('ФИО вместе с номером группами — находится', () {
+      final card = c('Иванов Иван', '+996700123456');
+      final other = c('Иванов Иван', '+996555000111');
+      for (final q in [
+        'Иванов 0700 12 34 56',
+        'Иванов +996 700 12 34 56',
+        '0700 12 34 56 Иванов',
+        'Иванов 34 56',
+      ]) {
+        final batch = run([card, other], q);
+        expect(batch.items, [card], reason: q);
+        expect(
+          buildPatientSearchPrefixes(fullName: card.name, phone: card.phone),
+          contains(searchNeedle(q)),
+          reason: q,
+        );
+      }
+    });
+
+    // S13: «И. Иванов». Жадный досев отдавал «и» первому подходящему слову
+    // карты — «иванов», и «иванов» из запроса оставалось без пары.
+    test('инициал перед фамилией находит карту и не путает однофамильцев', () {
+      final ivan = c('Иванов Иван');
+      final petr = c('Иванов Пётр');
+      final batch = run([petr, ivan], 'И. Иванов');
+      expect(batch.items, [ivan]);
+    });
+  });
+
+  group('Часть номера с 0 или 996 впереди (S6)', () {
+    // Номер в Кыргызстане диктуют с ведущим 0 или с +996. В индексе лежит
+    // локальная часть «555123456», и «055512» не совпадало ни с чем: экран
+    // писал «Ничего не найдено», хотя полный номер ту же карту находил.
+    test('ведущий 0 снимается', () {
+      expect(searchNeedle('0555 12'), '55512');
+      expect(searchNeedle('0700'), '700');
+    });
+
+    test('код страны после «+» снимается', () {
+      expect(searchNeedle('+996 555'), '555');
+      expect(searchNeedle('+996555 12'), '55512');
+    });
+
+    test('неполный номер находит карту', () {
+      final index = buildPatientSearchPrefixes(
+        fullName: 'Асанова Айгуль',
+        phone: '+996555123456',
+      );
+      for (final q in ['0555 12', '+996 555', '0555', '+996 555 12 3']) {
+        expect(index, contains(searchNeedle(q)), reason: q);
+      }
+    });
+
+    test('полный номер по-прежнему приводится к последним девяти цифрам', () {
+      expect(searchNeedle('996700123456'), '700123456');
+      expect(searchNeedle('0700123456'), '700123456');
+    });
+
+    test('хвост номера с нулём не теряет совпадение', () {
+      // «0456» — либо хвост, либо начало «0456…». Снятый ноль даёт «456»: в
+      // индексе это и хвост, и начало, так что нужная карта не выпадает.
+      final index = buildPatientSearchPrefixes(
+        fullName: 'Иванов',
+        phone: '+996700120456',
+      );
+      expect(index, contains(searchNeedle('0456')));
+    });
+  });
+
+  group('Апострофы и короткие слова (S13)', () {
+    test('апостроф любого вида не рвёт слово', () {
+      // «G'aniyev» индексировался как «g» + «aniyev», а «g» в индекс не
+      // попадает: карту не находил ни «G'aniyev», ни «Ganiyev».
+      for (final raw in ["G'aniyev", 'Gʼaniyev', 'G’aniyev', 'Gʻaniyev']) {
+        expect(normalizeForSearch(raw), 'ganiyev', reason: raw);
+      }
+    });
+
+    test('карта с апострофом находится с апострофом и без', () {
+      final index = buildPatientSearchPrefixes(fullName: "G'aniyev Bobur");
+      for (final q in ["G'aniyev", 'Ganiyev', 'Gʼaniyev', 'gani']) {
+        expect(index, contains(searchNeedle(q)), reason: q);
+      }
+      expect(
+        matchesAllTokens(fullName: "G'aniyev Bobur", query: 'ganiyev bob'),
+        isTrue,
+      );
+    });
+
+    test('игла — первое слово не короче двух символов', () {
+      // «И» в индекс не попадает: игла «и» не находила никого, и экран
+      // говорил «Ничего не найдено».
+      expect(searchNeedle('И. Иванов'), 'иванов');
+      expect(searchNeedle('И Иванов Иван'), 'иванов');
+      expect(needsClientRefine('И. Иванов'), isTrue);
+    });
+
+    test('из одних инициалов искать нечего — это «коротко», а не «нет»', () {
+      expect(searchNeedle('И. И.'), isNull);
+    });
+
+    test(
+      'слово запроса занимает свой токен, даже если раньше идёт инициал',
+      () {
+        expect(
+          matchesAllTokens(fullName: 'Иванов Иван', query: 'и иванов'),
+          isTrue,
+        );
+        expect(
+          matchesAllTokens(fullName: 'Иванов Пётр', query: 'и иванов'),
+          isFalse,
+        );
+      },
+    );
+
+    test('смена правил индекса подняла его версию', () {
+      // Карты, проиндексированные по старым правилам, перестроит
+      // самовосстановление — но только если версия другая.
+      expect(kSearchIndexVersion, greaterThanOrEqualTo(3));
+    });
   });
 }

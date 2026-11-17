@@ -8,6 +8,9 @@ import 'package:flutter/material.dart';
 /// Используется перед необратимыми операциями (удаление, аннулирование,
 /// смена статуса и т.п.). При [danger] = true кнопка подтверждения красная.
 ///
+/// [message] необязателен: вопросу вроде «Выйти из аккаунта?» пояснение не
+/// всегда нужно, а пустой абзац под заголовком выглядел бы как недогрузка.
+///
 /// Пример:
 /// ```dart
 /// if (await confirmDialog(context,
@@ -19,7 +22,7 @@ import 'package:flutter/material.dart';
 Future<bool> confirmDialog(
   BuildContext context, {
   required String title,
-  required String message,
+  String? message,
   String confirmLabel = 'Удалить',
   bool danger = true,
 }) async {
@@ -42,7 +45,7 @@ Future<bool> confirmDialog(
             );
       return AlertDialog(
         title: Text(title),
-        content: Text(message),
+        content: message == null ? null : Text(message),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(ctx).pop(false),

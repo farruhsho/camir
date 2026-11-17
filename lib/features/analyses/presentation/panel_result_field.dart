@@ -28,6 +28,7 @@ class PanelResultField extends StatefulWidget {
     this.patientSex,
     this.age,
     this.initial = const <AnalysisValue>[],
+    this.onSubmitLast,
   });
 
   final AnalysisType type;
@@ -43,12 +44,24 @@ class PanelResultField extends StatefulWidget {
 
   final ValueChanged<List<AnalysisValue>> onChanged;
 
+  /// Enter в ПОСЛЕДНЕМ показателе — сохранить запись. Лаборант вводит панель
+  /// с бланка подряд, и тянуться к кнопке мышью после двадцатого числа незачем.
+  /// `null` — Enter в последнем поле просто закрывает ввод.
+  final VoidCallback? onSubmitLast;
+
   @override
   State<PanelResultField> createState() => _PanelResultFieldState();
 }
 
 class _PanelResultFieldState extends State<PanelResultField> {
   final _controllers = <String, TextEditingController>{};
+
+  /// Фокус первого показателя. Обычный `autofocus` здесь не срабатывает:
+  /// панель появляется сразу после выбора вида в выпадашке, а выпадашка при
+  /// открытии забирает фокус себе, — Flutter же применяет `autofocus`, только
+  /// если в области фокуса ещё никто не сфокусирован. Поэтому курсор ставим
+  /// явно, после первого кадра.
+  final _firstFocus = FocusNode();
 
   @override
   void initState() {
@@ -59,6 +72,13 @@ class _PanelResultFieldState extends State<PanelResultField> {
         text: existing?.value != null ? c.format(existing!.value!) : '',
       );
     }
+    // Раньше после выбора панели курсор никуда не вставал, и к первому из
+    // двадцати полей лаборант шёл мышью.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && widget.type.components.isNotEmpty) {
+        _firstFocus.requestFocus();
+      }
+    });
   }
 
   @override
@@ -66,6 +86,7 @@ class _PanelResultFieldState extends State<PanelResultField> {
     for (final c in _controllers.values) {
       c.dispose();
     }
+    _firstFocus.dispose();
     super.dispose();
   }
 
@@ -105,13 +126,29 @@ class _PanelResultFieldState extends State<PanelResultField> {
         ? fibrosisIndexGaps(values: filled, age: widget.age)
         : const <String>[];
 
+    final comps = widget.type.components;
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         if (widget.patientSex == null) _sexWarning(),
-        for (final c in widget.type.components) _row(c, values),
-        const SizedBox(height: 12),
+        // Сводка — НАД списком: раньше «Вне нормы: 5» стояла под двадцатой
+        // строкой, и на ноутбуке её было не видно, пока не прокрутишь.
         _summary(filled.length, abnormal.length, critical.isNotEmpty),
+        const SizedBox(height: 12),
+        // Своя группа обхода фокуса: в широкой раскладке справа от формы
+        // стоит журнал, и обход «по порядку чтения» уводил бы Enter из
+        // показателя в карточку журнала, оказавшуюся на той же высоте.
+        FocusTraversalGroup(
+          policy: WidgetOrderTraversalPolicy(),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (var i = 0; i < comps.length; i++)
+                _row(comps[i], values, i, i == comps.length - 1),
+            ],
+          ),
+        ),
         if (indexes.isNotEmpty) ...[
           const SizedBox(height: 12),
           _indexes(indexes),
@@ -174,10 +211,18 @@ class _PanelResultFieldState extends State<PanelResultField> {
     ),
   );
 
-  Widget _row(AnalysisComponent c, List<AnalysisValue> values) {
+  Widget _row(
+    AnalysisComponent c,
+    List<AnalysisValue> values,
+    int index,
+    bool isLast,
+  ) {
     final v = valueByCode(values, c.code);
     final rule = c.ruleFor(patientSex: widget.patientSex, age: widget.age);
     final (Color fg, Color bg) = _flagColors(v?.flag);
+    // Отклонение красит само ПОЛЕ: глаз лаборанта смотрит туда, куда он
+    // печатает, а не на плашку справа. Норма — оформление темы как есть.
+    final abnormal = v?.isAbnormal ?? false;
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
@@ -196,16 +241,35 @@ class _PanelResultFieldState extends State<PanelResultField> {
             flex: 3,
             child: TextFormField(
               controller: _controllers[c.code],
+              focusNode: index == 0 ? _firstFocus : null,
               keyboardType: const TextInputType.numberWithOptions(
                 decimal: true,
               ),
               inputFormatters: money(),
               onChanged: (_) => _emit(),
+              // Enter ведёт к следующему показателю (на телефоне раньше он
+              // просто закрывал клавиатуру), в последнем — сохраняет запись.
+              // Переход «дальше» Flutter делает САМ при TextInputAction.next;
+              // звать nextFocus() ещё и в onFieldSubmitted нельзя — курсор
+              // перепрыгнул бы через поле.
+              textInputAction: isLast
+                  ? TextInputAction.done
+                  : TextInputAction.next,
+              onFieldSubmitted: isLast
+                  ? (_) => widget.onSubmitLast?.call()
+                  : null,
               decoration: InputDecoration(
                 isDense: true,
                 hintText: '—',
                 suffixText: c.unit,
                 suffixStyle: const TextStyle(fontSize: 11),
+                fillColor: abnormal ? bg : null,
+                enabledBorder: abnormal
+                    ? OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(AppColors.rField),
+                        borderSide: BorderSide(color: fg, width: 1.4),
+                      )
+                    : null,
               ),
             ),
           ),

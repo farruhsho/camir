@@ -11,9 +11,29 @@ final noticesRepositoryProvider = Provider<NoticesRepository>(
 );
 
 /// Журнал извещений.
-final noticesProvider = FutureProvider<List<EmergencyNotice>>(
+final noticesProvider = FutureProvider<NoticesPage>(
   (ref) => ref.watch(noticesRepositoryProvider).list(),
 );
+
+/// Журнал извещений вместе с признаком «показаны не все».
+class NoticesPage {
+  const NoticesPage({
+    required this.items,
+    required this.recentLimit,
+    required this.truncated,
+  });
+
+  /// Все неотправленные + последние [recentLimit] по дате выявления, в
+  /// порядке [noticeOrder].
+  final List<EmergencyNotice> items;
+
+  final int recentLimit;
+
+  /// Извещений больше, чем [recentLimit] последних: часть ОТПРАВЛЕННЫХ
+  /// постарше не загружена. Неотправленные загружаются всегда целиком, поэтому
+  /// усечение их не касается — и счётчик просрочки от него не зависит.
+  final bool truncated;
+}
 
 class NoticesRepository {
   NoticesRepository(this._db);
@@ -23,13 +43,46 @@ class NoticesRepository {
   CollectionReference<Map<String, dynamic>> get _col =>
       _db.collection('emergency_notices');
 
-  Future<List<EmergencyNotice>> list({int limit = 200}) async {
-    final snap = await _col
+  /// Журнал: ВСЕ неотправленные плюс последние [limit] по дате выявления.
+  ///
+  /// РАНЬШЕ читались только 200 последних по `detected_at`, а неотправленные
+  /// поднимались наверх лишь среди них. Старое неотправленное извещение за
+  /// этой границей не показывалось вовсе, и плашка «Просрочено извещений: N»
+  /// его не считала — экран, который открывают, чтобы успеть в 12 часов,
+  /// молча занижал именно просрочку.
+  ///
+  /// Неотправленные читаются отдельным запросом без лимита: это то, по чему
+  /// требуется действие, и такой набор обязан быть полным. Он мал по природе —
+  /// извещение уходит в течение 12 часов. Два равенства без сортировки
+  /// обслуживаются одиночными индексами, составной не нужен.
+  ///
+  /// Запросы — отдельными операторами, а не одним выражением в
+  /// `Future.wait([...])`: сторож индексов разбирает цепочку до `;` и склеил
+  /// бы оба запроса в один несуществующий.
+  Future<NoticesPage> list({int limit = 200}) async {
+    final recentFuture = _col
         .where('clinic_id', isEqualTo: ClinicScope.current)
         .orderBy('detected_at', descending: true)
-        .limit(limit)
+        .limit(limit + 1)
         .get();
-    return noticeOrder(snap.docs.map(_map).toList(), DateTime.now());
+    final unsentFuture = _col
+        .where('clinic_id', isEqualTo: ClinicScope.current)
+        .where('status', isEqualTo: kNoticeDraft)
+        .get();
+    final snaps = await Future.wait([recentFuture, unsentFuture]);
+    final recent = snaps[0].docs;
+    final truncated = recent.length > limit;
+    // По id: свежее неотправленное приходит обоими запросами.
+    final byId = <String, EmergencyNotice>{
+      for (final d in truncated ? recent.sublist(0, limit) : recent)
+        d.id: _map(d),
+      for (final d in snaps[1].docs) d.id: _map(d),
+    };
+    return NoticesPage(
+      items: noticeOrder(byId.values.toList(), DateTime.now()),
+      recentLimit: limit,
+      truncated: truncated,
+    );
   }
 
   /// Оформляет извещение.

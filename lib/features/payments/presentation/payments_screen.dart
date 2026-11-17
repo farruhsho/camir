@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../../core/pdf/pdf_brand.dart';
+import '../../../core/search/patient_search_index.dart' show normalizeForSearch;
 import '../../../core/export/xlsx_export.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
@@ -16,6 +17,8 @@ import '../../../core/widgets/async_value_widget.dart';
 import '../../../core/widgets/confirm_dialog.dart';
 import '../../../core/widgets/detail_sheet.dart';
 import '../../../core/widgets/koz_widgets.dart';
+import '../../../core/widgets/patient_search.dart';
+import '../../../core/widgets/pay_method_selector.dart';
 import '../../auth/application/auth_controller.dart';
 import '../../patients/data/patients_repository.dart';
 import '../../patients/domain/patient.dart';
@@ -35,11 +38,20 @@ import '../domain/expense_category.dart';
 import '../domain/payment.dart';
 import '../domain/service_item.dart';
 import 'cash_report_pdf.dart';
+import 'payment_receipt_dialog.dart';
 import 'price_list_screen.dart';
 import '../data/cash_history_repository.dart';
 import '../../../core/utils/date_range.dart';
 
 String _som(num v) => formatMoney(v.toString());
+
+/// Источник кассы прочитан и сейчас не в ошибке.
+///
+/// Одного `hasValue` мало: после сбоя потока Riverpod держит ПРЕЖНЮЮ выдачу
+/// (`hasValue` и `hasError` истинны одновременно), а слушатель Firestore после
+/// ошибки больше ничего не пришлёт. Такой снимок застыл — платёж или возврат,
+/// проведённый коллегой после сбоя, в нём уже не появится.
+bool _loaded(AsyncValue<Object?> v) => v.hasValue && !v.hasError;
 
 /// Дата+время для детального просмотра, локальное время `dd.MM.yyyy HH:mm`.
 String _fmtDateTime(DateTime? d) {
@@ -97,16 +109,50 @@ class PaymentsScreen extends ConsumerWidget {
     final canCreate = user?.can('payments.create') ?? false;
     final canManageServices = user?.can('services.manage') ?? false;
     final payments = ref.watch(todayPaymentsProvider);
-    final refundsToday =
-        ref.watch(todayRefundsProvider).valueOrNull ?? const <Payment>[];
+    // Возвраты, смена, изъятия и расходы держим как AsyncValue, а не сразу
+    // `valueOrNull ?? const []`. Раньше сбой любого из этих потоков (или ещё
+    // не пришедшая первая выдача) был неотличим от «движений не было»: плитки
+    // показывали «Возвраты 0 сом», «Изъято 0 сом», а «В кассе» — сумму,
+    // завышенную на непрочитанное. Дашборд в той же ситуации уже ставил
+    // прочерк, и директор видел «—», а кассир — уверенное число.
+    final refundsAsync = ref.watch(todayRefundsProvider);
     // Смена и изъятия за день — нужны для строки статуса и расчёта «В кассе».
-    final shift = ref.watch(currentShiftProvider).valueOrNull;
-    final withdrawals =
-        ref.watch(todayWithdrawalsProvider).valueOrNull ??
-        const <CashWithdrawal>[];
+    final shiftAsync = ref.watch(currentShiftProvider);
+    final withdrawalsAsync = ref.watch(todayWithdrawalsProvider);
     // Расходы (cash_expenses) за день — уменьшают остаток «В кассе».
-    final expenses =
-        ref.watch(todayExpensesProvider).valueOrNull ?? const <CashExpense>[];
+    final expensesAsync = ref.watch(todayExpensesProvider);
+    final shift = shiftAsync.valueOrNull;
+    // Непрочитанный источник в расчёт не идёт вовсе — ни пустым, ни старым
+    // снимком: зависящие от него плитки ниже показываются прочерком.
+    final refundsToday = _loaded(refundsAsync)
+        ? refundsAsync.requireValue
+        : const <Payment>[];
+    final withdrawals = _loaded(withdrawalsAsync)
+        ? withdrawalsAsync.requireValue
+        : const <CashWithdrawal>[];
+    final expenses = _loaded(expensesAsync)
+        ? expensesAsync.requireValue
+        : const <CashExpense>[];
+    // Какие источники кассы упали, а какие ещё не пришли — для пояснения под
+    // плитками. Смена тоже здесь: без неё неизвестен остаток на начало.
+    final sources = <String, AsyncValue<Object?>>{
+      'смена': shiftAsync,
+      'возвраты': refundsAsync,
+      'изъятия': withdrawalsAsync,
+      'расходы': expensesAsync,
+    };
+    final failedSources = [
+      for (final e in sources.entries)
+        if (e.value.hasError) e.key,
+    ];
+    final pendingSources = [
+      for (final e in sources.entries)
+        if (!e.value.hasError && !e.value.hasValue) e.key,
+    ];
+    final firstSourceError = [
+      for (final v in sources.values)
+        if (v.hasError) v.error,
+    ].firstOrNull;
 
     return Scaffold(
       backgroundColor: AppColors.bg,
@@ -202,6 +248,10 @@ class PaymentsScreen extends ConsumerWidget {
                           ),
                         _ShiftBar(
                           shift: shift,
+                          shiftKnown: _loaded(shiftAsync),
+                          shiftFailed: shiftAsync.hasError,
+                          onRetryShift: () =>
+                              ref.invalidate(currentShiftProvider),
                           canManage: canCreate,
                           blockedBy: stale.isEmpty ? null : stale.first,
                           onOpen: () => _openShift(context, ref),
@@ -228,18 +278,72 @@ class PaymentsScreen extends ConsumerWidget {
                             padding: EdgeInsets.symmetric(vertical: 24),
                             child: Center(child: CircularProgressIndicator()),
                           )
-                        else
+                        else ...[
                           _Report(
                             summary: summary,
                             expenses: expenses,
                             payments: items,
+                            shiftKnown: _loaded(shiftAsync),
+                            refundsKnown: _loaded(refundsAsync),
+                            withdrawalsKnown: _loaded(withdrawalsAsync),
+                            expensesKnown: _loaded(expensesAsync),
                           ),
+                          // Прочерк без слов принимают за поломку экрана —
+                          // говорим, чего ждём.
+                          if (failedSources.isEmpty &&
+                              pendingSources.isNotEmpty) ...[
+                            const SizedBox(height: 8),
+                            Text(
+                              'Ещё загружаются: '
+                              '${pendingSources.join(', ')}. Зависящие от '
+                              'них суммы пока показаны прочерком.',
+                              style: const TextStyle(
+                                fontSize: 12,
+                                color: AppColors.sub,
+                              ),
+                            ),
+                          ],
+                        ],
+                        // Сбой возвратов, изъятий, расходов или смены — своей
+                        // строкой с «Повторить», как у платежей: прочерки на
+                        // плитках сами по себе не объясняют, что не так и что
+                        // делать. Показывается и при упавших платежах — это
+                        // другие запросы.
+                        if (failedSources.isNotEmpty) ...[
+                          const SizedBox(height: 10),
+                          _InlineError(
+                            text:
+                                'Не загрузились данные кассы: '
+                                '${failedSources.join(', ')}. Зависящие от '
+                                'них суммы, в том числе «В кассе», показаны '
+                                'прочерком — это НЕ ноль; список операций '
+                                'кассы ниже может быть неполным. '
+                                '${friendlyError(firstSourceError)}',
+                            onRetry: () {
+                              if (shiftAsync.hasError) {
+                                ref.invalidate(currentShiftProvider);
+                              }
+                              if (refundsAsync.hasError) {
+                                ref.invalidate(todayRefundsProvider);
+                              }
+                              if (withdrawalsAsync.hasError) {
+                                ref.invalidate(todayWithdrawalsProvider);
+                              }
+                              if (expensesAsync.hasError) {
+                                ref.invalidate(todayExpensesProvider);
+                              }
+                            },
+                          ),
+                        ],
                         const SizedBox(height: 16),
                         const _SectionTitle('Платежи за сегодня'),
                         const SizedBox(height: 8),
                         // «Платежей не было» — только когда список
-                        // действительно загружен. Пустота при сбое — не ноль.
-                        if (payments.hasValue && items.isEmpty)
+                        // действительно загружен. Пустота при сбое — не ноль:
+                        // при ошибке поверх прежней пустой выдачи `hasValue`
+                        // остаётся истинным, и строка противоречила ошибке
+                        // над ней.
+                        if (_loaded(payments) && items.isEmpty)
                           const Padding(
                             padding: EdgeInsets.symmetric(vertical: 28),
                             child: Center(
@@ -347,25 +451,46 @@ class PaymentsScreen extends ConsumerWidget {
     final expenses = ref.read(todayExpensesProvider);
     final shift = ref.read(currentShiftProvider);
 
+    // `_loaded`, а не `hasValue`: упавший поток держит застывший прежний
+    // снимок, и закрытие смены считало бы по нему — при том что экран по
+    // этому же источнику показывает ошибку и прочерк.
     final missing = <String>[
-      if (!shift.hasValue) 'смена',
-      if (!payments.hasValue) 'платежи',
-      if (!refunds.hasValue) 'возвраты',
-      if (!withdrawals.hasValue) 'изъятия',
-      if (!expenses.hasValue) 'расходы',
+      if (!_loaded(shift)) 'смена',
+      if (!_loaded(payments)) 'платежи',
+      if (!_loaded(refunds)) 'возвраты',
+      if (!_loaded(withdrawals)) 'изъятия',
+      if (!_loaded(expenses)) 'расходы',
     ];
 
+    // Непрочитанное в сумму не идёт — так же, как на экране: отчёт и экран
+    // показывают одни и те же числа, а неполнота названа в [missing].
     return (
       summary: CashSummary.of(
         shift: shift.valueOrNull,
-        payments: payments.valueOrNull ?? const <Payment>[],
-        refunds: refunds.valueOrNull ?? const <Payment>[],
-        withdrawals: withdrawals.valueOrNull ?? const <CashWithdrawal>[],
-        expenses: expenses.valueOrNull ?? const <CashExpense>[],
+        payments: _loaded(payments) ? payments.requireValue : const <Payment>[],
+        refunds: _loaded(refunds) ? refunds.requireValue : const <Payment>[],
+        withdrawals: _loaded(withdrawals)
+            ? withdrawals.requireValue
+            : const <CashWithdrawal>[],
+        expenses: _loaded(expenses)
+            ? expenses.requireValue
+            : const <CashExpense>[],
       ),
       missing: missing,
     );
   }
+
+  /// Отказ закрыть смену по неполным данным — один текст до диалога и после.
+  static void _refuseIncompleteClose(
+    BuildContext context,
+    List<String> missing,
+  ) => _snack(
+    context,
+    'Не загрузились данные кассы: ${missing.join(', ')}. '
+    'Закрывать смену нельзя — ожидаемая сумма вышла бы неполной, а '
+    'разница записалась бы как недостача. Обновите экран.',
+    error: true,
+  );
 
   /// Закрывает смену ПРОШЛОГО дня.
   ///
@@ -461,6 +586,14 @@ class PaymentsScreen extends ConsumerWidget {
     CashShift shift,
     num expected,
   ) async {
+    // Отказ ещё ДО диалога: в окне закрытия «ожидается» стоит как точная
+    // сумма, и кассир пересчитывал бы ящик под число без непрочитанных
+    // возвратов или расходов — чтобы после пересчёта услышать отказ.
+    final before = _currentSummary(ref);
+    if (before.missing.isNotEmpty) {
+      _refuseIncompleteClose(context, before.missing);
+      return;
+    }
     // Разрыв фискализации считаем ДО диалога, чтобы кассир увидел его прежде,
     // чем начнёт пересчитывать деньги: привязать чеки ещё можно, а после
     // закрытия смены разрыв останется в её документе навсегда.
@@ -479,15 +612,7 @@ class PaymentsScreen extends ConsumerWidget {
     // смены необратимо, и недостача, посчитанная по неполным данным, станет
     // претензией к кассиру, которую нечем будет оспорить.
     if (current.missing.isNotEmpty) {
-      if (context.mounted) {
-        _snack(
-          context,
-          'Не загрузились данные кассы: ${current.missing.join(', ')}. '
-          'Закрывать смену нельзя — ожидаемая сумма вышла бы неполной, а '
-          'разница записалась бы как недостача. Обновите экран.',
-          error: true,
-        );
-      }
+      if (context.mounted) _refuseIncompleteClose(context, current.missing);
       return;
     }
     final fresh = current.summary;
@@ -772,75 +897,8 @@ class PaymentsScreen extends ConsumerWidget {
     }
   }
 
-  Future<void> _showReceipt(BuildContext context, Payment p) {
-    return showDialog<void>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Чек'),
-        content: SizedBox(
-          width: 340,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                p.patientName,
-                style: const TextStyle(
-                  fontWeight: FontWeight.w700,
-                  color: AppColors.ink,
-                ),
-              ),
-              const SizedBox(height: 8),
-              for (final it in p.items)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 4),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          it.qty > 1 ? '${it.service} ×${it.qty}' : it.service,
-                          style: const TextStyle(color: AppColors.sub),
-                        ),
-                      ),
-                      Text(_som(it.subtotal)),
-                    ],
-                  ),
-                ),
-              const Divider(height: 20),
-              Row(
-                children: [
-                  const Expanded(
-                    child: Text(
-                      'Итого',
-                      style: TextStyle(fontWeight: FontWeight.w700),
-                    ),
-                  ),
-                  Text(
-                    _som(p.total),
-                    style: const TextStyle(
-                      fontWeight: FontWeight.w700,
-                      color: AppColors.ink,
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 4),
-              Text(
-                p.methodLabel,
-                style: const TextStyle(color: AppColors.sub, fontSize: 12.5),
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Готово'),
-          ),
-        ],
-      ),
-    );
-  }
+  Future<void> _showReceipt(BuildContext context, Payment p) =>
+      showPaymentReceipt(context, p);
 }
 
 class _Report extends StatelessWidget {
@@ -848,10 +906,21 @@ class _Report extends StatelessWidget {
     required this.summary,
     required this.expenses,
     required this.payments,
+    required this.shiftKnown,
+    required this.refundsKnown,
+    required this.withdrawalsKnown,
+    required this.expensesKnown,
   });
 
   /// Единый расчёт кассы (приход, возвраты, изъятия, расходы, остаток в ящике).
   final CashSummary summary;
+
+  /// Прочитан ли каждый источник сводки. Непрочитанный вошёл в [summary]
+  /// пустым, поэтому его плитка — прочерк, а не «0 сом».
+  final bool shiftKnown;
+  final bool refundsKnown;
+  final bool withdrawalsKnown;
+  final bool expensesKnown;
 
   /// Расходы за период — списком, для разбивки по статьям.
   final List<CashExpense> expenses;
@@ -876,60 +945,65 @@ class _Report extends StatelessWidget {
     // Из той же сводки, что и «Собрано»: охват один (смена, если открыта).
     num byMethod(String m) => summary.incomeByMethod[m] ?? 0;
 
+    // Сумма по источнику, который не прочитан, — прочерк. Раньше здесь стоял
+    // «0 сом», а «В кассе» выходила завышенной на непрочитанные возвраты,
+    // изъятия и расходы — и выглядела точной суммой, по которой изымают.
+    String money(num v, bool known) => known ? _som(v) : '—';
+    // Остаток в ящике зависит от всего сразу: от смены (остаток на начало) и
+    // от каждого вычитаемого движения наличных.
+    final drawerKnown =
+        shiftKnown && refundsKnown && withdrawalsKnown && expensesKnown;
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        SizedBox(
-          height: 116,
-          child: Row(
-            children: [
-              Expanded(
-                child: KpiCard(
-                  icon: Icons.payments_outlined,
-                  value: _som(summary.grossIncome),
-                  label: 'Собрано сегодня',
-                  accent: true,
-                ),
+        // Сетка вместо ряда из пяти: на телефоне ряд сжимал карточки до ~64 px,
+        // и главную цифру смены было не прочесть.
+        LayoutBuilder(
+          builder: (context, c) {
+            final drawer = KpiCard(
+              icon: Icons.account_balance_wallet_outlined,
+              value: money(summary.inDrawer, drawerKnown),
+              // Без открытой смены остаток на начало неизвестен, поэтому это
+              // не «в кассе», а движение наличных за день — подписываем
+              // честно, чтобы цифру не читали как содержимое ящика. Смена не
+              // прочитана — открыта ли она, неизвестно; значение и так
+              // прочерк, а подпись — та, ради которой кассир сюда смотрит.
+              label: summary.hasOpenShift || !shiftKnown
+                  ? 'В кассе (наличные)'
+                  : 'Наличные за день',
+            );
+            final rest = <Widget>[
+              KpiCard(
+                icon: Icons.payments_outlined,
+                value: _som(summary.grossIncome),
+                label: 'Собрано сегодня',
+                accent: true,
               ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: KpiCard(
-                  icon: Icons.undo_outlined,
-                  value: _som(summary.refunds),
-                  label: 'Возвраты',
-                ),
+              KpiCard(
+                icon: Icons.undo_outlined,
+                value: money(summary.refunds, refundsKnown),
+                label: 'Возвраты',
               ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: KpiCard(
-                  icon: Icons.north_east,
-                  value: _som(summary.withdrawals),
-                  label: 'Изъято',
-                ),
+              KpiCard(
+                icon: Icons.north_east,
+                value: money(summary.withdrawals, withdrawalsKnown),
+                label: 'Изъято',
               ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: KpiCard(
-                  icon: Icons.shopping_cart_checkout,
-                  value: _som(summary.expenses),
-                  label: 'Расходы',
-                ),
+              KpiCard(
+                icon: Icons.shopping_cart_checkout,
+                value: money(summary.expenses, expensesKnown),
+                label: 'Расходы',
               ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: KpiCard(
-                  icon: Icons.account_balance_wallet_outlined,
-                  value: _som(summary.inDrawer),
-                  // Без открытой смены остаток на начало неизвестен, поэтому это
-                  // не «в кассе», а движение наличных за день — подписываем
-                  // честно, чтобы цифру не читали как содержимое ящика.
-                  label: summary.hasOpenShift
-                      ? 'В кассе (наличные)'
-                      : 'Наличные за день',
-                ),
-              ),
-            ],
-          ),
+            ];
+            // На узком экране плитки идут в три ряда, и последняя оказывается
+            // ниже края экрана. «В кассе» — то, ради чего кассир смотрит на
+            // этот блок перед изъятием и закрытием смены, поэтому она первой.
+            final narrow = c.maxWidth < 600;
+            return KpiGrid(
+              cards: narrow ? [drawer, ...rest] : [...rest, drawer],
+            );
+          },
         ),
         const SizedBox(height: 10),
         Wrap(
@@ -1155,6 +1229,13 @@ class _PaymentTile extends StatelessWidget {
 }
 
 /// Сумма в том виде, в каком её ждёт поле ввода: целые — без хвоста «.0».
+/// Подписи чипов «весь итог одним способом» в окне «Новый платёж».
+const Map<String, String> _kPayAllLabels = <String, String>{
+  kPayCash: 'Всё наличными',
+  kPayCard: 'Всё картой',
+  kPayTransfer: 'Всё переводом',
+};
+
 String _moneyText(num v) =>
     v == v.truncateToDouble() ? v.toInt().toString() : v.toString();
 
@@ -1291,6 +1372,13 @@ class _FiscalNumberDialogState extends State<_FiscalNumberDialog> {
     super.dispose();
   }
 
+  // Одна точка отправки для кнопки и Enter. Раньше Enter в поле не делал
+  // ничего, и кассир после набора номера тянулся к мышке за «Привязать».
+  void _submit() {
+    if (!_formKey.currentState!.validate()) return;
+    Navigator.pop(context, _number.text.trim());
+  }
+
   @override
   Widget build(BuildContext context) {
     final p = widget.payment;
@@ -1316,6 +1404,9 @@ class _FiscalNumberDialogState extends State<_FiscalNumberDialog> {
                 controller: _number,
                 autofocus: true,
                 maxLength: kFiscalNumberMaxLength,
+                textInputAction: TextInputAction.done,
+                onEditingComplete: () {},
+                onFieldSubmitted: (_) => _submit(),
                 decoration: const InputDecoration(
                   labelText: 'Номер чека',
                   hintText: 'как напечатан на чеке ККМ',
@@ -1340,13 +1431,7 @@ class _FiscalNumberDialogState extends State<_FiscalNumberDialog> {
           onPressed: () => Navigator.pop(context),
           child: const Text('Отмена'),
         ),
-        FilledButton(
-          onPressed: () {
-            if (!_formKey.currentState!.validate()) return;
-            Navigator.pop(context, _number.text.trim());
-          },
-          child: const Text('Привязать'),
-        ),
+        FilledButton(onPressed: _submit, child: const Text('Привязать')),
       ],
     );
   }
@@ -1470,6 +1555,9 @@ String _dmyShort(String iso) {
 class _ShiftBar extends StatelessWidget {
   const _ShiftBar({
     required this.shift,
+    required this.shiftKnown,
+    required this.shiftFailed,
+    required this.onRetryShift,
     required this.canManage,
     required this.onOpen,
     required this.onWithdraw,
@@ -1479,6 +1567,14 @@ class _ShiftBar extends StatelessWidget {
   });
 
   final CashShift? shift;
+
+  /// Смена прочитана и поток не в ошибке. Без этого `shift == null` значит
+  /// не «смена не открыта», а «неизвестно».
+  final bool shiftKnown;
+
+  /// Поток смены упал (иначе — ещё не пришла первая выдача).
+  final bool shiftFailed;
+  final VoidCallback onRetryShift;
   final bool canManage;
 
   /// Незакрытая смена прошлого дня, из-за которой новую открыть нельзя.
@@ -1491,6 +1587,40 @@ class _ShiftBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final s = shift;
+    if (s == null && !shiftKnown) {
+      // Смена не прочитана. Раньше сбой потока (и первые мгновения загрузки)
+      // выглядел как «Смена не открыта» с кнопкой «Открыть смену» — при
+      // открытой смене это неправда, и кассир шёл открывать её заново.
+      // Кнопку открытия здесь не даём: открыта ли смена, неизвестно.
+      return AppCard(
+        padding: const EdgeInsets.all(14),
+        child: Row(
+          children: [
+            Icon(
+              shiftFailed ? Icons.cloud_off_outlined : Icons.hourglass_empty,
+              color: shiftFailed ? AppColors.red : AppColors.muted,
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                shiftFailed
+                    ? 'Смена не загрузилась — открыта ли она, неизвестно.'
+                    : 'Загружаем смену…',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  color: shiftFailed ? AppColors.red : AppColors.sub,
+                ),
+              ),
+            ),
+            if (shiftFailed)
+              TextButton(
+                onPressed: onRetryShift,
+                child: const Text('Повторить'),
+              ),
+          ],
+        ),
+      );
+    }
     if (s == null) {
       // Смена не открыта.
       return AppCard(
@@ -2328,12 +2458,46 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
   bool _searching = false;
   bool _showSuggestions = false;
 
+  /// Поиск упал (нет связи, отказ сервера). Пустой список при этом — НЕ
+  /// «карты нет»: раньше сбой показывался как «Карта не найдена — оплата без
+  /// карты», и кассир проводил платёж мимо существующей карты.
+  bool _searchFailed = false;
+
+  /// Совпадений больше показанных восьми.
+  bool _searchTruncated = false;
+
+  /// Проверены не все однофамильцы — пустой список не значит «карты нет».
+  bool _searchScanIncomplete = false;
+
+  /// Запрос короче минимума — поиск не выполнялся.
+  bool _searchTooShort = false;
+
+  /// Номер последнего запущенного поиска. Ответ на устаревший запрос (кассир
+  /// успел допечатать) отбрасывается, иначе медленный ответ на «Ив» затирал
+  /// бы уже показанный ответ на «Иванов».
+  int _searchSeq = 0;
+
+  /// Запрос (обрезанный), ответ на который сейчас лежит в [_suggestions].
+  ///
+  /// Номер поиска отсекает устаревший ответ, но не устаревший СПИСОК: когда
+  /// ответ на Enter отброшен (кассир нажал Enter второй раз), в списке
+  /// остаётся выдача прошлого запроса — например, единственная «Жунусова» на
+  /// «Жу» при набранном «Жумабаев». Enter выбирал её автоматически, и платёж,
+  /// который нельзя удалить, уходил на чужую карту. Автовыбор теперь только
+  /// при совпадении этого поля с отправленным запросом.
+  String? _suggestionsFor;
+
   // ── Разбивка оплаты (наличные / карта / перевод) ──────────────────────────
   final _cash = TextEditingController();
   final _card = TextEditingController();
   final _transfer = TextEditingController();
   // Кассир правил суммы вручную — не переустанавливаем дефолт при смене итога.
   bool _splitTouched = false;
+
+  /// Каким способом по умолчанию платится весь итог, пока суммы не правили
+  /// руками. Начальное значение — последний способ этой сессии: раньше вся
+  /// сумма всегда стояла в «Наличных», и для оплаты картой её стирали руками.
+  String _defaultMethod = kPayCash;
 
   num get _total => _items.fold<num>(0, (s, i) => s + i.subtotal);
   num get _discountTotal => _items.fold<num>(0, (s, i) => s + i.discount);
@@ -2389,6 +2553,8 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
   @override
   void initState() {
     super.initState();
+    final last = ref.read(lastPayMethodProvider);
+    _defaultMethod = kPayMethods.contains(last) ? last : kPayCash;
     _syncDefaultSplit();
   }
 
@@ -2421,30 +2587,99 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
     );
   }
 
-  /// Ищет сохранённые карты по ФИО / № карты / телефону (до 8 совпадений).
+  /// Ищет карты по ФИО / № карты / телефону (до 8 совпадений) серверным поиском.
+  ///
+  /// Раньше здесь стоял `list()`: он скачивал последние 2000 карт при каждой
+  /// паузе в наборе (на телефоне — секунды) и не видел карт старше них.
+  /// `search()` идёт по индексу всей картотеки и честно говорит, когда показал
+  /// не всё или проверил не всех.
   Future<void> _runSearch(String q) async {
+    final seq = ++_searchSeq;
     final needle = q.trim();
     if (needle.isEmpty) {
       if (mounted) {
         setState(() {
           _suggestions = const <Patient>[];
+          _suggestionsFor = needle;
           _searching = false;
+          _searchFailed = false;
+          _searchTruncated = false;
+          _searchScanIncomplete = false;
+          _searchTooShort = false;
         });
       }
       return;
     }
     setState(() => _searching = true);
     try {
-      final page = await ref
+      final res = await ref
           .read(patientsRepositoryProvider)
-          .list(q: needle, limit: 8);
-      if (mounted) setState(() => _suggestions = page.items);
+          .search(query: needle, limit: 8);
+      if (!mounted || seq != _searchSeq) return;
+      setState(() {
+        _suggestions = res.items;
+        _suggestionsFor = needle;
+        _searchFailed = false;
+        _searchTruncated = res.truncated;
+        _searchScanIncomplete = res.scanIncomplete;
+        _searchTooShort = res.tooShort;
+      });
     } catch (_) {
-      if (mounted) setState(() => _suggestions = const <Patient>[]);
+      if (!mounted || seq != _searchSeq) return;
+      setState(() {
+        _suggestions = const <Patient>[];
+        _suggestionsFor = needle;
+        _searchFailed = true;
+        _searchTruncated = false;
+        _searchScanIncomplete = false;
+        _searchTooShort = false;
+      });
     } finally {
-      if (mounted) setState(() => _searching = false);
+      if (mounted && seq == _searchSeq) setState(() => _searching = false);
     }
   }
+
+  /// Enter в поле пациента: единственное совпадение выбирается сразу.
+  ///
+  /// Только когда совпадение действительно единственное: при усечённом списке
+  /// или неполной проверке «одна строка» не значит «один такой пациент», и
+  /// Enter привязал бы платёж к однофамильцу.
+  Future<void> _onNameSubmitted(String v) async {
+    if (_patientId != null) return;
+    _searchDebounce?.cancel();
+    await _runSearch(v);
+    // Пока шёл поиск, кассир мог допечатать: список уже не про этот запрос.
+    if (!mounted || _patientId != null || _name.text != v) return;
+    // Текст тот же, но список может быть выдачей ДРУГОГО запроса: ответ на
+    // этот Enter отброшен (кассир нажал Enter ещё раз), а на экране осталась
+    // прошлая выдача. Выбирать из неё нельзя — см. [_suggestionsFor].
+    if (_suggestionsFor != v.trim()) return;
+    // Пока часть карт вне поискового индекса (или это не удалось проверить),
+    // единственная строка — не обязательно единственный такой пациент:
+    // однофамилец без индекса в выдачу не попал. Платёж не удаляется, поэтому
+    // тогда карту выбирают тапом, глядя на номер и дату рождения.
+    final allIndexed = ref.read(unindexedCountProvider).valueOrNull == 0;
+    if (_suggestions.length == 1 &&
+        allIndexed &&
+        !_searchFailed &&
+        !_searchTruncated &&
+        !_searchScanIncomplete) {
+      _selectPatient(_suggestions.first);
+    }
+  }
+
+  /// Сколько карт картотеки ещё вне поискового индекса.
+  ///
+  /// Такие карты поиск по ФИО и телефону не находит, а по № карты находит
+  /// (номер ищется точным запросом, мимо индекса). Касса единственная из окон
+  /// поиска не читала этот счётчик и на пустой ответ писала «Карта не
+  /// найдена — оплата без карты». Индекс после смены его версии достраивает
+  /// только сотрудник с правом править карты, у кассира такого права нет, —
+  /// и платёж, который нельзя удалить, уходил мимо существующей карты.
+  ///
+  /// Читается в build, чтобы подсчёт жил всё время, пока открыто окно, а не
+  /// запускался заново на каждое появление панели.
+  AsyncValue<int?> get _unindexed => ref.watch(unindexedCountProvider);
 
   /// Привязывает выбранную карту: patientId + № карты + подставляет ФИО.
   void _selectPatient(Patient p) {
@@ -2454,6 +2689,7 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
       _mrn = p.mrn;
       _name.text = p.fullName;
       _suggestions = const <Patient>[];
+      _suggestionsFor = null;
       _showSuggestions = false;
       _searching = false;
     });
@@ -2461,10 +2697,10 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
 
   /// Резервный путь: полноэкранный диалог поиска карты.
   Future<void> _pickPatient() async {
-    final patient = await showDialog<Patient>(
-      context: context,
-      builder: (_) => const _PatientPickerDialog(),
-    );
+    // Общее окно поиска (core/widgets/patient_search.dart): оно отличает сбой
+    // связи от «не найдено» и ищет и по номеру карты. Своё окно Кассы было
+    // его копией и расходилось с ним при каждой правке.
+    final patient = await pickPatient(context);
     if (!mounted || patient == null) return;
     _selectPatient(patient);
   }
@@ -2477,21 +2713,21 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
   // ── Услуги ──────────────────────────────────────────────────────────────────
 
   Future<void> _addFromCatalog() async {
-    final chosen = await showDialog<ServiceItem>(
+    // Несколько позиций за одно открытие: пациенту с пятью анализами окно
+    // раньше открывали и листали пять раз.
+    final chosen = await showDialog<List<ServiceItem>>(
       context: context,
       builder: (_) => const _ServicePickerDialog(),
     );
-    if (!mounted || chosen == null) return;
+    if (!mounted || chosen == null || chosen.isEmpty) return;
     setState(() {
       // service_id обязателен для позиции ИЗ ПРАЙСА: по нему считается выручка
       // по услугам, и он переживает переименование позиции.
-      _items.add(
-        PaymentItem(
-          serviceId: chosen.id,
-          service: chosen.name,
-          price: chosen.price,
-        ),
-      );
+      for (final c in chosen) {
+        _items.add(
+          PaymentItem(serviceId: c.id, service: c.name, price: c.price),
+        );
+      }
       _syncDefaultSplit();
     });
   }
@@ -2524,17 +2760,55 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
 
   // ── Разбивка оплаты ─────────────────────────────────────────────────────────
 
-  /// Пока кассир не трогал разбивку — держим наличные = итог (карта/перевод
-  /// пустые). Единый метод после любых изменений списка услуг.
+  /// Пока кассир не трогал разбивку — весь итог в способе по умолчанию
+  /// ([_defaultMethod]), остальные поля пустые. Единый метод после любых
+  /// изменений списка услуг.
   void _syncDefaultSplit() {
     if (_splitTouched) return;
-    _cash.text = _total > 0 ? _moneyInput(_total) : '';
-    _card.text = '';
-    _transfer.text = '';
+    final all = _total > 0 ? _moneyInput(_total) : '';
+    _cash.text = _defaultMethod == kPayCash ? all : '';
+    _card.text = _defaultMethod == kPayCard ? all : '';
+    _transfer.text = _defaultMethod == kPayTransfer ? all : '';
   }
 
-  /// Правка «Наличные»/«Перевод»: остаток от итога автоматически идёт на «Карту».
-  void _onCashOrTransferChanged(String _) {
+  /// Чип «Всё картой» и т.п.: весь итог одним способом.
+  ///
+  /// Сбрасывает «правили руками» и делает способ умолчанием: если после чипа
+  /// добавят ещё услугу, сумма пойдёт за итогом в тот же способ, а не
+  /// останется прежней с красным «Остаток».
+  void _payAllBy(String method) => setState(() {
+    _defaultMethod = method;
+    _splitTouched = false;
+    _syncDefaultSplit();
+  });
+
+  /// Весь итог сейчас лежит в одном способе [method].
+  bool _isAllBy(String method) {
+    if (!_splitTouched) return _defaultMethod == method;
+    final e = _splitEntries;
+    return e.length == 1 &&
+        e.containsKey(method) &&
+        sameMoney(_distributed, _total);
+  }
+
+  /// Правка «Наличные»/«Перевод» ([edited] — какое из полей правят): остаток
+  /// от итога автоматически идёт на «Карту».
+  void _onCashOrTransferChanged(TextEditingController edited) {
+    // Первая ручная правка: нетронутый дефолт стоит в ДРУГОМ поле — убираем
+    // его. Способ по умолчанию берётся из последней оплаты (его выставляют и
+    // Регистратура, и Долги), и при дефолте «перевод» весь итог лежал в
+    // «Переводе». Кассир по подсказке вводил 500 наличными — и вместо
+    // «остаток на карту» получал «Перебор!» (1500 / 1000) и выключенную
+    // «Провести», пока сам не находил и не стирал «Перевод». Дефолт «карта»
+    // чистить не нужно: «Карта» и так пересчитывается ниже.
+    if (!_splitTouched) {
+      final holder = switch (_defaultMethod) {
+        kPayCash => _cash,
+        kPayTransfer => _transfer,
+        _ => null,
+      };
+      if (holder != null && !identical(holder, edited)) holder.text = '';
+    }
     _splitTouched = true;
     final rest = _total - _cashAmt - _transferAmt;
     // Программная установка .text не вызывает onChanged «Карты» — рекурсии нет.
@@ -2660,6 +2934,9 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
                 )
                 .toList();
 
+      // Контроллер способа — до ожидания: окно могут закрыть, пока идёт
+      // проведение, и ref после этого читать уже нельзя.
+      final lastMethod = ref.read(lastPayMethodProvider.notifier);
       final payment = await ref
           .read(paymentsRepositoryProvider)
           .create(
@@ -2672,6 +2949,9 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
             splits: splits,
             note: _note.text,
           );
+      // Запоминаем способ только для оплаты одним способом и только после
+      // проведения: смешанная разбивка — частный случай, а не привычка кассы.
+      if (method != kPayMixed) lastMethod.state = method;
       if (mounted) Navigator.pop(context, payment);
     } on WriteNotConfirmed catch (e) {
       // Диалог, а не всплывающая подсказка: сообщение длинное, важное и
@@ -2713,6 +2993,7 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final unindexed = _unindexed;
     return AlertDialog(
       title: const Text('Новый платёж'),
       content: SizedBox(
@@ -2730,8 +3011,14 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
                   Expanded(
                     child: TextField(
                       controller: _name,
+                      // Окно открывается ради пациента: раньше курсор был
+                      // нигде, и кассир сначала тянулся к мышке.
+                      autofocus: true,
                       textCapitalization: TextCapitalization.words,
+                      textInputAction: TextInputAction.search,
                       onChanged: _onNameChanged,
+                      onEditingComplete: () {},
+                      onSubmitted: _onNameSubmitted,
                       decoration: InputDecoration(
                         labelText: 'Пациент (ФИО / № карты / телефон)',
                         isDense: true,
@@ -2757,7 +3044,7 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
                   ),
                 ],
               ),
-              _buildSuggestions(),
+              _buildSuggestions(unindexed),
               const SizedBox(height: 14),
               // Строки услуг.
               Row(
@@ -2864,27 +3151,60 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
                 style: TextStyle(color: AppColors.sub, fontSize: 12),
               ),
               const SizedBox(height: 10),
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
+              // Одним нажатием — весь итог одним способом. Раньше для оплаты
+              // картой сумму стирали из «Наличных» и вписывали в «Карту», а
+              // для перевода — ещё и набирали заново.
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
                 children: [
-                  Expanded(
-                    child: _amountField(
+                  for (final m in kPayMethods)
+                    ChoiceChip(
+                      label: Text(_kPayAllLabels[m] ?? m),
+                      selected: _isAllBy(m),
+                      onSelected: (_) => _payAllBy(m),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              LayoutBuilder(
+                builder: (context, c) {
+                  final fields = <Widget>[
+                    _amountField(
                       _cash,
                       'Наличные',
-                      _onCashOrTransferChanged,
+                      (_) => _onCashOrTransferChanged(_cash),
                     ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(child: _amountField(_card, 'Карта', _onCardChanged)),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: _amountField(
+                    _amountField(_card, 'Карта', _onCardChanged),
+                    _amountField(
                       _transfer,
                       'Перевод',
-                      _onCashOrTransferChanged,
+                      (_) => _onCashOrTransferChanged(_transfer),
                     ),
-                  ),
-                ],
+                  ];
+                  // На телефоне три поля в ряд — по ~70 px, сумма в них не
+                  // читается. Узко — ставим столбиком.
+                  if (c.maxWidth < 360) {
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        for (var i = 0; i < fields.length; i++) ...[
+                          if (i > 0) const SizedBox(height: 8),
+                          fields[i],
+                        ],
+                      ],
+                    );
+                  }
+                  return Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      for (var i = 0; i < fields.length; i++) ...[
+                        if (i > 0) const SizedBox(width: 8),
+                        Expanded(child: fields[i]),
+                      ],
+                    ],
+                  );
+                },
               ),
               const SizedBox(height: 10),
               _distributionLine(),
@@ -3117,12 +3437,26 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
 
   /// Панель совпадений под полем ФИО: карты из картотеки по мере ввода. Скрыта,
   /// когда карта уже выбрана или строка поиска пуста.
-  Widget _buildSuggestions() {
+  ///
+  /// [unindexed] — сколько карт вне поискового индекса (см. [_unindexed]).
+  Widget _buildSuggestions(AsyncValue<int?> unindexed) {
     if (_patientId != null || !_showSuggestions) return const SizedBox.shrink();
     if (_name.text.trim().isEmpty) return const SizedBox.shrink();
 
+    final missing = unindexed.valueOrNull;
+    // Подсчёт ещё идёт — выводов о полноте не делаем ни в какую сторону.
+    final indexCheckPending =
+        missing == null && unindexed.isLoading && !unindexed.hasError;
+    // Подсчёт не удался: без связи агрегатный count() не работает, хотя сам
+    // поиск из кэша отвечает «пусто» без ошибки. Незнание — не ноль.
+    final indexCheckFailed = missing == null && !indexCheckPending;
+    // Ответ в списке относится к другому тексту: кассир допечатал, а дебаунс
+    // ещё не отработал. Раньше в эти 300 мс висело «Карта не найдена» от
+    // прошлого запроса — утверждение о том, что ещё не искали.
+    final stale = _suggestionsFor != _name.text.trim();
+
     final Widget body;
-    if (_searching && _suggestions.isEmpty) {
+    if ((_searching || stale) && _suggestions.isEmpty) {
       body = const Padding(
         padding: EdgeInsets.all(12),
         child: Center(
@@ -3134,11 +3468,69 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
         ),
       );
     } else if (_suggestions.isEmpty) {
-      body = const Padding(
-        padding: EdgeInsets.all(12),
-        child: Text(
-          'Карта не найдена — оплата без карты',
-          style: TextStyle(color: AppColors.sub, fontSize: 12.5),
+      // «Карта не найдена» — утверждение о картотеке, и право его сделать есть
+      // только после поиска, который действительно прошёл везде. Сбой связи и
+      // неполная проверка раньше показывались этой же строкой, и платёж
+      // проводили без карты, которая на самом деле была.
+      //
+      // Неиндексированные карты — вторая такая дыра: поиск по ФИО их не
+      // видит вовсе, и пустой ответ при них ничего не говорит о картотеке.
+      // Поэтому «Карта не найдена» — только когда известно, что ВСЕ карты в
+      // индексе (`== 0`, а не «не больше нуля»: `null` — это незнание).
+      final String text;
+      final Color color;
+      var offerRecheck = false;
+      if (_searchFailed) {
+        text =
+            'Поиск не удался — проверьте связь. Карта могла не найтись '
+            'из-за сбоя: повторите или нажмите «Найти карту».';
+        color = AppColors.red;
+      } else if (_searchTooShort) {
+        text = 'Введите не менее двух символов.';
+        color = AppColors.sub;
+      } else if (_searchScanIncomplete) {
+        // Не только «много однофамильцев»: ответ из кэша без связи тоже
+        // помечается неполным, поэтому совет — общий.
+        text =
+            'Среди проверенных совпадений нет — но проверены не все. '
+            'Уточните запрос: имя, цифры телефона или № карты.';
+        color = AppColors.amber;
+      } else if (missing != null && missing > 0) {
+        text =
+            'Среди проверенных совпадений нет — но ещё $missing карт не '
+            'видны поиску по ФИО и телефону. Уточните № карты: по номеру '
+            'находятся все.';
+        color = AppColors.amber;
+      } else if (indexCheckPending) {
+        text = 'Совпадений нет — проверяем, все ли карты видны поиску…';
+        color = AppColors.sub;
+      } else if (indexCheckFailed) {
+        text =
+            'Среди проверенных совпадений нет — но проверить, все ли карты '
+            'видны поиску, не удалось. Уточните № карты: по номеру находятся '
+            'все.';
+        color = AppColors.amber;
+        offerRecheck = true;
+      } else {
+        text = 'Карта не найдена — оплата без карты';
+        color = AppColors.sub;
+      }
+      body = Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(text, style: TextStyle(color: color, fontSize: 12.5)),
+            // Без повтора панель застревала бы на «проверить не удалось» до
+            // закрытия окна, даже когда связь уже вернулась.
+            if (offerRecheck)
+              TextButton.icon(
+                onPressed: () => ref.invalidate(unindexedCountProvider),
+                icon: const Icon(Icons.refresh, size: 16),
+                label: const Text('Проверить снова'),
+              ),
+          ],
         ),
       );
     } else {
@@ -3174,6 +3566,32 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
       );
     }
 
+    // Пояснение под непустым списком: показали не всё или проверили не всех.
+    // «Искали не везде» важнее, поэтому идёт первым.
+    final String? notice;
+    var noticeColor = AppColors.amber;
+    if (_suggestions.isEmpty) {
+      notice = null;
+    } else if (_searchScanIncomplete) {
+      notice =
+          'Проверены не все карты — нужной может не быть в списке. Уточните '
+          'запрос: имя, цифры телефона или № карты.';
+      noticeColor = AppColors.red;
+    } else if (missing != null && missing > 0) {
+      notice =
+          'Ещё $missing карт не видны поиску по ФИО и телефону — нужной может '
+          'не быть в списке. По № карты находятся все.';
+      noticeColor = AppColors.red;
+    } else if (_searchTruncated) {
+      notice = 'Показаны первые 8 — совпадений больше. Уточните запрос.';
+    } else if (indexCheckFailed) {
+      notice =
+          'Не удалось проверить, все ли карты видны поиску, — список может '
+          'быть неполным.';
+    } else {
+      notice = null;
+    }
+
     return Container(
       margin: const EdgeInsets.only(top: 6),
       decoration: BoxDecoration(
@@ -3182,28 +3600,114 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
         border: Border.all(color: AppColors.line),
       ),
       clipBehavior: Clip.antiAlias,
-      child: body,
+      child: notice == null
+          ? body
+          : Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                body,
+                const Divider(height: 1),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+                  child: Text(
+                    notice,
+                    style: TextStyle(fontSize: 12, color: noticeColor),
+                  ),
+                ),
+              ],
+            ),
     );
   }
 }
 
-/// Диалог выбора услуги из активного прайса.
-class _ServicePickerDialog extends ConsumerWidget {
+/// Выбор услуг из активного прайса: поиск и несколько позиций за раз.
+///
+/// Раньше это был длинный список без поиска в окошке 380 px, и после выбора
+/// окно закрывалось: пациенту с пятью анализами его открывали и листали пять
+/// раз. Теперь тап отмечает строку, окно остаётся, «Добавить (N)» возвращает
+/// все отмеченные. Возвращает `List<ServiceItem>` в порядке отметки.
+class _ServicePickerDialog extends ConsumerStatefulWidget {
   const _ServicePickerDialog();
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<_ServicePickerDialog> createState() =>
+      _ServicePickerDialogState();
+}
+
+class _ServicePickerDialogState extends ConsumerState<_ServicePickerDialog> {
+  final _q = TextEditingController();
+
+  /// Отмеченные услуги в порядке отметки — в этом порядке они встанут в чек.
+  final List<ServiceItem> _picked = <ServiceItem>[];
+
+  @override
+  void dispose() {
+    _q.dispose();
+    super.dispose();
+  }
+
+  bool _isPicked(ServiceItem s) => _picked.any((x) => x.id == s.id);
+
+  void _toggle(ServiceItem s) => setState(() {
+    if (_isPicked(s)) {
+      _picked.removeWhere((x) => x.id == s.id);
+    } else {
+      _picked.add(s);
+    }
+  });
+
+  /// Фильтр по названию и категории. Прайс загружен целиком, поэтому пустой
+  /// результат здесь — честный ответ, но только при сравнении в одном виде.
+  ///
+  /// РАНЬШЕ сравнивали `toLowerCase().contains`: «печен» не находил
+  /// «Печёночные пробы», и окно уверенно писало «в прайсе нет», хотя услуга
+  /// там была. Теперь обе стороны проходят [normalizeForSearch] — ё и
+  /// кыргызские буквы сводятся так же, как в поиске пациентов.
+  List<ServiceItem> _filter(List<ServiceItem> all) {
+    final q = normalizeForSearch(_q.text);
+    if (q.isEmpty) return all;
+    return all
+        .where(
+          (s) =>
+              normalizeForSearch(s.name).contains(q) ||
+              normalizeForSearch(s.category ?? '').contains(q),
+        )
+        .toList();
+  }
+
+  void _done() => Navigator.pop(context, List<ServiceItem>.of(_picked));
+
+  /// Enter в поиске: единственное совпадение отмечается, поле очищается под
+  /// следующую услугу. Пустое поле и уже отмеченные позиции — «Добавить».
+  void _onSubmitted(List<ServiceItem> all) {
+    final q = _q.text.trim();
+    if (q.isEmpty) {
+      if (_picked.isNotEmpty) _done();
+      return;
+    }
+    final found = _filter(all);
+    if (found.length == 1) {
+      setState(() {
+        if (!_isPicked(found.first)) _picked.add(found.first);
+        _q.clear();
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final services = ref.watch(activeServicesProvider);
     return AlertDialog(
-      title: const Text('Выберите услугу'),
+      title: const Text('Выберите услуги'),
       content: SizedBox(
-        width: 360,
-        height: 380,
+        width: 400,
+        height: 460,
         child: AsyncValueWidget<List<ServiceItem>>(
           value: services,
           onRetry: () => ref.invalidate(activeServicesProvider),
-          builder: (items) {
-            if (items.isEmpty) {
+          builder: (all) {
+            if (all.isEmpty) {
               return const Center(
                 child: Text(
                   'Прайс-лист пуст. Добавьте услуги в «Прайс-лист».',
@@ -3212,22 +3716,78 @@ class _ServicePickerDialog extends ConsumerWidget {
                 ),
               );
             }
-            return ListView.separated(
-              itemCount: items.length,
-              separatorBuilder: (_, _) => const Divider(height: 1),
-              itemBuilder: (_, i) {
-                final s = items[i];
-                return ListTile(
-                  dense: true,
-                  title: Text(s.name),
-                  subtitle: s.category != null ? Text(s.category!) : null,
-                  trailing: Text(
-                    _som(s.price),
-                    style: const TextStyle(fontWeight: FontWeight.w700),
+            final items = _filter(all);
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                TextField(
+                  controller: _q,
+                  autofocus: true,
+                  textInputAction: TextInputAction.done,
+                  // Фокус остаётся в поле после Enter — сразу печатают
+                  // следующую услугу.
+                  onEditingComplete: () {},
+                  onChanged: (_) => setState(() {}),
+                  onSubmitted: (_) => _onSubmitted(all),
+                  decoration: InputDecoration(
+                    prefixIcon: const Icon(Icons.search),
+                    hintText: 'Название или категория',
+                    isDense: true,
+                    suffixIcon: _q.text.isEmpty
+                        ? null
+                        : IconButton(
+                            tooltip: 'Очистить',
+                            icon: const Icon(Icons.close, size: 18),
+                            onPressed: () => setState(_q.clear),
+                          ),
                   ),
-                  onTap: () => Navigator.pop(context, s),
-                );
-              },
+                ),
+                const SizedBox(height: 8),
+                Expanded(
+                  child: items.isEmpty
+                      ? Center(
+                          // «Действующем»: снятые с прайса услуги сюда не
+                          // загружаются, и сказать «в прайсе нет» про них
+                          // было бы неправдой.
+                          child: Text(
+                            'В действующем прайсе нет услуг по запросу '
+                            '«${_q.text.trim()}». Если её там и нет, закройте '
+                            'окно и нажмите «Своя».',
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(color: AppColors.sub),
+                          ),
+                        )
+                      : ListView.separated(
+                          itemCount: items.length,
+                          separatorBuilder: (_, _) => const Divider(height: 1),
+                          itemBuilder: (_, i) {
+                            final s = items[i];
+                            final picked = _isPicked(s);
+                            return ListTile(
+                              dense: true,
+                              selected: picked,
+                              leading: Icon(
+                                picked
+                                    ? Icons.check_box
+                                    : Icons.check_box_outline_blank,
+                                color: picked ? AppColors.accent : null,
+                              ),
+                              title: Text(s.name),
+                              subtitle: s.category != null
+                                  ? Text(s.category!)
+                                  : null,
+                              trailing: Text(
+                                _som(s.price),
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                              onTap: () => _toggle(s),
+                            );
+                          },
+                        ),
+                ),
+              ],
             );
           },
         ),
@@ -3235,7 +3795,13 @@ class _ServicePickerDialog extends ConsumerWidget {
       actions: [
         TextButton(
           onPressed: () => Navigator.pop(context),
-          child: const Text('Закрыть'),
+          child: const Text('Отмена'),
+        ),
+        FilledButton(
+          onPressed: _picked.isEmpty ? null : _done,
+          child: Text(
+            _picked.isEmpty ? 'Добавить' : 'Добавить (${_picked.length})',
+          ),
         ),
       ],
     );
@@ -3322,114 +3888,6 @@ class _CustomLineDialogState extends State<_CustomLineDialog> {
             );
           },
           child: const Text('Добавить'),
-        ),
-      ],
-    );
-  }
-}
-
-/// Диалог поиска пациента по картотеке (ФИО / № карты / телефон).
-class _PatientPickerDialog extends ConsumerStatefulWidget {
-  const _PatientPickerDialog();
-
-  @override
-  ConsumerState<_PatientPickerDialog> createState() =>
-      _PatientPickerDialogState();
-}
-
-class _PatientPickerDialogState extends ConsumerState<_PatientPickerDialog> {
-  final _q = TextEditingController();
-  List<Patient> _results = const <Patient>[];
-  bool _loading = false;
-  Timer? _debounce;
-
-  @override
-  void dispose() {
-    _debounce?.cancel();
-    _q.dispose();
-    super.dispose();
-  }
-
-  // Дебаунс: поиск бьёт большой запрос по картотеке, поэтому не на каждый
-  // символ, а через 350 мс после остановки ввода.
-  void _onChanged(String q) {
-    _debounce?.cancel();
-    _debounce = Timer(const Duration(milliseconds: 350), () => _search(q));
-  }
-
-  Future<void> _search(String q) async {
-    if (q.trim().isEmpty) {
-      setState(() => _results = const <Patient>[]);
-      return;
-    }
-    setState(() => _loading = true);
-    try {
-      final page = await ref
-          .read(patientsRepositoryProvider)
-          .list(q: q, limit: 8);
-      if (mounted) setState(() => _results = page.items);
-    } catch (_) {
-      if (mounted) setState(() => _results = const <Patient>[]);
-    } finally {
-      if (mounted) setState(() => _loading = false);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return AlertDialog(
-      title: const Text('Найти пациента'),
-      content: SizedBox(
-        width: 380,
-        height: 380,
-        child: Column(
-          children: [
-            TextField(
-              controller: _q,
-              autofocus: true,
-              decoration: const InputDecoration(
-                labelText: 'ФИО / № карты / телефон',
-                isDense: true,
-                prefixIcon: Icon(Icons.search),
-              ),
-              onChanged: _onChanged,
-            ),
-            const SizedBox(height: 8),
-            Expanded(
-              child: _loading
-                  ? const Center(child: CircularProgressIndicator())
-                  : _results.isEmpty
-                  ? const Center(
-                      child: Text(
-                        'Введите запрос для поиска',
-                        style: TextStyle(color: AppColors.sub),
-                      ),
-                    )
-                  : ListView.separated(
-                      itemCount: _results.length,
-                      separatorBuilder: (_, _) => const Divider(height: 1),
-                      itemBuilder: (_, i) {
-                        final p = _results[i];
-                        return ListTile(
-                          dense: true,
-                          leading: InitialsAvatar(p.initials, size: 34),
-                          title: Text(p.fullName),
-                          subtitle: Text(
-                            '№ ${p.mrn}'
-                            '${p.phone != null ? ' · ${p.phone}' : ''}',
-                          ),
-                          onTap: () => Navigator.pop(context, p),
-                        );
-                      },
-                    ),
-            ),
-          ],
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(context),
-          child: const Text('Закрыть'),
         ),
       ],
     );

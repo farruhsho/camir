@@ -16,9 +16,38 @@ final invoicesRepositoryProvider = Provider<InvoicesRepository>(
 );
 
 /// Незакрытые счета вместе с остатками — экран задолженностей.
-final debtsProvider = FutureProvider<List<InvoiceBalance>>(
+final debtsProvider = FutureProvider<DebtsReport>(
   (ref) => ref.watch(invoicesRepositoryProvider).outstanding(),
 );
+
+/// Долги вместе с признаками того, что просмотрено не всё.
+///
+/// ЗАЧЕМ ПРИЗНАКИ. Обе выборки экрана долгов ограничены потолком, и раньше
+/// упор в него нигде не отмечался: экран писал «Задолженностей нет.» и
+/// занижал «Всего должны», не зная, что дочитал не до конца. То же без
+/// связи: `get()` молча отвечает из кэша устройства, и пустой кэш выглядел
+/// как «долгов нет».
+class DebtsReport {
+  const DebtsReport({
+    required this.items,
+    this.openTruncated = false,
+    this.refundsTruncated = false,
+    this.fromCache = false,
+  });
+
+  /// Долги, самые старые сверху (см. [outstandingDebts]).
+  final List<InvoiceBalance> items;
+
+  /// Открытых счетов больше потолка выборки — загружены не все.
+  final bool openTruncated;
+
+  /// Возвратов по счетам больше потолка — часть оплаченных счетов, по которым
+  /// деньги вернули, не проверена, и их долги могут не показываться.
+  final bool refundsTruncated;
+
+  /// Хотя бы часть ответа пришла из кэша устройства, а не с сервера.
+  final bool fromCache;
+}
 
 /// Счета — что оказано и сколько должны.
 ///
@@ -96,7 +125,7 @@ class InvoicesRepository {
   /// Платежи читаем ОДНИМ запросом по всем открытым счетам, а не по каждому:
   /// список должников открывают целиком, и запрос на счёт превратил бы экран
   /// в десятки обращений.
-  Future<List<InvoiceBalance>> outstanding() async {
+  Future<DebtsReport> outstanding() async {
     // Счета берутся НЕ ТОЛЬКО со статусом `open`.
     //
     // `outstandingDebts` специально переписан так, чтобы долг определялся
@@ -106,48 +135,88 @@ class InvoicesRepository {
     // дошла, и запрос по-прежнему отсекал такие счета ДО расчёта: исправление
     // не доходило до экрана вообще.
     //
-    // Аннулированные отсекаем в запросе — они долгом не станут никогда, и
-    // тащить их через сеть незачем.
     // Открытые счета — все: это и есть долги, их немного по природе.
-    // Оплаченные — только за последние [kReopenWindowDays] дней: они нужны
-    // лишь ради одного случая — платёж по счёту вернули, и долг снова возник.
-    // Читать ВСЕ оплаченные счета клиники за всю историю значило бы, что
-    // экран долгов тяжелеет с каждым оплаченным счётом навсегда.
-    final since = DateTime.now().subtract(
-      const Duration(days: kReopenWindowDays),
-    );
-    final sinceIso =
-        '${since.year.toString().padLeft(4, '0')}-'
-        '${since.month.toString().padLeft(2, '0')}-'
-        '${since.day.toString().padLeft(2, '0')}';
-    final snaps = await Future.wait([
-      _col
-          .where('clinic_id', isEqualTo: ClinicScope.current)
-          .where('status', isEqualTo: kInvoiceOpen)
-          .limit(kPeriodScanCeiling)
-          .get(),
-      _col
-          .where('clinic_id', isEqualTo: ClinicScope.current)
-          .where('status', isEqualTo: kInvoicePaid)
-          .where('day', isGreaterThanOrEqualTo: sinceIso)
-          .limit(kPeriodScanCeiling)
-          .get(),
-    ]);
-    final invoices = [
-      for (final snap in snaps)
-        for (final d in snap.docs) Invoice.fromMap({...d.data(), 'id': d.id}),
+    //
+    // Оплаченные нужны лишь ради одного случая — платёж по счёту вернули, и
+    // долг снова возник. Их находим ЧЕРЕЗ ВОЗВРАТЫ, а не по дню счёта.
+    // РАНЬШЕ здесь читались оплаченные счета за последние 180 дней по `day`
+    // — дню ВЫСТАВЛЕНИЯ. Вернули платёж по счёту, выставленному больше
+    // полугода назад, — долг не появлялся: экран писал «Задолженностей нет.»,
+    // а «Всего должны» было занижено. Возвраты редки, поэтому выборка всех
+    // возвратов клиники стоит меньше, чем полугодие оплаченных счетов, и не
+    // имеет слепого окна.
+    //
+    // Каждая выборка — с запасом в один документ сверх потолка: так упор в
+    // потолок виден, а не выдаётся за «прочитали всё».
+    const fetch = kPeriodScanCeiling + 1;
+    // Два запроса — отдельными операторами, а не внутри одного
+    // Future.wait([...]): сторож индексов (test/firestore_indexes_guard_test)
+    // разбирает цепочку запроса до «;» и иначе склеил бы оба в один
+    // несуществующий запрос.
+    final openFuture = _col
+        .where('clinic_id', isEqualTo: ClinicScope.current)
+        .where('status', isEqualTo: kInvoiceOpen)
+        .limit(fetch)
+        .get();
+    // Поле `refund_day` есть только у возвращённого платежа (правила
+    // требуют его при возврате), а диапазонный фильтр отсекает документы
+    // без поля — значит, выборка состоит ровно из возвратов. Свежие —
+    // первыми: при упоре в потолок за бортом останутся самые старые.
+    final refundFuture = _db
+        .collection('payments')
+        .where('clinic_id', isEqualTo: ClinicScope.current)
+        .where('refund_day', isGreaterThan: '')
+        .orderBy('refund_day', descending: true)
+        .limit(fetch)
+        .get();
+    final snaps = await Future.wait([openFuture, refundFuture]);
+    final openSnap = snaps[0];
+    final refundSnap = snaps[1];
+    var fromCache =
+        openSnap.metadata.isFromCache || refundSnap.metadata.isFromCache;
+
+    final invoices = <Invoice>[
+      for (final d in openSnap.docs) Invoice.fromMap({...d.data(), 'id': d.id}),
     ];
-    if (invoices.isEmpty) return const <InvoiceBalance>[];
+    final known = {for (final i in invoices) i.id};
+    final refundedInvoiceIds = <String>{};
+    for (final d in refundSnap.docs) {
+      final id = d.data()['invoice_id']?.toString() ?? '';
+      // Возврат платежа без счёта долга не создаёт: оплата была сразу.
+      if (id.isNotEmpty && !known.contains(id)) refundedInvoiceIds.add(id);
+    }
+    // Счета, по которым был возврат, — по одному чтению на счёт: возвраты по
+    // счетам единичны. Сбой любого из чтений роняет весь экран с «Повторить»
+    // — пропустить счёт молча значило бы снова потерять долг.
+    final refundedDocs = await Future.wait(
+      refundedInvoiceIds.map((id) => _col.doc(id).get()),
+    );
+    for (final d in refundedDocs) {
+      if (d.metadata.isFromCache) fromCache = true;
+      final data = d.data();
+      if (data == null) continue;
+      final inv = Invoice.fromMap({...data, 'id': d.id});
+      // Аннулированные долгом не станут никогда. Открытый здесь — тот, что не
+      // вошёл в выборку открытых из-за потолка: берём и его.
+      if (!inv.isCancelled) invoices.add(inv);
+    }
 
-    final payments = await _paymentsFor(invoices.map((i) => i.id).toList());
-    return outstandingDebts(balancesOf(invoices, payments));
+    DebtsReport report(List<InvoiceBalance> items) => DebtsReport(
+      items: items,
+      openTruncated: openSnap.docs.length > kPeriodScanCeiling,
+      refundsTruncated: refundSnap.docs.length > kPeriodScanCeiling,
+      fromCache: fromCache,
+    );
+    if (invoices.isEmpty) return report(const <InvoiceBalance>[]);
+
+    final payments = await _paymentsFor(
+      invoices.map((i) => i.id).toList(),
+      // Платежи из кэша могут не знать о свежей оплате или возврате — долг
+      // окажется не тем, и экран обязан это сказать.
+      onFromCache: () => fromCache = true,
+    );
+    return report(outstandingDebts(balancesOf(invoices, payments)));
   }
-
-  /// Окно, в котором оплаченный счёт проверяется на возврат платежа.
-  ///
-  /// Полгода: возврат по счёту старше этого — исключительный случай, а без
-  /// окна экран долгов перечитывал бы всю историю оплаченных счетов.
-  static const int kReopenWindowDays = 180;
 
   /// Остаток по одному счёту — перед приёмом оплаты.
   Future<InvoiceBalance> balanceOf(String invoiceId) async {
@@ -256,7 +325,13 @@ class InvoicesRepository {
   ///
   /// `whereIn` ограничен 30 значениями, поэтому режем на пачки — иначе на
   /// клинике с сотней открытых счетов запрос молча упал бы.
-  Future<List<Payment>> _paymentsFor(List<String> invoiceIds) async {
+  ///
+  /// [onFromCache] вызывается, если хоть одна пачка пришла из кэша устройства
+  /// (нет связи): вызывающий сам решает, как сказать о неполноте.
+  Future<List<Payment>> _paymentsFor(
+    List<String> invoiceIds, {
+    void Function()? onFromCache,
+  }) async {
     final out = <Payment>[];
     for (var i = 0; i < invoiceIds.length; i += 30) {
       final chunk = invoiceIds.sublist(
@@ -268,6 +343,7 @@ class InvoicesRepository {
           .where('clinic_id', isEqualTo: ClinicScope.current)
           .where('invoice_id', whereIn: chunk)
           .get();
+      if (snap.metadata.isFromCache) onFromCache?.call();
       out.addAll(
         snap.docs.map((d) => Payment.fromMap({...d.data(), 'id': d.id})),
       );

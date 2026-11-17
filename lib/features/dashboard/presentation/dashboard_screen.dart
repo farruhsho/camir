@@ -74,9 +74,12 @@ class DashboardScreen extends ConsumerWidget {
                         _FailedBanner(sections: d.failedSections),
                         const SizedBox(height: 12),
                       ],
-                      _KpiGrid(data: d),
+                      KpiGrid(cards: _kpiCards(d)),
                       const SizedBox(height: 16),
-                      _RevenueChartCard(days: d.last7),
+                      _RevenueChartCard(
+                        days: d.last7,
+                        failed: d.failed(DashboardRepository.sRevenue),
+                      ),
                       const SizedBox(height: 16),
                       _MethodsCard(data: d),
                       const SizedBox(height: 16),
@@ -85,6 +88,7 @@ class DashboardScreen extends ConsumerWidget {
                       _InventoryCard(
                         low: d.inventoryLowCount,
                         expiring: d.inventoryExpiryCount,
+                        failed: d.failed(DashboardRepository.sInventory),
                         onTap: () => context.go('/inventory'),
                       ),
                     ],
@@ -99,117 +103,121 @@ class DashboardScreen extends ConsumerWidget {
   }
 }
 
-/// Адаптивная сетка KPI-плиток: 4 колонки на широком экране, меньше на узком.
-class _KpiGrid extends StatelessWidget {
-  const _KpiGrid({required this.data});
+/// Подпись вместо данных раздела, который не прочитался.
+///
+/// Раньше под красной плашкой «Не загрузилось: склад, приёмы» стояли зелёное
+/// «Всё в норме», «Сегодня приёмов ещё не было» и «Наличные: 0 сом» — экран
+/// сам себе противоречил, и директор делал вывод по тому, чего не прочли.
+const String _kNotLoaded = 'Не загрузилось — нажмите «Обновить»';
 
-  final DashboardData data;
+/// Плитки KPI для общей сетки [KpiGrid].
+///
+/// Сетка раньше жила здесь же приватным `_KpiGrid`; её вынесли в общий виджет,
+/// чтобы Касса и Отчёты на телефоне тоже переносили плитки в две колонки, а не
+/// сжимали суммы до нечитаемых.
+List<Widget> _kpiCards(DashboardData data) {
+  // Число, которого не удалось узнать, показывается прочерком.
+  //
+  // Ноль вместо неизвестности — это цифра, по которой директор делает вывод
+  // «сегодня никто не приходил». Прочерк такого вывода не позволяет.
+  String count(int? v) => v == null ? '—' : formatInt(v);
 
-  /// Число, которого не удалось узнать, показывается прочерком.
-  ///
-  /// Ноль вместо неизвестности — это цифра, по которой директор делает вывод
-  /// «сегодня никто не приходил». Прочерк такого вывода не позволяет.
-  static String _count(int? v) => v == null ? '—' : formatInt(v);
+  // Значение раздела, который не загрузился.
+  String money(num v, String section) => data.failed(section) ? '—' : _som(v);
 
-  /// Значение раздела, который не загрузился.
-  String _money(num v, String section) => data.failed(section) ? '—' : _som(v);
-
-  @override
-  Widget build(BuildContext context) {
-    final cards = <Widget>[
-      KpiCard(
-        icon: Icons.payments_outlined,
-        // ПРИХОД, а не «оплаченное»: та же величина, что «Приход» в отчёте за
-        // период. С экраном кассы совпадает, пока смена за день одна: касса
-        // при открытой смене показывает смену, а дашборд — весь день. Раньше здесь
-        // показывалась сумма только неотменённых платежей, а «Чистая выручка»
-        // ниже считалась от ВАЛОВОГО прихода минус возвраты — две разные базы
-        // рядом. Директор видел «3 000», кассир за тот же день «8 000», и
-        // сверить их было нельзя.
-        value: _money(data.grossToday, DashboardRepository.sRevenue),
-        label: 'Приход сегодня',
-        accent: true,
-      ),
-      // Эти три показателя тоже считаются из выручки и кассы. Плашка внизу
-      // обещает дословно: «показатели по этим разделам помечены прочерком —
-      // это НЕ ноль», а прочерк стоял только у прихода: остальные печатали
-      // число по непрочитанным данным и тем самым обесценивали саму плашку.
-      KpiCard(
-        icon: Icons.account_balance_wallet_outlined,
-        value: _money(data.inDrawer, DashboardRepository.sCash),
-        label: data.hasOpenShift ? 'В кассе (наличные)' : 'Наличные за день',
-      ),
-      KpiCard(
-        icon: Icons.receipt_long_outlined,
-        value: data.failed(DashboardRepository.sRevenue)
-            ? '—'
-            : formatInt(data.paymentsCountToday),
-        label: 'Платежей',
-      ),
-      KpiCard(
-        icon: Icons.calculate_outlined,
-        value: _money(data.averageCheck, DashboardRepository.sRevenue),
-        label: 'Средний чек',
-      ),
-      KpiCard(
-        icon: Icons.person_add_alt_1_outlined,
-        value: _count(data.newPatientsToday),
-        label: 'Новых пациентов',
-        trend: '∑ ${_count(data.totalPatients)}',
-      ),
-      KpiCard(
-        icon: Icons.event_available_outlined,
-        value: data.failed(DashboardRepository.sVisits)
-            ? '—'
-            : formatInt(data.visitsCountToday),
-        label: 'Приёмов',
-      ),
-      KpiCard(
-        icon: Icons.bloodtype_outlined,
-        value: _count(data.analysesToday),
-        label: 'Анализов',
-      ),
-      KpiCard(
-        icon: Icons.monitor_heart_outlined,
-        value: _count(data.fibroscanToday),
-        label: 'Фибросканов',
-      ),
-    ];
-
-    return LayoutBuilder(
-      builder: (context, c) {
-        final w = c.maxWidth;
-        final cols = w >= 900
-            ? 4
-            : w >= 600
-            ? 3
-            : w >= 380
-            ? 2
-            : 1;
-        const gap = 12.0;
-        final cardW = (w - gap * (cols - 1)) / cols;
-        return Wrap(
-          spacing: gap,
-          runSpacing: gap,
-          children: [
-            for (final card in cards)
-              SizedBox(width: cardW, height: 118, child: card),
-          ],
-        );
-      },
-    );
-  }
+  return <Widget>[
+    KpiCard(
+      icon: Icons.payments_outlined,
+      // ПРИХОД, а не «оплаченное»: та же величина, что «Приход» в отчёте за
+      // период. С экраном кассы совпадает, пока смена за день одна: касса
+      // при открытой смене показывает смену, а дашборд — весь день. Раньше здесь
+      // показывалась сумма только неотменённых платежей, а «Чистая выручка»
+      // ниже считалась от ВАЛОВОГО прихода минус возвраты — две разные базы
+      // рядом. Директор видел «3 000», кассир за тот же день «8 000», и
+      // сверить их было нельзя.
+      value: money(data.grossToday, DashboardRepository.sRevenue),
+      label: 'Приход сегодня',
+      accent: true,
+    ),
+    // Эти три показателя тоже считаются из выручки и кассы. Плашка внизу
+    // обещает дословно: «показатели по этим разделам помечены прочерком —
+    // это НЕ ноль», а прочерк стоял только у прихода: остальные печатали
+    // число по непрочитанным данным и тем самым обесценивали саму плашку.
+    // Остаток в кассе считается и из платежей с возвратами дня (CashSummary),
+    // а не только из смены и изъятий: при упавшей выручке он выходил
+    // заниженным ровно на непрочитанный приход, хотя касса «загрузилась».
+    KpiCard(
+      icon: Icons.account_balance_wallet_outlined,
+      value: data.failed(DashboardRepository.sRevenue)
+          ? '—'
+          : money(data.inDrawer, DashboardRepository.sCash),
+      label: data.hasOpenShift ? 'В кассе (наличные)' : 'Наличные за день',
+    ),
+    KpiCard(
+      icon: Icons.receipt_long_outlined,
+      value: data.failed(DashboardRepository.sRevenue)
+          ? '—'
+          : formatInt(data.paymentsCountToday),
+      label: 'Платежей',
+    ),
+    KpiCard(
+      icon: Icons.calculate_outlined,
+      value: money(data.averageCheck, DashboardRepository.sRevenue),
+      label: 'Средний чек',
+    ),
+    KpiCard(
+      icon: Icons.person_add_alt_1_outlined,
+      value: count(data.newPatientsToday),
+      label: 'Новых пациентов',
+      trend: '∑ ${count(data.totalPatients)}',
+    ),
+    KpiCard(
+      icon: Icons.event_available_outlined,
+      value: data.failed(DashboardRepository.sVisits)
+          ? '—'
+          : formatInt(data.visitsCountToday),
+      label: 'Приёмов',
+    ),
+    KpiCard(
+      icon: Icons.bloodtype_outlined,
+      value: count(data.analysesToday),
+      label: 'Анализов',
+    ),
+    KpiCard(
+      icon: Icons.monitor_heart_outlined,
+      value: count(data.fibroscanToday),
+      label: 'Фибросканов',
+    ),
+  ];
 }
 
 /// Карточка «Выручка за 7 дней» — столбчатый график (fl_chart). Сегодняшний
 /// столбец выделен тёмным тоном.
 class _RevenueChartCard extends StatelessWidget {
-  const _RevenueChartCard({required this.days});
+  const _RevenueChartCard({required this.days, required this.failed});
 
   final List<DayRevenue> days;
 
+  /// Платежи не прочитались. Скелет графика при этом заполнен нулями, и семь
+  /// пустых дней читались бы как «неделя без выручки» — поэтому вместо
+  /// столбцов пишем, что данных нет.
+  final bool failed;
+
   @override
   Widget build(BuildContext context) {
+    if (failed) {
+      return const AppCard(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _CardTitle('Выручка за 7 дней'),
+            SizedBox(height: 12),
+            _NotLoadedText(),
+          ],
+        ),
+      );
+    }
+
     final maxRev = days.fold<num>(0, (m, d) => d.revenue > m ? d.revenue : m);
     final maxY = maxRev <= 0 ? 1.0 : maxRev.toDouble() * 1.25;
 
@@ -310,6 +318,20 @@ class _MethodsCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // Разбивка по способам заполнена нулями заранее, и при упавшем запросе
+    // плашки печатали «Наличные: 0 сом» — ровно тот ноль, которого не было.
+    if (data.failed(DashboardRepository.sRevenue)) {
+      return const AppCard(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _CardTitle('Способы оплаты сегодня'),
+            SizedBox(height: 12),
+            _NotLoadedText(),
+          ],
+        ),
+      );
+    }
     return AppCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -357,7 +379,11 @@ class _VisitsCard extends StatelessWidget {
         children: [
           const _CardTitle('Приёмы сегодня'),
           const SizedBox(height: 12),
-          if (data.visitsCountToday == 0)
+          // Проверка сбоя — ДО проверки на ноль: при упавшем запросе счётчик
+          // остаётся 0, и экран утверждал «приёмов ещё не было».
+          if (data.failed(DashboardRepository.sVisits))
+            const _NotLoadedText()
+          else if (data.visitsCountToday == 0)
             const Text(
               'Сегодня приёмов ещё не было',
               style: TextStyle(color: AppColors.sub),
@@ -389,19 +415,32 @@ class _InventoryCard extends StatelessWidget {
   const _InventoryCard({
     required this.low,
     required this.expiring,
+    required this.failed,
     required this.onTap,
   });
 
   final int low;
   final int expiring;
+
+  /// Склад не прочитался. Счётчики тогда равны нулю, и раньше карточка
+  /// загоралась зелёным «Всё в норме» — под красной плашкой «Не загрузилось:
+  /// склад». Ноль здесь означал бы «ничего не кончается и не истекает».
+  final bool failed;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
-    final hasAlerts = low > 0 || expiring > 0;
-    final (Color iconColor, Color iconBg) = hasAlerts
+    final hasAlerts = !failed && (low > 0 || expiring > 0);
+    final (Color iconColor, Color iconBg) = failed
+        ? (AppColors.muted, AppColors.line2)
+        : hasAlerts
         ? (AppColors.amber, AppColors.amberBg)
         : (AppColors.green, AppColors.greenBg);
+    final status = failed
+        ? _kNotLoaded
+        : hasAlerts
+        ? '$low мало · $expiring истекает'
+        : 'Всё в норме';
     return AppCard(
       padding: const EdgeInsets.all(16),
       onTap: onTap,
@@ -432,7 +471,7 @@ class _InventoryCard extends StatelessWidget {
                 ),
                 const SizedBox(height: 3),
                 Text(
-                  hasAlerts ? '$low мало · $expiring истекает' : 'Всё в норме',
+                  status,
                   style: const TextStyle(fontSize: 12.5, color: AppColors.sub),
                 ),
               ],
@@ -457,6 +496,22 @@ class _CardTitle extends StatelessWidget {
       fontSize: 15,
       color: AppColors.ink,
     ),
+  );
+}
+
+/// Строка «раздел не загрузился» внутри карточки — вместо нулей и «пусто».
+class _NotLoadedText extends StatelessWidget {
+  const _NotLoadedText();
+
+  @override
+  Widget build(BuildContext context) => const Row(
+    children: [
+      Icon(Icons.cloud_off_outlined, size: 18, color: AppColors.muted),
+      SizedBox(width: 8),
+      Expanded(
+        child: Text(_kNotLoaded, style: TextStyle(color: AppColors.sub)),
+      ),
+    ],
   );
 }
 

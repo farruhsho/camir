@@ -1,11 +1,14 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
+import '../../../core/widgets/app_shell.dart';
 import '../../../core/widgets/async_value_widget.dart';
 import '../../../core/widgets/koz_widgets.dart';
 import '../../auth/application/auth_controller.dart';
+import '../../clinics/data/clinics_repository.dart';
 import '../data/orders_repository.dart';
 import '../domain/lab_order.dart';
 import '../domain/specimen_code.dart';
@@ -63,6 +66,13 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
     }
     final canWrite = user?.can('orders.write') ?? false;
     final orders = ref.watch(openOrdersProvider);
+    // Переход на «Анализы» из пустого списка — только если этот раздел
+    // реально есть в меню (права ∧ модули клиники): иначе роутер отбросил
+    // бы человека на домашний экран без объяснений.
+    final canOpenAnalyses = allowedDestinations(
+      user,
+      ref.watch(currentClinicProvider).valueOrNull?.modules,
+    ).any((d) => d.route == '/analyses');
 
     return Scaffold(
       backgroundColor: AppColors.bg,
@@ -148,14 +158,10 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
                         _filters(counts, all.length),
                         const SizedBox(height: 16),
                         if (items.isEmpty)
-                          const Padding(
-                            padding: EdgeInsets.symmetric(vertical: 40),
-                            child: Center(
-                              child: Text(
-                                'Открытых назначений нет.',
-                                style: TextStyle(color: AppColors.sub),
-                              ),
-                            ),
+                          _empty(
+                            shown: all.length,
+                            truncated: worklist.truncated,
+                            canOpenAnalyses: canOpenAnalyses,
                           )
                         else
                           for (final o in items) _tile(o, canWrite: canWrite),
@@ -221,15 +227,92 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
         onSelected: (_) => setState(() => _status = null),
       ),
       for (final st in <String>[kOrderOrdered, kOrderPaid, kOrderInProgress])
-        if ((counts[st] ?? 0) > 0)
+        // Выбранный фильтр остаётся и при нуле. Раньше, разобрав последнюю
+        // оплаченную пробирку, лаборант терял чип «Оплачено» — фильтр
+        // продолжал действовать невидимо, а экран писал «назначений нет»,
+        // хотя «В работе» ещё были.
+        if ((counts[st] ?? 0) > 0 || _status == st)
           ChoiceChip(
-            label: Text('${kOrderStatusLabels[st]} · ${counts[st]}'),
+            label: Text('${kOrderStatusLabels[st] ?? st} · ${counts[st] ?? 0}'),
             selected: _status == st,
             onSelected: (_) =>
                 setState(() => _status = _status == st ? null : st),
           ),
     ],
   );
+
+  /// Пустой список объясняет, ПОЧЕМУ он пуст, и предлагает следующий шаг.
+  ///
+  /// Раньше и при фильтре, и без него экран писал «Открытых назначений нет» —
+  /// лаборант с включённым «Оплачено» видел это при нескольких заказах
+  /// «В работе». Под фильтром говорим о статусе и даём снять фильтр; при
+  /// усечённой выборке — что проверены не все назначения.
+  Widget _empty({
+    required int shown,
+    required bool truncated,
+    required bool canOpenAnalyses,
+  }) {
+    final status = _status;
+    final String text;
+    final Widget? action;
+    if (status != null) {
+      final label = kOrderStatusLabels[status] ?? status;
+      text = truncated
+          ? 'Среди показанных $shown назначений в статусе «$label» нет — '
+                'но загружены не все.'
+          : 'В статусе «$label» ничего нет.';
+      action = TextButton(
+        onPressed: () => setState(() => _status = null),
+        child: const Text('Показать все'),
+      );
+    } else {
+      text =
+          'Открытых назначений нет. Результат без назначения вносится на '
+          'экране «Анализы».';
+      action = canOpenAnalyses
+          ? TextButton(
+              onPressed: () => context.go('/analyses'),
+              child: const Text('Перейти в «Анализы»'),
+            )
+          : null;
+    }
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 40),
+      child: Column(
+        children: [
+          Text(
+            text,
+            textAlign: TextAlign.center,
+            style: const TextStyle(color: AppColors.sub),
+          ),
+          if (action != null) ...[const SizedBox(height: 8), action],
+        ],
+      ),
+    );
+  }
+
+  /// Курсор в поле скана ставим только на широком экране: там стоит
+  /// сканер-клавиатура. На телефоне фокус поднял бы экранную клавиатуру
+  /// поверх списка после каждого нажатия.
+  bool get _wideForScan => MediaQuery.sizeOf(context).width >= 840;
+
+  /// Открыт ли диалог отмены назначения.
+  ///
+  /// ЗАЧЕМ. Пока шла запись «В работу» по одному заказу, лаборант открывал
+  /// отмену другого. Запись завершалась, [_refocusScan] из `finally` уводил
+  /// фокус в поле скана ПОД модальным барьером (страница под диалогом фокус
+  /// принимает), и набранная причина уходила в невидимое поле: Enter давал
+  /// «Это не код пробы», а диалог — «Укажите причину». Проверить «фокус
+  /// ещё на странице?» нельзя: в момент закрытия диалога фокус ещё в нём, и
+  /// ветка «передумал» перестала бы возвращать курсор к сканеру.
+  bool _dialogOpen = false;
+
+  /// Вернуть курсор в поле скана после действия: иначе фокус оставался на
+  /// нажатой кнопке, и следующий скан пробирки уходил «в никуда». Пока открыт
+  /// диалог отмены, фокус его — не трогаем.
+  void _refocusScan() {
+    if (mounted && _wideForScan && !_dialogOpen) _scanFocus.requestFocus();
+  }
 
   Widget _tile(LabOrder o, {required bool canWrite}) {
     final busy = _busyId == o.id;
@@ -316,6 +399,9 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
         TextField(
           controller: _scan,
           focusNode: _scanFocus,
+          // Первый скан после открытия экрана раньше уходил «в никуда»:
+          // курсора в поле не было, а сканер печатает в активное поле.
+          autofocus: canWrite && _wideForScan,
           decoration: const InputDecoration(
             labelText: 'Сканировать пробирку',
             hintText: 'наведите сканер или введите код с этикетки',
@@ -425,7 +511,17 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
     Future<void> Function() action,
     String ok,
   ) async {
-    if (_busyId != null) return;
+    if (_busyId != null) {
+      // Раньше здесь был молчаливый `return`: отмена с уже набранной причиной
+      // или вторая отсканированная пробирка, пришедшие во время записи по
+      // другому заказу, пропадали без следа, а лаборант считал их сделанными.
+      _say(
+        '«${o.patientName} · ${o.analysisTypeName}» не обработано: ещё '
+        'выполняется предыдущее действие. Повторите через секунду.',
+        error: true,
+      );
+      return;
+    }
     setState(() => _busyId = o.id);
     try {
       await action();
@@ -444,6 +540,7 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
       }
     } finally {
       if (mounted) setState(() => _busyId = null);
+      _refocusScan();
     }
   }
 
@@ -453,12 +550,26 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
     'Взято в работу',
   );
 
+  /// Спрашивает причину отмены; пока диалог открыт, [_refocusScan] молчит.
+  Future<String?> _askCancelReason() async {
+    _dialogOpen = true;
+    try {
+      return await showDialog<String>(
+        context: context,
+        builder: (_) => const _CancelOrderDialog(),
+      );
+    } finally {
+      _dialogOpen = false;
+    }
+  }
+
   Future<void> _cancel(LabOrder o) async {
-    final reason = await showDialog<String>(
-      context: context,
-      builder: (_) => const _CancelOrderDialog(),
-    );
-    if (reason == null) return;
+    final reason = await _askCancelReason();
+    if (reason == null) {
+      // Передумал отменять — курсор всё равно возвращается к сканеру.
+      _refocusScan();
+      return;
+    }
     await _act(
       o,
       () => ref.read(ordersRepositoryProvider).cancel(o, reason: reason),

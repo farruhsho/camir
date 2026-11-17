@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/search/patient_search_index.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/widgets/async_value_widget.dart';
 import '../../../core/widgets/koz_widgets.dart';
@@ -83,6 +84,29 @@ class _AuditLogScreenState extends ConsumerState<AuditLogScreen> {
             if (items.isEmpty) {
               final filtered =
                   _module != null || _action != null || _query.isNotEmpty;
+              // Разные причины пустоты — разный текст: иначе человек решит,
+              // что журнал не работает.
+              //
+              // Усечённая выборка — отдельный случай. РАНЬШЕ здесь стояло
+              // «записей нет. Снимите фильтры или расширьте период» даже
+              // тогда, когда за период записей было больше, чем прочитано:
+              // нужная операция лежала в непрочитанном хвосте, директор
+              // заключал, что её не было, а совет РАСШИРИТЬ период уводил ещё
+              // дальше от прочитанной части. Помочь может только сужение.
+              final String emptyText;
+              if (page.truncated) {
+                emptyText =
+                    'Среди ${page.entries.length} самых свежих записей '
+                    '${_range.label} совпадений нет. Но записей за этот '
+                    'период больше, чем удалось прочитать, — это НЕ значит, '
+                    'что операции не было. Сузьте период.';
+              } else if (filtered) {
+                emptyText =
+                    'По выбранным фильтрам ${_range.label} записей нет. '
+                    'Снимите фильтры или расширьте период.';
+              } else {
+                emptyText = 'Записей в журнале ${_range.label} нет.';
+              }
               return Column(
                 children: [
                   _filterBar(page.entries),
@@ -91,15 +115,13 @@ class _AuditLogScreenState extends ConsumerState<AuditLogScreen> {
                       child: Padding(
                         padding: const EdgeInsets.all(24),
                         child: Text(
-                          filtered
-                              // Разные причины пустоты — разный текст: иначе
-                              // человек решит, что журнал не работает.
-                              ? 'По выбранным фильтрам за ${_range.label} '
-                                    'записей нет. Снимите фильтры или '
-                                    'расширьте период.'
-                              : 'За ${_range.label} записей в журнале нет.',
+                          emptyText,
                           textAlign: TextAlign.center,
-                          style: const TextStyle(color: AppColors.sub),
+                          style: TextStyle(
+                            color: page.truncated
+                                ? AppColors.amber
+                                : AppColors.sub,
+                          ),
                         ),
                       ),
                     ),
@@ -141,8 +163,11 @@ class _AuditLogScreenState extends ConsumerState<AuditLogScreen> {
                                   ),
                                 ),
                                 child: Text(
-                                  'За ${_range.label} записей больше, чем '
-                                  'удалось прочитать — показаны самые свежие. '
+                                  // «Прочитаны», а не «показаны»: при
+                                  // фильтре на экране меньше, чем прочитано.
+                                  'Записей ${_range.label} больше, чем '
+                                  'удалось прочитать — прочитаны самые свежие '
+                                  '${page.entries.length}. '
                                   'Если нужной операции здесь нет, это НЕ '
                                   'значит, что её не было: сузьте период.',
                                   style: const TextStyle(
@@ -190,17 +215,11 @@ class _AuditLogScreenState extends ConsumerState<AuditLogScreen> {
   /// пришлось бы объявлять десятками, а записей за период немного — они уже
   /// в памяти.
   List<AuditEntry> _applyFilters(List<AuditEntry> all) {
-    final q = _query.trim().toLowerCase();
     return [
       for (final e in all)
         if ((_module == null || e.module == _module) &&
             (_action == null || e.action == _action) &&
-            (q.isEmpty ||
-                (e.summary ?? '').toLowerCase().contains(q) ||
-                (e.createdByName ?? '').toLowerCase().contains(q) ||
-                (e.entityId ?? '').toLowerCase().contains(q) ||
-                e.moduleLabel.toLowerCase().contains(q) ||
-                e.actionLabel.toLowerCase().contains(q)))
+            auditEntryMatches(e, _query))
           e,
     ];
   }
@@ -372,6 +391,46 @@ class _AuditLogScreenState extends ConsumerState<AuditLogScreen> {
     setState(() => _range = DateRange(picked.start, picked.end));
   }
 }
+
+/// Подходит ли запись журнала под строку поиска.
+///
+/// РАНЬШЕ сравнение шло через `toLowerCase().contains`, и поле с подписью
+/// «Поиск: пациент, сумма, сотрудник» обещало больше, чем умело:
+///   * суммы в описаниях пишет `formatMoney` — с неразрывным пробелом между
+///     разрядами («1 500 сом»), и запрос «1500» (как и «1 500» с обычным
+///     пробелом) не находил ни одного платежа от тысячи;
+///   * «Омурбеков» не находил «Өмүрбеков», «Алешин» — «Алёшин».
+/// Экран отвечал «записей нет», и директор делал вывод, что операции не было.
+///
+/// Теперь запрос и поля приводятся к одному виду через [normalizeForSearch]
+/// (тот же, что у поиска картотеки), а пробелы ВНУТРИ числа убираются с обеих
+/// сторон. Каждое слово запроса ищется отдельно и в любом из полей: «Иванов
+/// 1500» находит «Проведён платёж: Иванов И. · 1 500 сом», хотя подряд эти
+/// слова там не стоят.
+bool auditEntryMatches(AuditEntry e, String query) {
+  final words = _auditSearchForm(query).split(' ').where((w) => w.isNotEmpty);
+  if (words.isEmpty) return true;
+  // Ищем по тому, что человек видит в строке и в карточке записи.
+  final fields = <String>[
+    for (final raw in <String?>[
+      e.summary,
+      e.createdByName,
+      e.entity,
+      e.entityId,
+      e.moduleLabel,
+      e.actionLabel,
+    ])
+      if (raw != null && raw.isNotEmpty) _auditSearchForm(raw),
+  ];
+  return words.every((w) => fields.any((f) => f.contains(w)));
+}
+
+/// Вид строки для сравнения: [normalizeForSearch] плюс склейка разрядов
+/// числа («1 500 000» → «1500000»). Склеиваются только цифры, стоящие через
+/// пробел, — слова остаются раздельными.
+String _auditSearchForm(String raw) => normalizeForSearch(
+  raw,
+).replaceAllMapped(RegExp(r'(\d) (?=\d)'), (m) => m[1]!);
 
 /// Семантический цвет бейджа для действия.
 BadgeKind _kindFor(String action) => switch (action) {

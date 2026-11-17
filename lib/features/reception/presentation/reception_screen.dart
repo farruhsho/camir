@@ -3,24 +3,33 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../../core/navigation/patient_intents.dart';
+import '../../../core/search/patient_search_index.dart' show normalizeForSearch;
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
 import '../../../core/utils/server_ack.dart';
 import '../../../core/utils/formatters.dart';
 import '../../../core/utils/input_formatters.dart';
+import '../../../core/widgets/app_shell.dart' show allowedDestinations;
 import '../../../core/widgets/async_value_widget.dart';
 import '../../../core/widgets/confirm_dialog.dart';
 import '../../../core/widgets/koz_widgets.dart';
 import '../../../core/widgets/patient_search.dart';
+import '../../../core/widgets/pay_method_selector.dart';
 import '../../auth/application/auth_controller.dart';
+import '../../auth/domain/auth_user.dart';
+import '../../clinics/data/clinics_repository.dart';
 import '../../patients/data/patients_repository.dart';
 import '../../patients/domain/patient.dart';
 import '../../patients/presentation/birth_date_field.dart';
+import '../../patients/presentation/open_patient_card.dart';
 import '../../payments/data/payments_repository.dart';
 import '../../staff/data/staff_repository.dart';
 import '../../staff/domain/staff_member.dart';
 import '../../payments/data/services_repository.dart';
+import '../../payments/domain/fiscal.dart';
 import '../../payments/domain/payment.dart';
+import '../../payments/presentation/payment_receipt_dialog.dart';
 import '../../payments/domain/service_item.dart';
 import '../../visits/data/visit_repository.dart';
 import '../../cabinets/data/cabinets_repository.dart';
@@ -32,6 +41,13 @@ import '../../../core/utils/error_reporter.dart';
 /// Sentinel-значение выпадашки услуг: «своя услуга» (ввод названия + цены).
 const String _kCustomService = '__custom__';
 
+/// Подпись пункта «своя услуга» в поле выбора услуги.
+const String _kCustomServiceLabel = '+ Своя услуга';
+
+/// Значение неактивного пункта-пояснения «в прайсе нет …» (см.
+/// `_filterServices`). Выбрать его нельзя.
+const String _kNoServiceMatch = '__no_match__';
+
 /// Регистратура «Цадмир» — единый гид приёма: **регистрация → оплата →
 /// направление**.
 ///
@@ -40,8 +56,11 @@ const String _kCustomService = '__custom__';
 /// `awaiting_payment` с выбранной услугой (из прайса [activeServicesProvider]
 /// или своей). Список «Сегодня» ([todayVisitsProvider]) показывает приёмы со
 /// статусом и действиями по стадии: «Оплатить» (инкассация прямо здесь +
-/// [VisitRepository.markPaid]), затем «Направить: …» (переход на профильный
-/// экран специалиста) и «Завершить» ([VisitRepository.markDone]).
+/// [VisitRepository.markPaid]; после оплаты снэк предлагает перейти на
+/// профильный экран специалиста, но не уводит туда сам) и «Завершить»
+/// ([VisitRepository.markDone]). Сразу после регистрации, если есть право
+/// оплаты и в очереди в этот момент не открыто другое окно, открывается окно
+/// оплаты нового приёма.
 class ReceptionScreen extends ConsumerStatefulWidget {
   const ReceptionScreen({super.key});
 
@@ -49,7 +68,21 @@ class ReceptionScreen extends ConsumerStatefulWidget {
   ConsumerState<ReceptionScreen> createState() => _ReceptionScreenState();
 }
 
-class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
+/// Фильтры списка «Приёмы сегодня».
+const String _kFilterAwaiting = 'awaiting';
+const String _kFilterActive = 'active';
+const String _kFilterAll = 'all';
+
+/// Ширина ОБЛАСТИ экрана (без бокового меню), с которой форма и очередь
+/// встают в две колонки.
+const double _kTwoColumnWidth = 1000;
+
+/// Ширина окна, с которой считаем, что за стойкой компьютер с клавиатурой:
+/// на телефоне автофокус выдвигал бы экранную клавиатуру поверх очереди.
+const double _kKeyboardDeskWidth = 840;
+
+class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
+    with SingleTickerProviderStateMixin {
   final _formKey = GlobalKey<FormState>();
   final _lastName = TextEditingController();
   final _firstName = TextEditingController();
@@ -61,8 +94,32 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
   final _customServiceName = TextEditingController();
   final _customServicePrice = TextEditingController();
 
+  /// Фокусы полей формы: регистрация идёт с клавиатуры, Enter ведёт по полям
+  /// по порядку, а Enter в «Телефоне» регистрирует. Раньше цепочка обрывалась
+  /// на «Отчестве», и на стойке каждый раз приходилось брать мышь.
+  final _lastNameFocus = FocusNode();
   final _firstNameFocus = FocusNode();
   final _middleNameFocus = FocusNode();
+  final _birthFocus = FocusNode();
+  final _phoneFocus = FocusNode();
+
+  /// Текст поля «Услуга» с фильтром — чтобы при регистрации сверить, что в
+  /// поле стоит именно выбранная услуга, а не недописанный поисковый запрос.
+  final _serviceText = TextEditingController();
+
+  /// Ошибка поля «Услуга». У [DropdownMenu] нет валидатора формы, поэтому
+  /// проверка «выбрана ли услуга» живёт в [_save].
+  String? _serviceError;
+
+  /// Вкладки «Регистрация | Очередь» на узкой области. Свой контроллер, а не
+  /// DefaultTabController: когда из карты пациента просят «Записать на
+  /// приём», форму надо показать, даже если открыта вкладка очереди.
+  late final TabController _tabs = TabController(length: 2, vsync: this);
+
+  /// Выбранный фильтр очереди. По умолчанию — активные: к обеду завершённые,
+  /// отменённые и неявки занимали весь верх списка, а ждущие оплаты
+  /// оказывались внизу.
+  String _queueFilter = _kFilterActive;
 
   /// Полная дата рождения из [BirthDateField] (обязательна при регистрации).
   DateTime? _birthDate;
@@ -98,11 +155,74 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
   /// отметка приёма оплаченным, которая уходит в той же очереди.
   final Set<String> _queuedOffline = <String>{};
 
+  /// Сколько окон (диалогов и страниц поверх Регистратуры) открыто из этого
+  /// экрана прямо сейчас — см. [_modal].
+  ///
+  /// Нужен [_save]: по окончании сохранения он сам открывает окно оплаты
+  /// нового приёма. Пока шло сохранение (несколько обращений к серверу
+  /// подряд), очередь справа доступна, и регистратор мог открыть у другого
+  /// приёма «Отменить», «Вызвать» или карту. Окно, открытое кодом, а не
+  /// нажатием, модальный барьер не останавливает: окно оплаты вставало
+  /// поверх, забирало фокус, и пробел в набираемой причине отмены нажимал
+  /// «Оплатить» чужого приёма. `ModalRoute.isCurrent` здесь не годится:
+  /// экран живёт во вложенном навигаторе оболочки, а окна ложатся в
+  /// корневой, и для экрана маршрут так и остаётся «текущим».
+  int _modalDepth = 0;
+
+  /// Открывает окно через [open] и учитывает его в [_modalDepth] до закрытия.
+  Future<T> _modal<T>(Future<T> Function() open) async {
+    _modalDepth++;
+    try {
+      return await open();
+    } finally {
+      _modalDepth--;
+    }
+  }
+
   /// Выбранный из картотеки пациент — режим «приём для уже зарегистрированного».
   /// `null` — обычный режим регистрации нового пациента (идентичность вводится
   /// вручную). Когда задан, поля ФИО/дата/телефон не монтируются, а идентичность
   /// берётся напрямую из выбранной карты.
   Patient? _existingPatient;
+
+  @override
+  void initState() {
+    super.initState();
+    // Намерение «записать этого пациента» из карты пациента. Через microtask:
+    // в initState менять провайдер (обнулять намерение) Riverpod не даёт.
+    Future.microtask(_consumePrefill);
+  }
+
+  /// Забирает пациента из [receptionPrefillProvider] (один раз) и переводит
+  /// форму в режим «существующий пациент» — так же, как ручной выбор из
+  /// картотеки. Раньше из карты записать на приём было нельзя: регистратор
+  /// шёл сюда и искал того же человека заново.
+  ///
+  /// Направление НЕ подставляем из карты: там направление первой
+  /// регистрации, а сегодня человек мог прийти за другим. Молча
+  /// подставленное прошлое направление — догадка, которую легко не заметить.
+  void _consumePrefill() {
+    if (!mounted) return;
+    final p = ref.read(receptionPrefillProvider);
+    if (p == null) return;
+    ref.read(receptionPrefillProvider.notifier).state = null;
+    // Без права регистрации формы на экране нет — подставлять некуда.
+    if (!(ref.read(authControllerProvider).user?.can('visits.create') ??
+        false)) {
+      return;
+    }
+    _useExisting(p);
+    if (_tabs.index != 0) _tabs.animateTo(0);
+  }
+
+  /// Переводит форму в режим «приём для уже зарегистрированного пациента».
+  void _useExisting(Patient p) {
+    setState(() {
+      _existingPatient = p;
+      _error = null;
+      _birthDateError = null;
+    });
+  }
 
   @override
   void dispose() {
@@ -114,13 +234,35 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
       _note,
       _customServiceName,
       _customServicePrice,
+      _serviceText,
     ]) {
       c.dispose();
     }
-    _firstNameFocus.dispose();
-    _middleNameFocus.dispose();
+    for (final f in [
+      _lastNameFocus,
+      _firstNameFocus,
+      _middleNameFocus,
+      _birthFocus,
+      _phoneFocus,
+    ]) {
+      f.dispose();
+    }
+    _tabs.dispose();
     super.dispose();
   }
+
+  /// Право провести оплату приёма прямо в регистратуре.
+  ///
+  /// Оплата приёма — это платёж И перевод приёма в «оплачен». Проверять
+  /// только payments.create значило бы показать кнопку тому, у кого вторая
+  /// половина операции упадёт на правилах уже после списания денег.
+  static bool _canPayFor(AuthUser? user) =>
+      (user?.can('payments.create') ?? false) &&
+      (user?.can('visits.update') ?? false);
+
+  /// За стойкой компьютер с клавиатурой (см. [_kKeyboardDeskWidth]).
+  bool get _keyboardDesk =>
+      MediaQuery.sizeOf(context).width >= _kKeyboardDeskWidth;
 
   /// Определяет выбранную услугу (id прайса + имя + цену) из состояния формы.
   ///
@@ -148,8 +290,13 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
   }
 
   Future<void> _save() async {
+    // Enter в «Телефоне» тоже регистрирует — повторный Enter во время
+    // сохранения не должен завести второй приём.
+    if (_saving) return;
+    final form = _formKey.currentState;
+    if (form == null) return;
     final existing = _existingPatient;
-    final formOk = _formKey.currentState!.validate();
+    final formOk = form.validate();
     // Дата рождения — обязательна ТОЛЬКО при регистрации нового пациента; для
     // существующей карты идентичность (и дата) уже есть. Диапазон пикера
     // гарантирует реализм (не в будущем, возраст ~120), поэтому в новой ветке
@@ -157,10 +304,16 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
     if (existing == null && _birthDate == null) {
       setState(() => _birthDateError = 'Укажите дату рождения');
     }
-    if (!formOk || (existing == null && _birthDate == null)) return;
-
     final catalog =
         ref.read(activeServicesProvider).valueOrNull ?? const <ServiceItem>[];
+    final serviceErr = _validateService(catalog);
+    setState(() => _serviceError = serviceErr);
+    if (!formOk ||
+        serviceErr != null ||
+        (existing == null && _birthDate == null)) {
+      return;
+    }
+
     final (serviceId, serviceName, servicePrice) = _resolveService(catalog);
     if (serviceName == null || servicePrice == null) {
       setState(() => _error = 'Не удалось определить услугу');
@@ -171,6 +324,8 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
       _saving = true;
       _error = null;
     });
+    Visit? created;
+    var wasExisting = false;
     try {
       final Patient patient;
       if (existing != null) {
@@ -212,7 +367,7 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
 
       // Приём в статусе awaiting_payment с денормализованными полями пациента
       // и выбранной услугой.
-      await ref
+      created = await ref
           .read(visitRepositoryProvider)
           .create(
             patientId: patient.id,
@@ -228,34 +383,130 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
           );
 
       ref.invalidate(todayVisitsProvider);
-      if (mounted) {
-        final wasExisting = existing != null;
-        _resetForm();
-        _snack(
-          wasExisting
-              ? 'Приём создан. Ожидает оплаты.'
-              : 'Пациент зарегистрирован. Приём ожидает оплаты.',
-        );
-      }
+      wasExisting = existing != null;
+      if (mounted) _resetForm();
     } catch (e) {
       if (mounted) setState(() => _error = friendlyError(e));
     } finally {
       if (mounted) setState(() => _saving = false);
     }
+    if (created == null || !mounted) return;
+
+    // Пациент стоит у стойки с деньгами — окно оплаты открываем сразу. Раньше
+    // форма просто очищалась, и новый приём приходилось искать в самом низу
+    // «Приёмов сегодня» (на телефоне — ещё и под всей формой).
+    final ticket = created.queueNumber > 0
+        ? 'Приём № ${created.queueNumber}'
+        : 'Приём';
+    if (!_canPayFor(ref.read(authControllerProvider).user)) {
+      _snack(
+        wasExisting
+            ? '$ticket создан — ждёт оплаты в кассе'
+            : 'Пациент зарегистрирован. $ticket создан — ждёт оплаты в кассе',
+      );
+    } else if (_busyId != null || _modalDepth > 0) {
+      // Пока сохранялись, в очереди открыли окно или проводят другой приём.
+      // Своё окно оплаты поверх не открываем: оно встало бы над чужим окном
+      // с той же кнопкой «Оплатить» под курсором и провело бы не тот платёж.
+      // Приём ждёт в очереди, его оплатят оттуда.
+      _snack('$ticket создан — ждёт оплаты');
+    } else {
+      final attempted = await _pay(created);
+      // «Отмена» в окне оплаты оставляет приём ждать оплаты — скажем это,
+      // чтобы закрытое окно не выглядело как проведённая оплата.
+      if (!attempted && mounted) _snack('$ticket создан — ждёт оплаты');
+    }
+    _focusLastName();
+  }
+
+  /// Курсор — обратно в «Фамилию» для следующего пациента (только за
+  /// компьютером).
+  ///
+  /// Вызывается после окна оплаты, а не в [_resetForm]: экран под диалогом
+  /// не теряет права на фокус, и ранний запрос увёл бы курсор из окна оплаты
+  /// в форму за ним — Enter ушёл бы не туда. После кадра — потому что поле
+  /// могло быть снято (режим существующего пациента) и вернётся только при
+  /// перестройке.
+  ///
+  /// Пока поверх открыто другое окно экрана ([_modalDepth]), фокус не
+  /// трогаем: курсор ушёл бы из набираемой там причины в форму за окном.
+  void _focusLastName() {
+    if (!mounted || !_keyboardDesk || _modalDepth > 0) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _modalDepth == 0) _lastNameFocus.requestFocus();
+    });
+  }
+
+  /// Проверка поля «Услуга» перед регистрацией: `null` — всё в порядке.
+  ///
+  /// Сверяем ещё и текст: в поле с поиском можно выбрать услугу, а потом
+  /// дописать в него что-то другое — тогда на экране одно, а в приём ушло бы
+  /// другое.
+  String? _validateService(List<ServiceItem> catalog) {
+    final id = _serviceId;
+    if (id == null) return 'Выберите услугу';
+    final label = id == _kCustomService
+        ? _kCustomServiceLabel
+        : catalog.where((s) => s.id == id).map(_serviceLabel).firstOrNull;
+    if (label == null) return 'Услуги нет в прайсе — выберите заново';
+    if (_serviceText.text.trim() != label.trim()) {
+      return 'Выберите услугу из списка';
+    }
+    return null;
   }
 
   /// Открывает поиск по картотеке и переводит форму в режим «приём для уже
   /// зарегистрированного пациента» (идентичность берётся из выбранной карты).
+  ///
+  /// Если пациента в картотеке нет и регистратор нажал «Новый пациент»,
+  /// набранный запрос переносится в форму: цифры — в телефон, слова — в
+  /// фамилию, имя и отчество. Набирать второй раз то же самое незачем.
   Future<void> _pickExisting() async {
-    final p = await pickPatient(context);
-    if (p != null && mounted) {
-      setState(() {
-        _existingPatient = p;
-        _error = null;
-        _birthDateError = null;
-      });
+    final pick = await _modal(() => pickPatientOrNew(context));
+    if (pick == null || !mounted) return;
+    final p = pick.patient;
+    if (p != null) {
+      _useExisting(p);
+      return;
     }
+    final q = pick.newQuery?.trim() ?? '';
+    if (q.isEmpty) return;
+    setState(() {
+      _existingPatient = null;
+      final digits = q.replaceAll(RegExp(r'[^0-9]'), '');
+      if (digits.isNotEmpty && RegExp(r'^[0-9 +()\-]+$').hasMatch(q)) {
+        // В форме — локальная часть без +996, ровно как её вводят руками.
+        _phone.text = digits.length > kUzPhoneLocalLength
+            ? digits.substring(digits.length - kUzPhoneLocalLength)
+            : digits;
+      } else {
+        final words = q
+            .replaceAll(RegExp(r"[^A-Za-zЀ-ӿ \-'ʼ’]"), ' ')
+            .split(RegExp(r'\s+'))
+            .where((w) => w.isNotEmpty)
+            .map(_capitalize)
+            .toList();
+        if (words.isNotEmpty) _lastName.text = words[0];
+        if (words.length > 1) _firstName.text = words[1];
+        if (words.length > 2) _middleName.text = words.sublist(2).join(' ');
+      }
+    });
+    if (_tabs.index != 0) _tabs.animateTo(0);
+    // Курсор — в первое ещё пустое поле: дальше регистратор просто печатает.
+    final next = _lastName.text.isEmpty
+        ? _lastNameFocus
+        : _firstName.text.isEmpty
+        ? _firstNameFocus
+        : _phone.text.isEmpty
+        ? _phoneFocus
+        : _birthFocus;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) next.requestFocus();
+    });
   }
+
+  static String _capitalize(String w) =>
+      w.isEmpty ? w : w[0].toUpperCase() + w.substring(1).toLowerCase();
 
   /// Диалог дедупликации. Возвращает: `true` — переиспользовать карту,
   /// `false` — завести новую, `null` — отменить регистрацию.
@@ -323,19 +574,41 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
 
   /// Инкассация приёма: спрашивает способ оплаты, проводит платёж в кассу и
   /// переводит приём в `paid`. Обновляет список приёмов и дневную кассу.
-  Future<void> _pay(Visit v) async {
-    if (_busyId != null) return;
+  ///
+  /// Возвращает `true`, если оплату подтвердили в окне (дальше она прошла,
+  /// ушла в офлайн-очередь или упала с сообщением), и `false`, если до
+  /// проведения не дошло: окно закрыли «Отменой» или у приёма нет цены.
+  Future<bool> _pay(Visit v) async {
+    if (_busyId != null) return false;
     final price = v.servicePrice ?? 0;
     if (price <= 0) {
       _snack('У приёма не указана цена услуги', error: true);
-      return;
+      return false;
     }
-    final choice = await _askPaymentMethod(v);
-    if (choice == null || !mounted) return;
-
+    // Слот занимаем ДО окна выбора способа, а не после него. Раньше _busyId
+    // ставился только по закрытии окна: окно оплаты, которое [_save]
+    // открывает сам, проходило проверку выше и вставало поверх уже открытого
+    // окна оплаты другого приёма, а два _pay затирали один _busyId — первый
+    // finally снимал блокировку, пока платёж второго ещё шёл, и «Оплатить»
+    // у него снова нажималось.
     setState(() => _busyId = v.id);
+    _PayChoice? choice;
     try {
-      await ref
+      choice = await _modal(() => _askPaymentMethod(v));
+    } finally {
+      // «Отмена» в окне — до проведения не дошло, слот освобождаем сразу.
+      if (choice == null && mounted) setState(() => _busyId = null);
+    }
+    if (choice == null || !mounted) return false;
+
+    // Всё, что понадобится после ожидания записи, берём ДО него. Пока платёж
+    // уходит, кассир может открыть другой раздел, и `ref` закрытого экрана
+    // бросает исключение — тогда отметка «оплачен» не ушла бы вслед за
+    // деньгами, и приём ждал бы второго списания.
+    final container = ProviderScope.containerOf(context, listen: false);
+    final visits = container.read(visitRepositoryProvider);
+    try {
+      final payment = await container
           .read(paymentsRepositoryProvider)
           .create(
             patientId: v.patientId,
@@ -359,17 +632,25 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
             ],
             method: choice.method,
           );
-      await ref.read(visitRepositoryProvider).markPaid(v.id);
-      ref.invalidate(todayVisitsProvider);
-      ref.invalidate(todayPaymentsProvider);
-      if (mounted) {
-        _snack('Оплата проведена');
-        // После оплаты сразу ведём на профильный экран по направлению
-        // (Анализы/Фиброскан) — ручной кнопки «Направить» больше нет. Для
-        // направлений без экрана (консультация) остаёмся в регистратуре.
-        final route = _routeForReferral(v.referral);
-        if (route != null) context.go(route);
+      // Способ запоминаем, как только платёж принят: кассир, который весь
+      // день берёт картой, не должен каждый раз переключать «Наличные».
+      container.read(lastPayMethodProvider.notifier).state = choice.method;
+      await visits.markPaid(v.id);
+      container.invalidate(todayVisitsProvider);
+      container.invalidate(todayPaymentsProvider);
+      // Наличные и карта пробиваются на ККМ — номер чека вводится здесь же,
+      // в том же окне, что и в Кассе. Раньше регистратор шёл ради него в
+      // Кассу искать свой платёж в списке. Перевод чека ККМ не требует, и
+      // лишнего окна тогда нет.
+      if (mounted && paymentNeedsFiscal(payment)) {
+        await showPaymentReceipt(context, payment);
       }
+      // Кассир остаётся в Регистратуре. Раньше после каждой оплаты с
+      // направлением программа сама уводила его на Анализы/Фиброскан:
+      // очередь пропадала из виду, наполовину введённый следующий пациент
+      // терялся, а на новом экране пациент даже не был подставлен. Теперь
+      // переход — по кнопке в снэке, и пациент передаётся туда намерением.
+      if (mounted) _paidSnack(v);
     } on WriteNotConfirmed catch (e) {
       // Третий путь оплаты. В кассе и в задолженностях это предупреждение уже
       // показывается диалогом, а здесь оставалось всплывашкой — она уедет
@@ -386,8 +667,7 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
       // Отметка идёт без ожидания подтверждения: ждать второй раз незачем,
       // связи по-прежнему нет, а запись уже в той же очереди.
       unawaited(
-        ref
-            .read(visitRepositoryProvider)
+        visits
             .markPaid(v.id)
             .catchError(
               (Object err) => unawaited(
@@ -399,8 +679,11 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
               ),
             ),
       );
-      ref.invalidate(todayVisitsProvider);
-      if (!mounted) return;
+      container.invalidate(todayVisitsProvider);
+      // Платёж уже в очереди и уйдёт сам — способ выбран осознанно,
+      // запоминаем его так же, как при подтверждённой оплате.
+      container.read(lastPayMethodProvider.notifier).state = choice.method;
+      if (!mounted) return true;
       // Блокируем ЭТОТ приём, а не кассу целиком: раньше один обрыв связи
       // выключал оплату для всех приёмов до перезапуска приложения.
       setState(() => _queuedOffline.add(v.id));
@@ -423,10 +706,64 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
     } finally {
       if (mounted) setState(() => _busyId = null);
     }
+    return true;
   }
 
-  /// Небольшой диалог выбора способа оплаты + подтверждения. Возвращает выбранный
-  /// метод ([kPayMethods]) или `null` при отмене.
+  /// Снэк «Оплата проведена» с переходом на профильный экран — по желанию.
+  ///
+  /// Кнопка «К анализам»/«К фиброскану» есть, только если этот экран
+  /// пользователю доступен (права ∧ модули клиники — тот же список, что в
+  /// меню): иначе кнопка вела бы на экран, откуда роутер выкинет обратно.
+  /// Пациент передаётся через [analysesPrefillProvider] /
+  /// [fibroscanPrefillProvider], а не параметром адреса.
+  void _paidSnack(Visit v) {
+    final route = _routeForReferral(v.referral);
+    final user = ref.read(authControllerProvider).user;
+    final modules = ref.read(currentClinicProvider).valueOrNull?.modules;
+    final reachable =
+        route != null &&
+        allowedDestinations(user, modules).any((d) => d.route == route);
+    SnackBarAction? action;
+    if (reachable) {
+      // Роутер и намерение берём сейчас: снэк живёт несколько секунд, и к
+      // нажатию экран мог уже смениться — ни context, ни ref этого State
+      // тогда трогать нельзя.
+      final router = GoRouter.of(context);
+      final intent = route == '/analyses'
+          ? ref.read(analysesPrefillProvider.notifier)
+          : ref.read(fibroscanPrefillProvider.notifier);
+      final patientId = v.patientId;
+      action = SnackBarAction(
+        label: route == '/analyses' ? 'К анализам' : 'К фиброскану',
+        onPressed: () {
+          // Этот экран уже открыт: кассир успел перейти по меню, пока снэк
+          // висел. go() на тот же адрес экран не пересоздаёт, и записанное
+          // сюда намерение оставалось несъеденным — а при следующем заходе,
+          // через минуты или часы, молча подставляло этого пациента в пустую
+          // форму, возможно уже для чужой пробы. Поэтому намерение не трогаем;
+          // снэк SnackBarAction закрывает сам.
+          if (router.routerDelegate.currentConfiguration.uri.path == route) {
+            return;
+          }
+          if (patientId != null && patientId.isNotEmpty) {
+            intent.state = patientId;
+          }
+          router.go(route);
+        },
+      );
+    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: const Text('Оплата проведена'),
+        duration: Duration(seconds: action == null ? 4 : 6),
+        // Снэк с кнопкой по умолчанию висит до закрытия руками — здесь он
+        // должен уйти сам и не заслонять очередь.
+        persist: false,
+        action: action,
+      ),
+    );
+  }
+
   /// Оплата приёма: способ и ИСПОЛНИТЕЛЬ.
   ///
   /// Исполнитель спрашивается здесь, потому что раньше его не записывал никто:
@@ -438,7 +775,11 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
   /// специалист не выбран. Но выручка без исполнителя потом видна отдельной
   /// строкой на экране «Выработка» — она не растворяется в нуле.
   Future<_PayChoice?> _askPaymentMethod(Visit v) {
-    var method = kPayCash;
+    // Начинаем с последнего способа этой сессии: раньше всегда стояли
+    // «Наличные», и оплата картой, если не заметить, уходила в кассу
+    // наличными.
+    final last = ref.read(lastPayMethodProvider);
+    var method = kPayMethods.contains(last) ? last : kPayCash;
     // Предзаполняем врачом приёма, если он известен.
     String? performerId = (v.doctorId?.isNotEmpty ?? false) ? v.doctorId : null;
     final specialists =
@@ -449,73 +790,72 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setLocal) => AlertDialog(
           title: const Text('Оплата приёма'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                v.patientName,
-                style: const TextStyle(
-                  fontWeight: FontWeight.w700,
-                  color: AppColors.ink,
-                ),
-              ),
-              const SizedBox(height: 4),
-              Text(
-                '${v.serviceName ?? 'Приём'} · $sum',
-                style: const TextStyle(color: AppColors.sub),
-              ),
-              const SizedBox(height: 14),
-              DropdownButtonFormField<String>(
-                initialValue: method,
-                isExpanded: true,
-                decoration: const InputDecoration(
-                  labelText: 'Способ оплаты',
-                  isDense: true,
-                ),
-                items: [
-                  for (final m in kPayMethods)
-                    DropdownMenuItem(
-                      value: m,
-                      child: Text(kPayMethodLabels[m]!),
-                    ),
-                ],
-                onChanged: (x) => setLocal(() => method = x ?? kPayCash),
-              ),
-              if (ref.read(specialistsProvider).hasError)
-                const Padding(
-                  padding: EdgeInsets.only(top: 12),
-                  child: Text(
-                    'Список специалистов не загрузился — исполнитель записан '
-                    'не будет.',
-                    style: TextStyle(fontSize: 12, color: AppColors.red),
+          // Ширина задана явно: AlertDialog меряет содержимое по собственной
+          // ширине, а ряд кнопок способа оплаты растягивается на всю
+          // доступную — без рамки окно стало бы узким и подписи обрезались.
+          content: SizedBox(
+            width: 420,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  v.patientName,
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w700,
+                    color: AppColors.ink,
                   ),
                 ),
-              if (specialists.isNotEmpty) ...[
-                const SizedBox(height: 12),
-                DropdownButtonFormField<String?>(
-                  initialValue: performerId,
-                  isExpanded: true,
-                  decoration: const InputDecoration(
-                    labelText: 'Кто оказал услугу',
-                    helperText: 'Нужно для выработки и процента специалиста',
-                    isDense: true,
-                  ),
-                  items: [
-                    const DropdownMenuItem<String?>(
-                      value: null,
-                      child: Text('не указан'),
+                const SizedBox(height: 4),
+                Text(
+                  '${v.serviceName ?? 'Приём'} · $sum',
+                  style: const TextStyle(color: AppColors.sub),
+                ),
+                const SizedBox(height: 14),
+                const Text(
+                  'Способ оплаты',
+                  style: TextStyle(fontSize: 12.5, color: AppColors.sub),
+                ),
+                const SizedBox(height: 6),
+                PayMethodSelector(
+                  value: method,
+                  onChanged: (x) => setLocal(() => method = x),
+                ),
+                if (ref.read(specialistsProvider).hasError)
+                  const Padding(
+                    padding: EdgeInsets.only(top: 12),
+                    child: Text(
+                      'Список специалистов не загрузился — исполнитель записан '
+                      'не будет.',
+                      style: TextStyle(fontSize: 12, color: AppColors.red),
                     ),
-                    for (final sp in specialists)
-                      DropdownMenuItem<String?>(
-                        value: sp.uid,
-                        child: Text('${sp.fullName} · ${sp.role}'),
+                  ),
+                if (specialists.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  DropdownButtonFormField<String?>(
+                    initialValue: performerId,
+                    isExpanded: true,
+                    decoration: const InputDecoration(
+                      labelText: 'Кто оказал услугу',
+                      helperText: 'Нужно для выработки и процента специалиста',
+                      isDense: true,
+                    ),
+                    items: [
+                      const DropdownMenuItem<String?>(
+                        value: null,
+                        child: Text('не указан'),
                       ),
-                  ],
-                  onChanged: (x) => setLocal(() => performerId = x),
-                ),
+                      for (final sp in specialists)
+                        DropdownMenuItem<String?>(
+                          value: sp.uid,
+                          child: Text('${sp.fullName} · ${sp.role}'),
+                        ),
+                    ],
+                    onChanged: (x) => setLocal(() => performerId = x),
+                  ),
+                ],
               ],
-            ],
+            ),
           ),
           actions: [
             TextButton(
@@ -523,6 +863,8 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
               child: const Text('Отмена'),
             ),
             FilledButton(
+              // Enter подтверждает оплату сразу — сумма и способ уже на экране.
+              autofocus: true,
               onPressed: () => Navigator.pop(
                 ctx,
                 _PayChoice(
@@ -549,24 +891,34 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
   /// Завершает приём (`paid` → `done`).
   /// Вызвать пациента: выбрать кабинет и зажечь номер на табло.
   Future<void> _callToCabinet(Visit v) async {
-    final cabinet = await showDialog<Cabinet>(
-      context: context,
-      builder: (_) => const _CabinetPicker(),
-    );
-    if (cabinet == null || !mounted) return;
-    final messenger = ScaffoldMessenger.of(context);
+    // Слот — до окна, как в [_pay]: иначе окно оплаты, открытое [_save] по
+    // окончании сохранения, вставало поверх выбора кабинета.
+    if (_busyId != null) return;
+    setState(() => _busyId = v.id);
     try {
-      await ref.read(cabinetsRepositoryProvider).call(v, cabinet);
-      messenger.showSnackBar(
-        SnackBar(content: Text('№ ${v.queueNumber} → ${cabinet.name}')),
-      );
-    } catch (e) {
-      messenger.showSnackBar(
-        SnackBar(
-          content: Text(friendlyError(e)),
-          backgroundColor: AppColors.red,
+      final cabinet = await _modal(
+        () => showDialog<Cabinet>(
+          context: context,
+          builder: (_) => const _CabinetPicker(),
         ),
       );
+      if (cabinet == null || !mounted) return;
+      final messenger = ScaffoldMessenger.of(context);
+      try {
+        await ref.read(cabinetsRepositoryProvider).call(v, cabinet);
+        messenger.showSnackBar(
+          SnackBar(content: Text('№ ${v.queueNumber} → ${cabinet.name}')),
+        );
+      } catch (e) {
+        messenger.showSnackBar(
+          SnackBar(
+            content: Text(friendlyError(e)),
+            backgroundColor: AppColors.red,
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _busyId = null);
     }
   }
 
@@ -589,28 +941,35 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
   /// убрать приём из отчётности; причина уходит в аудит вместе со статусом.
   Future<void> _closeVisit(Visit v, {required String status}) async {
     if (_busyId != null) return;
-    final isCancel = status == kVisitCancelled;
-    String? reason;
-    if (isCancel) {
-      reason = await showDialog<String>(
-        context: context,
-        builder: (_) => const _CancelVisitDialog(),
-      );
-      if (reason == null) return;
-    } else {
-      final ok = await confirmDialog(
-        context,
-        title: 'Отметить неявку?',
-        message:
-            'Приём №${v.queueNumber} · ${v.patientName} будет закрыт как '
-            '«Не явился». Отменить это действие нельзя.',
-        confirmLabel: 'Отметить неявку',
-      );
-      if (!ok) return;
-    }
-    if (!mounted) return;
+    // Слот — до окна, как в [_pay]: иначе окно оплаты, открытое [_save] по
+    // окончании сохранения, вставало поверх окна причины отмены и забирало
+    // фокус — пробел в набираемой причине проводил чужой платёж.
     setState(() => _busyId = v.id);
+    final isCancel = status == kVisitCancelled;
     try {
+      String? reason;
+      if (isCancel) {
+        reason = await _modal(
+          () => showDialog<String>(
+            context: context,
+            builder: (_) => const _CancelVisitDialog(),
+          ),
+        );
+        if (reason == null) return;
+      } else {
+        final ok = await _modal(
+          () => confirmDialog(
+            context,
+            title: 'Отметить неявку?',
+            message:
+                'Приём №${v.queueNumber} · ${v.patientName} будет закрыт как '
+                '«Не явился». Отменить это действие нельзя.',
+            confirmLabel: 'Отметить неявку',
+          ),
+        );
+        if (!ok) return;
+      }
+      if (!mounted) return;
       await ref
           .read(visitRepositoryProvider)
           .close(v, status: status, reason: reason);
@@ -645,6 +1004,7 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
       _error = null;
       _birthDate = null;
       _birthDateError = null;
+      _serviceError = null;
       _existingPatient = null;
       _formGen++;
     });
@@ -656,6 +1016,7 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
       _note,
       _customServiceName,
       _customServicePrice,
+      _serviceText,
     ]) {
       c.clear();
     }
@@ -674,52 +1035,109 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
   Widget build(BuildContext context) {
     final user = ref.watch(authControllerProvider).user;
     final canCreate = user?.can('visits.create') ?? false;
-    // Оплата приёма — это платёж И перевод приёма в «оплачен». Проверять
-    // только payments.create значило бы показать кнопку тому, у кого вторая
-    // половина операции упадёт на правилах уже после списания денег.
-    final canPay =
-        (user?.can('payments.create') ?? false) &&
-        (user?.can('visits.update') ?? false);
+    final canPay = _canPayFor(user);
     // Закрыть, отменить, отметить неявку, позвать в кабинет — правки приёма,
     // а не заведение нового. Раньше все они висели на visits.create, и кассир
     // не мог закрыть приём, который сам же оплатил.
     final canUpdate = user?.can('visits.update') ?? false;
+    final canOpenCard = user?.can('patients.read') ?? false;
     final queue = ref.watch(todayVisitsProvider);
-    final wide = MediaQuery.sizeOf(context).width >= 1000;
 
-    final form = _formCard(canCreate);
+    // Намерение «записать на приём» может прийти, когда экран уже открыт
+    // (карта открыта поверх очереди кнопкой «Карта»): initState тогда не
+    // повторится, и без подписки пациент подставился бы невпопад — при
+    // следующем заходе в Регистратуру.
+    ref.listen<Patient?>(receptionPrefillProvider, (_, p) {
+      if (p != null) Future.microtask(_consumePrefill);
+    });
+
     final list = _queueCard(
       queue,
-      canCreate: canCreate,
       canPay: canPay,
       canUpdate: canUpdate,
+      canOpenCard: canOpenCard,
     );
 
     return Scaffold(
       backgroundColor: AppColors.bg,
       appBar: AppBar(title: const Text('Регистратура')),
       body: SafeArea(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(16),
-          child: wide
-              ? Row(
+        child: LayoutBuilder(
+          builder: (context, c) {
+            // Без права регистрации — только очередь во всю ширину. Раньше
+            // половину экрана занимала выключенная форма с подписью
+            // «Недостаточно прав…», и кассир на телефоне каждый раз
+            // пролистывал её до кнопки «Оплатить».
+            if (!canCreate) return _scrollPage(list);
+            final form = _formCard();
+            // Две колонки — по ширине ОБЛАСТИ экрана, а не окна: 248 px
+            // занимает боковое меню, и на ноутбуке с окном 1000–1200 px
+            // очередь сжималась до ~280 px, а фамилия рядом с бейджем
+            // статуса рвалась по 3–4 буквы на строку.
+            if (c.maxWidth >= _kTwoColumnWidth) {
+              return _scrollPage(
+                Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Expanded(flex: 3, child: form),
                     const SizedBox(width: 16),
                     Expanded(flex: 2, child: list),
                   ],
-                )
-              : Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [form, const SizedBox(height: 16), list],
                 ),
+              );
+            }
+            return _narrowTabs(form, list, queue);
+          },
         ),
       ),
     );
   }
 
-  Widget _formCard(bool canCreate) {
+  /// Прокручиваемая страница с отступами экрана.
+  Widget _scrollPage(Widget child) =>
+      SingleChildScrollView(padding: const EdgeInsets.all(16), child: child);
+
+  /// Узкая область: «Регистрация» и «Очередь» — вкладками.
+  ///
+  /// Раньше очередь стояла под всей формой, и до «Оплатить» на телефоне
+  /// приходилось прокручивать форму и полсписка. По умолчанию открыта
+  /// регистрация: это основная работа того, у кого есть право регистрировать.
+  Widget _narrowTabs(Widget form, Widget list, AsyncValue<List<Visit>> queue) {
+    // Пока очередь не загрузилась (или упала) — без числа: «Очередь · 0»
+    // соврал бы, что никого нет.
+    final items = queue.hasError ? null : queue.valueOrNull;
+    final active = items?.where(_isActive).length;
+    return Column(
+      children: [
+        TabBar(
+          controller: _tabs,
+          labelColor: AppColors.tealDark,
+          unselectedLabelColor: AppColors.sub,
+          indicatorColor: AppColors.accent,
+          tabs: [
+            const Tab(text: 'Регистрация'),
+            Tab(text: active == null ? 'Очередь' : 'Очередь · $active'),
+          ],
+        ),
+        Expanded(
+          child: TabBarView(
+            controller: _tabs,
+            children: [
+              // Держим обе вкладки живыми: иначе при переключении терялись
+              // бы недонабранная дата рождения и прокрутка очереди.
+              _KeepAlive(child: _scrollPage(form)),
+              _KeepAlive(child: _scrollPage(list)),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// Приём ещё в работе: ждёт оплаты или оплачен и ждёт специалиста.
+  static bool _isActive(Visit v) => v.isAwaitingPayment || v.isPaid;
+
+  Widget _formCard() {
     final existing = _existingPatient;
     return AppCard(
       child: Form(
@@ -742,7 +1160,7 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
                 ),
                 if (existing == null)
                   TextButton.icon(
-                    onPressed: canCreate ? _pickExisting : null,
+                    onPressed: _pickExisting,
                     icon: const Icon(Icons.person_search, size: 18),
                     label: const Text('Существующий пациент'),
                   ),
@@ -756,6 +1174,17 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
             else ...[
               TextFormField(
                 controller: _lastName,
+                focusNode: _lastNameFocus,
+                // На компьютере курсор сразу в «Фамилии» — без мыши. На
+                // телефоне нет: клавиатура закрыла бы полэкрана.
+                //
+                // Только при первом показе формы (_formGen == 0). После
+                // регистрации существующего пациента поле монтируется заново,
+                // и autofocus срабатывал повторно — уже под открытым окном
+                // оплаты: забирал фокус у «Оплатить», Enter гонял курсор по
+                // скрытой форме, а набранное уходило в «Фамилию» за окном.
+                // Дальше фокус ставит [_focusLastName] — после окна.
+                autofocus: _keyboardDesk && _formGen == 0,
                 textCapitalization: TextCapitalization.words,
                 textInputAction: TextInputAction.next,
                 inputFormatters: nameFormatters,
@@ -787,6 +1216,7 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
                 textCapitalization: TextCapitalization.words,
                 textInputAction: TextInputAction.next,
                 inputFormatters: nameFormatters,
+                onFieldSubmitted: (_) => _birthFocus.requestFocus(),
                 decoration: const InputDecoration(
                   labelText: 'Отчество',
                   hintText: 'необязательно',
@@ -803,6 +1233,9 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
                       value: _birthDate,
                       isDense: true,
                       errorText: _birthDateError,
+                      focusNode: _birthFocus,
+                      textInputAction: TextInputAction.next,
+                      onSubmitted: (_) => _phoneFocus.requestFocus(),
                       onChanged: (v) => setState(() {
                         _birthDate = v;
                         _birthDateError = null;
@@ -813,7 +1246,13 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
                   Expanded(
                     child: TextFormField(
                       controller: _phone,
+                      focusNode: _phoneFocus,
                       keyboardType: TextInputType.phone,
+                      // Enter в последнем поле личных данных — «Зарегистрировать».
+                      // Если направление или услуга не выбраны, форма сама
+                      // подсветит их.
+                      textInputAction: TextInputAction.done,
+                      onFieldSubmitted: (_) => _save(),
                       inputFormatters: uzPhoneLocal,
                       decoration: const InputDecoration(
                         labelText: 'Телефон',
@@ -869,13 +1308,6 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
               const SizedBox(height: 12),
               Text(_error!, style: const TextStyle(color: AppColors.red)),
             ],
-            if (!canCreate) ...[
-              const SizedBox(height: 12),
-              const Text(
-                'Недостаточно прав для регистрации пациентов.',
-                style: TextStyle(color: AppColors.muted, fontSize: 12.5),
-              ),
-            ],
             const SizedBox(height: 16),
             GradientButton(
               label: existing == null
@@ -883,7 +1315,8 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
                   : 'Зарегистрировать приём',
               icon: Icons.save_outlined,
               loading: _saving,
-              onPressed: (canCreate && !_saving) ? _save : null,
+              // Форма строится только при праве visits.create (см. build).
+              onPressed: _saving ? null : _save,
             ),
           ],
         ),
@@ -933,48 +1366,172 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
           IconButton(
             tooltip: 'Убрать пациента',
             icon: const Icon(Icons.close, size: 20),
-            onPressed: () => setState(() => _existingPatient = null),
+            // Поля ФИО монтируются заново, а autofocus у «Фамилии» — только
+            // при первом показе формы: курсор ставим явно.
+            onPressed: () {
+              setState(() => _existingPatient = null);
+              _focusLastName();
+            },
           ),
         ],
       ),
     );
   }
 
-  /// Выпадашка услуги (прайс + «своя услуга»). Услуга, за которую платит
+  /// Подпись услуги в поле выбора: по ней же ищут и сверяют выбор в [_save].
+  static String _serviceLabel(ServiceItem s) =>
+      '${s.name} · ${formatMoney(s.price.toString())}';
+
+  /// Пункты меню услуг — пересобираются, только когда пришёл новый прайс.
+  ///
+  /// [DropdownMenu] сбрасывает отфильтрованный список, если получил другой
+  /// экземпляр пунктов, а экран перестраивается при каждом обновлении
+  /// очереди — без кэша фильтр слетал бы прямо во время набора.
+  List<DropdownMenuEntry<String>>? _serviceEntries;
+  List<ServiceItem>? _serviceEntriesFor;
+
+  List<DropdownMenuEntry<String>> _entriesFor(List<ServiceItem> catalog) {
+    if (_serviceEntries != null && identical(catalog, _serviceEntriesFor)) {
+      return _serviceEntries!;
+    }
+    _serviceEntriesFor = catalog;
+    return _serviceEntries = [
+      for (final s in catalog)
+        DropdownMenuEntry<String>(
+          value: s.id,
+          label: _serviceLabel(s),
+          // Цена — отдельно справа, название переносится на вторую строку:
+          // раньше на телефоне длинное название обрезалось вместе с ценой.
+          labelWidget: Text(
+            s.name,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+          ),
+          trailingIcon: Text(
+            formatMoney(s.price.toString()),
+            style: const TextStyle(color: AppColors.sub, fontSize: 12.5),
+          ),
+        ),
+      const DropdownMenuEntry<String>(
+        value: _kCustomService,
+        label: _kCustomServiceLabel,
+      ),
+    ];
+  }
+
+  /// Фильтр меню услуг: по названию и по категории. «+ Своя услуга» остаётся
+  /// всегда — если в прайсе нужного нет, выход должен быть виден, а не
+  /// пропадать вместе с совпадениями.
+  ///
+  /// РАНЬШЕ сравнивали `toLowerCase().contains`: «печен» не находил
+  /// «Печёночные пробы», и меню показывало один «+ Своя услуга» — регистратор
+  /// заводил свою услугу с выдуманной ценой при том, что она есть в прайсе.
+  /// Теперь обе стороны проходят [normalizeForSearch], как поиск пациентов.
+  ///
+  /// Когда совпадений нет, первой строкой идёт неактивное пояснение: один
+  /// «+ Своя услуга» без слов не говорил, что прайс просмотрен и в нём пусто.
+  static List<DropdownMenuEntry<String>> _filterServices(
+    List<DropdownMenuEntry<String>> entries,
+    String filter,
+    Map<String, ServiceItem> byId,
+  ) {
+    // Меню при перерисовке передаёт сюда уже отфильтрованный список, где
+    // может лежать прежнее пояснение, — его отбрасываем и решаем заново.
+    final real = [
+      for (final e in entries)
+        if (e.value != _kNoServiceMatch) e,
+    ];
+    final q = normalizeForSearch(filter);
+    if (q.isEmpty) return real;
+    final matched = [
+      for (final e in real)
+        if (e.value != _kCustomService &&
+            (normalizeForSearch(e.label).contains(q) ||
+                normalizeForSearch(byId[e.value]?.category ?? '').contains(q)))
+          e,
+    ];
+    final custom = [
+      for (final e in real)
+        if (e.value == _kCustomService) e,
+    ];
+    // Пояснение — только при непустом прайсе: меню держит по ключу на пункт
+    // полного списка, и строка сверх него уронила бы его. Пустой прайс и так
+    // виден по меню из одного «+ Своя услуга».
+    if (matched.isEmpty && byId.isNotEmpty) {
+      return [
+        DropdownMenuEntry<String>(
+          value: _kNoServiceMatch,
+          label: 'В действующем прайсе нет «${filter.trim()}»',
+          enabled: false,
+          labelWidget: Text(
+            'В действующем прайсе нет «${filter.trim()}» — выберите '
+            '«$_kCustomServiceLabel»',
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(color: AppColors.sub, fontSize: 12.5),
+          ),
+        ),
+        ...custom,
+      ];
+    }
+    return [...matched, ...custom];
+  }
+
+  /// Какой пункт подсветить (и выбрать по Enter) — первый подходящий в том
+  /// же нормализованном виде, что и [_filterServices]. Встроенный поиск меню
+  /// сравнивает `toLowerCase().contains` и на «печен» не подсветил бы
+  /// найденные «Печёночные пробы»: Enter сбрасывал бы выбор.
+  static int? _searchServices(
+    List<DropdownMenuEntry<String>> entries,
+    String query,
+  ) {
+    final q = normalizeForSearch(query);
+    if (q.isEmpty) return null;
+    final i = entries.indexWhere(
+      (e) => e.enabled && normalizeForSearch(e.label).contains(q),
+    );
+    return i < 0 ? null : i;
+  }
+
+  /// Поле услуги с поиском (прайс + «своя услуга»). Услуга, за которую платит
   /// пациент. При выборе своей услуги показывает поля названия и цены.
+  ///
+  /// Раньше здесь была выпадашка всего прайса без поиска: её листали на
+  /// каждого пациента. Теперь услугу находят набором части названия.
   Widget _serviceSelector() {
     final services = ref.watch(activeServicesProvider);
     return AsyncValueWidget<List<ServiceItem>>(
       value: services,
       onRetry: () => ref.invalidate(activeServicesProvider),
       builder: (catalog) {
+        final byId = {for (final s in catalog) s.id: s};
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            DropdownButtonFormField<String>(
-              key: ValueKey('service_$_formGen'),
-              initialValue: _serviceId,
-              isExpanded: true,
-              decoration: const InputDecoration(
-                labelText: 'Услуга (оплата)',
-                isDense: true,
+            // Ширина — явно из LayoutBuilder: так DropdownMenu ограничивает
+            // подписи пунктов шириной поля и переносит их, а не раздвигает
+            // меню за край экрана.
+            LayoutBuilder(
+              builder: (context, c) => DropdownMenu<String>(
+                key: ValueKey('service_$_formGen'),
+                width: c.maxWidth,
+                controller: _serviceText,
+                initialSelection: _serviceId,
+                enableFilter: true,
+                requestFocusOnTap: true,
+                label: const Text('Услуга (оплата)'),
+                hintText: 'Начните вводить название',
+                errorText: _serviceError,
+                inputDecorationTheme: Theme.of(context).inputDecorationTheme,
+                filterCallback: (entries, filter) =>
+                    _filterServices(entries, filter, byId),
+                searchCallback: _searchServices,
+                onSelected: (v) => setState(() {
+                  _serviceId = v;
+                  _serviceError = null;
+                }),
+                dropdownMenuEntries: _entriesFor(catalog),
               ),
-              items: [
-                for (final s in catalog)
-                  DropdownMenuItem(
-                    value: s.id,
-                    child: Text(
-                      '${s.name} · ${formatMoney(s.price.toString())}',
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                const DropdownMenuItem(
-                  value: _kCustomService,
-                  child: Text('+ Своя услуга'),
-                ),
-              ],
-              onChanged: (v) => setState(() => _serviceId = v),
-              validator: (v) => v == null ? 'Выберите услугу' : null,
             ),
             if (_serviceId == _kCustomService) ...[
               const SizedBox(height: 12),
@@ -1010,9 +1567,9 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
 
   Widget _queueCard(
     AsyncValue<List<Visit>> queue, {
-    required bool canCreate,
     required bool canPay,
     required bool canUpdate,
+    required bool canOpenCard,
   }) {
     return AppCard(
       child: Column(
@@ -1049,9 +1606,56 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
                   ),
                 );
               }
+              final awaiting = items.where((v) => v.isAwaitingPayment).length;
+              final active = items.where(_isActive).length;
+              final shown = switch (_queueFilter) {
+                _kFilterAwaiting =>
+                  items.where((v) => v.isAwaitingPayment).toList(),
+                _kFilterActive => items.where(_isActive).toList(),
+                // «Все»: закрытые (завершён, отменён, неявка) — вниз. Порядок
+                // номеров внутри групп сохраняется: две выборки, а не sort,
+                // который в Dart не обязан быть устойчивым.
+                _ => [
+                  ...items.where((v) => !v.isClosed),
+                  ...items.where((v) => v.isClosed),
+                ],
+              };
               return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  for (final v in items)
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      _filterChip(_kFilterAwaiting, 'Ждут оплаты', awaiting),
+                      _filterChip(_kFilterActive, 'Активные', active),
+                      _filterChip(_kFilterAll, 'Все', items.length),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  if (shown.isEmpty)
+                    // Пустой фильтр — не пустой день: говорим, сколько всего,
+                    // и даём одним нажатием показать всех.
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 20),
+                      child: Column(
+                        children: [
+                          Text(
+                            'В этом фильтре никого — всего сегодня '
+                            '${items.length}',
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(color: AppColors.sub),
+                          ),
+                          const SizedBox(height: 8),
+                          TextButton(
+                            onPressed: () =>
+                                setState(() => _queueFilter = _kFilterAll),
+                            child: const Text('Показать все'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  for (final v in shown)
                     VisitTile(
                       visit: v,
                       busy: _busyId == v.id,
@@ -1061,8 +1665,9 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
                               !_queuedOffline.contains(v.id))
                           ? () => _pay(v)
                           : null,
-                      // Кнопки «Направить» больше нет: после оплаты переход
-                      // на профильный экран выполняется автоматически (см. _pay).
+                      // Кнопки «Направить» нет: переход на профильный экран
+                      // предлагается кнопкой в снэке после оплаты (см.
+                      // _paidSnack) и не уводит кассира из очереди сам.
                       onRoute: null,
                       onDone: (v.isPaid && canUpdate)
                           ? () => _markDone(v.id)
@@ -1074,6 +1679,16 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
                           ? () => _closeVisit(v, status: kVisitNoShow)
                           : null,
                       onCall: canUpdate ? () => _callToCabinet(v) : null,
+                      // Карта прямо из очереди: раньше врач шёл «Пациенты» →
+                      // фамилия заново → карта.
+                      onOpenCard:
+                          (canOpenCard && (v.patientId?.isNotEmpty ?? false))
+                          // Через [_modal]: пока карта открыта, [_save] не
+                          // открывает поверх неё окно оплаты.
+                          ? () => _modal(
+                              () => openPatientCard(context, ref, v.patientId),
+                            )
+                          : null,
                     ),
                 ],
               );
@@ -1082,6 +1697,35 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen> {
         ],
       ),
     );
+  }
+
+  /// Фильтр очереди «Подпись · N».
+  Widget _filterChip(String value, String label, int count) => ChoiceChip(
+    label: Text('$label · $count'),
+    selected: _queueFilter == value,
+    onSelected: (_) => setState(() => _queueFilter = value),
+  );
+}
+
+/// Держит вкладку [TabBarView] живой, когда она не на экране.
+class _KeepAlive extends StatefulWidget {
+  const _KeepAlive({required this.child});
+
+  final Widget child;
+
+  @override
+  State<_KeepAlive> createState() => _KeepAliveState();
+}
+
+class _KeepAliveState extends State<_KeepAlive>
+    with AutomaticKeepAliveClientMixin {
+  @override
+  bool get wantKeepAlive => true;
+
+  @override
+  Widget build(BuildContext context) {
+    super.build(context);
+    return widget.child;
   }
 }
 

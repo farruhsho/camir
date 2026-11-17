@@ -2,7 +2,9 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 
+import '../../../core/navigation/patient_intents.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
 import '../../../core/utils/input_formatters.dart';
@@ -11,6 +13,8 @@ import '../../../core/widgets/detail_sheet.dart';
 import '../../../core/widgets/koz_widgets.dart';
 import '../../analyses/data/analyses_repository.dart';
 import '../../analyses/domain/analysis_record.dart';
+import '../../analyses/domain/analysis_value.dart';
+import '../../analysis_types/domain/ref_rule.dart';
 import '../../attachments/presentation/attachments_card.dart';
 import '../../messaging/domain/patient_message.dart';
 import '../../therapy/presentation/courses_card.dart';
@@ -22,6 +26,8 @@ import '../../encounters/domain/encounter.dart';
 import '../../encounters/presentation/encounter_screen.dart';
 import '../../fibroscan/data/fibroscan_repository.dart';
 import '../../fibroscan/domain/fibroscan_record.dart';
+import '../../fibroscan_refs/data/fibroscan_refs_repository.dart';
+import '../../fibroscan_refs/domain/fibro_ref.dart';
 import '../../icd/data/icd_repository.dart';
 import '../../therapy/data/courses_repository.dart';
 import '../domain/cohort.dart';
@@ -34,37 +40,48 @@ import 'patient_trend_card.dart';
 /// Текущий поисковый запрос по картотеке (дебаунсится экраном).
 final patientsQueryProvider = StateProvider.autoDispose<String>((ref) => '');
 
-/// Список пациентов под текущий запрос (свежие сверху).
-final patientsListProvider = FutureProvider.autoDispose<List<Patient>>((
+/// Сколько совпадений поиска показывает список «Пациенты».
+const int kPatientsSearchShown = 50;
+
+/// Сколько свежих карт показывает список «Пациенты» без запроса.
+const int kPatientsRecentShown = 300;
+
+/// Список пациентов под текущий запрос.
+///
+/// Пустой запрос — свежие карты сверху (`recent`, первые
+/// [kPatientsRecentShown], с признаком «карт больше»). Непустой —
+/// ОБЩИЙ серверный поиск по индексу префиксов, тот же, что в окне «Найти
+/// пациента». Раньше здесь искали подстрокой среди последних 2000 карт: номер,
+/// продиктованный как «0700 12 34 56», не находился, а экран уверенно писал
+/// «Пациенты не найдены», хотя окно регистратуры ту же карту находило. Теперь
+/// результат несёт признаки усечения и неполной проверки, и экран их говорит.
+final patientsListProvider = FutureProvider.autoDispose<PatientSearchResult>((
   ref,
 ) async {
   final q = ref.watch(patientsQueryProvider);
-  final page = await ref
-      .watch(patientsRepositoryProvider)
-      .list(q: q, limit: 300);
-  return page.items;
+  final repo = ref.watch(patientsRepositoryProvider);
+  if (q.isEmpty) {
+    // РАНЬШЕ здесь стояло `list(limit: 300)` с жёстким `truncated: false`:
+    // карты старше трёхсот последних из списка выпадали молча.
+    return repo.recent(limit: kPatientsRecentShown);
+  }
+  return repo.search(query: q, limit: kPatientsSearchShown);
 });
-
-/// Сколько карт ещё не попало в поисковый индекс.
-///
-/// Сторож против НОВОЙ тихой лжи: после перехода на серверный поиск старые
-/// карты перестают находиться, и без этой плашки поиск выглядел бы полным,
-/// будучи слепым к части картотеки.
-final unindexedCountProvider = FutureProvider.autoDispose<int?>(
-  (ref) => ref.watch(patientsRepositoryProvider).unindexedCount(),
-);
 
 /// Когортный регистр: серверные счётчики по нозологиям.
 ///
 /// Считается агрегациями, а не длиной загруженного списка: «12 среди первых
 /// трёхсот», выданное за «12 всего», — это цифра, на которую потом ссылаются.
-final cohortsProvider = FutureProvider.autoDispose<List<CohortLine>>((
-  ref,
-) async {
+///
+/// `uncounted` — коды, которые посчитать не удалось: их когорт на полосе нет,
+/// и экран обязан об этом сказать, а не выдать отсутствие чипа за ноль.
+final cohortsProvider = FutureProvider.autoDispose<CohortRegistry>((ref) async {
   final codes = await ref.watch(activeIcdCodesProvider.future);
-  if (codes.isEmpty) return const <CohortLine>[];
+  if (codes.isEmpty) {
+    return (lines: const <CohortLine>[], uncounted: const <String>[]);
+  }
 
-  final byIcd = await ref
+  final counted = await ref
       .watch(patientsRepositoryProvider)
       .countByIcd(codes.map((c) => c.code).toList());
 
@@ -77,15 +94,19 @@ final cohortsProvider = FutureProvider.autoDispose<List<CohortLine>>((
     debugPrint('cohorts: курсы недоступны: $e');
   }
 
-  return buildCohorts(
-    patientsByIcd: byIcd,
+  final lines = buildCohorts(
+    patientsByIcd: counted.counts,
     activeCoursesByIcd: courses,
     titleOf: (code) {
       final m = codes.where((c) => c.code == code);
       return m.isEmpty ? code : m.first.title;
     },
   );
+  return (lines: lines, uncounted: counted.failed);
 });
+
+/// Регистр когорт: строки и коды, которые посчитать не удалось.
+typedef CohortRegistry = ({List<CohortLine> lines, List<String> uncounted});
 
 /// Сколько карт когорты показывается списком.
 const int kCohortShown = 300;
@@ -187,13 +208,58 @@ class _PatientsScreenState extends ConsumerState<PatientsScreen> {
     );
   }
 
+  /// Что известно о картах вне поискового индекса.
+  ///
+  /// `missing` — сколько их (0 — все карты видны поиску), `null` — неизвестно.
+  /// `pending` — подсчёт ещё идёт: выводов о полноте не делаем ни в какую
+  /// сторону. `missing == null && !pending` — посчитать НЕ удалось: без связи
+  /// агрегатный `count()` не работает (офлайн-кэш его не обслуживает, хотя
+  /// сам поиск из кэша отвечает «пусто» без ошибки), отказ правил, квота.
+  /// Раньше и «считается», и «упало» читались как ноль — см. [_emptySearch].
+  ({int? missing, bool pending}) _indexCheck() {
+    final s = ref.watch(unindexedCountProvider);
+    final n = s.valueOrNull;
+    return (missing: n, pending: n == null && s.isLoading && !s.hasError);
+  }
+
   /// Плашка «часть карт не в поиске».
   ///
   /// Пока она висит, поиск сам говорит о своей неполноте. Молчать здесь нельзя:
   /// регистратор, не нашедший карту, заведёт дубль — и не узнает, что карта
   /// была, просто не проиндексирована.
   Widget _reindexBanner() {
-    final n = ref.watch(unindexedCountProvider).valueOrNull;
+    final check = _indexCheck();
+    final n = check.missing;
+    // Подсчёт упал — это НЕ «все карты в индексе». Раньше плашка при сбое
+    // просто исчезала, и поиск выглядел полным ровно тогда, когда его
+    // полноту никто не проверил.
+    if (n == null && !check.pending) {
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+        child: Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: AppColors.amberBg,
+            borderRadius: BorderRadius.circular(AppColors.rField),
+          ),
+          child: Row(
+            children: [
+              const Expanded(
+                child: Text(
+                  'Не удалось проверить, все ли карты видны поиску, — '
+                  'поиск может найти не всех.',
+                  style: TextStyle(fontSize: 12, color: AppColors.amber),
+                ),
+              ),
+              TextButton(
+                onPressed: () => ref.invalidate(unindexedCountProvider),
+                child: const Text('Проверить снова'),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
     if (n == null || n <= 0) return const SizedBox.shrink();
     final canFix =
         ref.read(authControllerProvider).user?.can('patients.update') ?? false;
@@ -209,8 +275,11 @@ class _PatientsScreenState extends ConsumerState<PatientsScreen> {
           children: [
             Expanded(
               child: Text(
-                '$n карт не попали в поисковый индекс — поиск их не найдёт. '
-                'Это карты, заведённые до появления индекса.',
+                // После смены версии индекса сюда попадают и карты со
+                // старой версией — «заведены до появления индекса» про них
+                // было бы неправдой.
+                '$n карт не в поисковом индексе текущей версии — поиск '
+                'может их не найти. Индекс достраивается сам.',
                 style: const TextStyle(fontSize: 12, color: AppColors.amber),
               ),
             ),
@@ -231,27 +300,8 @@ class _PatientsScreenState extends ConsumerState<PatientsScreen> {
   Future<void> _reindex() async {
     setState(() => _reindexing = true);
     final messenger = ScaffoldMessenger.of(context);
-    var total = 0;
     try {
-      // Цикл по КУРСОРУ, а не до первой пустой пачки. Остановка по
-      // «пачка ничего не изменила» выдыхалась на первой же странице, где все
-      // карты уже проиндексированы, и остальная картотека оставалась вне
-      // поиска навсегда. Признак завершения — неполная страница.
-      String? cursor;
-      var pages = 0;
-      while (true) {
-        final page = await ref
-            .read(patientsRepositoryProvider)
-            .reindex(startAfterId: cursor);
-        total += page.done;
-        pages++;
-        if (page.exhausted || page.lastId == null) break;
-        cursor = page.lastId;
-        // Предохранитель от бесконечного цикла, если курсор перестанет
-        // двигаться: 200 страниц по 200 карт — это 40 000 карт, больше любой
-        // реальной картотеки центра.
-        if (pages >= 200) break;
-      }
+      final total = await ref.read(patientsRepositoryProvider).reindexAll();
       ref.invalidate(unindexedCountProvider);
       ref.invalidate(patientsListProvider);
       messenger.showSnackBar(
@@ -277,8 +327,11 @@ class _PatientsScreenState extends ConsumerState<PatientsScreen> {
     // только на самую первую загрузку (когда прошлых данных ещё нет). Ошибки
     // по-прежнему поднимаются наверх и показываются.
     final stable = patients.isLoading && patients.valueOrNull != null
-        ? AsyncData<List<Patient>>(patients.valueOrNull!)
+        ? AsyncData<PatientSearchResult>(patients.valueOrNull!)
         : patients;
+    final query = ref.watch(patientsQueryProvider);
+    final canRegister =
+        ref.watch(authControllerProvider).user?.can('visits.create') ?? false;
 
     return Scaffold(
       backgroundColor: AppColors.bg,
@@ -290,6 +343,10 @@ class _PatientsScreenState extends ConsumerState<PatientsScreen> {
               padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
               child: TextField(
                 controller: _searchController,
+                // На широком экране за этим разделом приходят искать — курсор
+                // сразу в поле. На телефоне автофокус поднял бы клавиатуру
+                // поверх списка, который человек, возможно, просто листает.
+                autofocus: MediaQuery.sizeOf(context).width >= 840,
                 onChanged: _onSearchChanged,
                 decoration: InputDecoration(
                   hintText: 'Поиск по ФИО, № карты или телефону',
@@ -311,10 +368,11 @@ class _PatientsScreenState extends ConsumerState<PatientsScreen> {
             _cohortBar(),
             _reindexBanner(),
             Expanded(
-              child: AsyncValueWidget<List<Patient>>(
+              child: AsyncValueWidget<PatientSearchResult>(
                 value: stable,
                 onRetry: () => ref.invalidate(patientsListProvider),
-                builder: (all) {
+                builder: (found) {
+                  final all = found.items;
                   // Когорту тянем ОТДЕЛЬНЫМ серверным запросом: фильтр по
                   // загруженной странице показал бы часть когорты как целую.
                   // Состояние когорты берём ЦЕЛИКОМ, а не через valueOrNull:
@@ -365,16 +423,17 @@ class _PatientsScreenState extends ConsumerState<PatientsScreen> {
                             ? cohortAll.sublist(0, kCohortShown)
                             : cohortAll);
                   if (items.isEmpty) {
-                    return Center(
-                      child: Text(
-                        _cohort == null
-                            ? 'Пациенты не найдены'
-                            : 'В этой когорте пациентов нет',
-                        style: const TextStyle(color: AppColors.sub),
-                      ),
-                    );
+                    if (_cohort != null) {
+                      return const Center(
+                        child: Text(
+                          'В этой когорте пациентов нет',
+                          style: TextStyle(color: AppColors.sub),
+                        ),
+                      );
+                    }
+                    return _emptySearch(found, query, canRegister);
                   }
-                  return ListView.separated(
+                  final list = ListView.separated(
                     padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
                     itemCount: items.length + (cohortCut ? 1 : 0),
                     separatorBuilder: (_, _) => const SizedBox(height: 8),
@@ -401,9 +460,153 @@ class _PatientsScreenState extends ConsumerState<PatientsScreen> {
                       return _patientTile(items[cohortCut ? i - 1 : i]);
                     },
                   );
+                  // Пояснения — только для списка поиска или свежих карт, не
+                  // для когорты: под чипом когорты показан её список, и слова
+                  // «показаны первые 50» относились бы к чужой выборке.
+                  final notice = _cohort == null
+                      ? _searchNotice(found, query)
+                      : null;
+                  if (notice == null) return list;
+                  return Column(
+                    children: [
+                      Expanded(child: list),
+                      notice,
+                    ],
+                  );
                 },
               ),
             ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// Пояснение под списком поиска: прибита к низу области, чтобы её было
+  /// видно, не долистывая пятьдесят карт. Возвращает `null`, когда сказать
+  /// нечего: постоянно висящую плашку перестают читать ровно к тому моменту,
+  /// когда она становится важной.
+  Widget? _searchNotice(PatientSearchResult r, String query) {
+    // Пустой список объясняет себя сам (см. [_emptySearch]).
+    if (r.items.isEmpty) return null;
+    // «Искали не везде» — первым: пустой или короткий список при неполной
+    // проверке читается как «такого пациента нет», и заводится дубль карты.
+    // Причину называем точно: при отсутствии связи совет «добавьте имя» не
+    // поможет, а при сбое поиска по номеру — не про однофамильцев.
+    final String? incomplete = !r.scanIncomplete
+        ? null
+        : r.offline
+        ? 'Нет связи с сервером — показаны только карты, сохранённые на этом '
+              'устройстве. Остальные появятся, когда связь вернётся.'
+        : r.mrnUnchecked
+        ? 'Поиск по номеру карты не выполнился — список может быть '
+              'неполным. Повторите поиск.'
+        : 'Однофамильцев слишком много — проверены не все. Список '
+              'неполный: добавьте имя, отчество или последние цифры '
+              'телефона.';
+    final ({String text, Color fg, Color bg})? n = incomplete != null
+        ? (text: incomplete, fg: AppColors.red, bg: AppColors.redBg)
+        : r.truncated
+        ? (
+            // Без запроса это свежие карты: усечение — не «совпадений
+            // больше», а «старые карты в список не вошли». РАНЬШЕ об этом
+            // не говорилось вовсе.
+            text: query.isEmpty
+                ? 'Показаны $kPatientsRecentShown последних карт — '
+                      'остальных ищите поиском.'
+                : 'Показаны первые $kPatientsSearchShown — совпадений '
+                      'больше. Уточните запрос.',
+            fg: AppColors.amber,
+            bg: AppColors.amberBg,
+          )
+        : null;
+    if (n == null) return null;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+      child: Container(
+        width: double.infinity,
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: n.bg,
+          borderRadius: BorderRadius.circular(AppColors.rField),
+        ),
+        child: Text(n.text, style: TextStyle(fontSize: 12, color: n.fg)),
+      ),
+    );
+  }
+
+  /// Пустой результат списка без когорты.
+  ///
+  /// «Пациенты не найдены» — утверждение о ВСЕЙ картотеке, и право его
+  /// сделать есть только тогда, когда искали везде. Раньше эта фраза стояла
+  /// и на коротком запросе, и при неполной проверке однофамильцев, и
+  /// регистратор, поверив ей, заводил дубль карты.
+  Widget _emptySearch(PatientSearchResult r, String query, bool canRegister) {
+    final String text;
+    var offerNew = false;
+    if (r.tooShort) {
+      text = 'Введите не меньше 2 символов';
+    } else if (r.offline) {
+      // Без связи ответил кэш устройства: в нём только карты, которые здесь
+      // уже открывались. «Не найдены» о картотеке тут сказать нельзя.
+      text = query.isEmpty
+          ? 'Нет связи с сервером — на этом устройстве сохранённых карт нет'
+          : 'Нет связи с сервером — среди карт на этом устройстве '
+                'совпадений нет, картотека не проверена';
+    } else if (r.mrnUnchecked) {
+      text =
+          'Совпадений по ФИО и телефону нет, а поиск по номеру карты не '
+          'выполнился — повторите поиск';
+    } else if (r.scanIncomplete) {
+      text = 'Среди проверенных совпадений нет — но проверены не все';
+    } else if (query.isEmpty) {
+      // Без запроса это свежие карты списком, индекс в нём не участвует.
+      text = 'Пациенты не найдены';
+      offerNew = canRegister;
+    } else {
+      // Карты вне поискового индекса поиску не видны (плашка выше говорит,
+      // сколько их). Пока они есть — или пока неизвестно, есть ли, — «не
+      // найдены» неправда, а «Зарегистрировать нового» ведёт к дублю. Раньше
+      // здесь стояло `valueOrNull ?? 0`: без связи подсчёт падал в `null`,
+      // `null` становился нулём, и экран уверенно писал «Пациенты не
+      // найдены» с кнопкой новой карты.
+      final check = _indexCheck();
+      final unindexed = check.missing;
+      if (unindexed == null) {
+        text = check.pending
+            ? 'Совпадений нет — проверяем, все ли карты видны поиску…'
+            : 'Среди проверенных совпадений нет — но проверить полноту '
+                  'поиска не удалось';
+      } else if (unindexed > 0) {
+        text =
+            'Среди карт в поисковом индексе совпадений нет — '
+            'часть карт поиску не видна';
+      } else {
+        text = 'Пациенты не найдены';
+        offerNew = canRegister;
+      }
+    }
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              text,
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: AppColors.sub),
+            ),
+            // Новая карта заводится в Регистратуре, вместе с записью на
+            // приём, — там же поиск перед созданием.
+            if (offerNew) ...[
+              const SizedBox(height: 12),
+              TextButton.icon(
+                onPressed: () => context.go('/reception'),
+                icon: const Icon(Icons.person_add_alt_1_outlined, size: 18),
+                label: const Text('Зарегистрировать нового'),
+              ),
+            ],
           ],
         ),
       ),
@@ -414,9 +617,81 @@ class _PatientsScreenState extends ConsumerState<PatientsScreen> {
   /// выборке, с числом пациентов. Показывать все коды справочника нельзя —
   /// половина кнопок вела бы в пустой список.
   Widget _cohortBar() {
-    final cohorts = ref.watch(cohortsProvider).valueOrNull;
-    if (cohorts == null || cohorts.isEmpty) return const SizedBox.shrink();
-    final all = ref.watch(patientsListProvider).valueOrNull;
+    final registry = ref.watch(cohortsProvider);
+    // Регистр не загрузился — сказать об этом. РАНЬШЕ полоса при сбое просто
+    // исчезала, и экран выглядел так, будто диагнозов в картотеке нет.
+    if (registry.hasError && !registry.isLoading) {
+      return _cohortWarning('Когорты не удалось посчитать — это не ноль.');
+    }
+    final value = registry.valueOrNull;
+    if (value == null) return const SizedBox.shrink();
+    final cohorts = value.lines;
+    final uncounted = value.uncounted;
+    // Код, счётчик которого не прочитался, на полосе не появится. РАНЬШЕ он
+    // пропадал молча, и когорта с пациентами выглядела пустой.
+    final warning = uncounted.isEmpty
+        ? null
+        : _cohortWarning(
+            uncounted.length <= 3
+                ? 'По кодам ${uncounted.join(', ')} посчитать не удалось — '
+                      'этих когорт нет на полосе, но пациенты с ними могут '
+                      'быть.'
+                : 'По ${uncounted.length} кодам МКБ посчитать не удалось — '
+                      'этих когорт нет на полосе, но пациенты с ними могут '
+                      'быть.',
+          );
+    if (cohorts.isEmpty) return warning ?? const SizedBox.shrink();
+    final bar = _cohortChips(cohorts);
+    if (warning == null) return bar;
+    return Column(mainAxisSize: MainAxisSize.min, children: [bar, warning]);
+  }
+
+  /// Строка-предупреждение под полосой когорт, с повтором подсчёта.
+  Widget _cohortWarning(String text) => Padding(
+    padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+    child: Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+      decoration: BoxDecoration(
+        color: AppColors.amberBg,
+        borderRadius: BorderRadius.circular(AppColors.rField),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              text,
+              style: const TextStyle(fontSize: 12, color: AppColors.amber),
+            ),
+          ),
+          TextButton(
+            onPressed: () => ref.invalidate(cohortsProvider),
+            child: const Text('Повторить'),
+          ),
+        ],
+      ),
+    ),
+  );
+
+  Widget _cohortChips(List<CohortLine> cohorts) {
+    final found = ref.watch(patientsListProvider).valueOrNull;
+    final query = ref.watch(patientsQueryProvider);
+    // Пока список не загрузился (или упал) — без числа: «Загружено · 0» под
+    // пустым экраном читалось как «в картотеке никого». При поиске это
+    // «Найдено», а «+» значит, что совпадений больше показанного или
+    // проверены не все.
+    final String allLabel;
+    if (found == null) {
+      allLabel = query.isEmpty ? 'Загружено' : 'Найдено';
+    } else if (query.isEmpty) {
+      // «+» — карт в картотеке больше загруженного (или ответил офлайн-кэш).
+      final more = found.truncated || found.scanIncomplete ? '+' : '';
+      allLabel = 'Загружено · ${found.items.length}$more';
+    } else if (found.tooShort) {
+      allLabel = 'Найдено';
+    } else {
+      final more = found.truncated || found.scanIncomplete ? '+' : '';
+      allLabel = 'Найдено · ${found.items.length}$more';
+    }
 
     String titleFor(String code) {
       final m = cohorts.where((c) => c.icdCode == code);
@@ -439,7 +714,7 @@ class _PatientsScreenState extends ConsumerState<PatientsScreen> {
               // «Загружено N», а не «Все N»: экран тянет первые 300 карт, и
               // называть это «всеми» — врать при большей картотеке. Числа же
               // у КОГОРТ ниже — серверные и полные.
-              label: Text('Загружено · ${all?.length ?? 0}'),
+              label: Text(allLabel),
               selected: _cohort == null,
               onSelected: (_) => setState(() => _cohort = null),
             ),
@@ -541,6 +816,21 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
     }
   }
 
+  /// Записать этого пациента на приём — в Регистратуре, с уже выбранной картой.
+  ///
+  /// Раньше из карты записать было нельзя: регистратор шёл в Регистратуру,
+  /// жал «Существующий пациент» и искал того же человека заново. Карта
+  /// открыта через `Navigator.push` поверх оболочки, поэтому её сначала
+  /// закрываем — иначе после перехода она осталась бы поверх Регистратуры.
+  /// Роутер берём ДО закрытия: после `pop` контекст карты уже не годится.
+  void _bookVisit() {
+    ref.read(receptionPrefillProvider.notifier).state = _patient;
+    final router = GoRouter.of(context);
+    final navigator = Navigator.of(context);
+    if (navigator.canPop()) navigator.pop();
+    router.go('/reception');
+  }
+
   /// Написать пациенту. Повод выбирает сотрудник: система не угадывает, зачем
   /// звонят — «результат готов» и «напоминание о визите» это разные события,
   /// и подставить не тот текст хуже, чем спросить.
@@ -574,6 +864,7 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
   Widget build(BuildContext context) {
     final user = ref.watch(authControllerProvider).user;
     final canEdit = user?.can('patients.update') ?? false;
+    final canBook = user?.can('visits.create') ?? false;
     final fibroscan = ref.watch(_fibroscanForPatientProvider(_key));
     final analyses = ref.watch(_analysesForPatientProvider(_key));
 
@@ -582,6 +873,12 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
       appBar: AppBar(
         title: const Text('Карта пациента'),
         actions: [
+          if (canBook)
+            IconButton(
+              tooltip: 'Записать на приём',
+              icon: const Icon(Icons.event_available_outlined),
+              onPressed: _bookVisit,
+            ),
           if (canMessage(_patient.phone))
             IconButton(
               tooltip: 'Написать в WhatsApp',
@@ -938,6 +1235,9 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
   }
 
   Widget _fibroscanSection(AsyncValue<List<FibroscanRecord>> value) {
+    // Справочник порогов — для стадии у записей без снимка заключения.
+    // `null` (грузится или упал) — живую стадию не выводим, см. [_fibroStage].
+    final refs = ref.watch(fibroRefsProvider).valueOrNull;
     return AppCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -951,17 +1251,37 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
             value: value,
             onRetry: () => ref.invalidate(_fibroscanForPatientProvider(_key)),
             builder: (items) {
-              if (items.isEmpty) return const _EmptyRow();
+              final broken = items is FibroscanRecordList
+                  ? items.unreadable
+                  : 0;
+              if (items.isEmpty && broken == 0) return const _EmptyRow();
+              // Сноска нужна, только если в списке есть стадия, выведенная
+              // по сегодняшнему справочнику, а не взятая из снимка заключения.
+              final anyLive = items.any(
+                (r) =>
+                    _fibroStage(r, refs)?.fromSnapshot == false ||
+                    _fibroSteatosis(r, refs)?.fromSnapshot == false,
+              );
               return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   for (final r in items)
                     _historyRow(
                       date: _isoToDmy(r.date),
                       title: r.diagnosis,
+                      subtitle: _fibroSummary(r, refs),
+                      voided: r.voided,
                       badgeColor: AppColors.tealDark,
                       badgeBg: AppColors.tealBg,
                       onTap: () => _showFibroscanDetail(r),
                     ),
+                  if (anyLive)
+                    const Text(
+                      '* стадия выведена по текущим порогам справочника — '
+                      'снимка заключения в записи нет',
+                      style: TextStyle(fontSize: 11.5, color: AppColors.sub),
+                    ),
+                  if (broken > 0) _UnreadableNote(broken),
                 ],
               );
             },
@@ -971,14 +1291,125 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
     );
   }
 
+  /// Число без лишнего `.0`: `8.0` → `8`, `8.2` → `8.2`.
+  static String _numStr(num v) =>
+      v == v.roundToDouble() ? v.toInt().toString() : v.toString();
+
+  /// Стадия фиброза записи для показа: снимок заключения, а без него — по
+  /// текущему справочнику.
+  ///
+  /// `null` — сказать нечего. У погашенной записи стадию не выводим: «F2»
+  /// рядом с аннулированным измерением читается как действующий диагноз.
+  /// Пока справочник не загрузился (или упал), живую стадию тоже не выводим:
+  /// [stageForLsm] подставил бы стандартные пороги, а у клиники они могут
+  /// быть другими, — и это была бы догадка, выданная за заключение.
+  ({String label, bool fromSnapshot})? _fibroStage(
+    FibroscanRecord r,
+    List<FibroRef>? refs,
+  ) {
+    final lsm = r.lsm;
+    if (r.voided || lsm == null) return null;
+    final v = r.stageForDisplay(refs == null ? '' : stageForLsm(lsm, refs));
+    return v.label.isEmpty ? null : v;
+  }
+
+  /// Степень стеатоза по CAP — по тем же правилам, что [_fibroStage].
+  ({String label, bool fromSnapshot})? _fibroSteatosis(
+    FibroscanRecord r,
+    List<FibroRef>? refs,
+  ) {
+    final cap = r.cap;
+    if (r.voided || cap == null) return null;
+    final v = r.steatosisForDisplay(refs == null ? '' : gradeForCap(cap, refs));
+    return v.label.isEmpty ? null : v;
+  }
+
+  /// «8.2 кПа · F2» — значение, единица и подпись (звёздочка — подпись не из
+  /// снимка, см. сноску под списком).
+  String _measure(
+    num v,
+    String unit,
+    ({String label, bool fromSnapshot})? tag,
+  ) {
+    final base = '${_numStr(v)} $unit';
+    if (tag == null) return base;
+    return '$base · ${tag.label}${tag.fromSnapshot ? '' : '*'}';
+  }
+
+  /// Строка под заголовком записи фиброскана: цифры, ради которых карту и
+  /// открывают. Раньше здесь был только диагноз, и за кПа и стадией врач шёл
+  /// в журнал и искал пациента заново.
+  String _fibroSummary(FibroscanRecord r, List<FibroRef>? refs) {
+    if (r.voided) return 'Причина: ${r.voidReason ?? 'не указана'}';
+    final parts = <String>[
+      if (r.lsm != null) 'LSM ${_measure(r.lsm!, 'кПа', _fibroStage(r, refs))}',
+      if (r.cap != null)
+        'CAP ${_measure(r.cap!, 'дБ/м', _fibroSteatosis(r, refs))}',
+      // Ненадёжная серия — рядом с цифрой, а не только в детали: стадия по
+      // такому LSM может быть завышена.
+      if (r.iqrMed != null && !isFibroIqrReliable(r.iqrMed!))
+        'IQR/Med ${_numStr(r.iqrMed!)} % — низкая надёжность',
+    ];
+    return parts.isEmpty ? 'Измерения не внесены' : parts.join('  ·  ');
+  }
+
   /// Детальный просмотр записи фиброскана — все поля через [showDetailSheet].
   void _showFibroscanDetail(FibroscanRecord r) {
+    final refs = ref.read(fibroRefsProvider).valueOrNull;
+    final stage = _fibroStage(r, refs);
+    final steatosis = _fibroSteatosis(r, refs);
+    final hasMeasures =
+        r.lsm != null ||
+        r.cap != null ||
+        r.iqrMed != null ||
+        r.validMeasurements != null;
     showDetailSheet(
       context,
       title: 'Фиброскан',
       rows: [
+        // Первым, до цифр: погашенное измерение нельзя прочитать как
+        // действующее.
+        if (r.voided) ...[
+          const DetailRow.section('Запись погашена'),
+          DetailRow('Причина', r.voidReason ?? 'не указана', strong: true),
+          const DetailRow(
+            'Учёт',
+            'Не участвует в расчётах и графиках динамики',
+          ),
+        ],
         DetailRow('Дата', _isoToDmy(r.date)),
         DetailRow('Диагноз', r.diagnosis, strong: true),
+        const DetailRow.section('Измерения'),
+        if (!hasMeasures) const DetailRow('Измерения', 'не внесены'),
+        if (r.lsm != null)
+          DetailRow(
+            'LSM (фиброз)',
+            _measure(r.lsm!, 'кПа', stage),
+            strong: !r.voided,
+          ),
+        if (r.cap != null)
+          DetailRow('CAP (стеатоз)', _measure(r.cap!, 'дБ/м', steatosis)),
+        if (r.iqrMed != null)
+          DetailRow(
+            'IQR/Med',
+            '${_numStr(r.iqrMed!)} % · ${fibroReliabilityLabel(r.iqrMed!)}',
+          ),
+        if (r.validMeasurements != null)
+          DetailRow('Валидных измерений', '${r.validMeasurements}'),
+        if (stage?.fromSnapshot == false || steatosis?.fromSnapshot == false)
+          const DetailRow(
+            '* Примечание',
+            'Стадия выведена по текущим порогам справочника — снимка '
+                'заключения в записи нет',
+          ),
+        // Стадия не показана, хотя LSM есть, — сказать почему, а не молчать.
+        if (!r.voided && r.lsm != null && stage == null)
+          DetailRow(
+            'Стадия',
+            refs == null
+                ? 'не определена — справочник порогов не загрузился'
+                : 'не определена — значение вне диапазонов справочника',
+          ),
         const DetailRow.section('Пациент'),
         DetailRow('ФИО', r.fullName),
         DetailRow(
@@ -1004,16 +1435,18 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
             value: value,
             onRetry: () => ref.invalidate(_analysesForPatientProvider(_key)),
             builder: (items) {
-              if (items.isEmpty) return const _EmptyRow();
+              final broken = items is AnalysisRecordList ? items.unreadable : 0;
+              if (items.isEmpty && broken == 0) return const _EmptyRow();
               return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
+                  if (broken > 0) _UnreadableNote(broken),
                   for (final r in items)
                     _historyRow(
                       date: _isoToDmy(r.date),
                       title: r.analysisType,
-                      subtitle: (r.result != null && r.result!.isNotEmpty)
-                          ? 'Результат: ${r.result}'
-                          : null,
+                      subtitle: _analysisSummary(r),
+                      voided: r.voided,
                       badgeColor: AppColors.blue,
                       badgeBg: AppColors.blueBg,
                       onTap: () => _showAnalysisDetail(r),
@@ -1027,16 +1460,107 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
     );
   }
 
+  /// Сколько отклонений перечислять в строке записи; остальные — «и ещё N».
+  static const int _kAbnormalShown = 4;
+
+  /// Стрелка отклонения по флагу из снимка: ↑/↓, критическое — двойная.
+  static String _flagArrow(String? flag) => switch (flag) {
+    kFlagHigh => '↑',
+    kFlagCriticalHigh => '↑↑',
+    kFlagLow => '↓',
+    kFlagCriticalLow => '↓↓',
+    _ => '',
+  };
+
+  /// «АЛТ 84 ↑» — показатель, значение и стрелка отклонения.
+  static String _abnormalText(AnalysisValue v) {
+    final value = v.value != null ? _numStr(v.value!) : (v.text ?? '').trim();
+    return [
+      v.name,
+      if (value.isNotEmpty) value,
+      _flagArrow(v.flag),
+    ].where((s) => s.isNotEmpty).join(' ');
+  }
+
+  /// Строка под заголовком записи анализа: цифры, а не только вид и дата.
+  ///
+  /// Раньше карта показывала «Биохимия печени · 12.03» без единого значения,
+  /// и за АЛТ и АСТ врач шёл в журнал и искал пациента заново.
+  ///
+  /// «Все в норме» говорим, только когда у КАЖДОГО внесённого показателя
+  /// есть флаг «норма». Показатель без флага (правило нормы задано по полу, а
+  /// пол в карте не указан) не оценён — и молча записать его в норму значило
+  /// бы выдать незнание за здоровый результат.
+  String _analysisSummary(AnalysisRecord r) {
+    if (r.voided) return 'Причина: ${r.voidReason ?? 'не указана'}';
+    if (!r.hasResult) return 'Результат ожидается';
+    // Ни одного внесённого показателя — значит, результат одной строкой
+    // (`hasResult` выше гарантирует, что она есть). Без этой ветки панель со
+    // строкой-результатом показала бы «Показателей: 0, все в норме».
+    final measured = r.results.where((v) => v.hasValue).toList();
+    if (measured.isEmpty) return 'Результат: ${(r.result ?? '').trim()}';
+
+    final abnormal = r.abnormal;
+    if (abnormal.isNotEmpty) {
+      final shown = abnormal.take(_kAbnormalShown).map(_abnormalText);
+      final rest = abnormal.length - _kAbnormalShown;
+      return [shown.join(', '), if (rest > 0) 'и ещё $rest'].join(' ');
+    }
+    final unrated = measured.where((v) => v.flag == null).length;
+    if (unrated == 0) return 'Показателей: ${measured.length}, все в норме';
+    return 'Показателей: ${measured.length}, отклонений не отмечено; '
+        'без оценки нормы: $unrated';
+  }
+
   /// Детальный просмотр записи анализа — все поля через [showDetailSheet].
   void _showAnalysisDetail(AnalysisRecord r) {
     showDetailSheet(
       context,
       title: 'Анализ',
       rows: [
+        // Первыми строками, до всего остального: погашенный результат нельзя
+        // читать как действующий, и узнать об этом надо ДО того, как глаз
+        // зацепится за цифру.
+        if (r.voided) ...[
+          const DetailRow.section('Запись погашена'),
+          DetailRow('Причина', r.voidReason ?? 'не указана', strong: true),
+          const DetailRow(
+            'Учёт',
+            'Не участвует в расчётах и графиках динамики',
+          ),
+        ],
         DetailRow('Дата', _isoToDmy(r.date)),
         DetailRow('Вид анализа', r.analysisType, strong: true),
         if (r.result != null && r.result!.isNotEmpty)
           DetailRow('Результат', r.result!),
+        if (!r.hasResult) const DetailRow('Результат', 'ожидается'),
+        // Панель — построчно: значение, норма и отклонение из СНИМКА,
+        // сделанного при выпуске результата (как в журнале анализов).
+        if (r.isPanel) ...[
+          const DetailRow.section('Показатели'),
+          for (final v in r.results)
+            DetailRow(
+              v.name,
+              [
+                v.display,
+                if (v.refLabel != null) '(норма ${v.refLabel})',
+                if (v.isAbnormal) '— ${v.flagLabel}',
+              ].join(' '),
+              strong: v.isAbnormal && !r.voided,
+            ),
+          if (r.abnormal.isNotEmpty)
+            DetailRow(
+              'Отклонений',
+              '${r.abnormal.length} из ${r.results.length}',
+              strong: !r.voided,
+            ),
+          if (r.hasCritical && !r.voided)
+            const DetailRow(
+              'Внимание',
+              'Есть критические значения — срочная консультация врача',
+              strong: true,
+            ),
+        ],
         const DetailRow.section('Пациент'),
         DetailRow('ФИО', r.fullName),
         DetailRow(
@@ -1059,6 +1583,7 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
     required Color badgeColor,
     required Color badgeBg,
     VoidCallback? onTap,
+    bool voided = false,
   }) {
     final row = Container(
       padding: const EdgeInsets.all(12),
@@ -1075,12 +1600,25 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
               Expanded(
                 child: Text(
                   title,
-                  style: const TextStyle(
+                  style: TextStyle(
                     fontWeight: FontWeight.w700,
-                    color: AppColors.ink,
+                    // Погашенная запись в карте выглядела действующей: врач
+                    // видел аннулированный результат наравне с настоящими.
+                    // Перечёркнутый серый заголовок и плашка различимы
+                    // боковым зрением при пролистывании.
+                    color: voided ? AppColors.sub : AppColors.ink,
+                    decoration: voided ? TextDecoration.lineThrough : null,
                   ),
                 ),
               ),
+              if (voided) ...[
+                const Pill(
+                  label: 'погашено',
+                  color: AppColors.red,
+                  bg: AppColors.redBg,
+                ),
+                const SizedBox(width: 6),
+              ],
               Pill(label: date, color: badgeColor, bg: badgeBg),
               if (onTap != null) ...[
                 const SizedBox(width: 6),
@@ -1096,7 +1634,11 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
             const SizedBox(height: 4),
             Text(
               subtitle,
-              style: const TextStyle(fontSize: 12.5, color: AppColors.sub),
+              // У погашенной записи под заголовком — причина гашения.
+              style: TextStyle(
+                fontSize: 12.5,
+                color: voided ? AppColors.red : AppColors.sub,
+              ),
             ),
           ],
         ],
@@ -1610,4 +2152,28 @@ class _SectionTitle extends StatelessWidget {
       ],
     );
   }
+}
+
+/// Записи истории, которые пришли с сервера, но не разобрались.
+///
+/// В списке их нет, и без этой строки секция выглядела бы полной: врач
+/// решил бы, что анализа или исследования не было, хотя оно в базе есть.
+class _UnreadableNote extends StatelessWidget {
+  const _UnreadableNote(this.count);
+
+  final int count;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: 6),
+    child: Text(
+      'Не удалось прочитать записей: $count — их нет в этом списке. '
+      'Сообщите администратору.',
+      style: const TextStyle(
+        fontSize: 12,
+        fontWeight: FontWeight.w600,
+        color: AppColors.red,
+      ),
+    ),
+  );
 }

@@ -86,6 +86,25 @@ class AnalysisRecord {
   bool get hasResult =>
       (result ?? '').trim().isNotEmpty || results.any((v) => v.hasValue);
 
+  /// Показатели панели одной строкой — для выгрузок (Excel, PDF-журнал).
+  ///
+  /// `null`, если ни один показатель не внесён. Раньше выгрузки брали только
+  /// строку `result`, а у панели её нет — и выполненный ОАК из 18 чисел
+  /// уходил в файл как «ожидается»: документ утверждал, что анализа нет.
+  String? get panelLine {
+    final filled = results.where((v) => v.hasValue);
+    if (filled.isEmpty) return null;
+    return filled
+        .map(
+          (v) => [
+            v.name,
+            v.display,
+            if (v.isAbnormal) '(${v.flagLabel})',
+          ].join(' '),
+        )
+        .join('; ');
+  }
+
   /// Показатели с отклонением — для сводки «5 из 22 вне нормы».
   List<AnalysisValue> get abnormal =>
       results.where((v) => v.isAbnormal).toList();

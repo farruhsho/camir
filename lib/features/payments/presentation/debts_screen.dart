@@ -1,12 +1,14 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/constants/period_scan.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
 import '../../../core/utils/server_ack.dart';
 import '../../../core/utils/formatters.dart';
 import '../../../core/widgets/async_value_widget.dart';
 import '../../../core/widgets/koz_widgets.dart';
+import '../../../core/widgets/pay_method_selector.dart';
 import '../../auth/application/auth_controller.dart';
 import '../data/invoices_repository.dart';
 import '../data/payments_repository.dart';
@@ -62,17 +64,28 @@ class DebtsScreen extends ConsumerWidget {
         ],
       ),
       body: SafeArea(
-        child: AsyncValueWidget<List<InvoiceBalance>>(
+        child: AsyncValueWidget<DebtsReport>(
           value: debts,
           onRetry: () => ref.invalidate(debtsProvider),
-          builder: (items) {
+          builder: (report) {
+            final items = report.items;
+            final gaps = _gapsOf(report);
             if (items.isEmpty) {
-              return const Center(
+              // «Задолженностей нет» — утверждение о всей кассе. Раньше оно
+              // звучало и тогда, когда выборка упёрлась в потолок или пришла
+              // из кэша без связи.
+              return Center(
                 child: Padding(
-                  padding: EdgeInsets.all(40),
+                  padding: const EdgeInsets.all(40),
                   child: Text(
-                    'Задолженностей нет.',
-                    style: TextStyle(color: AppColors.sub),
+                    gaps.isEmpty
+                        ? 'Задолженностей нет.'
+                        : 'Среди проверенных счетов долгов нет — но проверены '
+                              'не все.\n${gaps.join('\n')}',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      color: gaps.isEmpty ? AppColors.sub : AppColors.amber,
+                    ),
                   ),
                 ),
               );
@@ -88,25 +101,45 @@ class DebtsScreen extends ConsumerWidget {
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
                         AppCard(
-                          child: Row(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
-                              const Expanded(
-                                child: Text(
-                                  'Всего должны',
-                                  style: TextStyle(
-                                    fontWeight: FontWeight.w700,
-                                    color: AppColors.ink,
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      // Неполная выборка даёт нижнюю границу,
+                                      // а не итог: так и подписываем.
+                                      gaps.isEmpty
+                                          ? 'Всего должны'
+                                          : 'Всего должны — не меньше',
+                                      style: const TextStyle(
+                                        fontWeight: FontWeight.w700,
+                                        color: AppColors.ink,
+                                      ),
+                                    ),
+                                  ),
+                                  Text(
+                                    _som(total),
+                                    style: const TextStyle(
+                                      fontSize: 18,
+                                      fontWeight: FontWeight.w800,
+                                      color: AppColors.red,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              for (final g in gaps) ...[
+                                const SizedBox(height: 6),
+                                Text(
+                                  g,
+                                  style: const TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600,
+                                    color: AppColors.amber,
                                   ),
                                 ),
-                              ),
-                              Text(
-                                _som(total),
-                                style: const TextStyle(
-                                  fontSize: 18,
-                                  fontWeight: FontWeight.w800,
-                                  color: AppColors.red,
-                                ),
-                              ),
+                              ],
                             ],
                           ),
                         ),
@@ -266,9 +299,16 @@ class _DebtTile extends ConsumerWidget {
   }
 
   Future<void> _takePayment(BuildContext context, WidgetRef ref) async {
+    // Начальный способ — последний принятый в этой сессии: кассир, который
+    // весь день берёт картой, иначе каждый раз переключал бы «Наличные», а
+    // пропустив — проводил бы карту наличными, и касса не сходилась.
+    // Контроллер берём ДО ожиданий: после оплаты плитка может исчезнуть из
+    // списка, и обращение к её ref было бы ошибкой.
+    final lastMethod = ref.read(lastPayMethodProvider.notifier);
     final result = await showDialog<({num amount, String method})>(
       context: context,
-      builder: (_) => _TakePaymentDialog(balance: balance),
+      builder: (_) =>
+          _TakePaymentDialog(balance: balance, initialMethod: lastMethod.state),
     );
     if (result == null || !context.mounted) return;
     final messenger = ScaffoldMessenger.of(context);
@@ -301,6 +341,9 @@ class _DebtTile extends ConsumerWidget {
             method: result.method,
             invoiceId: fresh.invoice.id,
           );
+      // Запоминаем способ только после проведения: отменённая или
+      // упавшая оплата не должна менять выбор по умолчанию.
+      lastMethod.state = result.method;
       await ref.read(invoicesRepositoryProvider).settleIfPaid(fresh.invoice.id);
       ref.invalidate(debtsProvider);
       ref.invalidate(todayPaymentsProvider);
@@ -404,9 +447,15 @@ class _DebtTile extends ConsumerWidget {
 
 /// Приём части долга: сумма и способ оплаты.
 class _TakePaymentDialog extends StatefulWidget {
-  const _TakePaymentDialog({required this.balance});
+  const _TakePaymentDialog({
+    required this.balance,
+    required this.initialMethod,
+  });
 
   final InvoiceBalance balance;
+
+  /// Способ, выбранный при открытии, — последний из этой сессии.
+  final String initialMethod;
 
   @override
   State<_TakePaymentDialog> createState() => _TakePaymentDialogState();
@@ -417,7 +466,9 @@ class _TakePaymentDialogState extends State<_TakePaymentDialog> {
     // По умолчанию — весь остаток: чаще всего долг гасят целиком.
     text: widget.balance.due.toString(),
   );
-  String _method = kPayCash;
+  late String _method = kPayMethods.contains(widget.initialMethod)
+      ? widget.initialMethod
+      : kPayCash;
 
   @override
   void dispose() {
@@ -463,20 +514,11 @@ class _TakePaymentDialogState extends State<_TakePaymentDialog> {
               ),
             ),
             const SizedBox(height: 12),
-            DropdownButtonFormField<String>(
-              initialValue: _method,
-              decoration: const InputDecoration(
-                labelText: 'Способ оплаты',
-                isDense: true,
-              ),
-              items: [
-                for (final m in kPayMethods)
-                  DropdownMenuItem<String>(
-                    value: m,
-                    child: Text(kPayMethodLabels[m] ?? m),
-                  ),
-              ],
-              onChanged: (v) => setState(() => _method = v ?? kPayCash),
+            // Кнопки в ряд вместо выпадающего списка: одно нажатие, и
+            // выбранный способ виден сразу, а не прячется в свёрнутом поле.
+            PayMethodSelector(
+              value: _method,
+              onChanged: (v) => setState(() => _method = v),
             ),
             if (error != null) ...[
               const SizedBox(height: 10),
@@ -503,6 +545,23 @@ class _TakePaymentDialogState extends State<_TakePaymentDialog> {
     );
   }
 }
+
+/// Чего экран долгов не увидел — по строке на причину; пусто, если выборка
+/// полная.
+///
+/// Каждая строка говорит, что именно не проверено и что делать: без этого
+/// кассир читает неполный список как полный и отпускает должника.
+List<String> _gapsOf(DebtsReport r) => <String>[
+  if (r.fromCache)
+    'Нет связи с сервером — показано то, что сохранено на этом устройстве. '
+        'Нажмите «Обновить», когда связь вернётся.',
+  if (r.openTruncated)
+    'Неоплаченных счетов больше $kPeriodScanCeiling — экран загрузил не все, '
+        'список и сумма неполные.',
+  if (r.refundsTruncated)
+    'Возвратов больше $kPeriodScanCeiling — проверены только последние; '
+        'долги после более старых возвратов здесь не видны.',
+];
 
 String _dmy(String iso) {
   final m = RegExp(r'^(\d{4})-(\d{2})-(\d{2})').firstMatch(iso);

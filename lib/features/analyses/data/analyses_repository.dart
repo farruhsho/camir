@@ -1,11 +1,14 @@
+import 'dart:async';
+import 'dart:collection';
+
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
-import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/auth/clinic_scope.dart';
+import '../../../core/search/patient_search_index.dart';
 import '../../../core/utils/date_range.dart';
-import '../../../core/constants/search.dart';
+import '../../../core/utils/error_reporter.dart';
 import '../../audit/data/audit_repository.dart';
 import '../domain/analysis_record.dart';
 import '../domain/analysis_value.dart';
@@ -14,6 +17,57 @@ import '../../../core/constants/period_scan.dart';
 final analysesRepositoryProvider = Provider<AnalysesRepository>(
   (ref) => AnalysesRepository(FirebaseFirestore.instance),
 );
+
+/// Сколько последних записей показывает журнал экрана «Анализы».
+const int kAnalysesJournalLimit = 200;
+
+/// Записи анализов из одной выборки — вместе с тем, чего в ней НЕ видно.
+///
+/// ЗАЧЕМ. Раньше выборки отдавали голый список. Документ, который не удалось
+/// разобрать (у старой записи нет `birth_year` или `full_name`), молча
+/// пропускался: запись исчезала из журнала, карты пациента, recall-листа и
+/// выгрузки, а «Всего записей: N» считалось без неё. Журнал к тому же
+/// показывал 200 последних и не говорил, что есть более ранние.
+///
+/// Это по-прежнему `List<AnalysisRecord>`: карта пациента и recall-лист
+/// получают его, как раньше, но теперь могут — и должны — сказать о
+/// [unreadable] и [truncated].
+class AnalysisRecordList extends ListBase<AnalysisRecord> {
+  AnalysisRecordList(
+    this._items, {
+    this.unreadable = 0,
+    this.truncated = false,
+  });
+
+  final List<AnalysisRecord> _items;
+
+  /// Сколько документов выборки пришло с сервера, но не разобралось. В списке
+  /// их нет — и это НЕ значит, что таких записей нет в базе.
+  final int unreadable;
+
+  /// Выборка упёрлась в лимит: в базе есть записи сверх прочитанных.
+  final bool truncated;
+
+  @override
+  int get length => _items.length;
+
+  @override
+  set length(int value) => _items.length = value;
+
+  @override
+  AnalysisRecord operator [](int index) => _items[index];
+
+  @override
+  void operator []=(int index, AnalysisRecord value) => _items[index] = value;
+
+  // `ListBase.add` растит список через `length++`, а список с ненулевыми
+  // элементами так расти не умеет — делегируем напрямую.
+  @override
+  void add(AnalysisRecord element) => _items.add(element);
+
+  @override
+  void addAll(Iterable<AnalysisRecord> iterable) => _items.addAll(iterable);
+}
 
 /// Лабораторные анализы в **Firestore** (коллекция `analyses`) — без бэкенда,
 /// клиент пишет/читает напрямую. Записи отдаются свежими сверху (по
@@ -33,50 +87,44 @@ class AnalysesRepository {
   /// uid текущего сотрудника для штампов `created_by` / `updated_by`.
   static String? get _uid => FirebaseAuth.instance.currentUser?.uid;
 
-  /// Список записей. [q] — опциональный поиск по ФИО/телефону/виду анализа
-  /// (фильтруется на клиенте, т.к. Firestore не умеет подстроку).
+  /// Последние [limit] записей для журнала экрана, свежие сверху.
   ///
-  /// Важно: при активном поиске нельзя ограничивать выборку только свежими
-  /// [limit] записями — иначе `.contains(...)` «видит» лишь последние N анализов
-  /// и запись, сделанная раньше, не находится ВООБЩЕ и без всякого сообщения.
-  /// Поэтому под поиск берём широкий рабочий набор ([kSearchScanCeiling]),
-  /// фильтруем его и лишь потом отдаём первые [limit] совпадений — так же, как
-  /// это сделано в `PatientsRepository.list`. Практический потолок — 2000
-  /// записей; при большем объёме нужен серверный префиксный поиск
-  /// (документированный follow-up).
-  Future<List<AnalysisRecord>> list({String? q, int limit = 200}) async {
-    final needle = q?.trim().toLowerCase() ?? '';
-    final fetchLimit = needle.isEmpty ? limit : kSearchScanCeiling;
+  /// Читается на одну запись больше: так видно, есть ли в базе более ранние,
+  /// и журнал обязан об этом сказать ([AnalysisRecordList.truncated]).
+  /// Раньше он молча показывал двести последних, и запись старше них в
+  /// журнале было не найти — и ничто не говорило, что она существует.
+  ///
+  /// Поиска здесь больше нет. Прежняя ветка `q` фильтровала подстрокой 2000
+  /// последних записей и молча резала совпадения; её никто не вызывал, а
+  /// оставленная — была бы переиспользована. Записи пациента ищутся через
+  /// его карту ([listForPatient]).
+  Future<AnalysisRecordList> list({int limit = kAnalysesJournalLimit}) async {
     final snap = await _col
         .where('clinic_id', isEqualTo: ClinicScope.current)
         .orderBy('created_at', descending: true)
-        .limit(fetchLimit)
+        .limit(limit + 1)
         .get();
-    var records = _parseDocs(snap.docs);
-    if (needle.isNotEmpty) {
-      records = records
-          .where(
-            (r) =>
-                r.fullName.toLowerCase().contains(needle) ||
-                (r.phone ?? '').toLowerCase().contains(needle) ||
-                r.analysisType.toLowerCase().contains(needle),
-          )
-          .take(limit)
-          .toList();
-    }
-    return records;
+    return _parseDocs(
+      snap.docs.take(limit),
+      operation: 'parse_journal',
+      truncated: snap.docs.length > limit,
+    );
   }
 
   /// Анализы одного пациента (для карточки пациента, агент B).
   ///
   /// Берёт записи, привязанные к карте (`patient_id == id`, свежие сверху по
   /// `created_at` — нужен композитный индекс `patient_id + created_at`). Если
-  /// задано [fullName] — дополнительно подтягивает записи с точным совпадением
-  /// ФИО, НО только те, что ещё НЕ привязаны к какой-либо карте
-  /// (`patient_id` пустой): это анализы, заведённые вручную до того, как
-  /// пациента добавили в картотеку. Результаты объединяются и дедуплицируются
-  /// по `id`.
-  Future<List<AnalysisRecord>> listForPatient(
+  /// задано [fullName] — дополнительно подтягивает записи с тем же ФИО, НО
+  /// только те, что ещё НЕ привязаны к какой-либо карте (`patient_id`
+  /// пустой): это анализы, заведённые вручную. Результаты объединяются и
+  /// дедуплицируются по `id`.
+  ///
+  /// ФИО сравнивается и как есть (старые записи), и в нормализованном виде
+  /// (`full_name_norm`, см. [normalizeForSearch]). Раньше — только точно:
+  /// анализ, вписанный вручную как «Алешин Петр», «иванов иван» или с двумя
+  /// пробелами, в карту «Алёшин Пётр» не попадал никогда.
+  Future<AnalysisRecordList> listForPatient(
     String patientId, {
     String? fullName,
   }) async {
@@ -85,30 +133,36 @@ class AnalysesRepository {
         .where('patient_id', isEqualTo: patientId)
         .orderBy('created_at', descending: true)
         .get();
-    final records = _parseDocs(byIdSnap.docs);
-    final seen = <String>{for (final r in records) r.id};
+    final docs = <DocumentSnapshot<Map<String, dynamic>>>[...byIdSnap.docs];
+    final seen = <String>{for (final d in docs) d.id};
 
     final name = fullName?.trim();
     var mergedUnlinked = false;
     if (name != null && name.isNotEmpty) {
-      final byNameSnap = await _col
-          .where('clinic_id', isEqualTo: ClinicScope.current)
-          .where('full_name', isEqualTo: name)
-          .get();
-      for (final d in byNameSnap.docs) {
-        if (seen.contains(d.id)) continue;
-        final r = _tryParse(d);
-        // Только «висячие» записи без привязки к карте — чтобы не притянуть
-        // однофамильцев, уже закреплённых за другими пациентами.
-        if (r == null || (r.patientId != null && r.patientId!.isNotEmpty)) {
-          continue;
+      final norm = normalizeForSearch(name);
+      final byName = await Future.wait([
+        _col
+            .where('clinic_id', isEqualTo: ClinicScope.current)
+            .where('full_name', isEqualTo: name)
+            .get(),
+        if (norm.isNotEmpty)
+          _col
+              .where('clinic_id', isEqualTo: ClinicScope.current)
+              .where('full_name_norm', isEqualTo: norm)
+              .get(),
+      ]);
+      for (final snap in byName) {
+        for (final d in snap.docs) {
+          // Только «висячие» записи без привязки к карте — чтобы не притянуть
+          // однофамильцев, уже закреплённых за другими пациентами.
+          if (!_isUnlinked(d.data()) || !seen.add(d.id)) continue;
+          docs.add(d);
+          mergedUnlinked = true;
         }
-        records.add(r);
-        seen.add(r.id);
-        mergedUnlinked = true;
       }
     }
 
+    final records = _parseDocs(docs, operation: 'parse_patient');
     // При подмешивании «висячих» записей выстраиваем единую хронологию по дате
     // анализа (ISO `YYYY-MM-DD` сортируется лексикографически = хронологически).
     if (mergedUnlinked) {
@@ -123,7 +177,10 @@ class AnalysesRepository {
   /// лексикографически. Нужен составной индекс `(clinic_id, date)`, он добавлен
   /// в firestore.indexes.json. Источник для recall-листа и журнальных отчётов
   /// за произвольный период (прежний журнал считался по 200 свежим записям).
-  Future<List<AnalysisRecord>> listForPeriod(
+  ///
+  /// [AnalysisRecordList.truncated] считается по числу ПРИШЕДШИХ документов,
+  /// а не разобранных: иначе нечитаемая запись маскировала бы упор в потолок.
+  Future<AnalysisRecordList> listForPeriod(
     DateRange range, {
     int limit = kPeriodScanCeiling,
   }) async {
@@ -135,7 +192,29 @@ class AnalysesRepository {
         .orderBy('date', descending: true)
         .limit(limit)
         .get();
-    return _parseDocs(snap.docs);
+    return _parseDocs(
+      snap.docs,
+      operation: 'parse_period',
+      truncated: snap.docs.length >= limit,
+    );
+  }
+
+  /// Одна запись по id — СВЕЖАЯ, из базы, а не снимок из памяти экрана.
+  ///
+  /// ЗАЧЕМ. Кнопка «Печать» в снэке «Сохранено» держала объект, прочитанный
+  /// сразу после создания. Запись успевали исправить или погасить, а бланк с
+  /// номером и подписью уходил по старому снимку. Перед печатью запись
+  /// перечитывается здесь.
+  ///
+  /// `null` — документа нет или он чужой клиники (как `OrdersRepository.byId`):
+  /// снэк переживает смену сессии, и чужая запись печататься не должна. Битый
+  /// документ, в отличие от списков, не пропускается молча (`_tryParse`
+  /// превратил бы его в «не найдено») — исключение уходит наверх.
+  Future<AnalysisRecord?> byId(String id) async {
+    final doc = await _col.doc(id).get();
+    final data = doc.data();
+    if (data == null || data['clinic_id'] != ClinicScope.current) return null;
+    return AnalysisRecord.fromJson({...data, 'id': doc.id});
   }
 
   /// Создаёт запись анализа. Пустые необязательные поля не пишутся. Штампует
@@ -160,6 +239,9 @@ class AnalysesRepository {
       'clinic_id': ClinicScope.current,
       if (patientId != null && patientId.isNotEmpty) 'patient_id': patientId,
       'full_name': fullName,
+      // По нему запись без карты находит карту пациента при любом написании
+      // (ё/е, регистр, лишние пробелы) — см. [listForPatient].
+      'full_name_norm': normalizeForSearch(fullName),
       'birth_year': birthYear,
       if (phone != null && phone.isNotEmpty) 'phone': phone,
       'analysis_type': analysisType,
@@ -210,7 +292,10 @@ class AnalysesRepository {
     if (phone != null) data['phone'] = _clean(phone);
     if (analysisType != null) data['analysis_type'] = analysisType;
     if (date != null) data['date'] = date;
-    if (fullName != null) data['full_name'] = fullName.trim();
+    if (fullName != null) {
+      data['full_name'] = fullName.trim();
+      data['full_name_norm'] = normalizeForSearch(fullName);
+    }
     if (birthYear != null) data['birth_year'] = birthYear;
 
     // Прежнее значение читаем ДО перезаписи: правка идёт на месте, и после
@@ -231,7 +316,12 @@ class AnalysesRepository {
     // засоряли бы запись, не объясняя ничего.
     final changes = <String, dynamic>{};
     for (final key in data.keys) {
-      if (key == 'updated_by' || key == 'updated_at') continue;
+      // `full_name_norm` — служебная копия ФИО: правка видна по `full_name`.
+      if (key == 'updated_by' ||
+          key == 'updated_at' ||
+          key == 'full_name_norm') {
+        continue;
+      }
       final was = prev[key];
       final now = data[key];
       if (was?.toString() != now?.toString()) {
@@ -248,6 +338,52 @@ class AnalysesRepository {
       changes: changes.isEmpty ? null : changes,
     );
     return record;
+  }
+
+  /// Привязывает запись, заведённую без карты, к карте пациента [patientId].
+  ///
+  /// ЗАЧЕМ. Запись без `patient_id` попадает в карту только по совпадению ФИО,
+  /// не закрывает назначение и не видна контролю наблюдения (recall). Поиск
+  /// пациента на экране «Анализы» долго не находил часть картотеки, и такие
+  /// записи заводили вручную — вернуть их в историю пациента можно только
+  /// привязкой.
+  ///
+  /// Привязывается ТОЛЬКО запись без карты: перепривязка выглядела бы как
+  /// исправление, а на деле молча переносила бы анализ между пациентами.
+  /// Погашенную запись правила заморозили целиком.
+  Future<void> linkToPatient(
+    String id, {
+    required String patientId,
+    required String patientLabel,
+  }) async {
+    final snap = await _col.doc(id).get();
+    final data = snap.data();
+    if (data == null || data['clinic_id'] != ClinicScope.current) {
+      throw StateError('Запись не найдена.');
+    }
+    if (data['voided'] == true) {
+      throw StateError('Запись погашена — привязать её нельзя.');
+    }
+    if (!_isUnlinked(data)) {
+      throw StateError('Запись уже привязана к карте.');
+    }
+    await _col.doc(id).update(<String, dynamic>{
+      'patient_id': patientId,
+      'updated_by': _uid,
+      'updated_at': FieldValue.serverTimestamp(),
+    });
+    final type = data['analysis_type']?.toString() ?? '';
+    final name = data['full_name']?.toString() ?? '';
+    await logAudit(
+      module: 'analyses',
+      entity: 'analysis',
+      entityId: id,
+      action: 'update',
+      summary: 'Анализ «$type» — $name привязан к карте $patientLabel',
+      changes: <String, dynamic>{
+        'patient_id': <String, dynamic>{'было': null, 'стало': patientId},
+      },
+    );
   }
 
   /// Гасит ошибочно заведённую запись анализа.
@@ -294,27 +430,67 @@ class AnalysesRepository {
 
   // ── Разбор документов ──────────────────────────────────────────────────────
 
-  /// Безопасно разбирает набор документов: повреждённый документ пропускается
-  /// (с `debugPrint`), чтобы одна битая запись не роняла весь журнал — жёсткие
-  /// касты в `analysis_record.g.dart` иначе бросают исключение на весь список.
-  List<AnalysisRecord> _parseDocs(
-    Iterable<QueryDocumentSnapshot<Map<String, dynamic>>> docs,
-  ) {
-    final out = <AnalysisRecord>[];
-    for (final d in docs) {
-      final r = _tryParse(d);
-      if (r != null) out.add(r);
-    }
-    return out;
+  /// Запись не привязана ни к одной карте.
+  static bool _isUnlinked(Map<String, dynamic>? data) {
+    final pid = data?['patient_id'];
+    return pid == null || (pid is String && pid.isEmpty);
   }
 
-  AnalysisRecord? _tryParse(DocumentSnapshot<Map<String, dynamic>> d) {
-    try {
-      return AnalysisRecord.fromJson({...?d.data(), 'id': d.id});
-    } catch (e) {
-      debugPrint('analyses: пропущен повреждённый документ ${d.id}: $e');
-      return null;
+  /// Разбирает набор документов. Повреждённый документ не роняет весь
+  /// журнал — жёсткие касты в `analysis_record.g.dart` бросают исключение на
+  /// весь список, — но и не пропадает молча: он считается в
+  /// [AnalysisRecordList.unreadable], и экран говорит о нём словами.
+  AnalysisRecordList _parseDocs(
+    Iterable<DocumentSnapshot<Map<String, dynamic>>> docs, {
+    required String operation,
+    bool truncated = false,
+  }) {
+    final out = <AnalysisRecord>[];
+    final bad = <String>[];
+    Object? firstError;
+    for (final d in docs) {
+      try {
+        out.add(AnalysisRecord.fromJson({...?d.data(), 'id': d.id}));
+      } catch (e) {
+        bad.add(d.id);
+        firstError ??= e;
+      }
     }
+    if (bad.isNotEmpty) _reportUnreadable(bad, firstError!, operation);
+    return AnalysisRecordList(
+      out,
+      unreadable: bad.length,
+      truncated: truncated,
+    );
+  }
+
+  /// Документы, о которых уже сообщено в этой сессии: журнал перечитывается
+  /// после каждого сохранения, и без этого одна битая запись писала бы
+  /// отчёт об ошибке на каждое обновление экрана.
+  static final Set<String> _reportedUnreadable = <String>{};
+
+  /// Нечитаемые документы — в журнал ошибок. Только id документов и ТИП
+  /// исключения: текст исключения может нести значения полей (ФИО,
+  /// результат), а отчёт об ошибке не должен становиться обходным путём к
+  /// медицинским данным.
+  static void _reportUnreadable(
+    List<String> ids,
+    Object firstError,
+    String operation,
+  ) {
+    final fresh = ids.where(_reportedUnreadable.add).toList();
+    if (fresh.isEmpty) return;
+    unawaited(
+      reportError(
+        StateError(
+          'нечитаемых документов: ${fresh.length} '
+          '(${fresh.take(5).join(', ')}${fresh.length > 5 ? ', …' : ''}); '
+          'первая ошибка: ${firstError.runtimeType}',
+        ),
+        module: 'analyses',
+        operation: operation,
+      ),
+    );
   }
 
   static String? _clean(String? v) {
@@ -325,6 +501,6 @@ class AnalysesRepository {
 
 /// Список анализов для экрана (autoDispose — обновляется через invalidate после
 /// создания записи).
-final analysesListProvider = FutureProvider<List<AnalysisRecord>>(
+final analysesListProvider = FutureProvider<AnalysisRecordList>(
   (ref) => ref.watch(analysesRepositoryProvider).list(),
 );

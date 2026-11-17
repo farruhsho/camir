@@ -238,48 +238,38 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
   Widget _totals(PeriodReport r) => Column(
     crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
-      SizedBox(
+      // Общая сетка плиток, а не Row из четырёх Expanded: на телефоне четыре
+      // плитки вставали в строку по ~85 px, и «1 245 300 сом» сжималось до
+      // нечитаемых 8–9 px. Сетка на узком экране переносит их в две колонки.
+      KpiGrid(
         height: 116,
-        child: Row(
-          children: [
-            Expanded(
-              child: KpiCard(
-                icon: Icons.payments_outlined,
-                value: _som(r.revenue),
-                // «Приход», а не «Выручка»: это ВАЛОВЫЙ приход, из которого
-                // возвраты вычитает соседняя карточка. Так арифметика на
-                // экране сходится глазами — директор складывает карточки, и
-                // если итог с ними не бьётся, он перестаёт верить отчёту.
-                label: 'Приход',
-                accent: true,
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: KpiCard(
-                icon: Icons.undo_outlined,
-                value: _som(r.refunds),
-                label: 'Возвраты',
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: KpiCard(
-                icon: Icons.shopping_cart_checkout,
-                value: _som(r.expenses),
-                label: 'Расходы',
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: KpiCard(
-                icon: Icons.account_balance_outlined,
-                value: _som(r.net),
-                label: 'Итог',
-              ),
-            ),
-          ],
-        ),
+        cards: [
+          KpiCard(
+            icon: Icons.payments_outlined,
+            value: _som(r.revenue),
+            // «Приход», а не «Выручка»: это ВАЛОВЫЙ приход, из которого
+            // возвраты вычитает соседняя карточка. Так арифметика на
+            // экране сходится глазами — директор складывает карточки, и
+            // если итог с ними не бьётся, он перестаёт верить отчёту.
+            label: 'Приход',
+            accent: true,
+          ),
+          KpiCard(
+            icon: Icons.undo_outlined,
+            value: _som(r.refunds),
+            label: 'Возвраты',
+          ),
+          KpiCard(
+            icon: Icons.shopping_cart_checkout,
+            value: _som(r.expenses),
+            label: 'Расходы',
+          ),
+          KpiCard(
+            icon: Icons.account_balance_outlined,
+            value: _som(r.net),
+            label: 'Итог',
+          ),
+        ],
       ),
       const SizedBox(height: 10),
       Wrap(

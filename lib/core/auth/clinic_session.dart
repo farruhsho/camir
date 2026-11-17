@@ -19,6 +19,7 @@ import '../../features/fibroscan_refs/data/fibroscan_refs_repository.dart';
 import '../../features/inventory/data/categories_repository.dart';
 import '../../features/inventory/data/suppliers_repository.dart';
 import '../../features/inventory/data/warehouse_repository.dart';
+import '../../features/patients/application/search_index_healer.dart';
 import '../../features/patients/presentation/patients_screen.dart';
 import '../../features/payments/data/cash_repository.dart';
 import '../../features/payments/data/expenses_repository.dart';
@@ -26,6 +27,8 @@ import '../../features/payments/data/payments_repository.dart';
 import '../../features/payments/data/services_repository.dart';
 import '../../features/staff/data/staff_repository.dart';
 import '../../features/visits/data/visit_repository.dart';
+import '../navigation/patient_intents.dart';
+import '../widgets/pay_method_selector.dart';
 import 'clinic_scope.dart';
 
 /// Провайдеры, закешированные под конкретный `clinic_id`.
@@ -87,6 +90,18 @@ final List<ProviderOrFamily> kClinicScopedProviders = <ProviderOrFamily>[
   specialistsProvider,
   // Незакрытые смены прошлых дней — данные клиники, живая подписка.
   staleOpenShiftsProvider,
+  // Передача пациента между экранами. Непрочитанное намерение (нажали
+  // «Записать на приём» и вышли) держит пациента с ФИО и телефоном — следующий
+  // вошедший открыл бы Регистратуру с чужой картой.
+  receptionPrefillProvider,
+  analysesPrefillProvider,
+  fibroscanPrefillProvider,
+  // Запомненный способ оплаты — привычка ЭТОГО кассира: следующий за общим
+  // компьютером начинает с наличных, а не с чужой «Карты».
+  lastPayMethodProvider,
+  // Достройка поискового индекса — своя для каждой клиники: после смены
+  // клиники или входа другого сотрудника проверка должна пройти заново.
+  searchIndexHealerProvider,
 ];
 
 /// Сбрасывает все привязанные к клинике провайдеры.

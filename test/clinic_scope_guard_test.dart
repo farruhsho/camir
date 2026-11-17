@@ -57,18 +57,28 @@ void main() {
 
 /// Провайдеры, которым сброс не нужен, и почему.
 ///
-/// Пустой список — осознанное состояние: сегодня таких нет. Любое добавление
-/// сюда должно нести объяснение, иначе исключение станет способом заглушить
-/// тест вместо того, чтобы починить утечку.
-const Map<String, String> _exempt = <String, String>{};
+/// Любое добавление сюда должно нести объяснение, иначе исключение станет
+/// способом заглушить тест вместо того, чтобы починить утечку.
+const Map<String, String> _exempt = <String, String>{
+  'themeModeProvider':
+      'Светлая/тёмная тема — настройка устройства, а не данные клиники.',
+  'authControllerProvider':
+      'Это сама сессия: выход переводит её в «не вошёл» и вызывает сброс '
+      'списка, а не сбрасывается им.',
+};
 
 /// Все объявления keep-alive провайдеров (без autoDispose) в `lib`.
 ///
 /// autoDispose сюда не попадают намеренно: они умирают вместе с экраном и
 /// чужих данных не переживают.
+///
+/// Состояние (State/Notifier) проверяется наравне с потоками: передача
+/// пациента между экранами — обычный StateProvider, и прежний шаблон
+/// «только Stream/Future» его не видел, хотя в нём ФИО и телефон.
 Set<String> _declaredKeepAliveProviders() {
   final re = RegExp(
-    r'^final\s+(\w+Provider)\s*=\s*(?:Stream|Future)Provider<',
+    r'^final\s+(\w+Provider)\s*=\s*'
+    r'(?:Stream|Future|State|StateNotifier|Notifier|AsyncNotifier)Provider<',
     multiLine: true,
   );
   final out = <String>{};

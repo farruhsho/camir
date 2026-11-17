@@ -11,8 +11,6 @@ import '../../therapy/domain/treatment_course.dart';
 import '../domain/followup.dart';
 import '../../../core/utils/error_reporter.dart';
 import '../../../core/constants/period_scan.dart';
-import '../../analyses/domain/analysis_record.dart';
-import '../../fibroscan/domain/fibroscan_record.dart';
 
 /// Насколько глубоко смотрим в прошлое, собирая последние наблюдения.
 ///
@@ -70,27 +68,46 @@ class FollowUpRepository {
         unawaited(reportError(e, module: 'followup', operation: 'fibro_refs'));
         return <FibroRef>[];
       }),
-      _ref.read(coursesRepositoryProvider).openAndRecent().catchError((
-        Object e,
-      ) {
-        unawaited(reportError(e, module: 'followup', operation: 'courses'));
-        return <TreatmentCourse>[];
-      }),
+      _readCourses(),
     ]);
 
-    final analyses = sources[0] as List<AnalysisRecord>;
-    final fibroscans = sources[1] as List<FibroscanRecord>;
+    final analyses = sources[0] as AnalysisRecordList;
+    final fibroscans = sources[1] as FibroscanRecordList;
     final refs = sources[2] as List<FibroRef>;
-    final courses = sources[3] as List<TreatmentCourse>;
+    // null — курсы НЕ прочитались (см. [_readCourses]).
+    final courses = sources[3] as List<TreatmentCourse>?;
 
-    if (analyses.length >= kPeriodScanCeiling) {
+    // Упор в потолок — по признаку выборки, а не по длине разобранного
+    // списка: если хоть один документ не разобрался, длина меньше потолка,
+    // и усечение раньше пропускалось.
+    if (analyses.truncated || analyses.length >= kPeriodScanCeiling) {
       failed.add(
         'история анализов (прочитаны только последние $kPeriodScanCeiling '
         'записей — самые давние пациенты могли не попасть в список)',
       );
     }
-    if (fibroscans.length >= kPeriodScanCeiling) {
+    if (fibroscans.truncated || fibroscans.length >= kPeriodScanCeiling) {
       failed.add('история фибросканов (прочитаны не все записи)');
+    }
+    // Нечитаемые документы выпадают из выборки: пациент, у которого
+    // единственный анализ повреждён, молча пропал бы из recall-листа.
+    final unreadable = analyses.unreadable + fibroscans.unreadable;
+    if (unreadable > 0) {
+      failed.add('повреждённые записи — $unreadable шт.');
+    }
+    // Записи без карты пациента в контроль не попадают: контроль ведётся по
+    // карте. Раньше они пропадали молча — теперь видно, сколько их и что
+    // делать.
+    final noCard =
+        analyses.where((r) => !r.voided && (r.patientId ?? '').isEmpty).length +
+        fibroscans
+            .where((r) => !r.voided && (r.patientId ?? '').isEmpty)
+            .length;
+    if (noCard > 0) {
+      failed.add(
+        'записи без карты пациента — $noCard шт. (контроль ведётся по '
+        'карте: привяжите их к картам)',
+      );
     }
     if (refs.isEmpty) failed.add('справочник стадий фиброза');
 
@@ -108,42 +125,67 @@ class FollowUpRepository {
 
     // SVR12 приходит из КУРСОВ терапии, а не из истории анализов: его дата
     // отсчитывается от окончания лечения. Сбой этого источника не должен
-    // ронять весь recall-лист — остальные задачи остаются на месте.
-    try {
-      final points =
-          <
-            ({
-              String patientId,
-              String patientName,
-              String? phone,
-              String dueIso,
-              String regimen,
-            })
-          >[];
-      for (final c in courses) {
-        for (final p in coursePoints(c)) {
-          if (p.kind != kPointSvr12) continue;
-          points.add((
-            patientId: c.patientId,
-            patientName: c.patientName,
-            // Телефон в курсе не денормализован: его возьмут из карты при
-            // звонке. Подставлять сюда пусто честнее, чем гадать.
-            phone: null,
-            dueIso: p.dueIso,
-            regimen: c.regimen,
-          ));
+    // ронять весь recall-лист — остальные задачи остаются на месте, — но
+    // обязан попасть в перечень непрочитанного: иначе пустой список без
+    // единой задачи SVR12 выглядит как «все контроли в срок».
+    if (courses == null) {
+      failed.add('курсы терапии (контроль SVR12)');
+    } else {
+      try {
+        final points =
+            <
+              ({
+                String patientId,
+                String patientName,
+                String? phone,
+                String dueIso,
+                String regimen,
+              })
+            >[];
+        for (final c in courses) {
+          for (final p in coursePoints(c)) {
+            if (p.kind != kPointSvr12) continue;
+            points.add((
+              patientId: c.patientId,
+              patientName: c.patientName,
+              // Телефон в курсе не денормализован: его возьмут из карты при
+              // звонке. Подставлять сюда пусто честнее, чем гадать.
+              phone: null,
+              dueIso: p.dueIso,
+              regimen: c.regimen,
+            ));
+          }
         }
+        tasks.addAll(buildSvr12Tasks(points: points, today: today));
+      } catch (e) {
+        // Сами курсы прочитаны выше; здесь могла упасть только сборка точек.
+        failed.add('контроль SVR12 (курсы терапии)');
+        await reportError(e, module: 'followup', operation: 'svr12_points');
       }
-      tasks.addAll(buildSvr12Tasks(points: points, today: today));
-    } catch (e) {
-      // Сами курсы прочитаны выше; здесь могла упасть только сборка точек.
-      failed.add('контроль SVR12 (курсы терапии)');
-      await reportError(e, module: 'followup', operation: 'svr12_points');
     }
 
     // Пересортировка после слияния двух источников: просроченное вперёд.
     tasks.sort((a, b) => b.daysLate.compareTo(a.daysLate));
     return FollowUpList(tasks: tasks, failedSources: failed);
+  }
+
+  /// Курсы терапии для SVR12; `null` — прочитать не удалось.
+  ///
+  /// ЗАЧЕМ null, А НЕ ПУСТОЙ СПИСОК. Раньше сбой (сеть, правила, индекс)
+  /// превращался в `<TreatmentCourse>[]`, а он неотличим от «завершённых
+  /// курсов нет». Пометку о неполноте ставил только `catch` вокруг сборки
+  /// точек, который сбой ЧТЕНИЯ не видит. Итог: ни одной задачи SVR12, ни
+  /// красной плашки, и экран «все контроли в срок» — пациента не звали на
+  /// подтверждение излечения, и никто об этом не знал.
+  Future<List<TreatmentCourse>?> _readCourses() async {
+    try {
+      return await _ref.read(coursesRepositoryProvider).openAndRecent();
+    } catch (e, st) {
+      unawaited(
+        reportError(e, module: 'followup', operation: 'courses', stack: st),
+      );
+      return null;
+    }
   }
 }
 

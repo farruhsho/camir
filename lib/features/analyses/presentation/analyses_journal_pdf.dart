@@ -72,12 +72,13 @@ Future<void> printAnalysesJournal({
   for (final r in records) {
     final type = findAnalysisType(types, r.analysisType);
     final hasResult = (r.result ?? '').trim().isNotEmpty;
+    // У панели результат — в показателях, строки `result` у неё нет: без
+    // этой ветки выполненный ОАК печатался в журнал как «ожидается».
+    final panel = r.isPanel ? r.panelLine : null;
     final resultText = r.voided
         ? 'ПОГАШЕНО${r.voidReason != null ? ': ${r.voidReason}' : ''}'
-        : hasResult
-        ? resultWithUnit(r.result, type)
-        : 'ожидается';
-    final flag = resultFlag(r.result, type);
+        : panel ?? (hasResult ? resultWithUnit(r.result, type) : 'ожидается');
+    final flag = r.voided || panel != null ? '' : resultFlag(r.result, type);
     data.add(<String>[
       _dmy(r.date),
       r.fullName,

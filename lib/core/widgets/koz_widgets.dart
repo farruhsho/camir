@@ -349,26 +349,46 @@ class InitialsAvatar extends StatelessWidget {
 ///
 /// Плитки в ряд на узком экране сжимались до нечитаемого: подпись обрезалась,
 /// сумма переносилась по цифрам. Здесь число колонок зависит от ширины,
-/// которую реально дали сетке (а не всего окна): 4 на широком, 3 и 2 на
-/// среднем, 1 только на совсем узком.
+/// которую реально дали сетке (а не всего окна), и подбирается так, чтобы
+/// последний ряд не оставался с одной «сиротой»: четыре плитки — 4 или 2+2,
+/// а не 3+1; пять — 5 или 3+2.
 class KpiGrid extends StatelessWidget {
   const KpiGrid({super.key, required this.cards, this.height = 118});
 
   final List<Widget> cards;
   final double height;
 
+  /// Уже этого плитка не вмещает сумму вида «1 245 300 сом».
+  static const double minTileWidth = 150;
+  static const double gap = 12;
+
+  /// Число колонок для [n] плиток в ширину [width].
+  ///
+  /// Вынесено отдельно и открыто для теста: именно здесь решается, будет ли
+  /// главная цифра смены читаемой на телефоне.
+  static int columnsFor(int n, double width) {
+    if (n <= 1) return 1;
+    final fit = ((width + gap) / (minTileWidth + gap)).floor().clamp(1, n);
+    if (fit >= n) return n;
+    // Среди допустимых вариантов — с наименьшей пустотой в последнем ряду;
+    // при равенстве — больше колонок (ниже сетка).
+    var best = fit;
+    var bestEmpty = (best - n % best) % best;
+    for (var c = fit - 1; c >= 2; c--) {
+      final empty = (c - n % c) % c;
+      if (empty < bestEmpty) {
+        best = c;
+        bestEmpty = empty;
+      }
+    }
+    return best;
+  }
+
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, c) {
       final w = c.maxWidth;
-      final cols = w >= 900
-          ? (cards.length < 4 ? cards.length : 4)
-          : w >= 600
-          ? (cards.length < 3 ? cards.length : 3)
-          : w >= 340
-          ? 2
-          : 1;
-      const gap = 12.0;
+      final cols = columnsFor(cards.length, w);
       final cardW = (w - gap * (cols - 1)) / cols;
       return Wrap(
         spacing: gap,

@@ -24,8 +24,25 @@ Future<void> openPatientCard(
     );
     return;
   }
+  // Пока карта грузится, повторное нажатие ничего не делает: иначе двойной
+  // тап (или нетерпеливый второй при медленной связи) открывал карту дважды,
+  // и «назад» возвращал в ту же карту.
+  if (!_opening.add(patientId)) return;
   try {
     final p = await ref.read(patientsRepositoryProvider).byId(patientId);
+    _opening.remove(patientId);
+    // byId отдаёт пустую карту, если документа нет (удалён, другая клиника).
+    // Открыть её — показать пустую «карту пациента» без ФИО и истории, как
+    // будто у человека ничего не было. Говорим как есть.
+    if (p.mrn.isEmpty && p.fullName.trim().isEmpty) {
+      messenger.showSnackBar(
+        const SnackBar(
+          content: Text('Карта пациента не найдена'),
+          backgroundColor: AppColors.red,
+        ),
+      );
+      return;
+    }
     await navigator.push(
       MaterialPageRoute<void>(builder: (_) => PatientCardPage(patient: p)),
     );
@@ -33,5 +50,10 @@ Future<void> openPatientCard(
     messenger.showSnackBar(
       SnackBar(content: Text(friendlyError(e)), backgroundColor: AppColors.red),
     );
+  } finally {
+    _opening.remove(patientId);
   }
 }
+
+/// Карты, которые сейчас загружаются, — защита от двойного открытия.
+final Set<String> _opening = <String>{};

@@ -7,11 +7,14 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/pdf/document_number.dart';
 import '../../../core/pdf/pdf_brand.dart';
 import '../../../core/export/xlsx_export.dart';
+import '../../../core/navigation/patient_intents.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
 import '../../../core/utils/input_formatters.dart';
 import '../../../core/widgets/reason_dialog.dart';
 import '../../../core/widgets/async_value_widget.dart';
+import '../../../core/widgets/confirm_dialog.dart';
+import '../../../core/widgets/patient_search.dart';
 import '../../../core/widgets/detail_sheet.dart';
 import '../../../core/widgets/koz_widgets.dart';
 import '../../fibroscan_refs/data/fibroscan_refs_repository.dart';
@@ -64,10 +67,9 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
   String? _diagnosis;
   bool _busy = false;
 
-  // Поиск пациента в картотеке (необязательный — можно ввести данные вручную).
-  final _searchController = TextEditingController();
-  Timer? _debounce;
-  List<Patient> _found = const [];
+  // Карта пациента, переданного с Регистратуры, ещё грузится (см.
+  // [_applyPrefill]) — кнопка поиска показывает это и не даёт выбрать
+  // другого пациента поверх.
   bool _searching = false;
 
   // Ссылка на карту пациента, если запись создаётся по выбранному пациенту.
@@ -87,11 +89,60 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
     // Предзаполняем дату сегодняшним числом — обычно запись вносят в день
     // исследования.
     _date.text = _formatDate(DateTime.now());
+    // Микрозадача: в initState менять провайдер нельзя (идёт построение
+    // дерева), а прочитать намерение нужно до того, как лаборант начнёт ввод.
+    Future.microtask(_applyPrefill);
+  }
+
+  /// Пациент, переданный с Регистратуры после оплаты приёма с направлением
+  /// на фиброскан. Раньше кассира уводили сюда автоматически, а пациента на
+  /// этом экране приходилось искать заново по ФИО. Намерение читаем ОДИН раз
+  /// и сразу обнуляем — иначе повторный заход в раздел подставил бы
+  /// вчерашнего пациента в новую запись.
+  Future<void> _applyPrefill() async {
+    if (!mounted) return;
+    final id = ref.read(fibroscanPrefillProvider);
+    if (id == null || id.isEmpty) return;
+    ref.read(fibroscanPrefillProvider.notifier).state = null;
+    setState(() => _searching = true);
+    try {
+      final p = await ref.read(patientsRepositoryProvider).byId(id);
+      if (!mounted) return;
+      // byId для отсутствующей или чужой карты отдаёт пустую карту с одним id:
+      // подставить её — значит привязать запись к пустому месту без ФИО.
+      if (p.fullName.isEmpty) {
+        _snack(
+          'Карта пациента не найдена — выберите пациента вручную',
+          error: true,
+        );
+        return;
+      }
+      if (_patientId == p.id) return;
+      // Пока карта грузилась, лаборант мог открыть запись на правку, сам
+      // выбрать пациента или вписать ФИО вручную — его ввод важнее подсказки.
+      // Раньше ручное ФИО не проверялось: намерение, пришедшее на уже
+      // открытый экран (см. ref.listen в build), перетёрло бы начатую запись.
+      // Молча не отказываем: кассир ждёт, что пациент подставится.
+      if (_editingId != null ||
+          _patientId != null ||
+          _fullName.text.trim().isNotEmpty) {
+        _snack(
+          '${p.fullName} не подставлен: в форме уже начата другая запись. '
+          'Сохраните или очистите её и найдите пациента в поиске.',
+          error: true,
+        );
+        return;
+      }
+      _selectPatient(p);
+    } catch (e) {
+      if (mounted) _snack(friendlyError(e), error: true);
+    } finally {
+      if (mounted) setState(() => _searching = false);
+    }
   }
 
   @override
   void dispose() {
-    _debounce?.cancel();
     _fullName.dispose();
     _birthYear.dispose();
     _date.dispose();
@@ -99,7 +150,6 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
     _cap.dispose();
     _iqrMed.dispose();
     _validMeasurements.dispose();
-    _searchController.dispose();
     super.dispose();
   }
 
@@ -176,30 +226,20 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
 
   // ── Поиск пациента ─────────────────────────────────────────────────────────
 
-  void _onSearchChanged(String value) {
-    _debounce?.cancel();
-    _debounce = Timer(
-      const Duration(milliseconds: 350),
-      () => _search(value.trim()),
-    );
-  }
-
-  Future<void> _search(String q) async {
-    if (q.isEmpty) {
-      setState(() => _found = const []);
-      return;
-    }
-    setState(() => _searching = true);
-    try {
-      final page = await ref
-          .read(patientsRepositoryProvider)
-          .list(q: q, limit: 8);
-      if (mounted) setState(() => _found = page.items);
-    } catch (e) {
-      if (mounted) _snack(friendlyError(e), error: true);
-    } finally {
-      if (mounted) setState(() => _searching = false);
-    }
+  /// Поиск пациента — общее окно картотеки ([pickPatient]).
+  ///
+  /// РАНЬШЕ здесь было своё поле поверх `PatientsRepository.list(q:)`: оно
+  /// видело только 2000 последних карт, искало подстроку без нормализации
+  /// («Омурбеков» не находил «Өмүрбеков», «0700 12 34 56» — «+996700123456»),
+  /// молча резало совпадения до восьми, а пустой ответ и сбой связи не
+  /// показывало никак. Лаборант решал, что пациента нет, вписывал ФИО
+  /// вручную — и исследование уходило мимо карты и контроля наблюдения.
+  /// Общее окно ищет по индексу всей картотеки и различает «не найдено»,
+  /// «нет связи», «показаны не все» и «проверены не все».
+  Future<void> _pickFromCard() async {
+    final p = await pickPatient(context);
+    if (p == null || !mounted) return;
+    _selectPatient(p);
   }
 
   void _selectPatient(Patient p) {
@@ -207,8 +247,6 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
       _patientId = p.id;
       _fullName.text = p.fullName;
       _birthYear.text = p.birthYear > 0 ? p.birthYear.toString() : '';
-      _found = const [];
-      _searchController.clear();
     });
   }
 
@@ -223,6 +261,10 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
   // ── Редактирование / удаление ────────────────────────────────────────────────
 
   void _startEdit(FibroscanRecord r) {
+    // Снэк «Запись добавлена · Печать заключения» напечатал бы версию из базы,
+    // пока в форме уже правят LSM: бланк разошёлся бы с тем, что лаборант
+    // видит на экране. На время правки печать — только из журнала.
+    ScaffoldMessenger.of(context).hideCurrentSnackBar();
     setState(() {
       _editingId = r.id;
       _editingRecord = r;
@@ -241,8 +283,6 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
       _diagnosis = kFibroscanDiagnoses.contains(r.diagnosis)
           ? r.diagnosis
           : null;
-      _found = const [];
-      _searchController.clear();
     });
   }
 
@@ -289,6 +329,11 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
       // Если погасили запись, которую сейчас редактируем, — выходим из правки:
       // погашенная запись заморожена, сохранить её правила не дадут.
       if (_editingId == r.id) _cancelEdit();
+      // Висящий снэк «Запись добавлена · Печать заключения» мог относиться к
+      // только что погашенной записи. Печать из него всё равно перечитает
+      // запись и откажет, но кнопку, которая заведомо откажет, лучше убрать —
+      // и «Запись погашена» не должна ждать в очереди за ней.
+      ScaffoldMessenger.of(context).hideCurrentSnackBar();
       _snack('Запись погашена');
       ref.invalidate(fibroscanListProvider);
     } catch (e) {
@@ -300,27 +345,99 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
 
   /// Строит и открывает PDF-заключение по записи (превью/печать/сохранение).
   /// [refs] — справочник для стадии фиброза/степени стеатоза и интерпретации.
-  Future<void> _printReport(FibroscanRecord r, List<FibroRef> refs) async {
-    try {
-      final me = ref.read(authControllerProvider).user;
-      await printFibroscanReport(
-        r,
-        refs,
-        brand: ref.read(pdfBrandProvider),
-        documentNumber: await issueDocumentNumber(
-          FirebaseFirestore.instance,
-          kind: 'fibroscan_conclusion',
-          entity: 'fibroscan_record',
-          entityId: r.id,
-          patientName: r.fullName,
-        ),
-        specialistName: me?.fullName,
-        specialistPosition: me?.position,
-        signaturePng: me?.signaturePng,
-      );
-    } catch (e) {
-      if (mounted) _snack(friendlyError(e), error: true);
-    }
+  Future<void> _printReport(FibroscanRecord r, List<FibroRef> refs) =>
+      _reportPrinter()(r, refs);
+
+  /// Печать заключения с зависимостями, снятыми СЕЙЧАС, пока экран жив.
+  ///
+  /// ЗАЧЕМ. Кнопка «Печать заключения» живёт и в снэке «Запись добавлена», а
+  /// снэк принадлежит ScaffoldMessenger и переживает уход с экрана. Если бы
+  /// печать читала `ref` в момент нажатия, после перехода в другой раздел
+  /// кнопка молча ничего не делала бы — пациент у окна, бланка нет.
+  Future<void> Function(FibroscanRecord, List<FibroRef>) _reportPrinter() {
+    final me = ref.read(authControllerProvider).user;
+    final brand = ref.read(pdfBrandProvider);
+    final messenger = ScaffoldMessenger.of(context);
+    final errorColor = Theme.of(context).colorScheme.error;
+    return (r, refs) async {
+      // Последний рубеж: кнопок печати у погашенной записи на экране нет, но
+      // если путь к печати появится снова, бланк погашенного исследования —
+      // по нему назначают терапию — уйти к пациенту не должен.
+      if (r.voided) {
+        messenger.showSnackBar(
+          SnackBar(
+            content: const Text(
+              'Запись погашена — заключение по ней не выдаётся. '
+              'Если нужен бланк, заведите новое исследование.',
+            ),
+            backgroundColor: errorColor,
+          ),
+        );
+        return;
+      }
+      try {
+        await printFibroscanReport(
+          r,
+          refs,
+          brand: brand,
+          documentNumber: await issueDocumentNumber(
+            FirebaseFirestore.instance,
+            kind: 'fibroscan_conclusion',
+            entity: 'fibroscan_record',
+            entityId: r.id,
+            patientName: r.fullName,
+          ),
+          specialistName: me?.fullName,
+          specialistPosition: me?.position,
+          signaturePng: me?.signaturePng,
+        );
+      } catch (e) {
+        messenger.showSnackBar(
+          SnackBar(
+            content: Text(friendlyError(e)),
+            backgroundColor: errorColor,
+          ),
+        );
+      }
+    };
+  }
+
+  /// Печать заключения по записи [id], ПЕРЕЧИТАННОЙ из базы в момент нажатия.
+  ///
+  /// ЗАЧЕМ. Кнопка в снэке «Запись добавлена» раньше печатала объект,
+  /// прочитанный сразу после создания. Лаборант записал LSM 82 вместо 8.2,
+  /// исправил запись (или погасил её) — и снэк выдавал бланк с номером по
+  /// старому снимку: F4 у пациента без фиброза или заключение по погашенному
+  /// исследованию. Свежая версия проходит через [_reportPrinter], который
+  /// погашенное не печатает. Зависимости сняты сейчас — по той же причине,
+  /// что и там: снэк переживает уход с экрана.
+  Future<void> Function() _freshReportPrinter(String id, List<FibroRef> refs) {
+    final printer = _reportPrinter();
+    final repo = ref.read(fibroscanRepositoryProvider);
+    final messenger = ScaffoldMessenger.of(context);
+    final errorColor = Theme.of(context).colorScheme.error;
+    void fail(String message) => messenger.showSnackBar(
+      SnackBar(content: Text(message), backgroundColor: errorColor),
+    );
+    return () async {
+      final FibroscanRecord? fresh;
+      try {
+        fresh = await repo.byId(id);
+      } catch (e) {
+        fail(friendlyError(e));
+        return;
+      }
+      // Записи нет или она чужой клиники (снэк пережил смену сессии) —
+      // печатать нечего, и говорим это словами, а не молчим.
+      if (fresh == null) {
+        fail(
+          'Запись не найдена — заключение не напечатано. '
+          'Откройте исследование в журнале.',
+        );
+        return;
+      }
+      await printer(fresh, refs);
+    };
   }
 
   // ── Журнальный отчёт за период ───────────────────────────────────────────────
@@ -341,13 +458,28 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
           .read(fibroscanRepositoryProvider)
           .listForPeriod(_iso(from), _iso(to));
       if (!mounted) return;
+      // Нечитаемые исследования в журнал не попадают. Раньше они пропадали
+      // молча, и бланк выдавал часть за целое — а при пустом остатке
+      // говорил «исследований нет», хотя они были.
+      final unreadable = records.unreadable;
       if (records.isEmpty) {
         _snack(
-          'За выбранный период (${period.label.toLowerCase()}) '
-          'исследований нет',
+          unreadable > 0
+              ? 'Исследования за период есть, но прочитать их не удалось '
+                    '($unreadable) — журнал не построен. Сообщите '
+                    'администратору.'
+              : 'За выбранный период (${period.label.toLowerCase()}) '
+                    'исследований нет',
+          error: unreadable > 0,
         );
         return;
       }
+      // Пометка едет в шапку бланка и выгрузки: файл уходит из системы и
+      // сверяется уже без экрана.
+      final periodLabel = unreadable > 0
+          ? '${period.label} — НЕ ПРОЧИТАНО ЗАПИСЕЙ: $unreadable '
+                '(в журнал не вошли)'
+          : period.label;
       // Пользователь выбирает: печать (PDF → принтер) или выгрузка в Excel.
       final format = await pickExportFormat(context);
       if (format == null || !mounted) return;
@@ -355,13 +487,13 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
         await printFibroscanJournal(
           records: records,
           refs: refs,
-          periodLabel: period.label,
+          periodLabel: periodLabel,
           from: from,
           to: to,
           brand: ref.read(pdfBrandProvider),
         );
       } else {
-        await _exportJournalXlsx(period, records, refs, from, to);
+        await _exportJournalXlsx(periodLabel, records, refs, from, to);
       }
     } catch (e) {
       if (mounted) _snack(friendlyError(e), error: true);
@@ -373,7 +505,7 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
   /// CAP (дБ/м) · IQR/Med — с производной стадией фиброза (F..) и степенью
   /// стеатоза (S..) в ячейках LSM/CAP.
   Future<void> _exportJournalXlsx(
-    _JournalPeriod period,
+    String periodLabel,
     List<FibroscanRecord> records,
     List<FibroRef> refs,
     DateTime from,
@@ -433,7 +565,7 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
     await exportRowsToXlsx(
       fileName: 'Журнал_фиброскана_${_iso(DateTime.now())}',
       sheetName: 'Фиброскан',
-      title: 'Период: ${period.label} · $periodText',
+      title: 'Период: $periodLabel · $periodText',
       headers: headers,
       rows: rows,
     );
@@ -441,11 +573,25 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
 
   // ── Сохранение ───────────────────────────────────────────────────────────────
 
-  void _snack(String message, {bool error = false}) {
+  void _snack(
+    String message, {
+    bool error = false,
+    SnackBarAction? action,
+    Duration? duration,
+  }) {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(message),
         backgroundColor: error ? Theme.of(context).colorScheme.error : null,
+        action: action,
+        duration: duration ?? const Duration(milliseconds: 4000),
+        // Во Flutter снэк С ДЕЙСТВИЕМ по умолчанию не исчезает сам, пока не
+        // нажмут кнопку. Раньше «Запись добавлена · Печать заключения»
+        // висел бесконечно: следующая запись и все проверки формы («Укажите
+        // ФИО», «Некорректный LSM») ждали за ним в очереди, кнопка
+        // «Добавить запись» казалась мёртвой, а «Печать» выдавала бланк
+        // ПРЕДЫДУЩЕГО пациента — и снэк переживал даже выход из системы.
+        persist: false,
       ),
     );
   }
@@ -544,7 +690,7 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
     try {
       final repo = ref.read(fibroscanRepositoryProvider);
       if (_editingId == null) {
-        await repo.create(
+        final created = await repo.create(
           patientId: _patientId,
           fullName: fullName,
           birthYear: year,
@@ -558,7 +704,26 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
           steatosisLabel: steatosisSnapshot,
         );
         if (!mounted) return;
-        _snack('Запись добавлена');
+        // Пациент ждёт бланк у окна. Раньше после сохранения лаборант искал
+        // свежую запись в журнале и открывал меню из трёх точек. Печатаем
+        // по тому же справочнику, по которому только что сделан снимок
+        // стадии, — чтобы бланк и запись не разошлись. Печатается свежая
+        // версия записи: к нажатию её могли исправить или погасить.
+        final printCreated = _freshReportPrinter(created.id, liveRefs);
+        // Прежний снэк убираем: кнопка «Печать заключения» на экране всегда
+        // должна относиться к ПОСЛЕДНЕЙ записи. Иначе новый снэк вставал в
+        // очередь, на экране оставалась кнопка от предыдущего пациента, и
+        // его бланк отдавали следующему. ФИО в тексте — чтобы было видно,
+        // чей бланк выйдет.
+        ScaffoldMessenger.of(context).hideCurrentSnackBar();
+        _snack(
+          'Запись добавлена: ${created.fullName}',
+          duration: const Duration(seconds: 6),
+          action: SnackBarAction(
+            label: 'Печать заключения',
+            onPressed: printCreated,
+          ),
+        );
         // Сброс формы (дату оставляем — обычно за день вносят несколько записей).
         setState(() {
           _patientId = null;
@@ -600,7 +765,14 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final wide = MediaQuery.sizeOf(context).width >= 1000;
+    // Намерение «ввести исследование этому пациенту» может прийти, когда экран
+    // уже открыт: кассир сам зашёл в «Фиброскан» и нажал «К фиброскану» на
+    // ещё видимом снэке регистратуры. Переход на тот же адрес initState не
+    // повторяет, и раньше намерение оставалось в провайдере до конца сессии —
+    // и молча подставлялось при следующем заходе, уже другому пациенту.
+    ref.listen<String?>(fibroscanPrefillProvider, (_, id) {
+      if (id != null) Future.microtask(_applyPrefill);
+    });
     // Референсы для «на лету» стадии фиброза (F..) и степени стеатоза (S..).
     // Пусто/ещё не загружено — stageForLsm/gradeForCap подстрахуются
     // стандартными порогами (kDefaultFibroRefs).
@@ -634,21 +806,29 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
           ),
         ],
       ),
-      body: SingleChildScrollView(
-        padding: const EdgeInsets.all(16),
-        child: wide
-            ? Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Expanded(flex: 3, child: list),
-                  const SizedBox(width: 16),
-                  Expanded(flex: 2, child: form),
-                ],
-              )
-            : Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [form, const SizedBox(height: 16), list],
-              ),
+      // Две колонки решаем по ширине ТЕЛА экрана, а не всего окна: раньше
+      // сравнивали ширину окна, и при окне 1000–1200 px (из них 248 px —
+      // боковое меню) журнал сжимался так, что ФИО рвалось по слогам.
+      body: LayoutBuilder(
+        builder: (context, c) {
+          final wide = c.maxWidth >= 1000;
+          return SingleChildScrollView(
+            padding: const EdgeInsets.all(16),
+            child: wide
+                ? Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(flex: 3, child: list),
+                      const SizedBox(width: 16),
+                      Expanded(flex: 2, child: form),
+                    ],
+                  )
+                : Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [form, const SizedBox(height: 16), list],
+                  ),
+          );
+        },
       ),
     );
   }
@@ -661,36 +841,26 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
       // Поиск пациента показываем только при создании — правка существующей
       // записи не меняет привязку к карте.
       if (!editing) ...[
-        TextField(
-          controller: _searchController,
-          onChanged: _onSearchChanged,
-          decoration: InputDecoration(
-            labelText: 'Найти пациента (необязательно)',
-            hintText: 'ФИО, телефон или № карты',
-            isDense: true,
-            prefixIcon: _searching
-                ? const Padding(
-                    padding: EdgeInsets.all(12),
-                    child: SizedBox(
-                      height: 16,
-                      width: 16,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    ),
-                  )
-                : const Icon(Icons.search),
+        // Окно поиска общее для всей программы — см. [_pickFromCard].
+        OutlinedButton.icon(
+          onPressed: _searching || _busy ? null : _pickFromCard,
+          icon: _searching
+              ? const SizedBox(
+                  height: 16,
+                  width: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Icon(Icons.search, size: 18),
+          label: const Text('Найти пациента в картотеке'),
+        ),
+        const Padding(
+          padding: EdgeInsets.only(top: 4),
+          child: Text(
+            'По ФИО, телефону или № карты. Без карты исследование не '
+            'попадёт в контроль наблюдения.',
+            style: TextStyle(fontSize: 11.5, color: AppColors.sub),
           ),
         ),
-        for (final p in _found)
-          ListTile(
-            dense: true,
-            contentPadding: EdgeInsets.zero,
-            leading: CircleAvatar(radius: 14, child: Text(p.initials)),
-            title: Text(p.fullName),
-            subtitle: Text(
-              [p.mrn, if (p.phone != null) p.phone!].join('  ·  '),
-            ),
-            onTap: () => _selectPatient(p),
-          ),
         if (_patientId != null)
           Padding(
             padding: const EdgeInsets.only(top: 6),
@@ -946,11 +1116,13 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
   Widget _listSection(List<FibroRef> refs) {
     final async = ref.watch(fibroscanListProvider);
     return _card('Журнал исследований', [
-      AsyncValueWidget<List<FibroscanRecord>>(
+      AsyncValueWidget<FibroscanRecordList>(
         value: async,
         onRetry: () => ref.invalidate(fibroscanListProvider),
         builder: (items) {
-          if (items.isEmpty) {
+          // «Пока нет записей» — только когда их действительно нет:
+          // нечитаемые исследования в базе есть, просто не показаны.
+          if (items.isEmpty && items.unreadable == 0) {
             return const Padding(
               padding: EdgeInsets.symmetric(vertical: 24),
               child: Center(
@@ -962,21 +1134,107 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
             );
           }
           return Column(
-            children: [for (final r in items) _recordTile(r, refs)],
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              ..._journalNotices(items),
+              for (final r in items) _recordTile(r, refs),
+            ],
           );
         },
       ),
     ]);
   }
 
+  /// Что журнал НЕ показывает — словами, над списком.
+  ///
+  /// Раньше журнал молча показывал 200 последних исследований (поиска на
+  /// экране нет — запись старше них было не найти, и ничто не говорило, что
+  /// она есть) и молча пропускал записи, которые не удалось прочитать.
+  List<Widget> _journalNotices(FibroscanRecordList items) => [
+    if (items.unreadable > 0)
+      _notice(
+        'Не удалось прочитать записей: ${items.unreadable}. В базе они есть, '
+        'но в журнал не попали (повреждены или старого формата). '
+        'Сообщите администратору.',
+        AppColors.red,
+      ),
+    if (items.truncated)
+      _notice(
+        'Показаны последние $kFibroscanJournalLimit исследований — более '
+        'ранние здесь не видны. Они есть в карте пациента и в отчёте за '
+        'период (кнопка отчёта вверху).',
+        AppColors.amber,
+      ),
+  ];
+
+  static Widget _notice(String text, Color color) => Padding(
+    padding: const EdgeInsets.only(bottom: 8),
+    child: Text(
+      text,
+      style: TextStyle(fontSize: 12, color: color, fontWeight: FontWeight.w600),
+    ),
+  );
+
+  static bool _isLinked(FibroscanRecord r) =>
+      r.patientId != null && r.patientId!.isNotEmpty;
+
+  /// «Привязать к карте» — для исследования, внесённого без карты.
+  ///
+  /// ЗАЧЕМ. Такая запись попадает в карту пациента только при совпадении
+  /// ФИО и не видна контролю наблюдения. Поиск на этом экране долго не
+  /// находил часть картотеки, и исследования вносили вручную — без привязки
+  /// они так и остались бы вне истории пациента. Перед привязкой показываем,
+  /// ЧТО к ЧЕМУ привязывается: ошибка тут переносит исследование в чужую
+  /// карту.
+  Future<void> _linkToCard(FibroscanRecord r) async {
+    final p = await pickPatient(context);
+    if (p == null || !mounted) return;
+    final yearDiffers =
+        p.birthYear > 0 && r.birthYear > 0 && p.birthYear != r.birthYear;
+    final yearNote = yearDiffers
+        ? '\n\nГод рождения в записи и в карте РАЗНЫЙ — проверьте, тот ли '
+              'это пациент.'
+        : '';
+    final ok = await confirmDialog(
+      context,
+      title: 'Привязать исследование к карте?',
+      message:
+          'Исследование от ${_displayDate(r.date)}: ${r.fullName}, '
+          '${r.birthYear} г.р.\n'
+          'Карта № ${p.mrn}: ${p.fullName}'
+          '${p.birthYear > 0 ? ', ${p.birthYear} г.р.' : ''}.$yearNote',
+      confirmLabel: 'Привязать',
+      danger: yearDiffers,
+    );
+    if (!ok || !mounted) return;
+    try {
+      await ref
+          .read(fibroscanRepositoryProvider)
+          .linkToPatient(
+            r.id,
+            patientId: p.id,
+            patientLabel: '№ ${p.mrn} (${p.fullName})',
+          );
+      if (!mounted) return;
+      _snack('Исследование привязано к карте ${p.fullName}');
+      ref.invalidate(fibroscanListProvider);
+    } on StateError catch (e) {
+      if (mounted) _snack(e.message, error: true);
+    } catch (e) {
+      if (mounted) _snack(friendlyError(e), error: true);
+    }
+  }
+
   Widget _recordTile(FibroscanRecord r, List<FibroRef> refs) {
     final highlight = _editingId == r.id;
     // Компактная строка измерений с производной стадией/степенью (если заданы).
+    // У погашенной записи её не показываем: «8.2 кПа · F2» рядом с
+    // аннулированным измерением читается как действующая стадия фиброза.
     final measures = <String>[
-      if (r.lsm != null)
-        'LSM ${_measureText(r.lsm!, 'кПа', stageForLsm(r.lsm!, refs))}',
-      if (r.cap != null)
-        'CAP ${_measureText(r.cap!, 'дБ/м', gradeForCap(r.cap!, refs))}',
+      if (!r.voided && r.lsm != null)
+        'LSM ${_measureText(r.lsm!, 'кПа', _stageTag(r, refs))}',
+      if (!r.voided && r.cap != null)
+        'CAP ${_measureText(r.cap!, 'дБ/м', _steatosisTag(r, refs))}',
     ];
     return Container(
       margin: const EdgeInsets.symmetric(vertical: 4),
@@ -1007,19 +1265,40 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
                       r.fullName,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontWeight: FontWeight.w600,
-                        color: AppColors.ink,
+                        color: r.voided ? AppColors.sub : AppColors.ink,
+                        // Раньше погашенное исследование в журнале выглядело
+                        // как действующее: по нему могли снова выдать бланк
+                        // или сравнить динамику. Перечёркнутое имя видно при
+                        // пролистывании.
+                        decoration: r.voided
+                            ? TextDecoration.lineThrough
+                            : null,
                       ),
                     ),
                     const SizedBox(height: 2),
                     Text(
-                      '${_displayDate(r.date)}  ·  ${r.birthYear} г.р.',
+                      // Запись без карты не видна карте пациента (кроме
+                      // совпадения ФИО) и контролю наблюдения — лаборант
+                      // должен видеть, какие из них привязать (меню «⋮»).
+                      '${_displayDate(r.date)}  ·  ${r.birthYear} г.р.'
+                      '${!_isLinked(r) && !r.voided ? '  ·  без карты' : ''}',
                       style: const TextStyle(
                         fontSize: 12.5,
                         color: AppColors.sub,
                       ),
                     ),
+                    if (r.voided) ...[
+                      const SizedBox(height: 2),
+                      Text(
+                        'Причина: ${r.voidReason ?? 'не указана'}',
+                        style: const TextStyle(
+                          fontSize: 11.5,
+                          color: AppColors.red,
+                        ),
+                      ),
+                    ],
                     if (measures.isNotEmpty) ...[
                       const SizedBox(height: 2),
                       Text(
@@ -1035,67 +1314,76 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
                 ),
               ),
               const SizedBox(width: 8),
-              StatusBadge(r.diagnosis, kind: BadgeKind.info),
-              PopupMenuButton<String>(
-                tooltip: 'Действия',
-                icon: const Icon(
-                  Icons.more_vert,
-                  size: 20,
-                  color: AppColors.sub,
-                ),
-                onSelected: (v) {
-                  // Погашенная запись аннулирована как ошибочная: печатать её
-                  // как действующее заключение нельзя — пациент унесёт бланк,
-                  // по которому назначают противовирусную терапию, и ничто на
-                  // бумаге не скажет, что он отозван.
-                  if (v == 'print') {
-                    if (r.voided) {
-                      _snack(
-                        'Запись погашена — заключение по ней не выдаётся. '
-                        'Если нужен бланк, заведите новое исследование.',
-                        error: true,
-                      );
-                    } else {
-                      _printReport(r, refs);
-                    }
-                  }
-                  if (v == 'edit') _startEdit(r);
-                  if (v == 'void') _confirmVoid(r);
-                },
-                // У погашенной записи остаётся только печать: править и гасить
-                // повторно правила не дадут, и предлагать это — врать кнопкой.
-                itemBuilder: (_) => [
-                  const PopupMenuItem(
-                    value: 'print',
-                    child: ListTile(
-                      dense: true,
-                      contentPadding: EdgeInsets.zero,
-                      leading: Icon(Icons.print_outlined, size: 20),
-                      title: Text('Печать заключения'),
-                    ),
+              if (r.voided)
+                const Pill(
+                  label: 'погашено',
+                  color: AppColors.red,
+                  bg: AppColors.redBg,
+                )
+              else
+                StatusBadge(r.diagnosis, kind: BadgeKind.info),
+              // У погашенной записи меню нет вовсе: править и гасить повторно
+              // правила не дадут, а печать погашенного заключения запрещена.
+              // Раньше в меню оставался пункт «Печать заключения», который
+              // отвечал отказом, — кнопка, которая врёт, хуже отсутствующей.
+              if (r.voided)
+                const SizedBox(width: 40)
+              else
+                PopupMenuButton<String>(
+                  tooltip: 'Действия',
+                  icon: const Icon(
+                    Icons.more_vert,
+                    size: 20,
+                    color: AppColors.sub,
                   ),
-                  if (!r.voided) ...[
+                  onSelected: (v) {
+                    if (v == 'print') _printReport(r, refs);
+                    if (v == 'link') _linkToCard(r);
+                    if (v == 'edit') _startEdit(r);
+                    if (v == 'void') _confirmVoid(r);
+                  },
+                  itemBuilder: (_) => [
                     const PopupMenuItem(
-                      value: 'edit',
+                      value: 'print',
                       child: ListTile(
                         dense: true,
                         contentPadding: EdgeInsets.zero,
-                        leading: Icon(Icons.edit_outlined, size: 20),
-                        title: Text('Изменить'),
+                        leading: Icon(Icons.print_outlined, size: 20),
+                        title: Text('Печать заключения'),
                       ),
                     ),
-                    const PopupMenuItem(
-                      value: 'void',
-                      child: ListTile(
-                        dense: true,
-                        contentPadding: EdgeInsets.zero,
-                        leading: Icon(Icons.block_outlined, size: 20),
-                        title: Text('Погасить'),
+                    if (!_isLinked(r))
+                      const PopupMenuItem(
+                        value: 'link',
+                        child: ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          leading: Icon(Icons.link, size: 20),
+                          title: Text('Привязать к карте'),
+                        ),
                       ),
-                    ),
+                    ...[
+                      const PopupMenuItem(
+                        value: 'edit',
+                        child: ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          leading: Icon(Icons.edit_outlined, size: 20),
+                          title: Text('Изменить'),
+                        ),
+                      ),
+                      const PopupMenuItem(
+                        value: 'void',
+                        child: ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          leading: Icon(Icons.block_outlined, size: 20),
+                          title: Text('Погасить'),
+                        ),
+                      ),
+                    ],
                   ],
-                ],
-              ),
+                ),
             ],
           ),
         ),
@@ -1108,6 +1396,35 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
   static String _measureText(num v, String unit, String tag) =>
       tag.isEmpty ? '${_numStr(v)} $unit' : '${_numStr(v)} $unit · $tag';
 
+  /// Стадия фиброза для журнала и карточки — из снимка, сделанного при
+  /// внесении, как в выгрузке и в бланке.
+  ///
+  /// Раньше журнал и карточка выводили стадию по СЕГОДНЯШНЕМУ справочнику, а
+  /// выгрузка — по снимку: после правки порогов одна и та же запись на экране
+  /// была «F3», а в файле и на выданном бланке «F2». Звёздочка — запись старая,
+  /// снимка нет, и стадия выведена по текущим порогам.
+  static String _stageTag(FibroscanRecord r, List<FibroRef> refs) {
+    final lsm = r.lsm;
+    if (lsm == null) return '';
+    final v = r.stageForDisplay(stageForLsm(lsm, refs));
+    if (v.label.isEmpty) return '';
+    return v.fromSnapshot ? v.label : '${v.label} *';
+  }
+
+  /// Степень стеатоза — по тому же правилу, что [_stageTag].
+  static String _steatosisTag(FibroscanRecord r, List<FibroRef> refs) {
+    final cap = r.cap;
+    if (cap == null) return '';
+    final v = r.steatosisForDisplay(gradeForCap(cap, refs));
+    if (v.label.isEmpty) return '';
+    return v.fromSnapshot ? v.label : '${v.label} *';
+  }
+
+  /// Есть ли в записи подпись, выведенная по текущему справочнику.
+  static bool _hasLiveDerived(FibroscanRecord r, List<FibroRef> refs) =>
+      _stageTag(r, refs).endsWith(' *') ||
+      _steatosisTag(r, refs).endsWith(' *');
+
   /// Детальный просмотр записи (единый bottom-sheet «список → деталь»): все поля
   /// записи, LSM/CAP с производной стадией фиброза и степенью стеатоза.
   Future<void> _showDetail(FibroscanRecord r, List<FibroRef> refs) {
@@ -1116,11 +1433,17 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
         r.cap != null ||
         r.iqrMed != null ||
         r.validMeasurements != null;
-    final linked = r.patientId != null && r.patientId!.isNotEmpty;
+    final linked = _isLinked(r);
     return showDetailSheet(
       context,
       title: 'Исследование фиброскана',
       rows: [
+        // Гашение — первое, что видно в карточке: раньше о нём здесь не было
+        // ни слова, и погашенное измерение читалось как действующее.
+        if (r.voided) ...[
+          const DetailRow.section('Запись погашена'),
+          DetailRow('Причина', r.voidReason ?? 'не указана', strong: true),
+        ],
         DetailRow('ФИО', r.fullName, strong: true),
         DetailRow('Год рождения', r.birthYear > 0 ? '${r.birthYear} г.р.' : ''),
         DetailRow('Дата исследования', _displayDate(r.date)),
@@ -1130,12 +1453,18 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
           if (r.lsm != null)
             DetailRow(
               'LSM (фиброз)',
-              _measureText(r.lsm!, 'кПа', stageForLsm(r.lsm!, refs)),
+              _measureText(r.lsm!, 'кПа', _stageTag(r, refs)),
             ),
           if (r.cap != null)
             DetailRow(
               'CAP (стеатоз)',
-              _measureText(r.cap!, 'дБ/м', gradeForCap(r.cap!, refs)),
+              _measureText(r.cap!, 'дБ/м', _steatosisTag(r, refs)),
+            ),
+          if (_hasLiveDerived(r, refs))
+            const DetailRow(
+              '*',
+              'Стадия по текущим порогам справочника: при внесении этой '
+                  'записи она не была зафиксирована',
             ),
           if (r.iqrMed != null)
             DetailRow(
@@ -1156,14 +1485,30 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
         ),
       ],
       extra: [
-        OutlinedButton.icon(
-          onPressed: () {
-            Navigator.of(context).pop();
-            _printReport(r, refs);
-          },
-          icon: const Icon(Icons.print_outlined, size: 18),
-          label: const Text('Печать заключения'),
-        ),
+        // Погашенная запись не печатается: бланк, по которому назначают
+        // противовирусную терапию, ничем не показал бы, что он отозван.
+        // Раньше эта кнопка печатала его, хотя меню из трёх точек уже
+        // отказывало.
+        if (!r.voided)
+          OutlinedButton.icon(
+            onPressed: () {
+              Navigator.of(context).pop();
+              _printReport(r, refs);
+            },
+            icon: const Icon(Icons.print_outlined, size: 18),
+            label: const Text('Печать заключения'),
+          ),
+        if (!r.voided && !linked) ...[
+          const SizedBox(height: 10),
+          OutlinedButton.icon(
+            onPressed: () {
+              Navigator.of(context).pop();
+              _linkToCard(r);
+            },
+            icon: const Icon(Icons.link, size: 18),
+            label: const Text('Привязать к карте'),
+          ),
+        ],
       ],
     );
   }

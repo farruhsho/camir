@@ -41,19 +41,75 @@ const int kMaxSearchPrefixes = 120;
 /// По ней сторож отличает проиндексированную карту от старой, а будущее
 /// изменение правил нормализации можно будет выкатить, подняв версию и
 /// переиндексировав.
-const int kSearchIndexVersion = 1;
+///
+/// 2 — кыргызские буквы (ө, ү, ң и др.) перестали выбрасываться из индекса и
+/// запроса: см. [normalizeForSearch].
+///
+/// 3 — апостроф больше не рвёт слово: «G'aniyev» индексировался как «g» +
+/// «aniyev», одиночное «g» в индекс не попадает, и карту не находил ни
+/// «G'aniyev», ни «Ganiyev». Карты со старой версией перестраивает
+/// самовосстановление индекса.
+const int kSearchIndexVersion = 3;
 
 /// Приводит строку к виду, в котором сравниваются запрос и данные.
 ///
 /// «ё» → «е» намеренно: в картотеке Кыргызстана фамилию Алёшин пишут и через
 /// «е», и через «ё», и требовать от регистратора угадать написание — значит
 /// заставить его заводить дубль.
-String normalizeForSearch(String raw) => raw
-    .toLowerCase()
-    .replaceAll('ё', 'е')
-    .replaceAll(RegExp(r'[^0-9a-zа-я]+'), ' ')
-    .trim()
-    .replaceAll(RegExp(r'\s+'), ' ');
+///
+/// Кыргызские буквы сводятся к русским по той же логике: «Өмүрбеков»
+/// регистратор с русской раскладкой набирает как «Омурбеков», и карта
+/// должна находиться в обе стороны. РАНЬШЕ ө, ү, ң вообще выбрасывались как
+/// «не буквы»: «Өмүрбеков» превращался в два обрывка «м» и «рбеков», и такую
+/// карту не находил ни один запрос. В Кыргызстане это обычные фамилии.
+///
+/// Прочие буквы (латиница с диакритикой, узбекские, казахские) сохраняются
+/// как есть — разделителем считается только то, что не буква и не цифра.
+///
+/// Апостроф — часть слова, а не граница: его УДАЛЯЮТ, а не превращают в
+/// пробел. Раньше «G'aniyev» рвался на «g» и «aniyev», а «Gʼaniyev» (U+02BC —
+/// «буква» по Юникоду) оставался целым словом с апострофом внутри: одна и та
+/// же фамилия в трёх написаниях давала три разных индекса и не находилась
+/// ни одним запросом без апострофа.
+String normalizeForSearch(String raw) {
+  final lower = raw.toLowerCase().replaceAll(_kApostrophes, '');
+  final b = StringBuffer();
+  for (final r in lower.runes) {
+    final ch = String.fromCharCode(r);
+    b.write(_kFold[ch] ?? ch);
+  }
+  return b
+      .toString()
+      .replaceAll(RegExp(r'[^\p{L}\p{N}]+', unicode: true), ' ')
+      .trim()
+      .replaceAll(RegExp(r'\s+'), ' ');
+}
+
+/// Апострофы всех видов, которыми пишут узбекские и тюркские фамилии
+/// латиницей (Gʻaniyev, Oʼrinboyev, G'aniyev): ' ` ´ ʹ ʻ ʼ ʽ ‘ ’.
+final RegExp _kApostrophes = RegExp(
+  '[\u0027\u0060\u00B4\u02B9\u02BB\u02BC\u02BD\u2018\u2019]',
+);
+
+/// Буквы, которые пишут по-разному, — к одному виду.
+const Map<String, String> _kFold = <String, String>{
+  'ё': 'е',
+  // Кыргызский.
+  'ө': 'о',
+  'ү': 'у',
+  'ң': 'н',
+  // Казахский, узбекский (кириллица), таджикский — встречаются в картотеке.
+  'ә': 'а',
+  'ғ': 'г',
+  'қ': 'к',
+  'ұ': 'у',
+  'һ': 'х',
+  'і': 'и',
+  'ў': 'у',
+  'ҳ': 'х',
+  'ӣ': 'и',
+  'ӯ': 'у',
+};
 
 /// Разбивает нормализованную строку на слова.
 List<String> searchTokens(String raw) {
@@ -88,11 +144,8 @@ Set<String> buildPatientSearchPrefixes({
     out.addAll(_prefixesOf(t));
   }
 
-  final digits = (phone ?? '').replaceAll(RegExp(r'[^0-9]'), '');
-  if (digits.isNotEmpty) {
-    final local = digits.length > 9
-        ? digits.substring(digits.length - 9)
-        : digits;
+  final local = _phoneLocal(phone);
+  if (local != null) {
     out.addAll(_prefixesOf(local));
     // Суффиксы: «…34 56» — то, как номер помнят и диктуют.
     for (var i = 0; i + kMinSearchPrefix <= local.length; i++) {
@@ -106,27 +159,103 @@ Set<String> buildPatientSearchPrefixes({
   return sorted.take(kMaxSearchPrefixes).toSet();
 }
 
+/// Локальная часть телефона карты — последние девять цифр, как в индексе.
+/// `null` — цифр нет.
+///
+/// Одна функция и для индекса, и для досева: если бы досев сравнивал с
+/// полной строкой «996700123456», а индекс — с «700123456», сервер и клиент
+/// по-разному отвечали бы на один запрос, и карта выпадала бы между ними.
+String? _phoneLocal(String? phone) {
+  final digits = (phone ?? '').replaceAll(RegExp(r'[^0-9]'), '');
+  if (digits.isEmpty) return null;
+  return digits.length > 9 ? digits.substring(digits.length - 9) : digits;
+}
+
+/// Цифры из запроса → та часть номера, что лежит в индексе.
+///
+/// Полный номер — последние девять цифр. Неполный номер в Кыргызстане
+/// диктуют с ведущим 0 («0555 12»): локальная часть с нуля не начинается,
+/// поэтому РАНЬШЕ «055512» не совпадало ни с чем в индексе, и экран писал
+/// «Ничего не найдено», хотя полный номер ту же карту находил. Ноль снимаем.
+/// Хвост номера, начинающийся с нуля («0456»), при этом не теряется: «456» в
+/// индексе есть и как хвост, и как начало, нужная карта среди найденных.
+///
+/// Если после снятия нулей остаётся меньше [kMinSearchPrefix] цифр («05»),
+/// оставляем как набрано: иначе двузначный запрос внезапно стал бы «слишком
+/// коротким».
+String _phoneQueryLocal(String digits) {
+  if (digits.length > 9) return digits.substring(digits.length - 9);
+  final bare = digits.replaceFirst(RegExp(r'^0+'), '');
+  return bare.length >= kMinSearchPrefix ? bare : digits;
+}
+
+final RegExp _kDigitsOnly = RegExp(r'^[0-9]+$');
+
+/// Код страны с плюсом: «+996 555» — это начало номера «555…», а не цифры
+/// «996555». Без плюса 996 не трогаем: короткое «996…» может оказаться
+/// хвостом номера или номером карты.
+final RegExp _kCountryCode = RegExp(r'\+\s*996');
+
+/// Слова запроса в том виде, в каком они сравниваются с картой.
+///
+/// Цифры, идущие подряд, — ОДИН номер телефона, сколько бы пробелов и
+/// дефисов его ни дробило: «0700 12 34 56» → «700123456». РАНЬШЕ запрос
+/// разбивался на четыре слова, досев требовал, чтобы «0700» было началом
+/// или концом «996700123456», и выбрасывал карту, которую сервер нашёл.
+/// Экран писал «Ничего не найдено», а окно поиска предлагало завести новую
+/// карту — то есть дубль.
+List<String> _queryTerms(String raw) {
+  final out = <String>[];
+  var digits = '';
+  void flushDigits() {
+    if (digits.isEmpty) return;
+    out.add(_phoneQueryLocal(digits));
+    digits = '';
+  }
+
+  for (final t in searchTokens(raw.replaceAll(_kCountryCode, ' '))) {
+    if (_kDigitsOnly.hasMatch(t)) {
+      digits += t;
+    } else {
+      flushDigits();
+      out.add(t);
+    }
+  }
+  flushDigits();
+  return out;
+}
+
+/// Варианты номера карты для точного запроса по полю `mrn`.
+///
+/// Номер выдаётся с ведущими нулями («00123»), а называют и вводят его как
+/// «123» или «№ 123». Пустой список — в запросе не номер карты (есть буквы
+/// или цифр слишком много для номера), и запрос по `mrn` не нужен.
+List<String> mrnCandidates(String raw) {
+  final t = raw.trim().replaceAll(RegExp(r'^[№#]\s*'), '');
+  if (!RegExp(r'^\d{1,7}$').hasMatch(t)) return const <String>[];
+  final bare = t.replaceFirst(RegExp(r'^0+'), '');
+  if (bare.isEmpty) return const <String>[];
+  return <String>{t, bare, bare.padLeft(5, '0')}.toList();
+}
+
 /// Готовит поисковый запрос к сравнению с индексом.
 ///
-/// Возвращает `null`, когда запрос короче [kMinSearchPrefix] — вызывающий код
-/// обязан отличать «слишком коротко» от «не найдено».
+/// Возвращает `null`, когда в запросе нет ни одного слова длиной от
+/// [kMinSearchPrefix] — вызывающий код обязан отличать «слишком коротко» от
+/// «не найдено».
+///
+/// Номер телефона (подряд идущие цифры) приводится к той же локальной части,
+/// что и в индексе, — см. [_queryTerms] и [_phoneQueryLocal].
 String? searchNeedle(String raw) {
-  final digits = raw.replaceAll(RegExp(r'[^0-9]'), '');
-  // Запрос из одних цифр — это телефон или номер карты. Приводим к той же
-  // локальной части, что и в индексе, иначе «0700 12 34 56» не найдёт
-  // карту с «+996700123456».
-  if (digits.isNotEmpty &&
-      digits.length == normalizeForSearch(raw).replaceAll(' ', '').length) {
-    final local = digits.length > 9
-        ? digits.substring(digits.length - 9)
-        : digits;
-    return local.length < kMinSearchPrefix ? null : local;
+  // Ищем по первому слову запроса НЕ КОРОЧЕ минимума: Firestore разрешает
+  // один array-contains на запрос, остальные слова отсеет клиент. РАНЬШЕ
+  // бралось просто первое слово, и в «И. Иванов» иглой становилось «и» —
+  // однобуквенных префиксов в индексе нет, и экран говорил «Ничего не
+  // найдено».
+  for (final t in _queryTerms(raw)) {
+    if (t.length >= kMinSearchPrefix) return t;
   }
-  final n = normalizeForSearch(raw);
-  if (n.length < kMinSearchPrefix) return null;
-  // Ищем по ПЕРВОМУ слову запроса: Firestore разрешает один array-contains на
-  // запрос. «Иванов Иван» отфильтруется по «иванов», остальное отсеет клиент.
-  return n.split(' ').first;
+  return null;
 }
 
 /// Нужно ли досеивать результат на клиенте.
@@ -144,7 +273,10 @@ String? searchNeedle(String raw) {
 /// Теперь под многословный запрос выгружается рабочий набор
 /// ([searchFetchLimit]), а если и он упёрся в потолок — это видно в
 /// [SearchBatch.scanIncomplete], и экран обязан сказать об этом вслух.
-bool needsClientRefine(String raw) => searchTokens(raw).length > 1;
+///
+/// Номер, набранный группами цифр, — одно слово ([_queryTerms]): его сервер
+/// отбирает точно, досеивать нечего.
+bool needsClientRefine(String raw) => _queryTerms(raw).length > 1;
 
 /// Сколько документов запрашивать под этот запрос.
 ///
@@ -222,28 +354,43 @@ SearchBatch<T> refineSearchBatch<T>({
 /// используется. Без этого «Иванов Пётр» проходил бы по запросу «иванов иван»:
 /// оба слова цеплялись за одно и то же «иванов», и регистратор получал не того
 /// пациента в списке однофамильцев — ровно там, где он и так рискует ошибиться.
+///
+/// Пары подбираются ПОЛНЫМ сопоставлением, а не жадно «первому подходящему».
+/// Жадный разбор на «И. Иванов» отдавал инициал «и» слову карты «иванов», и
+/// фамилии из запроса пары уже не находилось: карту «Иванов Иван» досев
+/// выбрасывал, хотя она подходила.
+///
+/// Телефон сравнивается по локальной части, как в индексе ([_phoneLocal]), а
+/// цифры запроса склеиваются в один номер ([_queryTerms]).
 bool matchesAllTokens({
   required String fullName,
   String? phone,
   required String query,
 }) {
-  final haystack = <String>[
-    ...searchTokens(fullName),
-    if (phone != null) phone.replaceAll(RegExp(r'[^0-9]'), ''),
-  ];
-  final used = <int>{};
-  for (final t in searchTokens(query)) {
-    var hit = -1;
+  final haystack = <String>[...searchTokens(fullName), ?_phoneLocal(phone)];
+  final terms = _queryTerms(query);
+  if (terms.length > haystack.length) return false;
+
+  // owner[i] — какое слово запроса заняло токен карты i (−1 — свободен).
+  // Поиск увеличивающей цепочки (Кун): слов в ФИО единицы, перебор дешёвый.
+  final owner = List<int>.filled(haystack.length, -1);
+  bool place(int term, Set<int> visited) {
+    final t = terms[term];
     for (var i = 0; i < haystack.length; i++) {
-      if (used.contains(i)) continue;
+      if (visited.contains(i)) continue;
       final h = haystack[i];
-      if (h.startsWith(t) || h.endsWith(t)) {
-        hit = i;
-        break;
+      if (!h.startsWith(t) && !h.endsWith(t)) continue;
+      visited.add(i);
+      if (owner[i] < 0 || place(owner[i], visited)) {
+        owner[i] = term;
+        return true;
       }
     }
-    if (hit < 0) return false;
-    used.add(hit);
+    return false;
+  }
+
+  for (var term = 0; term < terms.length; term++) {
+    if (!place(term, <int>{})) return false;
   }
   return true;
 }

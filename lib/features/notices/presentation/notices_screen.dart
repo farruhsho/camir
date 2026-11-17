@@ -54,10 +54,13 @@ class NoticesScreen extends ConsumerWidget {
         ],
       ),
       body: SafeArea(
-        child: AsyncValueWidget<List<EmergencyNotice>>(
+        child: AsyncValueWidget<NoticesPage>(
           value: notices,
           onRetry: () => ref.invalidate(noticesProvider),
-          builder: (items) {
+          builder: (page) {
+            final items = page.items;
+            // Неотправленные загружены ВСЕ (см. NoticesRepository.list), поэтому
+            // счётчик просрочки полон и при усечённом журнале.
             final overdue = overdueCount(items, now);
             return ListView(
               padding: const EdgeInsets.fromLTRB(16, 16, 16, 32),
@@ -127,6 +130,33 @@ class NoticesScreen extends ConsumerWidget {
                         else
                           for (final n in items)
                             _tile(context, ref, n, now, canSend),
+                        // Усечение касается только старых ОТПРАВЛЕННЫХ —
+                        // поэтому пометка внизу, там, где человек, листая в
+                        // поисках давнего извещения, упрётся в конец списка.
+                        // Без неё конец списка читался как «больше не было».
+                        if (page.truncated)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 4),
+                            child: Container(
+                              padding: const EdgeInsets.all(12),
+                              decoration: BoxDecoration(
+                                color: AppColors.amberBg,
+                                borderRadius: BorderRadius.circular(
+                                  AppColors.rField,
+                                ),
+                              ),
+                              child: Text(
+                                'Показаны все неотправленные и последние '
+                                '${page.recentLimit} извещений. Более ранние '
+                                'отправленные здесь не видны — это НЕ значит, '
+                                'что их не было.',
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  color: AppColors.amber,
+                                ),
+                              ),
+                            ),
+                          ),
                       ],
                     ),
                   ),

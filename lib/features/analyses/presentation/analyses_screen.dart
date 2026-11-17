@@ -7,11 +7,14 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/pdf/document_number.dart';
 import '../../../core/pdf/pdf_brand.dart';
 import '../../../core/export/xlsx_export.dart';
+import '../../../core/navigation/patient_intents.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
 import '../../../core/utils/input_formatters.dart';
 import '../../../core/widgets/reason_dialog.dart';
 import '../../../core/widgets/async_value_widget.dart';
+import '../../../core/widgets/confirm_dialog.dart';
+import '../../../core/widgets/patient_search.dart';
 import '../../../core/widgets/detail_sheet.dart';
 import '../../../core/widgets/koz_widgets.dart';
 import '../../analysis_types/data/analysis_types_repository.dart';
@@ -30,7 +33,6 @@ import '../domain/fibrosis_index.dart';
 import 'analyses_journal_pdf.dart';
 import 'analysis_pdf.dart';
 import 'panel_result_field.dart';
-import '../../../core/constants/period_scan.dart';
 import '../../../core/utils/date_range.dart';
 import '../../../core/utils/error_reporter.dart';
 
@@ -57,12 +59,6 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
   final _result = TextEditingController(); // число / свободный текст
   final _date = TextEditingController();
 
-  // Поиск пациента в картотеке (необязательный — можно ввести данные вручную).
-  final _searchController = TextEditingController();
-  Timer? _debounce;
-  List<Patient> _found = const [];
-  bool _searching = false;
-
   // Ссылка на карту пациента, если запись создаётся по выбранному пациенту.
   // При ручном вводе остаётся null.
   String? _patientId;
@@ -79,6 +75,10 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
   String? _patientSex;
   int? _patientAge;
 
+  /// Год рождения пришёл из карты (а не пуст в ней). Пока пациент выбран из
+  /// картотеки, ФИО и такой год только для чтения — см. поля формы.
+  bool _birthYearFromCard = false;
+
   bool _saving = false;
   String? _error;
 
@@ -92,17 +92,60 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
     super.initState();
     // Дата по умолчанию — сегодня (ДД.ММ.ГГГГ).
     _date.text = _fmtDmy(DateTime.now());
+    // Через microtask: читать провайдеры и показывать снэк из initState
+    // напрямую нельзя — контекст ещё не готов.
+    Future.microtask(_applyPrefill);
+  }
+
+  /// Пациент, переданный с другого экрана (после оплаты приёма с
+  /// направлением на анализы). Раньше лаборанта приводили на пустую форму, и
+  /// пациента, которого только что видели на регистратуре, искали заново.
+  ///
+  /// Намерение читается ОДИН раз и обнуляется сразу, ещё до загрузки карты:
+  /// иначе повторный заход в «Анализы» подставил бы того же пациента снова.
+  Future<void> _applyPrefill() async {
+    if (!mounted) return;
+    final id = ref.read(analysesPrefillProvider);
+    if (id == null) return;
+    ref.read(analysesPrefillProvider.notifier).state = null;
+    if (id.isEmpty) return;
+    try {
+      final p = await ref.read(patientsRepositoryProvider).byId(id);
+      if (!mounted) return;
+      // byId на отсутствующую (или чужую) карту отдаёт пустую карту с одним
+      // id. Подставить её — значит заполнить форму пустым ФИО и выдать это за
+      // выбранного пациента; говорим словами, что карты нет.
+      if (p.fullName.trim().isEmpty) {
+        _snack('Карта пациента не найдена — найдите его в поиске', error: true);
+        return;
+      }
+      if (_patientId == p.id) return;
+      // Пока карта грузилась, сотрудник мог уже выбрать или вписать другого
+      // пациента — его ввод не перетираем. Но и молча не отказываем:
+      // намерение теперь приходит и на уже открытый экран (ref.listen в
+      // build), где после сохранения в форме остаётся прежний пациент, —
+      // кассир ждал бы подстановки, а увидел бы чужое ФИО.
+      if (_patientId != null || _fullName.text.trim().isNotEmpty) {
+        _snack(
+          '${p.fullName} не подставлен: в форме другой пациент. '
+          'Нажмите «Другой пациент» и найдите его в поиске.',
+          error: true,
+        );
+        return;
+      }
+      _selectPatient(p);
+    } catch (e) {
+      if (mounted) _snack(friendlyError(e), error: true);
+    }
   }
 
   @override
   void dispose() {
-    _debounce?.cancel();
     _fullName.dispose();
     _birthYear.dispose();
     _phone.dispose();
     _result.dispose();
     _date.dispose();
-    _searchController.dispose();
     super.dispose();
   }
 
@@ -138,51 +181,51 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
 
   // ── Поиск пациента ───────────────────────────────────────────────────────
 
-  void _onSearchChanged(String value) {
-    _debounce?.cancel();
-    _debounce = Timer(
-      const Duration(milliseconds: 350),
-      () => _search(value.trim()),
-    );
-  }
-
-  Future<void> _search(String q) async {
-    if (q.isEmpty) {
-      setState(() => _found = const []);
-      return;
-    }
-    setState(() => _searching = true);
-    try {
-      final page = await ref
-          .read(patientsRepositoryProvider)
-          .list(q: q, limit: 8);
-      if (mounted) setState(() => _found = page.items);
-    } catch (e) {
-      if (mounted) _snack(friendlyError(e), error: true);
-    } finally {
-      if (mounted) setState(() => _searching = false);
-    }
+  /// Поиск пациента — общее окно картотеки ([pickPatient]).
+  ///
+  /// РАНЬШЕ здесь было своё поле поверх `PatientsRepository.list(q:)`: оно
+  /// видело только 2000 последних карт, искало подстроку без нормализации
+  /// («Омурбеков» не находил «Өмүрбеков», «0700 12 34 56» — «+996700123456»),
+  /// молча резало совпадения до восьми, а пустой ответ и сбой связи не
+  /// показывало никак. Лаборант решал, что пациента нет, вписывал ФИО
+  /// вручную — и анализ уходил мимо карты, назначения и контроля
+  /// наблюдения. Общее окно ищет по индексу всей картотеки и различает
+  /// «не найдено», «нет связи», «показаны не все» и «проверены не все».
+  Future<void> _pickFromCard() async {
+    final p = await pickPatient(context);
+    if (p == null || !mounted) return;
+    _selectPatient(p);
   }
 
   void _selectPatient(Patient p) {
     setState(() {
+      // Смена пациента пересоздаёт сетку панели (ключ поля включает id) —
+      // и она приходит пустой. Значения предыдущего пациента нельзя оставить
+      // в памяти формы: «Сохранить» без правки сетки записал бы их новому.
+      if (p.id != _patientId) _panelValues = const <AnalysisValue>[];
       _patientId = p.id;
       _fullName.text = p.fullName;
       _birthYear.text = p.birthYear > 0 ? p.birthYear.toString() : '';
+      _birthYearFromCard = p.birthYear > 0;
       _phone.text = extractUzPhoneLocal(p.phone);
       // Пол и возраст нужны панели для выбора референса.
       _patientSex = p.sex;
       _patientAge = p.age;
-      _found = const [];
-      _searchController.clear();
     });
   }
 
+  /// «Другой пациент» — полный сброс пациента. После сохранения пациент в
+  /// форме теперь ОСТАЁТСЯ (см. [_resetForm]), и это единственный путь сменить
+  /// его, не выбирая нового в поиске.
   void _clearPatient() {
     setState(() {
+      // Сетка панели пересоздастся пустой (ключ поля включает id пациента) —
+      // вместе с ней забываем и значения, введённые прежнему пациенту.
+      if (_patientId != null) _panelValues = const <AnalysisValue>[];
       _patientId = null;
       _fullName.clear();
       _birthYear.clear();
+      _birthYearFromCard = false;
       _phone.clear();
       _patientSex = null;
       _patientAge = null;
@@ -192,6 +235,10 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
   // ── Сохранение ───────────────────────────────────────────────────────────
 
   Future<void> _save(AnalysisType? selectedType) async {
+    // Сохранение теперь запускается и Enter'ом из последнего показателя
+    // панели: два быстрых нажатия успевают до перерисовки, когда кнопка ещё
+    // не заблокирована, и завели бы два одинаковых анализа.
+    if (_saving) return;
     if (!_formKey.currentState!.validate()) return;
     if (_analysisType == null) {
       setState(() => _error = 'Выберите вид анализа');
@@ -265,14 +312,30 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
         // расхождение между остатком в системе и остатком на полке, и увидеть
         // его должен тот, кто его создал, — а не бухгалтер через месяц.
         final shortage = writeOff != null && !writeOff.isComplete;
+        // Пациент после сохранения остаётся в форме — говорим об этом прямо,
+        // чтобы следующую панель не внесли ему по ошибке, думая, что форма
+        // пуста.
+        final savedFor = 'Сохранено для ${created.fullName}';
+        // Зависимости печати снимаем сейчас, пока экран жив: снэк переживает
+        // уход в другой раздел (см. [_analysisPrinter]).
+        final printSaved = _freshAnalysisPrinter(created, selectedType);
+        // Прежний снэк убираем: Enter в последнем показателе сохраняет
+        // следующую запись быстрее шести секунд, и новый снэк вставал в
+        // очередь — на экране оставалась «Печать» от ПРЕДЫДУЩЕЙ записи.
+        ScaffoldMessenger.of(context).hideCurrentSnackBar();
         _snack(
           shortage
               ? writeOff.summary
               : closed
-              ? 'Результат сохранён, назначение закрыто'
+              ? '$savedFor, назначение закрыто'
                     '${writeOff != null && writeOff.written.isNotEmpty ? ' · ${writeOff.summary}' : ''}'
-              : 'Запись анализа сохранена',
+                    '. Следующий анализ — этому же пациенту'
+              : '$savedFor. Следующий анализ — этому же пациенту',
           error: shortage,
+          // Пациент ждёт бланк у окна: раньше ради печати свежую запись
+          // искали в журнале и открывали меню из трёх точек.
+          action: SnackBarAction(label: 'Печать', onPressed: printSaved),
+          duration: const Duration(seconds: 6),
         );
       }
     } catch (e) {
@@ -296,20 +359,23 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
     return t.isEmpty ? null : t;
   }
 
+  /// Сброс ПОЛЕЙ АНАЛИЗА после сохранения. Пациент остаётся.
+  ///
+  /// Раньше форма стирала пациента целиком — вместе с полом и возрастом, от
+  /// которых зависят нормы. Пациент, сдавший ОАК и биохимию, для второй
+  /// панели искался в картотеке заново, а при ручном вводе ФИО пол терялся и
+  /// панель писала, что нормы не применены. Сменить пациента — кнопка
+  /// «Другой пациент» ([_clearPatient]) или выбор в поиске.
   void _resetForm() {
     setState(() {
-      _patientId = null;
       _analysisType = null;
       _resultOption = null;
       _panelValues = const <AnalysisValue>[];
-      _patientSex = null;
-      _patientAge = null;
       _error = null;
       _formGen++;
-      _fullName.clear();
-      _birthYear.clear();
-      _phone.clear();
       _result.clear();
+      // Дата — поле анализа, а не пациента: возвращаем «сегодня», как и
+      // раньше, чтобы задним числом не ушла следующая запись другому.
       _date.text = _fmtDmy(DateTime.now());
     });
   }
@@ -321,11 +387,22 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
     ref.invalidate(analysesListProvider);
   }
 
-  void _snack(String message, {bool error = false}) {
+  void _snack(
+    String message, {
+    bool error = false,
+    SnackBarAction? action,
+    Duration? duration,
+  }) {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(message),
         backgroundColor: error ? Theme.of(context).colorScheme.error : null,
+        action: action,
+        duration: duration ?? const Duration(milliseconds: 4000),
+        // Во Flutter снэк С ДЕЙСТВИЕМ по умолчанию не исчезает сам, пока не
+        // нажмут кнопку, — и все следующие сообщения ждут за ним в очереди:
+        // «Сохранено» со «Печатью» заслонил бы итог следующего сохранения.
+        persist: false,
       ),
     );
   }
@@ -393,7 +470,7 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
         DetailRow('ФИО', r.fullName, strong: true),
         DetailRow(
           'Источник',
-          r.patientId != null ? 'из картотеки' : 'введён вручную',
+          _isLinked(r) ? 'из картотеки' : 'введён вручную, без карты',
         ),
         DetailRow('Год рождения', r.birthYear.toString()),
         if ((r.phone ?? '').trim().isNotEmpty) DetailRow('Телефон', r.phone!),
@@ -458,20 +535,35 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
         ],
       ],
       extra: [
-        Builder(
-          builder: (sheetCtx) => Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              GradientButton(
-                label: 'Печать',
-                icon: Icons.print_outlined,
-                onPressed: () {
-                  Navigator.of(sheetCtx).pop();
-                  _print(r, type);
-                },
-              ),
-              if (!r.voided) ...[
+        // У погашенной записи действий нет вовсе. Раньше «Печать» здесь
+        // оставалась и выдавала бланк с номером и подписью без единой
+        // пометки о гашении — погашенный результат уходил к пациенту как
+        // действующий. Править и гасить повторно не дадут правила.
+        if (!r.voided)
+          Builder(
+            builder: (sheetCtx) => Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                GradientButton(
+                  label: 'Печать',
+                  icon: Icons.print_outlined,
+                  onPressed: () {
+                    Navigator.of(sheetCtx).pop();
+                    _print(r, type);
+                  },
+                ),
                 const SizedBox(height: 10),
+                if (!_isLinked(r)) ...[
+                  OutlinedButton.icon(
+                    icon: const Icon(Icons.link, size: 18),
+                    label: const Text('Привязать к карте'),
+                    onPressed: () {
+                      Navigator.of(sheetCtx).pop();
+                      _linkToCard(r);
+                    },
+                  ),
+                  const SizedBox(height: 10),
+                ],
                 Row(
                   children: [
                     Expanded(
@@ -501,40 +593,120 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
                   ],
                 ),
               ],
-            ],
+            ),
           ),
-        ),
       ],
     );
   }
 
   /// Печать / экспорт бланка результата в PDF (кириллический шрифт, превью).
-  Future<void> _print(AnalysisRecord r, AnalysisType? type) async {
-    try {
-      // Номер выдаётся В МОМЕНТ печати: нумеруются выданные бланки, а не
-      // записи в журнале. Если счётчик недоступен, печать не блокируется —
-      // бланк выйдет без номера и QR.
-      final me = ref.read(authControllerProvider).user;
-      await printAnalysisRecord(
-        r,
-        type,
-        brand: ref.read(pdfBrandProvider),
-        // Номер не только присваивается, но и РЕГИСТРИРУЕТСЯ: иначе
-        // предъявленный бланк не с чем сверить.
-        documentNumber: await issueDocumentNumber(
-          FirebaseFirestore.instance,
-          kind: 'analysis_result',
-          entity: 'analysis',
-          entityId: r.id,
-          patientName: r.fullName,
-        ),
-        specialistName: me?.fullName,
-        specialistPosition: me?.position,
-        signaturePng: me?.signaturePng,
-      );
-    } catch (e) {
-      if (mounted) _snack(friendlyError(e), error: true);
-    }
+  Future<void> _print(AnalysisRecord r, AnalysisType? type) =>
+      _analysisPrinter()(r, type);
+
+  /// Печать бланка с зависимостями, снятыми СЕЙЧАС, пока экран жив.
+  ///
+  /// ЗАЧЕМ. Кнопка «Печать» живёт и в снэке «Сохранено», а снэк принадлежит
+  /// корневому ScaffoldMessenger и переживает уход с экрана. Раньше
+  /// обработчик проверял `mounted` и после перехода в другой раздел молча
+  /// ничего не делал — пациент у окна, бланка нет, сообщения нет. Так же
+  /// устроена печать заключения фиброскана.
+  Future<void> Function(AnalysisRecord, AnalysisType?) _analysisPrinter() {
+    final me = ref.read(authControllerProvider).user;
+    final brand = ref.read(pdfBrandProvider);
+    final messenger = ScaffoldMessenger.of(context);
+    final errorColor = Theme.of(context).colorScheme.error;
+    return (r, type) async {
+      // Последний рубеж: кнопок печати у погашенной записи нет, но бланк с
+      // номером и подписью без единой пометки о гашении выглядел бы как
+      // действующий результат, и по нему могли бы назначить лечение. Раньше
+      // погашенный анализ печатался из меню и из детального просмотра.
+      if (r.voided) {
+        messenger.showSnackBar(
+          SnackBar(
+            content: const Text(
+              'Запись погашена — бланк по ней не выдаётся. '
+              'Если нужен бланк, внесите анализ заново.',
+            ),
+            backgroundColor: errorColor,
+          ),
+        );
+        return;
+      }
+      try {
+        // Номер выдаётся В МОМЕНТ печати: нумеруются выданные бланки, а не
+        // записи в журнале. Если счётчик недоступен, печать не блокируется —
+        // бланк выйдет без номера и QR.
+        await printAnalysisRecord(
+          r,
+          type,
+          brand: brand,
+          // Номер не только присваивается, но и РЕГИСТРИРУЕТСЯ: иначе
+          // предъявленный бланк не с чем сверить.
+          documentNumber: await issueDocumentNumber(
+            FirebaseFirestore.instance,
+            kind: 'analysis_result',
+            entity: 'analysis',
+            entityId: r.id,
+            patientName: r.fullName,
+          ),
+          specialistName: me?.fullName,
+          specialistPosition: me?.position,
+          signaturePng: me?.signaturePng,
+        );
+      } catch (e) {
+        messenger.showSnackBar(
+          SnackBar(
+            content: Text(friendlyError(e)),
+            backgroundColor: errorColor,
+          ),
+        );
+      }
+    };
+  }
+
+  /// Печать бланка по записи [id], ПЕРЕЧИТАННОЙ из базы в момент нажатия
+  /// кнопки в снэке «Сохранено».
+  ///
+  /// ЗАЧЕМ. Раньше снэк печатал объект, прочитанный сразу после создания:
+  /// запись успевали исправить или погасить, а бланк с номером уходил по
+  /// старому снимку. Свежая версия проходит через [_analysisPrinter], который
+  /// погашенное не печатает. Если вид анализа в записи успели сменить, вид
+  /// берётся заново — иначе единицы и норма на бланке были бы от прежнего.
+  Future<void> Function() _freshAnalysisPrinter(
+    AnalysisRecord created,
+    AnalysisType? typeAtSave,
+  ) {
+    final printer = _analysisPrinter();
+    final repo = ref.read(analysesRepositoryProvider);
+    final allTypes =
+        ref.read(analysisTypesProvider).valueOrNull ?? const <AnalysisType>[];
+    final messenger = ScaffoldMessenger.of(context);
+    final errorColor = Theme.of(context).colorScheme.error;
+    void fail(String message) => messenger.showSnackBar(
+      SnackBar(content: Text(message), backgroundColor: errorColor),
+    );
+    return () async {
+      final AnalysisRecord? fresh;
+      try {
+        fresh = await repo.byId(created.id);
+      } catch (e) {
+        fail(friendlyError(e));
+        return;
+      }
+      // Записи нет или она чужой клиники (снэк пережил смену сессии) —
+      // говорим это словами, а не молчим.
+      if (fresh == null) {
+        fail(
+          'Запись не найдена — бланк не напечатан. '
+          'Откройте анализ в журнале.',
+        );
+        return;
+      }
+      final type = fresh.analysisType == created.analysisType
+          ? typeAtSave
+          : findAnalysisType(allTypes, fresh.analysisType);
+      await printer(fresh, type);
+    };
   }
 
   // ── Журнал анализов (отчёт за период) ─────────────────────────────────────
@@ -603,7 +775,7 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
     final fromIso = _isoDate(from);
     final toIso = _isoDate(now);
 
-    List<AnalysisRecord> filtered;
+    AnalysisRecordList filtered;
     try {
       filtered = await ref
           .read(analysesRepositoryProvider)
@@ -617,20 +789,34 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
 
     // Упор в потолок означает, что записей в периоде больше, чем выгружено.
     // Журнал тогда НЕПОЛНЫЙ, и об этом сказано в шапке бланка и в заголовке
-    // выгрузки: бумага уходит из системы и сверяется уже без экрана.
-    final truncated = filtered.length >= kPeriodScanCeiling;
+    // выгрузки: бумага уходит из системы и сверяется уже без экрана. Признак
+    // считает репозиторий по ПРИШЕДШИМ документам: раньше здесь сравнивали
+    // длину разобранного списка, и нечитаемая запись маскировала упор.
+    final truncated = filtered.truncated;
+    // Нечитаемые записи в журнал не попадают — и «Всего записей: N» без
+    // пометки выдавало бы часть за целое.
+    final unreadable = filtered.unreadable;
 
     if (filtered.isEmpty) {
-      _snack('За выбранный период записей нет');
+      _snack(
+        unreadable > 0
+            ? 'Записи за период есть, но прочитать их не удалось '
+                  '($unreadable) — журнал не построен. Сообщите администратору.'
+            : 'За выбранный период записей нет',
+        error: unreadable > 0,
+      );
       return;
     }
 
     final basePeriodLabel = period == _JournalPeriod.today
         ? 'за ${_dmyFromIso(toIso)}'
         : 'за период ${_dmyFromIso(fromIso)} – ${_dmyFromIso(toIso)}';
-    final periodLabel = truncated
-        ? '$basePeriodLabel — ДАННЫЕ НЕПОЛНЫЕ (показаны не все записи)'
-        : basePeriodLabel;
+    final periodLabel = [
+      basePeriodLabel,
+      if (truncated) 'ДАННЫЕ НЕПОЛНЫЕ (показаны не все записи)',
+      if (unreadable > 0)
+        'НЕ ПРОЧИТАНО ЗАПИСЕЙ: $unreadable (в журнал не вошли)',
+    ].join(' — ');
 
     // Пользователь выбирает: печать (PDF → принтер) или выгрузка в Excel.
     final format = await pickExportFormat(context);
@@ -657,12 +843,21 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
         final rows = <List<Object?>>[];
         for (final r in filtered) {
           final type = findAnalysisType(types, r.analysisType);
-          final hasResult = (r.result ?? '').trim().isNotEmpty;
-          final resultText = hasResult
-              ? resultWithUnit(r.result, type)
-              : 'ожидается';
-          final flag = resultFlag(r.result, type);
-          final withFlag = flag.isEmpty ? resultText : '$resultText ($flag)';
+          final String withFlag;
+          if (r.isPanel) {
+            // У панели результат живёт в показателях, а не в строке `result`.
+            // Раньше выполненная панель уходила в файл как «ожидается» —
+            // выгрузка утверждала, что анализа нет, когда он был. Теперь —
+            // перечень показателей с пометкой отклонения у каждого.
+            withFlag = r.panelLine ?? 'ожидается';
+          } else {
+            final hasResult = (r.result ?? '').trim().isNotEmpty;
+            final resultText = hasResult
+                ? resultWithUnit(r.result, type)
+                : 'ожидается';
+            final flag = resultFlag(r.result, type);
+            withFlag = flag.isEmpty ? resultText : '$resultText ($flag)';
+          }
           rows.add(<Object?>[
             _dmyFromIso(r.date),
             r.fullName,
@@ -729,10 +924,66 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
     }
   }
 
+  static bool _isLinked(AnalysisRecord r) =>
+      r.patientId != null && r.patientId!.isNotEmpty;
+
+  /// «Привязать к карте» — для анализа, внесённого без карты.
+  ///
+  /// ЗАЧЕМ. Такая запись попадает в карту пациента только при совпадении
+  /// ФИО и не видна контролю наблюдения. Поиск на этом экране долго не
+  /// находил часть картотеки, и анализы вносили вручную — без привязки они
+  /// так и остались бы вне истории пациента. Перед привязкой показываем, ЧТО
+  /// к ЧЕМУ привязывается: ошибка тут переносит анализ в чужую карту.
+  Future<void> _linkToCard(AnalysisRecord r) async {
+    final p = await pickPatient(context);
+    if (p == null || !mounted) return;
+    final yearDiffers =
+        p.birthYear > 0 && r.birthYear > 0 && p.birthYear != r.birthYear;
+    final yearNote = yearDiffers
+        ? '\n\nГод рождения в записи и в карте РАЗНЫЙ — проверьте, тот ли '
+              'это пациент.'
+        : '';
+    final ok = await confirmDialog(
+      context,
+      title: 'Привязать анализ к карте?',
+      message:
+          'Анализ «${r.analysisType}» от ${_dmyFromIso(r.date)}: '
+          '${r.fullName}, ${r.birthYear} г.р.\n'
+          'Карта № ${p.mrn}: ${p.fullName}'
+          '${p.birthYear > 0 ? ', ${p.birthYear} г.р.' : ''}.$yearNote',
+      confirmLabel: 'Привязать',
+      danger: yearDiffers,
+    );
+    if (!ok || !mounted) return;
+    try {
+      await ref
+          .read(analysesRepositoryProvider)
+          .linkToPatient(
+            r.id,
+            patientId: p.id,
+            patientLabel: '№ ${p.mrn} (${p.fullName})',
+          );
+      _invalidateAfterMutation();
+      if (mounted) _snack('Анализ привязан к карте ${p.fullName}');
+    } on StateError catch (e) {
+      if (mounted) _snack(e.message, error: true);
+    } catch (e) {
+      if (mounted) _snack(friendlyError(e), error: true);
+    }
+  }
+
   // ── UI ───────────────────────────────────────────────────────────────────
 
   @override
   Widget build(BuildContext context) {
+    // Намерение «ввести анализ этому пациенту» может прийти, когда экран уже
+    // открыт: кассир сам зашёл в «Анализы» и нажал «К анализам» на ещё
+    // видимом снэке регистратуры. Переход на тот же адрес initState не
+    // повторяет, и раньше намерение оставалось в провайдере до конца сессии —
+    // и молча подставлялось при следующем заходе, уже другому пациенту.
+    ref.listen<String?>(analysesPrefillProvider, (_, id) {
+      if (id != null) Future.microtask(_applyPrefill);
+    });
     final records = ref.watch(analysesListProvider);
     // Активные виды — для выпадашки ввода; все виды — для сопоставления при
     // отображении (запись может ссылаться на отключённый ныне вид).
@@ -741,8 +992,6 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
         const <AnalysisType>[];
     final allTypes =
         ref.watch(analysisTypesProvider).valueOrNull ?? const <AnalysisType>[];
-    final wide = MediaQuery.sizeOf(context).width >= 1000;
-
     final form = _formCard(activeTypes);
     final list = _listCard(records, allTypes);
 
@@ -761,21 +1010,30 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
           const SizedBox(width: 8),
         ],
       ),
-      body: SingleChildScrollView(
-        padding: const EdgeInsets.all(16),
-        child: wide
-            ? Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Expanded(flex: 2, child: form),
-                  const SizedBox(width: 16),
-                  Expanded(flex: 3, child: list),
-                ],
-              )
-            : Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [form, const SizedBox(height: 16), list],
-              ),
+      // Две колонки решаются по ширине ТЕЛА экрана, а не всего окна: раньше
+      // считалось `MediaQuery.width >= 1000`, хотя 248 px занимает боковое
+      // меню, и на ноутбуке с окном 1000–1200 px форма и журнал сжимались
+      // так, что ФИО рвалось по три-четыре буквы на строку.
+      body: LayoutBuilder(
+        builder: (context, c) {
+          final wide = c.maxWidth >= 1000;
+          return SingleChildScrollView(
+            padding: const EdgeInsets.all(16),
+            child: wide
+                ? Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(flex: 2, child: form),
+                      const SizedBox(width: 16),
+                      Expanded(flex: 3, child: list),
+                    ],
+                  )
+                : Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [form, const SizedBox(height: 16), list],
+                  ),
+          );
+        },
       ),
     );
   }
@@ -803,52 +1061,49 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
             ),
             const SizedBox(height: 14),
             // Поиск пациента в картотеке — по желанию: подставит ФИО, год и
-            // телефон. Данные затем можно поправить или ввести вручную.
-            TextField(
-              controller: _searchController,
-              onChanged: _onSearchChanged,
-              decoration: InputDecoration(
-                labelText: 'Найти пациента (необязательно)',
-                hintText: 'ФИО, телефон или № карты',
-                isDense: true,
-                prefixIcon: _searching
-                    ? const Padding(
-                        padding: EdgeInsets.all(12),
-                        child: SizedBox(
-                          height: 16,
-                          width: 16,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        ),
-                      )
-                    : const Icon(Icons.search),
+            // телефон. Телефон затем можно поправить; ФИО и год у пациента из
+            // картотеки меняются только сменой пациента (см. поля ниже).
+            // Окно поиска общее для всей программы — см. [_pickFromCard].
+            OutlinedButton.icon(
+              onPressed: _pickFromCard,
+              icon: const Icon(Icons.search, size: 18),
+              label: const Text('Найти пациента в картотеке'),
+            ),
+            const Padding(
+              padding: EdgeInsets.only(top: 4),
+              child: Text(
+                'По ФИО, телефону или № карты. Без карты анализ не закроет '
+                'назначение и не попадёт в контроль наблюдения.',
+                style: TextStyle(fontSize: 11.5, color: AppColors.sub),
               ),
             ),
-            for (final p in _found)
-              ListTile(
-                dense: true,
-                contentPadding: EdgeInsets.zero,
-                leading: CircleAvatar(radius: 14, child: Text(p.initials)),
-                title: Text(p.fullName),
-                subtitle: Text(
-                  [p.mrn, if (p.phone != null) p.phone!].join('  ·  '),
-                ),
-                onTap: () => _selectPatient(p),
-              ),
-            if (_patientId != null)
+            // Плашка видна и у пациента, введённого вручную, когда он остался
+            // в форме после сохранения: иначе сменить его можно было бы, только
+            // стирая три поля по одному.
+            if (_patientId != null || _fullName.text.trim().isNotEmpty)
               Padding(
                 padding: const EdgeInsets.only(top: 6),
                 child: Row(
                   children: [
-                    const Icon(
-                      Icons.badge_outlined,
+                    Icon(
+                      _patientId != null
+                          ? Icons.badge_outlined
+                          : Icons.edit_note_outlined,
                       size: 16,
                       color: AppColors.accent,
                     ),
                     const SizedBox(width: 6),
-                    const Expanded(
+                    Expanded(
+                      // ФИО карты — прямо в плашке: пациент остаётся после
+                      // сохранения, и по безымянному «из картотеки» не
+                      // понять, чья карта получит следующий анализ.
                       child: Text(
-                        'Пациент из картотеки',
-                        style: TextStyle(
+                        _patientId != null
+                            ? 'Из картотеки: ${_fullName.text.trim()}'
+                            : 'Пациент введён вручную',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
                           fontSize: 12.5,
                           fontWeight: FontWeight.w600,
                           color: AppColors.accent,
@@ -862,18 +1117,32 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
                         minimumSize: const Size(0, 32),
                         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                       ),
-                      child: const Text('Ввести вручную'),
+                      // Пациент теперь остаётся после сохранения, поэтому
+                      // кнопка — явная смена пациента (полный сброс), а не
+                      // «ввести вручную».
+                      child: const Text('Другой пациент'),
                     ),
                   ],
                 ),
               ),
             const SizedBox(height: 12),
+            // ФИО (и год, если он есть в карте) у пациента из картотеки —
+            // только для чтения. Пациент теперь остаётся в форме после
+            // сохранения, и раньше следующего пациента вписывали поверх
+            // прежнего: ФИО менялось, а привязка к карте — нет. Анализ Б
+            // уходил в карту А, закрывал назначение А и оценивался по полу
+            // и возрасту А, а плашка продолжала писать «из картотеки».
+            // Сменить пациента — «Другой пациент» или выбор в поиске.
             TextFormField(
               controller: _fullName,
+              readOnly: _patientId != null,
               textCapitalization: TextCapitalization.words,
               inputFormatters: nameFormatters,
-              decoration: const InputDecoration(
+              decoration: InputDecoration(
                 labelText: 'ФИО пациента',
+                helperText: _patientId != null
+                    ? 'Из карты. Сменить — «Другой пациент» или поиск'
+                    : null,
                 isDense: true,
               ),
               validator: validateName,
@@ -885,6 +1154,9 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
                 Expanded(
                   child: TextFormField(
                     controller: _birthYear,
+                    // Год без значения в карте остаётся редактируемым: иначе
+                    // пациента без года рождения было бы не сохранить вовсе.
+                    readOnly: _patientId != null && _birthYearFromCard,
                     keyboardType: TextInputType.number,
                     inputFormatters: digitsOnly(4),
                     decoration: const InputDecoration(
@@ -984,6 +1256,9 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
         patientSex: _patientSex,
         age: _patientAge,
         onChanged: (v) => _panelValues = v,
+        // Enter в последнем показателе — сохранить. Пока идёт сохранение,
+        // второй Enter не должен завести дубликат.
+        onSubmitLast: _saving ? null : () => _save(type),
       );
     }
 
@@ -1062,7 +1337,7 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
   }
 
   Widget _listCard(
-    AsyncValue<List<AnalysisRecord>> records,
+    AsyncValue<AnalysisRecordList> records,
     List<AnalysisType> allTypes,
   ) {
     return AppCard(
@@ -1085,11 +1360,13 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
             ],
           ),
           const SizedBox(height: 8),
-          AsyncValueWidget<List<AnalysisRecord>>(
+          AsyncValueWidget<AnalysisRecordList>(
             value: records,
             onRetry: () => ref.invalidate(analysesListProvider),
             builder: (items) {
-              if (items.isEmpty) {
+              // «Записей пока нет» — только когда их действительно нет:
+              // нечитаемые записи в базе есть, просто не показаны.
+              if (items.isEmpty && items.unreadable == 0) {
                 return const Padding(
                   padding: EdgeInsets.symmetric(vertical: 28),
                   child: Center(
@@ -1101,7 +1378,9 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
                 );
               }
               return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
+                  ..._journalNotices(items),
                   for (final r in items)
                     _recordTile(r, findAnalysisType(allTypes, r.analysisType)),
                 ],
@@ -1113,8 +1392,34 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
     );
   }
 
+  /// Что журнал НЕ показывает — словами, над списком.
+  ///
+  /// Раньше журнал молча показывал 200 последних записей (поиска на экране
+  /// нет — запись старше них было не найти, и ничто не говорило, что она
+  /// есть) и молча пропускал записи, которые не удалось прочитать.
+  List<Widget> _journalNotices(AnalysisRecordList items) => [
+    if (items.unreadable > 0)
+      _JournalNotice(
+        'Не удалось прочитать записей: ${items.unreadable}. В базе они есть, '
+        'но в журнал не попали (повреждены или старого формата). '
+        'Сообщите администратору.',
+        color: AppColors.red,
+      ),
+    if (items.truncated)
+      const _JournalNotice(
+        'Показаны последние $kAnalysesJournalLimit записей — более ранние '
+        'здесь не видны. Они есть в карте пациента и в «Отчёт / Экспорт» '
+        'за период.',
+        color: AppColors.amber,
+      ),
+  ];
+
   Widget _recordTile(AnalysisRecord r, AnalysisType? type) {
-    final pending = r.result == null || r.result!.trim().isEmpty;
+    // «Ожидается» — только когда результата действительно нет. Раньше признак
+    // считался по пустой строке `result`, а у панели результат хранится в
+    // показателях: внесённый ОАК из 18 чисел висел в журнале «ожидается», и
+    // выполненный анализ было не отличить от невыполненного.
+    final pending = !r.hasResult;
     final flag = resultFlag(r.result, type);
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
@@ -1185,6 +1490,10 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
                     r.analysisType,
                     'г.р. ${r.birthYear}',
                     if (r.phone != null && r.phone!.isNotEmpty) r.phone!,
+                    // Запись без карты не видна карте пациента (кроме
+                    // совпадения ФИО) и контролю наблюдения — лаборант
+                    // должен видеть, какие из них привязать (меню «⋮»).
+                    if (!_isLinked(r) && !r.voided) 'без карты',
                   ].join('  ·  '),
                   style: const TextStyle(fontSize: 12.5, color: AppColors.sub),
                 ),
@@ -1193,6 +1502,36 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
                   const StatusBadge(
                     'Результат ожидается',
                     kind: BadgeKind.warning,
+                  )
+                else if (r.isPanel)
+                  // Панель в журнале — число внесённых показателей и плашки
+                  // отклонений: двадцать значений в строку не уместить, а
+                  // «вне нормы» и «критические» должны быть видны без
+                  // открытия записи.
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      Text(
+                        'Показателей: '
+                        '${r.results.where((v) => v.hasValue).length}',
+                        style: const TextStyle(
+                          fontSize: 13,
+                          color: AppColors.ink,
+                        ),
+                      ),
+                      if (r.abnormal.isNotEmpty)
+                        StatusBadge(
+                          'вне нормы: ${r.abnormal.length}',
+                          kind: BadgeKind.warning,
+                        ),
+                      if (r.hasCritical)
+                        const StatusBadge(
+                          'критические',
+                          kind: BadgeKind.danger,
+                        ),
+                    ],
                   )
                 else
                   Row(
@@ -1219,6 +1558,11 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
 
   /// Меню действий записи (три точки): «Изменить» / «Печать» / «Погасить».
   Widget _tileMenu(AnalysisRecord r, AnalysisType? type) {
+    // У погашенной записи меню нет вовсе: править и гасить повторно правила
+    // не дадут, а печать погашенного результата запрещена. Раньше здесь
+    // оставался пункт «Печать», и бланк уходил к пациенту как действующий.
+    // Место под кнопку сохраняем, чтобы даты в журнале стояли ровно.
+    if (r.voided) return const SizedBox(width: 40);
     return PopupMenuButton<String>(
       tooltip: 'Действия',
       icon: const Icon(Icons.more_vert, size: 18, color: AppColors.sub),
@@ -1226,21 +1570,29 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
       onSelected: (v) {
         if (v == 'edit') _openEdit(r);
         if (v == 'print') _print(r, type);
+        if (v == 'link') _linkToCard(r);
         if (v == 'void') _confirmVoid(r);
       },
-      // У погашенной записи остаётся только печать: править и гасить повторно
-      // правила не дадут, и предлагать это — врать кнопкой.
       itemBuilder: (_) => [
-        if (!r.voided)
+        if (!_isLinked(r))
           const PopupMenuItem(
-            value: 'edit',
+            value: 'link',
             child: ListTile(
               dense: true,
               contentPadding: EdgeInsets.zero,
-              leading: Icon(Icons.edit_outlined),
-              title: Text('Изменить'),
+              leading: Icon(Icons.link),
+              title: Text('Привязать к карте'),
             ),
           ),
+        const PopupMenuItem(
+          value: 'edit',
+          child: ListTile(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            leading: Icon(Icons.edit_outlined),
+            title: Text('Изменить'),
+          ),
+        ),
         const PopupMenuItem(
           value: 'print',
           child: ListTile(
@@ -1250,17 +1602,39 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
             title: Text('Печать'),
           ),
         ),
-        if (!r.voided)
-          const PopupMenuItem(
-            value: 'void',
-            child: ListTile(
-              dense: true,
-              contentPadding: EdgeInsets.zero,
-              leading: Icon(Icons.block_outlined, color: AppColors.red),
-              title: Text('Погасить', style: TextStyle(color: AppColors.red)),
-            ),
+        const PopupMenuItem(
+          value: 'void',
+          child: ListTile(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            leading: Icon(Icons.block_outlined, color: AppColors.red),
+            title: Text('Погасить', style: TextStyle(color: AppColors.red)),
           ),
+        ),
       ],
+    );
+  }
+}
+
+/// Пометка над журналом о том, чего в нём не видно.
+class _JournalNotice extends StatelessWidget {
+  const _JournalNotice(this.text, {required this.color});
+
+  final String text;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Text(
+        text,
+        style: TextStyle(
+          fontSize: 12,
+          color: color,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
     );
   }
 }

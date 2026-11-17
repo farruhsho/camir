@@ -6,11 +6,13 @@ import '../../features/auth/application/auth_controller.dart';
 import '../../features/auth/domain/auth_user.dart';
 import '../../features/clinics/data/clinics_repository.dart';
 import '../../features/clinics/domain/clinic.dart';
+import '../../features/patients/application/search_index_healer.dart';
 import '../auth/clinic_session.dart';
 import '../auth/clinic_types.dart';
 import '../theme/app_colors.dart';
 import '../theme/app_typography.dart';
 import 'cadmir_logo.dart';
+import 'confirm_dialog.dart';
 import 'koz_icons.dart';
 import 'koz_widgets.dart';
 
@@ -314,6 +316,11 @@ class AppShell extends ConsumerWidget {
 
     final destinations = allowedDestinations(user, clinic?.modules);
 
+    // Достроить поисковый индекс картотеки, если в нём есть дыры. Один раз за
+    // сессию (провайдер keep-alive); результат экрану не нужен — без этого
+    // старые карты не находились бы поиском, пока кто-то не нажмёт кнопку.
+    ref.watch(searchIndexHealerProvider);
+
     return LayoutBuilder(
       builder: (context, constraints) {
         final narrow = constraints.maxWidth < _kNavBreakpoint;
@@ -342,9 +349,35 @@ class AppShell extends ConsumerWidget {
   }
 }
 
-/// Узкий макет: тело экрана + нижняя навигация. [NavigationBar] требует ≥2
-/// пунктов — при одном (или отсутствии) доступном разделе показываем только
-/// тело без нижнего бара.
+/// Выход из аккаунта — только после подтверждения.
+///
+/// Раньше на телефоне «Выход» был такой же вкладкой нижнего меню, как «Касса»,
+/// а в сайдбаре — иконкой рядом с «Моей подписью»: одно случайное касание
+/// выкидывало из системы вместе с недописанной формой.
+Future<void> _confirmLogout(BuildContext context, WidgetRef ref) async {
+  final ok = await confirmDialog(
+    context,
+    title: 'Выйти из аккаунта?',
+    message: 'Несохранённые данные в открытых формах пропадут.',
+    confirmLabel: 'Выйти',
+    danger: false,
+  );
+  if (!ok || !context.mounted) return;
+  await ref.read(authControllerProvider.notifier).logout();
+}
+
+/// Сколько разделов стоит в нижней полосе; остальные — в листе «Ещё».
+///
+/// Раньше в полосу ставились ВСЕ разделы: у ресепшена и директора это около
+/// 18 значков по ~22 px, подпись видна только у выбранного, и попасть пальцем
+/// в «Кассу» или «Пациентов» было трудно. Четыре раздела + «Ещё» — пять
+/// пунктов, при которых подписи помещаются на телефоне целиком.
+const int _kBottomPrimary = 4;
+
+/// Узкий макет: тело экрана + нижняя навигация. В полосе — первые
+/// [_kBottomPrimary] разделов (порядок kAppDestinations = приоритет роли) и
+/// «Ещё»: лист с остальными разделами, «Моей подписью» и «Выйти». «Ещё» стоит
+/// всегда, даже при немногих разделах: в нём живёт выход из аккаунта.
 class _MobileScaffold extends ConsumerWidget {
   const _MobileScaffold({
     required this.location,
@@ -356,18 +389,11 @@ class _MobileScaffold extends ConsumerWidget {
   final List<AppDestination> destinations;
   final Widget child;
 
-  int _selectedIndex() {
-    for (var i = 0; i < destinations.length; i++) {
-      final d = destinations[i];
-      if (location == d.route || location.startsWith('${d.route}/')) return i;
-    }
-    return 0;
-  }
+  bool _isActive(String route) =>
+      location == route || location.startsWith('$route/');
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    void logout() => ref.read(authControllerProvider.notifier).logout();
-
     // Нет ни одного раздела (аккаунт без прав) — даём хотя бы кнопку выхода,
     // чтобы пользователь не застрял на мобильном макете без сайдбара.
     if (destinations.isEmpty) {
@@ -379,7 +405,7 @@ class _MobileScaffold extends ConsumerWidget {
             child: Align(
               alignment: Alignment.centerRight,
               child: TextButton.icon(
-                onPressed: logout,
+                onPressed: () => _confirmLogout(context, ref),
                 icon: const Icon(Icons.logout, size: 18),
                 label: const Text('Выйти'),
               ),
@@ -389,22 +415,42 @@ class _MobileScaffold extends ConsumerWidget {
       );
     }
 
-    // Последний пункт — «Выход» (индекс == destinations.length): он не
-    // выбирается, а вызывает logout(). Так на мобиле есть выход из аккаунта.
+    final primary = destinations.take(_kBottomPrimary).toList();
+    final overflow = destinations.skip(_kBottomPrimary).toList();
+    final active = primary.indexWhere((d) => _isActive(d.route));
+    // Текущий раздел не в полосе (он в «Ещё» или это служебный экран вроде
+    // «Моей подписи») — подсвечиваем «Ещё». Раньше подсвечивался первый пункт,
+    // и директор на «Складе» видел выбранным «Дашборд».
+    final moreIndex = primary.length;
+
     return Scaffold(
       body: child,
       bottomNavigationBar: NavigationBar(
-        selectedIndex: _selectedIndex(),
-        labelBehavior: NavigationDestinationLabelBehavior.onlyShowSelected,
+        selectedIndex: active >= 0 ? active : moreIndex,
+        labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
+        // Подпись мельче темы (11 вместо 12.5): подписи теперь видны всегда, и
+        // «Регистратура» или «Оборудование» на телефоне шириной 375 dp иначе
+        // переносились бы на вторую строку посреди слова.
+        labelTextStyle: WidgetStateProperty.resolveWith((states) {
+          final scheme = Theme.of(context).colorScheme;
+          final selected = states.contains(WidgetState.selected);
+          return TextStyle(
+            fontFamily: AppTypography.golos,
+            fontSize: 11,
+            letterSpacing: -0.2,
+            fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+            color: selected ? scheme.onSurface : scheme.onSurfaceVariant,
+          );
+        }),
         onDestinationSelected: (i) {
-          if (i < destinations.length) {
-            context.go(destinations[i].route);
+          if (i < primary.length) {
+            context.go(primary[i].route);
           } else {
-            logout();
+            _openMore(context, ref, overflow);
           }
         },
         destinations: [
-          for (final d in destinations)
+          for (final d in primary)
             NavigationDestination(
               icon: _navIconKey.containsKey(d.route)
                   ? KozIcon(_navIconKey[d.route]!, size: 22)
@@ -414,9 +460,91 @@ class _MobileScaffold extends ConsumerWidget {
                   : Icon(d.selectedIcon),
               label: d.label,
             ),
-          const NavigationDestination(icon: Icon(Icons.logout), label: 'Выход'),
+          const NavigationDestination(icon: Icon(Icons.menu), label: 'Ещё'),
         ],
       ),
+    );
+  }
+
+  /// Лист «Ещё»: кто вошёл, остальные разделы, «Моя подпись» и «Выйти».
+  ///
+  /// «Моя подпись» на телефоне раньше была недоступна вовсе — кнопка жила
+  /// только в сайдбаре широкого макета.
+  Future<void> _openMore(
+    BuildContext context,
+    WidgetRef ref,
+    List<AppDestination> overflow,
+  ) {
+    final user = ref.read(authControllerProvider).user;
+    return showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      showDragHandle: true,
+      builder: (sheetContext) {
+        void goTo(String route) {
+          Navigator.pop(sheetContext);
+          context.go(route);
+        }
+
+        return ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.sizeOf(sheetContext).height * 0.85,
+          ),
+          child: ListView(
+            shrinkWrap: true,
+            padding: const EdgeInsets.only(bottom: 12),
+            children: [
+              ListTile(
+                leading: InitialsAvatar(
+                  _initialsOf(user?.fullName ?? '—'),
+                  size: 38,
+                  fontSize: 14,
+                ),
+                title: Text(
+                  user?.fullName ?? '—',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontWeight: FontWeight.w700),
+                ),
+                subtitle: Text(_roleLabel(user?.roles ?? const [])),
+              ),
+              const Divider(height: 1),
+              for (final d in overflow)
+                ListTile(
+                  leading: _navIconKey.containsKey(d.route)
+                      ? KozIcon(_navIconKey[d.route]!, size: 22)
+                      : Icon(_isActive(d.route) ? d.selectedIcon : d.icon),
+                  title: Text(d.label),
+                  selected: _isActive(d.route),
+                  selectedColor: AppColors.tealDark,
+                  selectedTileColor: AppColors.tealBg,
+                  onTap: () => goTo(d.route),
+                ),
+              if (overflow.isNotEmpty) const Divider(height: 1),
+              ListTile(
+                leading: const Icon(Icons.draw_outlined),
+                title: const Text('Моя подпись'),
+                selected: _isActive('/my-signature'),
+                selectedColor: AppColors.tealDark,
+                selectedTileColor: AppColors.tealBg,
+                onTap: () => goTo('/my-signature'),
+              ),
+              ListTile(
+                leading: const Icon(Icons.logout, color: AppColors.red),
+                title: const Text(
+                  'Выйти',
+                  style: TextStyle(color: AppColors.red),
+                ),
+                onTap: () {
+                  Navigator.pop(sheetContext);
+                  _confirmLogout(context, ref);
+                },
+              ),
+            ],
+          ),
+        );
+      },
     );
   }
 }
@@ -581,8 +709,7 @@ class _Sidebar extends ConsumerWidget {
                       size: 18,
                       color: AppColors.sidebarSub,
                     ),
-                    onPressed: () =>
-                        ref.read(authControllerProvider.notifier).logout(),
+                    onPressed: () => _confirmLogout(context, ref),
                   ),
                 ],
               ),

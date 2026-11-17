@@ -41,8 +41,6 @@ class InventoryScreen extends ConsumerWidget {
     final canWriteOff = user?.can('inventory.write_off') ?? false;
     final isSuperuser = user?.isSuperuser ?? false;
 
-    final wide = MediaQuery.sizeOf(context).width >= 1000;
-
     final products = _ProductsCard(
       canManage: canManage,
       canWriteOff: canWriteOff,
@@ -69,27 +67,36 @@ class InventoryScreen extends ConsumerWidget {
           ),
         ],
       ),
-      body: SingleChildScrollView(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            const _AlertsCard(),
-            wide
-                ? Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Expanded(flex: 3, child: products),
-                      const SizedBox(width: 16),
-                      Expanded(flex: 2, child: log),
-                    ],
-                  )
-                : Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [products, const SizedBox(height: 16), log],
-                  ),
-          ],
-        ),
+      // Две колонки решаем по ширине ТЕЛА экрана, а не всего окна. Раньше
+      // стояло `MediaQuery.sizeOf(context).width >= 1000`, хотя 248 px из них
+      // занимает боковое меню: на ноутбуке с окном 1000–1200 px каталог и журнал
+      // вставали рядом в ~750 px, и названия товаров рвались по слогам.
+      body: LayoutBuilder(
+        builder: (context, c) {
+          final wide = c.maxWidth >= 1000;
+          return SingleChildScrollView(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const _AlertsCard(),
+                wide
+                    ? Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Expanded(flex: 3, child: products),
+                          const SizedBox(width: 16),
+                          Expanded(flex: 2, child: log),
+                        ],
+                      )
+                    : Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [products, const SizedBox(height: 16), log],
+                      ),
+              ],
+            ),
+          );
+        },
       ),
     );
   }
@@ -409,10 +416,15 @@ class _ProductTile extends ConsumerWidget {
     // были.
     List<WarehouseMovement> recent;
     var movementsFailed = false;
+    // Есть ли у товара движения раньше показанных: общий журнал отсылает
+    // сюда, и карточка не должна выдавать последние 12 за всю историю.
+    var recentTruncated = false;
     try {
-      recent = await ref
+      final page = await ref
           .read(warehouseRepositoryProvider)
           .movements(productId: p.id, limit: 12);
+      recent = page.items;
+      recentTruncated = page.truncated;
     } catch (e) {
       recent = const <WarehouseMovement>[];
       movementsFailed = true;
@@ -497,7 +509,7 @@ class _ProductTile extends ConsumerWidget {
         )
       else if (recent.isEmpty)
         const DetailRow('Движения', 'нет')
-      else
+      else ...[
         for (final m in recent)
           DetailRow(
             _displayDate(m.date),
@@ -506,6 +518,13 @@ class _ProductTile extends ConsumerWidget {
             '${!m.fullyCosted ? '  ·  ${_trimNum(m.uncostedQty)} без цены' : ''}'
             '${m.reason != null && m.reason!.isNotEmpty ? '  ·  ${m.reason}' : ''}',
           ),
+        if (recentTruncated)
+          DetailRow(
+            'Ранее',
+            'показаны последние ${recent.length}; у товара есть и более '
+                'ранние движения',
+          ),
+      ],
     ];
 
     final extra = <Widget>[];
@@ -739,10 +758,11 @@ class _MovementsCard extends ConsumerWidget {
             ],
           ),
           const SizedBox(height: 8),
-          AsyncValueWidget<List<WarehouseMovement>>(
+          AsyncValueWidget<MovementsPage>(
             value: movements,
             onRetry: () => ref.invalidate(warehouseMovementsProvider),
-            builder: (items) {
+            builder: (page) {
+              final items = page.items;
               if (items.isEmpty) {
                 return const Padding(
                   padding: EdgeInsets.symmetric(vertical: 28),
@@ -756,6 +776,31 @@ class _MovementsCard extends ConsumerWidget {
               }
               return Column(
                 children: [
+                  // Плашка — ПЕРЕД списком: журнал рисовал последние триста
+                  // молча, и более раннее движение выглядело несуществующим.
+                  // Карточка товара читает его движения отдельным запросом,
+                  // поэтому туда и отсылаем.
+                  if (page.truncated)
+                    Container(
+                      width: double.infinity,
+                      margin: const EdgeInsets.only(bottom: 8),
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: AppColors.amberBg,
+                        borderRadius: BorderRadius.circular(AppColors.rField),
+                      ),
+                      child: Text(
+                        'Показаны последние ${items.length} движений по всему '
+                        'складу. Более ранние здесь не видны — это НЕ значит, '
+                        'что их не было. Последние движения конкретного '
+                        'товара — в его карточке, даже если сюда они не '
+                        'попали.',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: AppColors.amber,
+                        ),
+                      ),
+                    ),
                   for (final m in items)
                     _MovementTile(
                       movement: m,

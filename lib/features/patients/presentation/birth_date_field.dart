@@ -92,6 +92,9 @@ class BirthDateField extends StatefulWidget {
     this.label = 'Дата рождения',
     this.isDense = false,
     this.errorText,
+    this.focusNode,
+    this.textInputAction,
+    this.onSubmitted,
   });
 
   /// Текущая дата рождения (или `null`, если ещё не введена).
@@ -107,6 +110,12 @@ class BirthDateField extends StatefulWidget {
   /// Текст ошибки под полем от родителя (например, «Укажите дату рождения»).
   /// Внутренняя ошибка разбора имеет приоритет над ним.
   final String? errorText;
+
+  /// Фокус и Enter — для регистрации с клавиатуры. Без них поле было тупиком:
+  /// после даты рождения регистратор брал мышь, чтобы попасть в «Телефон».
+  final FocusNode? focusNode;
+  final TextInputAction? textInputAction;
+  final ValueChanged<String>? onSubmitted;
 
   @override
   State<BirthDateField> createState() => _BirthDateFieldState();
@@ -215,6 +224,9 @@ class _BirthDateFieldState extends State<BirthDateField> {
     final error = _internalError ?? widget.errorText;
     return TextField(
       controller: _controller,
+      focusNode: widget.focusNode,
+      textInputAction: widget.textInputAction,
+      onSubmitted: widget.onSubmitted,
       keyboardType: TextInputType.number,
       inputFormatters: const [DateInputFormatter()],
       onChanged: _onTextChanged,
