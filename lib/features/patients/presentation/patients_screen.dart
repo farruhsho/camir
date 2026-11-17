@@ -183,7 +183,7 @@ class _PatientsScreenState extends ConsumerState<PatientsScreen> {
 
   void _openCard(Patient p) {
     Navigator.of(context).push(
-      MaterialPageRoute<void>(builder: (_) => _PatientCardPage(patient: p)),
+      MaterialPageRoute<void>(builder: (_) => PatientCardPage(patient: p)),
     );
   }
 
@@ -516,16 +516,16 @@ class _PatientsScreenState extends ConsumerState<PatientsScreen> {
 
 /// Карта пациента: шапка + история (Фиброскан · Анализы). Читает Firestore-
 /// репозитории соседних модулей по id карты / ФИО.
-class _PatientCardPage extends ConsumerStatefulWidget {
-  const _PatientCardPage({required this.patient});
+class PatientCardPage extends ConsumerStatefulWidget {
+  const PatientCardPage({super.key, required this.patient});
 
   final Patient patient;
 
   @override
-  ConsumerState<_PatientCardPage> createState() => _PatientCardPageState();
+  ConsumerState<PatientCardPage> createState() => PatientCardPageState();
 }
 
-class _PatientCardPageState extends ConsumerState<_PatientCardPage> {
+class PatientCardPageState extends ConsumerState<PatientCardPage> {
   late Patient _patient = widget.patient;
 
   _PatientKey get _key => (id: _patient.id, fullName: _patient.fullName);

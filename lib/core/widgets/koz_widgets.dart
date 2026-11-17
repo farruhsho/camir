@@ -344,3 +344,40 @@ class InitialsAvatar extends StatelessWidget {
     );
   }
 }
+
+/// Сетка плиток с цифрами, которая не ломается на телефоне.
+///
+/// Плитки в ряд на узком экране сжимались до нечитаемого: подпись обрезалась,
+/// сумма переносилась по цифрам. Здесь число колонок зависит от ширины,
+/// которую реально дали сетке (а не всего окна): 4 на широком, 3 и 2 на
+/// среднем, 1 только на совсем узком.
+class KpiGrid extends StatelessWidget {
+  const KpiGrid({super.key, required this.cards, this.height = 118});
+
+  final List<Widget> cards;
+  final double height;
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, c) {
+      final w = c.maxWidth;
+      final cols = w >= 900
+          ? (cards.length < 4 ? cards.length : 4)
+          : w >= 600
+          ? (cards.length < 3 ? cards.length : 3)
+          : w >= 340
+          ? 2
+          : 1;
+      const gap = 12.0;
+      final cardW = (w - gap * (cols - 1)) / cols;
+      return Wrap(
+        spacing: gap,
+        runSpacing: gap,
+        children: [
+          for (final card in cards)
+            SizedBox(width: cardW, height: height, child: card),
+        ],
+      );
+    },
+  );
+}
