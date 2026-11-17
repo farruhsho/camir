@@ -10,6 +10,7 @@ import '../../../core/widgets/koz_widgets.dart';
 import '../../auth/application/auth_controller.dart';
 import '../data/attachments_repository.dart';
 import '../domain/attachment.dart';
+import '../../../core/constants/features.dart';
 
 /// Секция «Файлы» — прикреплённые сканы, выписки и снимки.
 ///
@@ -41,6 +42,9 @@ class AttachmentsCard extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    // Storage на проекте не подключён — блок не показываем вовсе. Кнопка
+    // загрузки, которая заведомо падает, хуже отсутствующей.
+    if (!kStorageEnabled) return const SizedBox.shrink();
     final user = ref.watch(authControllerProvider).user;
     if (!(user?.can('attachments.read') ?? false)) {
       return const SizedBox.shrink();
