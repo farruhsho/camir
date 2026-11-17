@@ -85,6 +85,8 @@ final List<ProviderOrFamily> kClinicScopedProviders = <ProviderOrFamily>[
   // (test/clinic_scope_guard_test.dart) в тот же день, когда провайдер
   // появился, — ровно для этого он и написан.
   specialistsProvider,
+  // Незакрытые смены прошлых дней — данные клиники, живая подписка.
+  staleOpenShiftsProvider,
 ];
 
 /// Сбрасывает все привязанные к клинике провайдеры.

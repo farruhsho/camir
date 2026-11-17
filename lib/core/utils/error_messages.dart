@@ -47,6 +47,14 @@ String friendlyError(Object? error) {
       'already-exists' => 'Такая запись уже существует.',
       'deadline-exceeded' => 'Сервер не ответил вовремя. Повторите попытку.',
       'resource-exhausted' => 'Превышен лимит запросов. Повторите позже.',
+      // Firestore отвечает failed-precondition и когда запросу НУЖЕН
+      // индекс, которого нет или который ещё строится (несколько минут после
+      // выкатки). Фраза «операция невозможна в текущем состоянии данных»
+      // тут вводила в заблуждение: с данными всё в порядке, и человек начинал
+      // искать, что он сделал не так.
+      'failed-precondition' when _isIndexError(error) =>
+        'Сервер ещё готовит данные для этого раздела (строится индекс). '
+            'Обычно это занимает несколько минут — повторите чуть позже.',
       'failed-precondition' =>
         'Операция невозможна в текущем состоянии данных.',
       'unauthenticated' => 'Сессия истекла. Войдите заново.',
@@ -90,4 +98,10 @@ String friendlyError(Object? error) {
       .replaceFirst(RegExp(r'^Error:\s*'), '')
       .replaceFirst(RegExp(r'^\[[^\]]+\]\s*'), '');
   return text.isEmpty ? 'Произошла ошибка. Повторите попытку.' : text;
+}
+
+/// Отказ из-за отсутствующего или строящегося индекса.
+bool _isIndexError(FirebaseException e) {
+  final m = (e.message ?? '').toLowerCase();
+  return m.contains('index');
 }

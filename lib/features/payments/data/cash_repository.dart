@@ -24,6 +24,17 @@ final currentShiftProvider = StreamProvider<CashShift?>(
   (ref) => ref.watch(cashRepositoryProvider).watchCurrentShift(),
 );
 
+/// Смены ПРОШЛЫХ дней, которые так и не закрыли.
+///
+/// ЗАЧЕМ. Экран кассы смотрел только сегодняшние смены. Смена, оставленная
+/// открытой вчера (или неделю назад), для него просто не существовала: утром
+/// кассир видел «Открыть смену», открывал новую — а деньги вчерашней так и
+/// не сверялись никогда. На проде так висели смены за 13.11 (пять платежей) и
+/// 16.11. Живая подписка: закрыли на другом рабочем месте — плашка исчезает.
+final staleOpenShiftsProvider = StreamProvider<List<CashShift>>(
+  (ref) => ref.watch(cashRepositoryProvider).watchStaleOpenShifts(),
+);
+
 /// Изъятия из кассы, оформленные СЕГОДНЯ (по полю `day`), свежие сверху —
 /// расход из сегодняшней кассы.
 final todayWithdrawalsProvider = StreamProvider<List<CashWithdrawal>>(
@@ -74,6 +85,45 @@ class CashRepository {
         ),
       );
 
+  /// Открытые смены с днём РАНЬШЕ [todayIso] — то есть забытые незакрытыми.
+  ///
+  /// Запрос по `status == open` (два равенства — составной индекс не нужен),
+  /// день отсекается на клиенте: открытых смен единицы.
+  Future<List<CashShift>> openShiftsBefore(
+    String todayIso, {
+    bool fromServer = false,
+  }) async {
+    final snap = await _openShiftsQuery().get(
+      fromServer ? const GetOptions(source: Source.server) : null,
+    );
+    return _staleFrom(snap, todayIso);
+  }
+
+  Stream<List<CashShift>> watchStaleOpenShifts() => _openShiftsQuery()
+      .snapshots()
+      .map((snap) => _staleFrom(snap, PaymentsRepository.todayIso()));
+
+  Query<Map<String, dynamic>> _openShiftsQuery() => _shifts
+      .where('clinic_id', isEqualTo: ClinicScope.current)
+      .where('status', isEqualTo: kShiftOpen);
+
+  static List<CashShift> _staleFrom(
+    QuerySnapshot<Map<String, dynamic>> snap,
+    String todayIso,
+  ) {
+    final out = <CashShift>[
+      for (final d in snap.docs)
+        if ((d.data()['day'] as String? ?? '').compareTo(todayIso) < 0)
+          CashShift.fromMap({...d.data(), 'id': d.id}),
+    ]..sort((a, b) => a.day.compareTo(b.day));
+    return out;
+  }
+
+  static String _dmy(String iso) {
+    final p = iso.split('-');
+    return p.length == 3 ? '${p[2]}.${p[1]}' : iso;
+  }
+
   /// Живая подписка на открытую смену.
   Stream<CashShift?> watchCurrentShift() =>
       _shiftsTodayQuery().snapshots().map(_openShift);
@@ -86,9 +136,15 @@ class CashRepository {
   /// непрерывность наличных не гарантировалась. Возвращает `null`, если
   /// закрытых смен за день нет (первая смена — остаток вводит кассир).
   Future<num?> lastClosedCountedAmount() async {
+    // Последние смены по дню, а не только сегодняшние. Раньше отбор шёл по
+    // `day == сегодня`, и у ПЕРВОЙ смены дня подсказки не было никогда:
+    // утром кассир вбивал остаток руками, и непрерывность наличных между
+    // днями ничем не обеспечивалась — ровно тот разрыв, ради которого
+    // подсказку и заводили.
     final snap = await _shifts
         .where('clinic_id', isEqualTo: ClinicScope.current)
-        .where('day', isEqualTo: PaymentsRepository.todayIso())
+        .orderBy('day', descending: true)
+        .limit(20)
         .get();
     CashShift? last;
     for (final d in snap.docs) {
@@ -116,6 +172,21 @@ class CashRepository {
     final existing = await currentShift(fromServer: true);
     if (existing != null) {
       throw StateError('Смена уже открыта');
+    }
+    // Новая смена поверх НЕЗАКРЫТОЙ смены прошлого дня ломает сверку: деньги
+    // той смены не пересчитаны, остаток на начало новой взять неоткуда, а
+    // платежи вчерашней остаются несведёнными навсегда. Экран ведёт к
+    // закрытию, но и здесь защищаемся — открыть могут и с другого устройства.
+    final stale = await openShiftsBefore(
+      PaymentsRepository.todayIso(),
+      fromServer: true,
+    );
+    if (stale.isNotEmpty) {
+      final days = stale.map((x) => _dmy(x.day)).join(', ');
+      throw StateError(
+        'Не закрыта смена за $days. Сначала закройте её — пересчитайте деньги '
+        'в кассе, — а затем откройте новую.',
+      );
     }
     final uid = FirebaseAuth.instance.currentUser?.uid;
     final ref = await addConfirmed(_shifts, <String, dynamic>{

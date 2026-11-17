@@ -14,6 +14,7 @@ Payment _pay({
   Map<String, num>? splits,
   String status = kPayPaid,
   String? shiftId,
+  String? refundShiftId,
 }) => Payment(
   id: id,
   patientName: 'Иванов И.',
@@ -24,6 +25,7 @@ Payment _pay({
   status: status,
   day: _day,
   shiftId: shiftId,
+  refundShiftId: refundShiftId,
 );
 
 CashExpense _expense({
@@ -321,6 +323,88 @@ void main() {
       // по которой одна таблица на то и другое не годилась.
       expect(sum.cashIncome, 500);
       expect(sum.grossIncome, 1300);
+    });
+  });
+
+  group('Возврат относится к смене, в которой отдали деньги', () {
+    test('возврат вчерашнего чека вычитается из СЕГОДНЯШНЕГО ящика', () {
+      // Раньше возврат относили к смене ПЛАТЕЖА: чек вчерашней смены,
+      // возвращённый сегодня, выпадал из сегодняшней сверки. Кассир отдавал
+      // пациенту наличные, а при закрытии ему писали недостачу.
+      final sum = CashSummary.of(
+        shift: _shift(id: 'today'),
+        payments: const [],
+        refunds: [
+          _pay(
+            id: 'p-yesterday',
+            total: 5000,
+            status: kPayRefunded,
+            shiftId: 'yesterday',
+            refundShiftId: 'today',
+          ),
+        ],
+        withdrawals: const [],
+        expenses: const [],
+      );
+      expect(sum.cashRefunds, 5000);
+      expect(sum.inDrawer, 1000 - 5000);
+    });
+
+    test('возврат, оформленный в ДРУГУЮ смену, сюда не попадает', () {
+      final sum = CashSummary.of(
+        shift: _shift(id: 'today'),
+        payments: const [],
+        refunds: [
+          _pay(
+            id: 'p1',
+            total: 700,
+            status: kPayRefunded,
+            shiftId: 'today',
+            refundShiftId: 'other',
+          ),
+        ],
+        withdrawals: const [],
+        expenses: const [],
+      );
+      expect(sum.cashRefunds, 0);
+    });
+  });
+
+  group('Сводка смены прошлого дня', () {
+    // Смена, забытая открытой, закрывается позже — и её ожидание считается
+    // строго по её shift_id. Записи без смены в обычной сводке приписываются
+    // текущему срезу, но для смены недельной давности это означало бы
+    // посчитать в её ожидании чужие деньги.
+    test('учитываются только движения этой смены', () {
+      final shift = _shift(id: 'old', opening: 2000);
+      final sum = CashSummary.forShift(
+        shift: shift,
+        payments: [
+          _pay(id: 'mine', total: 1500, shiftId: 'old'),
+          _pay(id: 'other', total: 9000, shiftId: 'new'),
+          _pay(id: 'orphan', total: 4000),
+        ],
+        refunds: const [],
+        withdrawals: [_withdrawal(id: 'w', amount: 500, shiftId: 'old')],
+        expenses: [_expense(id: 'e', amount: 200, shiftId: 'new')],
+      );
+      expect(sum.cashIncome, 1500);
+      expect(sum.withdrawals, 500);
+      expect(sum.cashExpenses, 0);
+      expect(sum.inDrawer, 2000 + 1500 - 500);
+    });
+
+    test('старый возврат без поля смены возврата — по смене платежа', () {
+      final sum = CashSummary.forShift(
+        shift: _shift(id: 'old'),
+        payments: const [],
+        refunds: [
+          _pay(id: 'r', total: 300, status: kPayRefunded, shiftId: 'old'),
+        ],
+        withdrawals: const [],
+        expenses: const [],
+      );
+      expect(sum.cashRefunds, 300);
     });
   });
 }

@@ -513,8 +513,23 @@ service cloud.firestore {
              == resource.data.get('gross_total', 0)
         && request.resource.data.get('discount_reason', '')
              == resource.data.get('discount_reason', '')
+        // Смена, в которую оформлен возврат, — ОТКРЫТАЯ смена своей клиники.
+        // Возврат относится к смене, из ящика которой ушли деньги; ссылка на
+        // чужую или закрытую смену увела бы возврат из сверки и позволила бы
+        // вынуть наличные без недостачи.
+        && validRefundShiftRef()
         && sameClinic()
         && createSameClinic();
+    }
+
+    function validRefundShiftRef() {
+      return !('refund_shift_id' in request.resource.data)
+        || request.resource.data.refund_shift_id == null
+        || (exists(/databases/$(database)/documents/cash_shifts/$(request.resource.data.refund_shift_id))
+            && shiftDoc(request.resource.data.refund_shift_id)
+                 .get('clinic_id', '') == myClinic()
+            && shiftDoc(request.resource.data.refund_shift_id)
+                 .get('status', '') == 'open');
     }
 
     // Фискализация, шаг 0: привязка номера чека облачной ККМ к уже

@@ -3128,3 +3128,82 @@ describe('Начисление процента: выплата доходит �
     );
   });
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Возврат привязан к смене, из ящика которой отдали деньги.
+//
+// Раньше возврат относили к смене ПЛАТЕЖА, и возврат вчерашнего чека выпадал
+// из сегодняшней сверки: наличные ушли, а кассиру писали недостачу.
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Смена возврата', () => {
+  const pay = (over = {}) => ({
+    clinic_id: CLINIC_A,
+    patient_name: 'Иванов Иван',
+    items: [{ service: 'Консультация', price: 500, qty: 1 }],
+    total: 500,
+    method: 'cash',
+    status: 'paid',
+    day: dayKey(),
+    created_by: 'cashierA',
+    created_at: serverTimestamp(),
+    ...over,
+  });
+  const refund = (over = {}) => ({
+    status: 'refunded',
+    refunded_at: serverTimestamp(),
+    refunded_by: 'cashierA',
+    refund_day: dayKey(),
+    refund_reason: 'ошибочно',
+    ...over,
+  });
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      await setDoc(doc(db, 'cash_shifts', 'rs-open'), {
+        clinic_id: CLINIC_A, day: dayKey(), status: 'open',
+        opened_by: 'cashierA', opening_amount: 0,
+      });
+      await setDoc(doc(db, 'cash_shifts', 'rs-closed'), {
+        clinic_id: CLINIC_A, day: dayKey(), status: 'closed',
+        opened_by: 'cashierA', opening_amount: 0,
+      });
+      await setDoc(doc(db, 'cash_shifts', 'rs-other'), {
+        clinic_id: CLINIC_B, day: dayKey(), status: 'open',
+        opened_by: 'cashierB', opening_amount: 0,
+      });
+      for (const id of ['rp-1', 'rp-2', 'rp-3', 'rp-4']) {
+        await setDoc(doc(db, 'payments', id), pay());
+      }
+    });
+  });
+
+  it('возврат в открытую смену своей клиники проходит', async () => {
+    await assertSucceeds(
+      updateDoc(doc(ctx('cashierA'), 'payments', 'rp-1'),
+        refund({ refund_shift_id: 'rs-open' })),
+    );
+  });
+
+  it('возврат без смены (смена не открыта) по-прежнему проходит', async () => {
+    await assertSucceeds(
+      updateDoc(doc(ctx('cashierA'), 'payments', 'rp-2'), refund()),
+    );
+  });
+
+  it('в ЗАКРЫТУЮ смену возврат не оформить', async () => {
+    // Иначе возврат уходил бы в уже сведённую смену, и наличные вынимались
+    // бы из ящика без недостачи в текущей.
+    await assertFails(
+      updateDoc(doc(ctx('cashierA'), 'payments', 'rp-3'),
+        refund({ refund_shift_id: 'rs-closed' })),
+    );
+  });
+
+  it('в смену ЧУЖОЙ клиники возврат не оформить', async () => {
+    await assertFails(
+      updateDoc(doc(ctx('cashierA'), 'payments', 'rp-4'),
+        refund({ refund_shift_id: 'rs-other' })),
+    );
+  });
+});

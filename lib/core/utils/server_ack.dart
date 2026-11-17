@@ -62,23 +62,25 @@ Future<void> awaitServerAck(
 
 /// Создаёт документ и ЖДЁТ подтверждения сервером — с таймаутом.
 ///
-/// ПОЧЕМУ НЕЛЬЗЯ ПРОСТО `await col.add(...)`, А ПОТОМ [awaitServerAck].
-/// Future, который возвращают `add()`/`set()`/`update()` в Firestore,
-/// завершается по подтверждению СЕРВЕРА, а не по записи в локальный кэш. Без
-/// связи он не завершается ВООБЩЕ — ни успехом, ни ошибкой, ни по таймауту.
-/// То есть `await col.add(...)` висит бесконечно, до [awaitServerAck]
-/// выполнение не доходит, и вся защита «не подтверждено сервером» не
-/// срабатывает ни разу: кассир видит крутящийся индикатор без конца и без
-/// объяснения, а предупреждение «не проводите повторно» не показывается.
+/// Future, который возвращают `set()`/`update()`, завершается по
+/// подтверждению СЕРВЕРА: успехом, если запись принята, и ОШИБКОЙ, если
+/// отвергнута (правила, валидация). Без связи он не завершается вовсе.
+/// Поэтому ждём именно его — но ограниченное время:
 ///
-/// Здесь идентификатор документа берётся ЛОКАЛЬНО (`col.doc()` сети не
-/// требует), запись отправляется БЕЗ ожидания, а ждём мы подтверждения — с
-/// таймаутом. Тогда офлайн за 10 секунд даёт понятный [WriteNotConfirmed] с
-/// честным текстом «запись в очереди, уйдёт сама, повторять нельзя».
+///  * принят сервером → возвращаем ссылку;
+///  * отвергнут → пробрасываем НАСТОЯЩУЮ ошибку (permission-denied и т.п.),
+///    и человек видит причину, а не «успех»;
+///  * нет ответа за [timeout] → [WriteNotConfirmed]: запись в очереди, уйдёт
+///    сама, повторять нельзя.
 ///
-/// Ошибку самой записи не теряем: если сервер её ОТВЕРГНЕТ (правила, валидация)
-/// уже после возврата отсюда, это всплывёт в [onRejected] — иначе документ
-/// исчез бы молча, а операция считалась бы выполненной.
+/// ПОЧЕМУ НЕ СЛУШАТЕЛЬ МЕТАДАННЫХ, как было раньше. Признак
+/// `hasPendingWrites == false` выставляется и при подтверждении, и при ОТКАТЕ
+/// отвергнутой записи. Прежняя версия принимала отказ сервера за успех: смена
+/// «открывалась», экран говорил «Смена открыта», а документа не было — и
+/// кнопка «Открыть смену» оставалась на месте без единого объяснения.
+///
+/// Идентификатор берётся ЛОКАЛЬНО (`col.doc()` сети не требует), так что
+/// ссылка известна сразу, даже если подтверждение не придёт.
 Future<DocumentReference<Map<String, dynamic>>> addConfirmed(
   CollectionReference<Map<String, dynamic>> col,
   Map<String, dynamic> data, {
@@ -87,12 +89,7 @@ Future<DocumentReference<Map<String, dynamic>>> addConfirmed(
   void Function(Object error)? onRejected,
 }) async {
   final ref = col.doc();
-  unawaited(
-    ref.set(data).catchError((Object e) {
-      if (onRejected != null) onRejected(e);
-    }),
-  );
-  await awaitServerAck(ref, what: what, timeout: timeout);
+  await awaitWriteConfirmed(ref.set(data), what, timeout, onRejected);
   return ref;
 }
 
@@ -103,11 +100,28 @@ Future<void> updateConfirmed(
   required String what,
   Duration timeout = kServerAckTimeout,
   void Function(Object error)? onRejected,
-}) async {
-  unawaited(
-    ref.update(data).catchError((Object e) {
-      if (onRejected != null) onRejected(e);
-    }),
-  );
-  await awaitServerAck(ref, what: what, timeout: timeout);
+}) => awaitWriteConfirmed(ref.update(data), what, timeout, onRejected);
+
+/// Ядро: ждёт завершения записи [write] с таймаутом. Вынесено публично, чтобы
+/// поведение при отказе и при отсутствии связи проверялось тестом без
+/// Firestore — именно здесь и жила ошибка «отказ выглядит как успех».
+Future<void> awaitWriteConfirmed(
+  Future<void> write,
+  String what,
+  Duration timeout,
+  void Function(Object error)? onRejected,
+) async {
+  try {
+    await write.timeout(timeout);
+  } on TimeoutException {
+    // Запись осталась в очереди. Если сервер отвергнет её ПОЗЖЕ, когда связь
+    // появится, ошибка не должна пропасть необработанной — она уходит в
+    // onRejected (обычно в журнал ошибок), иначе документ исчез бы молча.
+    unawaited(
+      write.catchError((Object e) {
+        if (onRejected != null) onRejected(e);
+      }),
+    );
+    throw WriteNotConfirmed(what);
+  }
 }

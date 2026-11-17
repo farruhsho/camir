@@ -188,6 +188,7 @@ class Payment {
     this.note,
     required this.day,
     this.shiftId,
+    this.refundShiftId,
     this.createdBy,
     this.createdAt,
     this.refundedAt,
@@ -227,6 +228,17 @@ class Payment {
   /// один день корректно свести ДВЕ смены: без него сверка второй смены
   /// подхватывала выручку первой (см. [CashSummary]).
   final String? shiftId;
+
+  /// Смена, в которую оформлен ВОЗВРАТ (`refund_shift_id`).
+  ///
+  /// Отдельно от [shiftId], потому что это разные смены: платёж могли
+  /// провести вчера или в первой смене дня, а вернуть деньги — сейчас. Пока
+  /// возврат относили к смене ПЛАТЕЖА, он выпадал из сверки той смены, из
+  /// ящика которой деньги реально ушли: кассир отдавал пациенту наличные, а
+  /// при закрытии ему писали недостачу ровно на эту сумму.
+  ///
+  /// `null` у возвратов, оформленных до появления поля.
+  final String? refundShiftId;
 
   final String? createdBy;
   final DateTime? createdAt;
@@ -353,6 +365,7 @@ class Payment {
       note: str(map['note']),
       day: map['day']?.toString() ?? '',
       shiftId: str(map['shift_id']),
+      refundShiftId: str(map['refund_shift_id']),
       createdBy: str(map['created_by']),
       createdAt: ts(map['created_at']),
       refundedAt: ts(map['refunded_at']),

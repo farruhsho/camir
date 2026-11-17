@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
@@ -157,7 +159,48 @@ class StaffRepository {
       if (bx == null) return -1;
       return bx.compareTo(ax); // свежие сверху
     });
+    // Самовосстановление справочника специалистов. Зеркало пишется при
+    // заведении сотрудника и смене роли — но сотрудники, заведённые ДО его
+    // появления, туда не попали никогда, и выбор исполнителя при оплате был
+    // пуст и потому скрыт. Писать зеркало может только супер-админ, поэтому
+    // и досинхронизация — только когда список открывает он.
+    final me = _auth.currentUser?.uid;
+    if (items.any((m) => m.uid == me && m.isSuperuser)) {
+      unawaited(_syncSpecialistsMirror(items));
+    }
     return items;
+  }
+
+  /// Дописывает в зеркало недостающих и исправляет расхождения.
+  ///
+  /// Сравнивает имя, роль, клинику и отключение — ровно то, что зеркало
+  /// хранит. Сбой не роняет экран «Сотрудники»: он уходит в журнал ошибок.
+  Future<void> _syncSpecialistsMirror(List<StaffMember> all) async {
+    try {
+      final snap = await _specialists
+          .where('clinic_id', isEqualTo: ClinicScope.current)
+          .get();
+      final have = {for (final d in snap.docs) d.id: d.data()};
+      for (final m in all) {
+        if (m.clinicId != ClinicScope.current) continue;
+        final cur = have[m.uid];
+        final same =
+            cur != null &&
+            cur['full_name'] == m.fullName &&
+            cur['role'] == m.role &&
+            cur['disabled'] == m.disabled;
+        if (same) continue;
+        await _mirrorSpecialist(
+          m.uid,
+          fullName: m.fullName,
+          role: m.role,
+          clinicId: m.clinicId,
+          disabled: m.disabled,
+        );
+      }
+    } catch (e) {
+      await reportError(e, module: 'staff', operation: 'sync_specialists');
+    }
   }
 
   /// Заводит сотрудника В КЛИНИКУ [clinicId]: создаёт Auth-аккаунт во вторичном

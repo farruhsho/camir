@@ -311,9 +311,17 @@ class PaymentsRepository {
   }) async {
     final r = reason?.trim();
     final hasReason = r != null && r.isNotEmpty;
+    // Смена, из ящика которой отдают деньги. Без неё возврат относился к смене
+    // ПЛАТЕЖА и выпадал из сверки той, в которой наличные реально ушли.
+    final refundShift = await openShiftId(
+      _db,
+      clinicId: ClinicScope.current,
+      day: todayIso(),
+    );
     await updateConfirmed(
       _col.doc(id),
       <String, dynamic>{
+        'refund_shift_id': ?refundShift,
         'status': kPayRefunded,
         'refunded_at': FieldValue.serverTimestamp(),
         'refunded_by': FirebaseAuth.instance.currentUser?.uid,

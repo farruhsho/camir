@@ -36,6 +36,8 @@ import '../domain/payment.dart';
 import '../domain/service_item.dart';
 import 'cash_report_pdf.dart';
 import 'price_list_screen.dart';
+import '../data/cash_history_repository.dart';
+import '../../../core/utils/date_range.dart';
 
 String _som(num v) => formatMoney(v.toString());
 
@@ -155,11 +157,20 @@ class PaymentsScreen extends ConsumerWidget {
               label: const Text('Новый платёж'),
             )
           : null,
+      // Тело кассы НЕ заворачивается целиком в загрузку списка платежей.
+      //
+      // Раньше заворачивалось, и сбой одного запроса — хоть транзиентный, пока
+      // строится индекс, — превращал ВЕСЬ экран в «Операция невозможна…» с
+      // кнопкой «Повторить»: исчезали и смена, и кнопки открытия/закрытия, и
+      // незакрытые смены прошлых дней. Теперь смена управляется всегда, а
+      // ошибка списка показывается на месте списка.
       body: SafeArea(
-        child: AsyncValueWidget<List<Payment>>(
-          value: payments,
-          onRetry: () => ref.invalidate(todayPaymentsProvider),
-          builder: (items) {
+        child: Builder(
+          builder: (context) {
+            final items = payments.valueOrNull ?? const <Payment>[];
+            final stale =
+                ref.watch(staleOpenShiftsProvider).valueOrNull ??
+                const <CashShift>[];
             // ЕДИНЫЙ расчёт кассы (см. CashSummary): экран, дневной отчёт,
             // сверка смены и дашборд считают по одной и той же формуле, а в
             // денежный ящик попадают только наличные операции.
@@ -180,9 +191,19 @@ class PaymentsScreen extends ConsumerWidget {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
+                        // Незакрытые смены прошлых дней — ПЕРВЫМИ: пока они
+                        // висят, деньги тех дней не сверены, а открыть новую
+                        // смену поверх них система не даст.
+                        for (final st in stale)
+                          _StaleShiftCard(
+                            shift: st,
+                            canManage: canCreate,
+                            onClose: () => _closeStaleShift(context, ref, st),
+                          ),
                         _ShiftBar(
                           shift: shift,
                           canManage: canCreate,
+                          blockedBy: stale.isEmpty ? null : stale.first,
                           onOpen: () => _openShift(context, ref),
                           onWithdraw: () => _withdraw(context, ref),
                           onExpense: () => _addExpense(context, ref),
@@ -194,15 +215,31 @@ class PaymentsScreen extends ConsumerWidget {
                           ),
                         ),
                         const SizedBox(height: 16),
-                        _Report(
-                          summary: summary,
-                          expenses: expenses,
-                          payments: items,
-                        ),
+                        if (payments.hasError)
+                          _InlineError(
+                            text:
+                                'Платежи за сегодня не загрузились: '
+                                '${friendlyError(payments.error!)}',
+                            onRetry: () =>
+                                ref.invalidate(todayPaymentsProvider),
+                          )
+                        else if (!payments.hasValue)
+                          const Padding(
+                            padding: EdgeInsets.symmetric(vertical: 24),
+                            child: Center(child: CircularProgressIndicator()),
+                          )
+                        else
+                          _Report(
+                            summary: summary,
+                            expenses: expenses,
+                            payments: items,
+                          ),
                         const SizedBox(height: 16),
                         const _SectionTitle('Платежи за сегодня'),
                         const SizedBox(height: 8),
-                        if (items.isEmpty)
+                        // «Платежей не было» — только когда список
+                        // действительно загружен. Пустота при сбое — не ноль.
+                        if (payments.hasValue && items.isEmpty)
                           const Padding(
                             padding: EdgeInsets.symmetric(vertical: 28),
                             child: Center(
@@ -256,6 +293,14 @@ class PaymentsScreen extends ConsumerWidget {
   /// сегодня — так наличные не «рвутся» между сменами. Кассир может исправить
   /// значение, если деньги инкассировали между сменами.
   Future<void> _openShift(BuildContext context, WidgetRef ref) async {
+    final stale =
+        ref.read(staleOpenShiftsProvider).valueOrNull ?? const <CashShift>[];
+    if (stale.isNotEmpty) {
+      // Кнопка в этом состоянии и так ведёт к закрытию, но защищаемся: смену
+      // поверх незакрытой открывать нельзя — сверка обеих развалится.
+      await _closeStaleShift(context, ref, stale.first);
+      return;
+    }
     num? carriedOver;
     try {
       carriedOver = await ref
@@ -320,6 +365,86 @@ class PaymentsScreen extends ConsumerWidget {
       ),
       missing: missing,
     );
+  }
+
+  /// Закрывает смену ПРОШЛОГО дня.
+  ///
+  /// Ожидаемая сумма считается по движениям ИМЕННО ЭТОЙ смены — строго по
+  /// `shift_id`, за дни от её открытия до сегодня, — а не по сегодняшним
+  /// данным экрана: те о ней не знают ничего. Порядок для кассира обычный:
+  /// пересчитать деньги в ящике (ночью они никуда не делись) и ввести факт.
+  /// Пересчитанная сумма станет подсказкой остатка на начало новой смены.
+  Future<void> _closeStaleShift(
+    BuildContext context,
+    WidgetRef ref,
+    CashShift shift,
+  ) async {
+    final today = DateTime.now();
+    final from = DateTime.tryParse(shift.day) ?? today;
+    final CashHistory history;
+    try {
+      history = await ref.read(
+        cashHistoryProvider(DateRange(from, today)).future,
+      );
+    } catch (e) {
+      if (context.mounted) _snack(context, friendlyError(e), error: true);
+      return;
+    }
+    // Отказ при неполных данных: разница пишется в документ смены навсегда,
+    // и недостача по неполной выборке стала бы претензией к кассиру.
+    if (!history.isComplete) {
+      if (context.mounted) {
+        _snack(
+          context,
+          'Прочитано не всё (${history.truncated.join(', ')}) — ожидаемую '
+          'сумму смены посчитать нельзя. Обратитесь к администратору.',
+          error: true,
+        );
+      }
+      return;
+    }
+    final summary = CashSummary.forShift(
+      shift: shift,
+      payments: history.payments,
+      refunds: history.refunds,
+      withdrawals: history.withdrawals,
+      expenses: history.expenses,
+    );
+    final gap = findFiscalGaps(history.payments, shiftId: shift.id);
+    if (!context.mounted) return;
+    final result = await showDialog<({num counted, String? reason})>(
+      context: context,
+      builder: (_) => _CloseShiftDialog(
+        expected: summary.inDrawer,
+        gap: gap,
+        title: 'Закрыть смену за ${_dmyIso(shift.day)}',
+      ),
+    );
+    if (result == null) return;
+    try {
+      await ref
+          .read(cashRepositoryProvider)
+          .closeShift(
+            shift.id,
+            result.counted,
+            expectedAmount: summary.inDrawer,
+            fiscalGapCount: gap.missingCount,
+            fiscalGapReason: result.reason,
+          );
+      if (context.mounted) {
+        final diff = result.counted - summary.inDrawer;
+        _snack(
+          context,
+          diff == 0
+              ? 'Смена за ${_dmyIso(shift.day)} закрыта. Касса сходится.'
+              : 'Смена за ${_dmyIso(shift.day)} закрыта. '
+                    '${diff > 0 ? 'Излишек' : 'Недостача'} '
+                    '${_som(diff.abs())}.',
+        );
+      }
+    } catch (e) {
+      if (context.mounted) _snack(context, friendlyError(e), error: true);
+    }
   }
 
   /// Закрыть смену: показать ожидаемую сумму, ввести факт, показать разницу.
@@ -1245,6 +1370,104 @@ class _SectionTitle extends StatelessWidget {
 
 /// Строка статуса смены + управление кассой (открыть / изъять / закрыть).
 /// Действия видны только при праве `payments.create` ([canManage]).
+/// Незакрытая смена прошлого дня.
+///
+/// Красная, потому что это не настройка, а несведённые деньги: пока смена
+/// висит, ни недостачи, ни излишка за тот день никто не знает.
+class _StaleShiftCard extends StatelessWidget {
+  const _StaleShiftCard({
+    required this.shift,
+    required this.canManage,
+    required this.onClose,
+  });
+
+  final CashShift shift;
+  final bool canManage;
+  final VoidCallback onClose;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.only(bottom: 12),
+    child: Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: AppColors.redBg,
+        borderRadius: BorderRadius.circular(AppColors.rField),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.warning_amber_rounded, color: AppColors.red),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Смена за ${_dmyShort(shift.day)} не закрыта',
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w800,
+                    color: AppColors.red,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  'открыта ${_fmtTime(shift.openedAt)} · старт '
+                  '${_som(shift.openingAmount)}. Деньги этой смены не '
+                  'сверены. Пересчитайте кассу и закройте её — после этого '
+                  'можно открыть смену на сегодня.',
+                  style: const TextStyle(fontSize: 12.5, color: AppColors.red),
+                ),
+              ],
+            ),
+          ),
+          if (canManage) ...[
+            const SizedBox(width: 10),
+            FilledButton(
+              onPressed: onClose,
+              style: FilledButton.styleFrom(backgroundColor: AppColors.red),
+              child: const Text('Закрыть'),
+            ),
+          ],
+        ],
+      ),
+    ),
+  );
+}
+
+/// Ошибка части экрана — на месте этой части, а не вместо всего экрана.
+class _InlineError extends StatelessWidget {
+  const _InlineError({required this.text, required this.onRetry});
+
+  final String text;
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    padding: const EdgeInsets.all(14),
+    decoration: BoxDecoration(
+      color: AppColors.redBg,
+      borderRadius: BorderRadius.circular(AppColors.rField),
+    ),
+    child: Row(
+      children: [
+        Expanded(
+          child: Text(
+            text,
+            style: const TextStyle(fontSize: 12.5, color: AppColors.red),
+          ),
+        ),
+        TextButton(onPressed: onRetry, child: const Text('Повторить')),
+      ],
+    ),
+  );
+}
+
+/// `2026-11-16` → `16.11`.
+String _dmyShort(String iso) {
+  final p = iso.split('-');
+  return p.length == 3 ? '${p[2]}.${p[1]}' : iso;
+}
+
 class _ShiftBar extends StatelessWidget {
   const _ShiftBar({
     required this.shift,
@@ -1253,10 +1476,14 @@ class _ShiftBar extends StatelessWidget {
     required this.onWithdraw,
     required this.onExpense,
     required this.onClose,
+    this.blockedBy,
   });
 
   final CashShift? shift;
   final bool canManage;
+
+  /// Незакрытая смена прошлого дня, из-за которой новую открыть нельзя.
+  final CashShift? blockedBy;
   final VoidCallback onOpen;
   final VoidCallback onWithdraw;
   final VoidCallback onExpense;
@@ -1273,32 +1500,64 @@ class _ShiftBar extends StatelessWidget {
           children: [
             const Icon(Icons.lock_clock_outlined, color: AppColors.muted),
             const SizedBox(width: 10),
-            const Expanded(
+            Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(
-                    'Смена не открыта',
-                    style: TextStyle(
-                      fontWeight: FontWeight.w700,
-                      color: AppColors.ink,
+                  if (blockedBy != null) ...[
+                    const Text(
+                      'Смена на сегодня не открыта',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w700,
+                        color: AppColors.ink,
+                      ),
                     ),
-                  ),
-                  SizedBox(height: 2),
-                  Text(
-                    'Откройте смену, чтобы вести кассу за день.',
-                    style: TextStyle(fontSize: 12.5, color: AppColors.sub),
-                  ),
+                    const SizedBox(height: 2),
+                    Text(
+                      'Сначала закройте смену за '
+                      '${_dmyShort(blockedBy!.day)} — она выше.',
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        color: AppColors.red,
+                      ),
+                    ),
+                  ] else ...const [
+                    Text(
+                      'Смена не открыта',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w700,
+                        color: AppColors.ink,
+                      ),
+                    ),
+                    SizedBox(height: 2),
+                    Text(
+                      'Откройте смену, чтобы вести кассу за день.',
+                      style: TextStyle(fontSize: 12.5, color: AppColors.sub),
+                    ),
+                  ],
                 ],
               ),
             ),
             if (canManage) ...[
               const SizedBox(width: 10),
-              FilledButton.icon(
-                onPressed: onOpen,
-                icon: const Icon(Icons.play_arrow, size: 18),
-                label: const Text('Открыть смену'),
-              ),
+              // Пока висит незакрытая смена прошлого дня, «Открыть смену»
+              // недоступна, и причина написана на кнопке — неактивная кнопка
+              // без объяснения выглядит поломкой.
+              if (blockedBy == null)
+                FilledButton.icon(
+                  onPressed: onOpen,
+                  icon: const Icon(Icons.play_arrow, size: 18),
+                  label: const Text('Открыть смену'),
+                )
+              else
+                Tooltip(
+                  message:
+                      'Сначала закройте смену за ${_dmyShort(blockedBy!.day)}',
+                  child: const FilledButton(
+                    onPressed: null,
+                    child: Text('Открыть смену'),
+                  ),
+                ),
             ],
           ],
         ),
@@ -1450,9 +1709,17 @@ class _OpenShiftDialogState extends State<_OpenShiftDialog> {
 /// Диалог закрытия смены: показывает ожидаемую сумму, принимает факт и
 /// показывает разницу «вживую». Возвращает пересчитанную сумму ([num]).
 class _CloseShiftDialog extends StatefulWidget {
-  const _CloseShiftDialog({required this.expected, required this.gap});
+  const _CloseShiftDialog({
+    required this.expected,
+    required this.gap,
+    this.title = 'Закрыть смену',
+  });
 
   final num expected;
+
+  /// «Закрыть смену за 16.11» — у смены прошлого дня день назван, чтобы
+  /// кассир понимал, ЧЬИ деньги он сейчас пересчитывает.
+  final String title;
 
   /// Платежи смены без номера чека ККМ. Пустой разрыв — обычное закрытие.
   final FiscalGap gap;
@@ -1489,7 +1756,7 @@ class _CloseShiftDialogState extends State<_CloseShiftDialog> {
     final counted = _countedVal;
     final diff = counted == null ? null : counted - widget.expected;
     return AlertDialog(
-      title: const Text('Закрыть смену'),
+      title: Text(widget.title),
       content: SizedBox(
         width: 340,
         child: Form(

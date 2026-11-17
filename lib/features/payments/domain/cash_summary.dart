@@ -105,6 +105,38 @@ class CashSummary {
   static bool belongsTo(String? docShiftId, String? openShiftId) =>
       openShiftId == null || docShiftId == null || docShiftId == openShiftId;
 
+  /// Сводка ОДНОЙ конкретной смены — для закрытия смены прошлого дня.
+  ///
+  /// Строго по `shift_id`: записи без смены сюда НЕ относятся. В обычной
+  /// сводке они приписываются текущему срезу (так устроена совместимость со
+  /// старыми данными), но для смены, которая висит открытой с прошлой недели,
+  /// это означало бы посчитать в её ожидании чужие деньги.
+  factory CashSummary.forShift({
+    required CashShift shift,
+    required List<Payment> payments,
+    required List<Payment> refunds,
+    required List<CashWithdrawal> withdrawals,
+    required List<CashExpense> expenses,
+  }) => CashSummary.of(
+    shift: shift,
+    payments: [
+      for (final p in payments)
+        if (p.shiftId == shift.id) p,
+    ],
+    refunds: [
+      for (final p in refunds)
+        if ((p.refundShiftId ?? p.shiftId) == shift.id) p,
+    ],
+    withdrawals: [
+      for (final w in withdrawals)
+        if (w.shiftId == shift.id) w,
+    ],
+    expenses: [
+      for (final e in expenses)
+        if (e.shiftId == shift.id) e,
+    ],
+  );
+
   /// Собирает сводку из уже загруженных списков.
   ///
   /// [payments] — платежи, созданные за период; [refunds] — платежи,
@@ -123,8 +155,16 @@ class CashSummary {
     final myPayments = payments
         .where((p) => belongsTo(p.shiftId, shiftId))
         .toList();
+    // Возврат относится к смене, в которой ВЕРНУЛИ деньги, а не к смене
+    // платежа. Раньше фильтр брал `p.shiftId` — смену создания платежа, — и
+    // возврат вчерашнего чека выпадал из сегодняшней сверки: наличные ушли из
+    // ящика, а ожидаемая сумма их не учитывала, и кассиру писали недостачу.
+    //
+    // У старых возвратов поля нет (`null`): `belongsTo` относит их к текущему
+    // срезу. Это честнее прежнего — деньги по ним ушли в день возврата, а
+    // выборка возвратов и так идёт по `refund_day`.
     final myRefunds = refunds
-        .where((p) => belongsTo(p.shiftId, shiftId))
+        .where((p) => belongsTo(p.refundShiftId, shiftId))
         .toList();
     final myWithdrawals = withdrawals.where(
       (w) => belongsTo(w.shiftId, shiftId),
