@@ -12,7 +12,8 @@ import '../../../core/utils/error_messages.dart';
 import '../../../core/utils/server_ack.dart';
 import '../../../core/utils/formatters.dart';
 import '../../../core/utils/input_formatters.dart';
-import '../../../core/widgets/app_shell.dart' show allowedDestinations;
+import '../../../core/widgets/app_shell.dart'
+    show allowedDestinations, kRouteModule;
 import '../../../core/widgets/async_value_widget.dart';
 import '../../../core/widgets/confirm_dialog.dart';
 import '../../../core/widgets/koz_widgets.dart';
@@ -40,20 +41,27 @@ import '../../cabinets/data/cabinets_repository.dart';
 import '../../cabinets/domain/cabinet.dart';
 import '../../visits/domain/visit.dart';
 import '../../visits/presentation/visit_tile.dart';
+import '../../referrals/data/referral_kinds_repository.dart';
+import '../../referrals/domain/referral_kind.dart';
 import '../../../core/utils/error_reporter.dart';
 import '../domain/payment_attempts.dart';
 import '../domain/reception_cash.dart';
+import '../domain/reception_referrals.dart';
 import 'reception_cash_notice.dart';
 
-/// Sentinel-значение выпадашки услуг: «своя услуга» (ввод названия + цены).
-const String _kCustomService = '__custom__';
-
-/// Подпись пункта «своя услуга» в поле выбора услуги.
-const String _kCustomServiceLabel = '+ Своя услуга';
+// «+ Своя услуга» (название и цена, набранные руками на каждого пациента)
+// из Регистратуры УБРАНА — решение владельца. Цена приёма — только из прайса:
+// свободная цена у стойки давала разные суммы за одно и то же, а в отчётах
+// такие строки шли «не разложено по прайсу». Редкие разовые случаи остались
+// в Кассе («Своя» строка платежа). «Свои услуги» — это направление, услуги
+// которого клиника заводит заранее с фиксированной ценой.
 
 /// Значение неактивного пункта-пояснения «в прайсе нет …» (см.
 /// `_filterServices`). Выбрать его нельзя.
 const String _kNoServiceMatch = '__no_match__';
+
+/// Значение неактивного заголовка группы «Без направления» в меню услуг.
+const String _kGroupUnassigned = '__group_unassigned__';
 
 /// Экран кассы — туда ведёт «касса закрыта»: там открывают смену.
 const String _kCashRoute = '/payments';
@@ -63,8 +71,12 @@ const String _kCashRoute = '/payments';
 ///
 /// Форма заводит пациента (дедуп по телефону через
 /// [PatientsRepository.findAllByPhone]) и создаёт приём в статусе
-/// `awaiting_payment` с выбранной услугой (из прайса [activeServicesProvider]
-/// или своей). Список «Сегодня» ([todayVisitsProvider]) показывает приёмы со
+/// `awaiting_payment`: сначала направление (справочник клиники
+/// [activeReferralKindsProvider]), потом услуга ЭТОГО направления с
+/// фиксированной ценой из прайса [activeServicesProvider]. У клиники с
+/// настройкой «Оплата при регистрации» ([payAtRegistrationProvider]) платный
+/// приём оплачивается тем же нажатием — без окна подтверждения (см.
+/// [_payAtRegistration]). Список «Сегодня» ([todayVisitsProvider]) показывает приёмы со
 /// статусом и действиями по стадии: «Оплатить» (инкассация прямо здесь —
 /// платёж и отметка «оплачен» ОДНИМ пакетом [PaymentsRepository.create] с
 /// `visitId`; после оплаты снэк предлагает перейти на профильный экран
@@ -82,7 +94,8 @@ const String _kCashRoute = '/payments';
 ///
 /// Встроенные функции других модулей клиники видны, только пока модуль
 /// подключён: оплата, окно оплаты после регистрации и чек — «Касса»;
-/// «Вызвать» — «Кабинеты»; направления «Анализы»/«Фиброскан» — их разделы.
+/// «Вызвать» — «Кабинеты»; направление с разделом
+/// ([ReferralKind.targetModule], например «Фиброскан») — его раздел.
 /// Выключенный модуль закрыт и в firestore.rules: кнопка, оставленная на
 /// экране, падала бы на отказе правил. Без кассы регистратура только
 /// регистрирует и вызывает — см. [VisitTile.paymentsOn].
@@ -114,10 +127,6 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
   final _middleName = TextEditingController();
   final _phone = TextEditingController();
   final _note = TextEditingController();
-
-  /// Поля «своей услуги» (когда в выпадашке выбран [_kCustomService]).
-  final _customServiceName = TextEditingController();
-  final _customServicePrice = TextEditingController();
 
   /// Фокусы полей формы: регистрация идёт с клавиатуры, Enter ведёт по полям
   /// по порядку, а Enter в «Телефоне» регистрирует. Раньше цепочка обрывалась
@@ -168,10 +177,19 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
   /// Текст ошибки под полем даты рождения (показывается при пустом значении).
   String? _birthDateError;
 
+  /// Ключ выбранного направления ([ReferralKind.key]).
   String? _referral;
 
-  /// id выбранной услуги прайса, либо [_kCustomService] для своей услуги.
+  /// id выбранной услуги прайса.
   String? _serviceId;
+
+  /// Способ оплаты в форме «Оплата при регистрации». `null` — последний
+  /// способ этой сессии ([lastPayMethodProvider]), как в окне оплаты.
+  String? _payMethod;
+
+  /// Исполнитель услуги в форме «Оплата при регистрации» (необязателен —
+  /// то же поле «Кто оказал услугу», что в окне оплаты).
+  String? _payPerformerId;
 
   /// Счётчик сбросов формы: меняет ключ выпадашек (направление, услуга), чтобы
   /// после регистрации они визуально очистились (DropdownButtonFormField хранит
@@ -298,8 +316,6 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
       _middleName,
       _phone,
       _note,
-      _customServiceName,
-      _customServicePrice,
       _serviceText,
       _overrideReason,
     ]) {
@@ -331,29 +347,57 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
   bool get _keyboardDesk =>
       MediaQuery.sizeOf(context).width >= _kKeyboardDeskWidth;
 
+  /// Выбранная услуга прайса или `null` (не выбрана / пропала из прайса).
+  ServiceItem? _selectedService(List<ServiceItem> catalog) {
+    final id = _serviceId;
+    if (id == null) return null;
+    for (final s in catalog) {
+      if (s.id == id) return s;
+    }
+    return null;
+  }
+
   /// Определяет выбранную услугу (id прайса + имя + цену) из состояния формы.
   ///
-  /// id — `null` для «своей услуги» (ручной ввод): такой строке нечего
-  /// сопоставить в прайсе, и в аналитике она честно останется без ссылки.
-  /// Возвращает `(null, null, null)`, если услуга не выбрана/не валидна.
+  /// Возвращает `(null, null, null)`, если услуга не выбрана. Цена — только
+  /// из прайса: ввести свою у стойки больше нельзя (см. начало файла).
   (String?, String?, num?) _resolveService(List<ServiceItem> catalog) {
-    final id = _serviceId;
-    if (id == null) return (null, null, null);
-    if (id == _kCustomService) {
-      final name = _customServiceName.text.trim();
-      final price = num.tryParse(
-        _customServicePrice.text.trim().replaceAll(',', '.'),
-      );
-      return (
-        null,
-        name.isEmpty ? null : name,
-        (price != null && price > 0) ? price : null,
-      );
+    final s = _selectedService(catalog);
+    if (s == null) return (null, null, null);
+    return (s.id, s.name, s.price);
+  }
+
+  /// Как поступить с оплатой приёма с ценой [price] — по настройке клиники,
+  /// модулю «Касса» и праву сотрудника (см. [registrationPayment]).
+  RegistrationPayment _paymentModeFor(num? price) => registrationPayment(
+    payAtRegistration: ref.read(payAtRegistrationProvider),
+    paymentsOn: ref.read(moduleOnProvider(kModPayments)),
+    canPay: _canPayFor(ref.read(authControllerProvider).user),
+    servicePrice: price,
+  );
+
+  /// Проверка направления перед регистрацией: `null` — всё в порядке.
+  ///
+  /// Обязательность самого поля проверяет валидатор выпадашки (оно
+  /// обязательно, пока у клиники есть хоть одно направление). Здесь — то,
+  /// чего валидатор не видит: справочник не загрузился. Регистрировать «без
+  /// направления» по догадке нельзя: пустой список и незагруженный — разные
+  /// вещи, и во втором случае направление у клиники, скорее всего, есть.
+  /// Есть ли у клиники направление, которое можно выбрать в этой форме
+  /// (тот же расчёт, что строит поле «Направление» в [_formCard]).
+  bool _referralsSelectable() => selectableReferralKinds(
+    ref.read(activeReferralKindsProvider).valueOrNull ?? const <ReferralKind>[],
+    (m) => ref.read(moduleOnProvider(m)),
+  ).isNotEmpty;
+
+  String? _validateReferralCatalog() {
+    final kinds = ref.read(activeReferralKindsProvider);
+    if (kinds.hasValue) return null;
+    if (kinds.hasError) {
+      return 'Список направлений не загрузился — нажмите «Повторить» у поля '
+          '«Направление»';
     }
-    for (final s in catalog) {
-      if (s.id == id) return (s.id, s.name, s.price);
-    }
-    return (null, null, null);
+    return 'Список направлений ещё загружается — подождите секунду';
   }
 
   Future<void> _save() async {
@@ -364,6 +408,11 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
     if (form == null) return;
     final existing = _existingPatient;
     final formOk = form.validate();
+    final referralErr = _validateReferralCatalog();
+    if (referralErr != null) {
+      setState(() => _error = referralErr);
+      return;
+    }
     // Дата рождения — обязательна ТОЛЬКО при регистрации нового пациента; для
     // существующей карты идентичность (и дата) уже есть. Диапазон пикера
     // гарантирует реализм (не в будущем, возраст ~120), поэтому в новой ветке
@@ -408,6 +457,21 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
       setState(() => _error = kReceptionRegistrationClosed);
       return;
     }
+    // Оплата при регистрации решается В МОМЕНТ НАЖАТИЯ, вместе с выбором
+    // способа: форма уже показала способ и кнопку «Зарегистрировать и
+    // оплатить», и проводим ровно то, что регистратор видел.
+    final payMode = _paymentModeFor(servicePrice);
+    final payChoice = payMode == RegistrationPayment.payNow
+        ? _formPayChoice()
+        : null;
+    if (payMode == RegistrationPayment.payNow && _busyId != null) {
+      // С другим приёмом очереди сейчас идёт оплата или открыто его окно.
+      // Записать и сразу оплатить этот значило бы вести два платежа через
+      // один слот [_busyId] — поэтому ждём, а не заводим приём, который
+      // «оплатится» мимо слота.
+      _slotBusy();
+      return;
+    }
     String? overrideReason;
     if (gate == ReceptionCashGate.needsOverride) {
       final reasonError = validateCashOverrideReason(_overrideReason.text);
@@ -418,23 +482,40 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
       final reason = _overrideReason.text.trim();
       // Подтверждение — отдельным окном: исключение попадает в журнал, его
       // разбирает руководитель, и случайный Enter в форме не должен его
-      // проводить.
+      // проводить. При оплате при регистрации это то же окно (запись при
+      // закрытой кассе спрашивалась и раньше), а не второе — подтверждения
+      // самой оплаты нет.
+      final payNow = payMode == RegistrationPayment.payNow;
       final ok = await _modal(
         () => confirmDialog(
           context,
-          title: 'Записать при закрытой кассе?',
-          message:
-              'Смена кассы не открыта. Приём будет записан как исключение с '
-              'причиной «$reason» — она попадёт в приём и в журнал действий. '
-              'Оплатить его можно будет после открытия смены или тоже '
-              'исключением.',
-          confirmLabel: 'Записать исключением',
+          title: payNow
+              ? 'Записать и оплатить при закрытой кассе?'
+              : 'Записать при закрытой кассе?',
+          message: payNow
+              ? 'Смена кассы не открыта. Приём будет записан и оплачен как '
+                    'исключение с причиной «$reason» — она попадёт в приём, '
+                    'в платёж и в журнал действий.'
+              : 'Смена кассы не открыта. Приём будет записан как исключение '
+                    'с причиной «$reason» — она попадёт в приём и в журнал '
+                    'действий. Оплатить его можно будет после открытия смены '
+                    'или тоже исключением.',
+          confirmLabel: payNow
+              ? 'Записать и оплатить исключением'
+              : 'Записать исключением',
           danger: false,
         ),
       );
       if (!ok || !mounted) return;
       overrideReason = reason;
     }
+    // Снимок названия направления — то, что регистратор видел в выпадашке
+    // (активный список), затем полный справочник: переименование
+    // направления потом не переписывает этот приём.
+    final referralName = referralNameFor(_referral, <ReferralKind>[
+      ...?ref.read(activeReferralKindsProvider).valueOrNull,
+      ...?ref.read(allReferralKindsProvider).valueOrNull?.kinds,
+    ]);
 
     setState(() {
       _saving = true;
@@ -492,6 +573,7 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
             birthYear: patient.birthYear,
             phone: patient.phone,
             referral: _referral,
+            referralName: referralName,
             serviceId: serviceId,
             serviceName: serviceName,
             servicePrice: servicePrice,
@@ -529,6 +611,22 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
         wasExisting
             ? '$ticket создан'
             : 'Пациент зарегистрирован. $ticket создан',
+      );
+    } else if (payMode == RegistrationPayment.payNow && payChoice != null) {
+      await _payAtRegistration(
+        created,
+        payChoice,
+        overrideReason: overrideReason,
+        ticket: ticket,
+      );
+    } else if (payMode == RegistrationPayment.byCashier) {
+      // Клиника работает «оплата при регистрации», но у этого сотрудника нет
+      // права принимать деньги: приём записан, оплату проведёт кассир.
+      _snack(
+        wasExisting
+            ? '$ticket создан — ждёт оплаты, $kPaymentByCashier'
+            : 'Пациент зарегистрирован. $ticket создан — ждёт оплаты, '
+                  '$kPaymentByCashier',
       );
     } else if (!_canPayFor(ref.read(authControllerProvider).user)) {
       _snack(
@@ -584,9 +682,13 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
   /// другое.
   ///
   /// [required] — есть ли у клиники «Касса». Услуга в приёме — то, за что
-  /// пациент платит здесь же; без кассы платить в системе не за что, а прайс
-  /// правят в Кассе, и без неё его не завести вовсе. Обязательное поле
-  /// заставляло бы на каждого пациента выдумывать «свою услугу» с ценой.
+  /// пациент платит здесь же; без кассы платить в системе не за что.
+  /// Обязательное поле заставляло бы без кассы заводить прайс ради одной
+  /// регистрации.
+  ///
+  /// Услуга без цены ([ServiceItem.price] == `null`) в меню неактивна, но
+  /// могла остаться выбранной, если цену стёрли, пока форма открыта: такой
+  /// приём ушёл бы бесплатным мимо кассы — «цены нет» не значит «0 сом».
   String? _validateService(
     List<ServiceItem> catalog, {
     required bool required,
@@ -600,11 +702,20 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
           ? null
           : 'Выберите услугу из списка или очистите поле';
     }
-    final label = id == _kCustomService
-        ? _kCustomServiceLabel
-        : catalog.where((s) => s.id == id).map(_serviceLabel).firstOrNull;
-    if (label == null) return 'Услуги нет в прайсе — выберите заново';
-    if (_serviceText.text.trim() != label.trim()) {
+    final s = _selectedService(catalog);
+    if (s == null) return 'Услуги нет в прайсе — выберите заново';
+    if (!s.hasPrice) {
+      return 'У услуги $kServiceNoPrice — выберите другую или задайте цену '
+          'в «Направления и услуги»';
+    }
+    // Без выбираемых направлений список показывает весь прайс — и услуга с
+    // направлением тоже годится: раньше проверка отвергала её, а поля
+    // «Направление», чтобы это исправить, на экране нет — запись вставала.
+    if ((_referral != null || _referralsSelectable()) &&
+        !serviceFitsReferral(s, _referral)) {
+      return 'Услуга не относится к выбранному направлению — выберите заново';
+    }
+    if (_serviceText.text.trim() != _serviceLabel(s).trim()) {
       return 'Выберите услугу из списка';
     }
     return null;
@@ -829,6 +940,139 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
       if (choice == null && mounted) setState(() => _busyId = null);
     }
     if (choice == null || !mounted) return false;
+    await _charge(v, choice);
+    return true;
+  }
+
+  /// Способ и исполнитель из формы «Оплата при регистрации» — то же, что
+  /// окно оплаты спросило бы у плитки.
+  _PayChoice _formPayChoice() {
+    final last = ref.read(lastPayMethodProvider);
+    final picked = _payMethod ?? last;
+    final method = kPayMethods.contains(picked) ? picked : kPayCash;
+    final specialists =
+        ref.read(specialistsProvider).valueOrNull ?? const <StaffMember>[];
+    final performer = specialists
+        .where((sp) => sp.uid == _payPerformerId)
+        .firstOrNull;
+    return _PayChoice(
+      method: method,
+      performerId: performer?.uid,
+      performerName: performer?.fullName,
+    );
+  }
+
+  /// «Зарегистрировать и оплатить»: оплата только что записанного приёма
+  /// [v] — тем же путём, что «Оплатить» на плитке ([_charge]: тот же вызов
+  /// репозитория, тот же id попытки, те же ветки «подтверждено / в очереди
+  /// без связи / отклонено позже»), но БЕЗ окна подтверждения: способ и
+  /// исполнитель уже выбраны в форме, сумма — на кнопке.
+  ///
+  /// Если оплата не прошла, приём НЕ теряется: он записан и ждёт оплаты в
+  /// очереди — так и говорим (см. [registrationPaymentFailedText]), чтобы
+  /// регистратор не завёл пациента второй раз, а принял оплату с плитки.
+  ///
+  /// Проверки «нет ли уже оплаты» (приёмы старого потока) здесь нет: приём
+  /// создан этим же нажатием, платежей у него быть не может.
+  Future<void> _payAtRegistration(
+    Visit v,
+    _PayChoice choice, {
+    required String? overrideReason,
+    required String ticket,
+  }) async {
+    void waiting(String reason) => setState(
+      () => _error = registrationPaymentFailedText(
+        queueNumber: v.queueNumber,
+        reason: reason,
+      ),
+    );
+    if (!mounted) return;
+    if (_busyId != null || _modalDepth > 0) {
+      // Пока записывали, в очереди открыли окно или начали другой платёж:
+      // проводить этот поверх значило бы вести два платежа через один слот.
+      waiting('в это время шла операция с другим приёмом очереди');
+      return;
+    }
+    final price = v.servicePrice ?? 0;
+    if (price <= 0) {
+      waiting('у приёма не указана цена услуги');
+      return;
+    }
+    final gate = paymentGate(ref.read(cashAvailabilityProvider));
+    if (gate == ReceptionCashGate.blocked) {
+      waiting('касса закрылась, пока шла запись');
+      return;
+    }
+    if (gate == ReceptionCashGate.needsOverride && overrideReason == null) {
+      // Касса закрылась между проверкой формы и оплатой: исключение требует
+      // причины, а её регистратор не давал — придумывать за него нельзя.
+      waiting(
+        'касса закрылась, пока шла запись; оплата теперь возможна только '
+        'исключением с причиной',
+      );
+      return;
+    }
+    setState(() {
+      _busyId = v.id;
+      _saving = true;
+    });
+    try {
+      await _charge(
+        v,
+        _PayChoice(
+          method: choice.method,
+          performerId: choice.performerId,
+          performerName: choice.performerName,
+          overrideReason: gate == ReceptionCashGate.needsOverride
+              ? overrideReason
+              : null,
+        ),
+        registeredTicket: ticket,
+        // Индикатор на кнопке — только пока идёт запись платежа: окно «Чек»
+        // поверх крутящейся кнопки выглядело бы как недоделанная оплата.
+        onSettled: () {
+          if (mounted) setState(() => _saving = false);
+        },
+      );
+    } finally {
+      if (mounted && _saving) setState(() => _saving = false);
+    }
+  }
+
+  /// Проводит оплату приёма [v] выбранным [choice] — ОДНИМ пакетом с
+  /// отметкой «оплачен» — и сообщает итог. Слот [_busyId] уже занят
+  /// вызывающим; здесь он освобождается.
+  ///
+  /// Общий путь кнопки «Оплатить» плитки и «Зарегистрировать и оплатить».
+  /// Раньше путь был один, внутри [_pay]; оплата при регистрации, написанная
+  /// отдельной копией, разошлась бы с ним в первой же правке (id попытки,
+  /// офлайн-очередь, отказ сервера позже).
+  ///
+  /// [registeredTicket] — «Приём № N», если оплата идёт сразу после
+  /// регистрации: тогда сбой сказан в форме словами «приём записан и ждёт
+  /// оплаты», а не всплывашкой, которая уедет раньше, чем её прочтут.
+  /// [onSettled] — запись платежа закончилась (принята, ушла в очередь или
+  /// отклонена), до любых окон.
+  Future<void> _charge(
+    Visit v,
+    _PayChoice choice, {
+    String? registeredTicket,
+    VoidCallback? onSettled,
+  }) async {
+    final price = v.servicePrice ?? 0;
+    void failed(String reason) {
+      if (!mounted) return;
+      if (registeredTicket != null) {
+        setState(
+          () => _error = registrationPaymentFailedText(
+            queueNumber: v.queueNumber,
+            reason: reason,
+          ),
+        );
+      } else {
+        _snack(reason, error: true);
+      }
+    }
 
     // Всё, что понадобится после ожидания записи, берём ДО него. Пока платёж
     // уходит, кассир может открыть другой раздел, и `ref` закрытого экрана
@@ -870,6 +1114,7 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
         // плитки и сказать, что деньги уже взяты (см. _queuedPaymentRejected).
         onRejectedLater: (_) => _queuedPaymentRejected(v, price),
       );
+      onSettled?.call();
       // Оплата подтверждена: следующая оплата этого приёма (после возврата)
       // — уже новая попытка с новым id.
       _payAttempts.finish(v.id);
@@ -900,7 +1145,7 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
       // очередь пропадала из виду, наполовину введённый следующий пациент
       // терялся, а на новом экране пациент даже не был подставлен. Теперь
       // переход — по кнопке в снэке, и пациент передаётся туда намерением.
-      if (mounted) _paidSnack(v);
+      if (mounted) _paidSnack(v, registeredTicket: registeredTicket);
     } on WriteNotConfirmed catch (e) {
       // Третий путь оплаты. В кассе и в задолженностях это предупреждение уже
       // показывается диалогом, а здесь оставалось всплывашкой — она уедет
@@ -910,11 +1155,12 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
       // Отметку приёма отдельно больше не ставим: она в ТОМ ЖЕ пакете, что и
       // платёж, и уйдёт вместе с ним. Раньше её приходилось досылать вслед
       // отдельной записью, и без неё приём навсегда оставался «ждёт оплаты».
+      onSettled?.call();
       container.invalidate(todayVisitsProvider);
       // Платёж уже в очереди и уйдёт сам — способ выбран осознанно,
       // запоминаем его так же, как при подтверждённой оплате.
       container.read(lastPayMethodProvider.notifier).state = choice.method;
-      if (!mounted) return true;
+      if (!mounted) return;
       // Блокируем ЭТОТ приём, а не кассу целиком: раньше один обрыв связи
       // выключал оплату для всех приёмов до перезапуска приложения.
       setState(() => _queuedOffline.add(v.id));
@@ -937,20 +1183,25 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
         ),
       );
     } on PaymentException catch (e) {
+      onSettled?.call();
       // Смену закрыли между открытием окна и проведением — тот же ответ,
       // что и у кнопки: куда идти, а не «ошибка».
-      if (!mounted) return true;
+      if (!mounted) return;
       if (e.message == kNoShiftMessage) {
-        _cashClosedSnack();
+        if (registeredTicket != null) {
+          failed(kReceptionCashClosed);
+        } else {
+          _cashClosedSnack();
+        }
       } else {
-        _snack(e.message, error: true);
+        failed(e.message);
       }
     } catch (e) {
-      if (mounted) _snack(friendlyError(e), error: true);
+      onSettled?.call();
+      failed(friendlyError(e));
     } finally {
       if (mounted) setState(() => _busyId = null);
     }
-    return true;
   }
 
   /// Платёж приёма [v], ушедший в очередь без связи, сервер ПОЗЖЕ отклонил.
@@ -1078,13 +1329,27 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
 
   /// Снэк «Оплата проведена» с переходом на профильный экран — по желанию.
   ///
+  /// Раздел — из справочника направлений клиники
+  /// ([ReferralKind.targetModule], см. [referralTargetRoute]). Раньше это был
+  /// `switch` по двум зашитым ключам, и направление, заведённое клиникой,
+  /// не могло вести никуда.
+  ///
   /// Кнопка «К анализам»/«К фиброскану» есть, только если этот экран
   /// пользователю доступен (права ∧ модули клиники — тот же список, что в
   /// меню): иначе кнопка вела бы на экран, откуда роутер выкинет обратно.
   /// Пациент передаётся через [analysesPrefillProvider] /
   /// [fibroscanPrefillProvider], а не параметром адреса.
-  void _paidSnack(Visit v) {
-    final route = _routeForReferral(v.referral);
+  ///
+  /// [registeredTicket] — оплата прошла сразу при регистрации: снэк говорит
+  /// и о записи, и об оплате.
+  void _paidSnack(Visit v, {String? registeredTicket}) {
+    final route = referralTargetRoute(
+      v.referral,
+      ref.read(allReferralKindsProvider).valueOrNull?.kinds ??
+          ref.read(activeReferralKindsProvider).valueOrNull ??
+          const <ReferralKind>[],
+      routeModules: kRouteModule,
+    );
     final user = ref.read(authControllerProvider).user;
     final modules = ref.read(currentClinicProvider).valueOrNull?.modules;
     final reachable =
@@ -1096,12 +1361,20 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
       // нажатию экран мог уже смениться — ни context, ни ref этого State
       // тогда трогать нельзя.
       final router = GoRouter.of(context);
-      final intent = route == '/analyses'
-          ? ref.read(analysesPrefillProvider.notifier)
-          : ref.read(fibroscanPrefillProvider.notifier);
+      // Принять пациента «по намерению» умеют только эти два экрана; на
+      // любой другой раздел — просто переход, без подстановки.
+      final intent = switch (route) {
+        '/analyses' => ref.read(analysesPrefillProvider.notifier),
+        '/fibroscan' => ref.read(fibroscanPrefillProvider.notifier),
+        _ => null,
+      };
       final patientId = v.patientId;
       action = SnackBarAction(
-        label: route == '/analyses' ? 'К анализам' : 'К фиброскану',
+        label: switch (route) {
+          '/analyses' => 'К анализам',
+          '/fibroscan' => 'К фиброскану',
+          _ => 'В раздел',
+        },
         onPressed: () {
           // Этот экран уже открыт: кассир успел перейти по меню, пока снэк
           // висел. go() на тот же адрес экран не пересоздаёт, и записанное
@@ -1112,7 +1385,7 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
           if (router.routerDelegate.currentConfiguration.uri.path == route) {
             return;
           }
-          if (patientId != null && patientId.isNotEmpty) {
+          if (intent != null && patientId != null && patientId.isNotEmpty) {
             intent.state = patientId;
           }
           router.go(route);
@@ -1121,7 +1394,11 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
     }
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: const Text('Оплата проведена'),
+        content: Text(
+          registeredTicket == null
+              ? 'Оплата проведена'
+              : '$registeredTicket записан и оплачен',
+        ),
         duration: Duration(seconds: action == null ? 4 : 6),
         // Снэк с кнопкой по умолчанию висит до закрытия руками — здесь он
         // должен уйти сам и не заслонять очередь.
@@ -1501,23 +1778,14 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
     if (ok && mounted) ref.invalidate(todayVisitsProvider);
   }
 
-  /// Профильный экран специалиста по направлению приёма (`null` — нет экрана,
-  /// напр. консультация).
-  static String? _routeForReferral(String? referral) {
-    switch (referral) {
-      case kReferralFibroscan:
-        return '/fibroscan';
-      case kReferralAnalyses:
-        return '/analyses';
-      default:
-        return null;
-    }
-  }
-
   void _resetForm() {
     setState(() {
       _referral = null;
       _serviceId = null;
+      // Способ оплаты — снова «последний в сессии» ([lastPayMethodProvider]
+      // его уже запомнил), исполнитель — заново для следующего пациента.
+      _payMethod = null;
+      _payPerformerId = null;
       _error = null;
       _birthDate = null;
       _birthDateError = null;
@@ -1531,8 +1799,6 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
       _middleName,
       _phone,
       _note,
-      _customServiceName,
-      _customServicePrice,
       _serviceText,
       // Причина исключения — решение про ЭТОТ приём; следующему пациенту
       // она не переходит.
@@ -1559,10 +1825,6 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
     // очередь строятся внутри LayoutBuilder, уже после build.
     final paymentsOn = ref.watch(moduleOnProvider(kModPayments));
     final cabinetsOn = ref.watch(moduleOnProvider(kModCabinets));
-    final referralOn = <String, bool>{
-      kReferralAnalyses: ref.watch(moduleOnProvider(kModAnalyses)),
-      kReferralFibroscan: ref.watch(moduleOnProvider(kModFibroscan)),
-    };
     final canPay = paymentsOn && _canPayFor(user);
     // Повторная печать чека оплаченного приёма: платёж читается с сервера,
     // а читать платежи правила дают по `payments.read`.
@@ -1620,7 +1882,6 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
             if (!canCreate) return _scrollPage(list);
             final form = _formCard(
               paymentsOn: paymentsOn,
-              referralOn: referralOn,
               cash: cash,
               onOpenCash: openCash,
             );
@@ -1691,16 +1952,15 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
   /// Приём ещё в работе: ждёт оплаты или оплачен и ждёт специалиста.
   static bool _isActive(Visit v) => v.isAwaitingPayment || v.isPaid;
 
-  /// [referralOn] — подключены ли разделы, куда ведут направления (ключ —
-  /// значение направления). Направления без своего раздела (консультация) в
-  /// [referralOn] не входят и показываются всегда.
+  /// Направления — справочник клиники ([activeReferralKindsProvider]);
+  /// направление с разделом, выключенным у клиники, не предлагается (см.
+  /// [selectableReferralKinds]).
   ///
   /// [cash] — состояние кассы: при закрытой кассе платную запись не
   /// проводим (плашка у кнопки и переход [onOpenCash]), при праве
   /// исключения — спрашиваем причину прямо в форме.
   Widget _formCard({
     required bool paymentsOn,
-    required Map<String, bool> referralOn,
     required CashAvailability cash,
     required VoidCallback? onOpenCash,
   }) {
@@ -1708,6 +1968,23 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
     // В клинике с «Кассой» услуга обязательна и в прайсе всегда дороже нуля,
     // поэтому любая запись здесь — платная: состояние кассы касается каждой.
     final gate = paymentsOn ? paymentGate(cash) : ReceptionCashGate.allowed;
+    final referralKinds = ref.watch(activeReferralKindsProvider);
+    final selectable = selectableReferralKinds(
+      referralKinds.valueOrNull ?? const <ReferralKind>[],
+      (m) => ref.watch(moduleOnProvider(m)),
+    );
+    final catalog =
+        ref.watch(activeServicesProvider).valueOrNull ?? const <ServiceItem>[];
+    final service = _selectedService(catalog);
+    // Оплата при регистрации — по настройке клиники, праву и цене ВЫБРАННОЙ
+    // услуги: пока услуга не выбрана, кнопка — обычное «Зарегистрировать».
+    final payMode = registrationPayment(
+      payAtRegistration: ref.watch(payAtRegistrationProvider),
+      paymentsOn: paymentsOn,
+      canPay: _canPayFor(ref.watch(authControllerProvider).user),
+      servicePrice: service?.price,
+    );
+    final payNow = payMode == RegistrationPayment.payNow;
     return AppCard(
       child: Form(
         key: _formKey,
@@ -1845,29 +2122,23 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
               ),
             ],
             const SizedBox(height: 12),
-            DropdownButtonFormField<String>(
-              key: ValueKey('referral_$_formGen'),
-              initialValue: _referral,
-              isExpanded: true,
-              decoration: const InputDecoration(
-                labelText: 'Направление',
-                isDense: true,
-              ),
-              items: [
-                for (final e in kReferralLabels.entries)
-                  // Направление в раздел, которого у клиники нет, отправило бы
-                  // пациента в никуда — в фиброскан клиники без фиброскана.
-                  // Уже выбранное значение оставляем, даже если модуль
-                  // выключили при открытой форме: выпадашка, чьего значения
-                  // нет среди пунктов, падает с ошибкой.
-                  if ((referralOn[e.key] ?? true) || e.key == _referral)
-                    DropdownMenuItem(value: e.key, child: Text(e.value)),
-              ],
-              onChanged: (v) => setState(() => _referral = v),
-              validator: (v) => v == null ? 'Выберите направление' : null,
-            ),
+            _referralField(referralKinds, selectable, catalog),
             const SizedBox(height: 12),
-            _serviceSelector(paymentsOn: paymentsOn),
+            _serviceSelector(
+              paymentsOn: paymentsOn,
+              referralsConfigured: selectable.isNotEmpty,
+            ),
+            if (payNow && service?.price != null) ...[
+              const SizedBox(height: 12),
+              _payAtRegistrationBox(service!.price!),
+            ] else if (payMode == RegistrationPayment.byCashier) ...[
+              const SizedBox(height: 8),
+              const Text(
+                'Оплата при регистрации: у вас нет права принимать оплату — '
+                '$kPaymentByCashier.',
+                style: TextStyle(fontSize: 12.5, color: AppColors.sub),
+              ),
+            ],
             const SizedBox(height: 12),
             TextFormField(
               controller: _note,
@@ -1900,8 +2171,12 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
                   controller: _overrideReason,
                   maxLength: 160,
                   textCapitalization: TextCapitalization.sentences,
-                  decoration: const InputDecoration(
-                    labelText: 'Причина записи при закрытой кассе',
+                  decoration: InputDecoration(
+                    // При оплате при регистрации это одна причина на запись
+                    // и оплату — то же решение того же сотрудника.
+                    labelText: payNow
+                        ? 'Причина записи и оплаты при закрытой кассе'
+                        : 'Причина записи при закрытой кассе',
                     hintText: 'напр. срочный пациент, смену откроют позже',
                     isDense: true,
                   ),
@@ -1920,11 +2195,15 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
               // 375 px не помещалась в кнопку и уходила за край.
               label: gate == ReceptionCashGate.blocked
                   ? kReceptionButtonCashClosed
+                  : payNow
+                  ? kRegisterAndPayLabel
                   : existing == null
                   ? 'Зарегистрировать'
                   : 'Зарегистрировать приём',
               icon: gate == ReceptionCashGate.blocked
                   ? Icons.lock_outline
+                  : payNow
+                  ? Icons.payments_outlined
                   : Icons.save_outlined,
               loading: _saving,
               // Форма строится только при праве visits.create (см. build).
@@ -1996,62 +2275,94 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
   }
 
   /// Подпись услуги в поле выбора: по ней же ищут и сверяют выбор в [_save].
+  ///
+  /// Услуга без цены подписана [kServiceNoPrice], а не «0 сом»: раньше
+  /// битая цена в прайсе читалась как ноль, и приём уходил бесплатным.
   static String _serviceLabel(ServiceItem s) =>
-      '${s.name} · ${formatMoney(s.price.toString())}';
+      '${s.name} · ${_servicePriceText(s)}';
 
-  /// Пункты меню услуг — пересобираются, только когда пришёл новый прайс.
+  static String _servicePriceText(ServiceItem s) {
+    final p = s.price;
+    return p == null ? kServiceNoPrice : formatMoney(p.toString());
+  }
+
+  /// Пункты меню услуг — пересобираются, только когда пришёл новый прайс
+  /// или сменилось направление.
   ///
   /// [DropdownMenu] сбрасывает отфильтрованный список, если получил другой
   /// экземпляр пунктов, а экран перестраивается при каждом обновлении
   /// очереди — без кэша фильтр слетал бы прямо во время набора.
   List<DropdownMenuEntry<String>>? _serviceEntries;
   List<ServiceItem>? _serviceEntriesFor;
+  String? _serviceEntriesReferral;
+  bool? _serviceEntriesConfigured;
 
-  List<DropdownMenuEntry<String>> _entriesFor(List<ServiceItem> catalog) {
-    if (_serviceEntries != null && identical(catalog, _serviceEntriesFor)) {
+  List<DropdownMenuEntry<String>> _entriesFor(
+    List<ServiceItem> catalog,
+    ReceptionServiceGroups groups, {
+    required bool referralsConfigured,
+  }) {
+    if (_serviceEntries != null &&
+        identical(catalog, _serviceEntriesFor) &&
+        _serviceEntriesReferral == _referral &&
+        _serviceEntriesConfigured == referralsConfigured) {
       return _serviceEntries!;
     }
     _serviceEntriesFor = catalog;
+    _serviceEntriesReferral = _referral;
+    _serviceEntriesConfigured = referralsConfigured;
+    DropdownMenuEntry<String> entry(ServiceItem s) => DropdownMenuEntry<String>(
+      value: s.id,
+      label: _serviceLabel(s),
+      // Без цены выбрать нельзя: «цены нет» — не «бесплатно».
+      enabled: s.hasPrice,
+      // Цена — отдельно справа, название переносится на вторую строку:
+      // раньше на телефоне длинное название обрезалось вместе с ценой.
+      labelWidget: Text(s.name, maxLines: 2, overflow: TextOverflow.ellipsis),
+      trailingIcon: Text(
+        _servicePriceText(s),
+        style: TextStyle(
+          color: s.hasPrice ? AppColors.sub : AppColors.red,
+          fontSize: 12.5,
+        ),
+      ),
+    );
     return _serviceEntries = [
-      for (final s in catalog)
-        DropdownMenuEntry<String>(
-          value: s.id,
-          label: _serviceLabel(s),
-          // Цена — отдельно справа, название переносится на вторую строку:
-          // раньше на телефоне длинное название обрезалось вместе с ценой.
+      for (final s in groups.ofReferral) entry(s),
+      if (groups.unassigned.isNotEmpty)
+        const DropdownMenuEntry<String>(
+          value: _kGroupUnassigned,
+          label: kServicesWithoutReferral,
+          enabled: false,
           labelWidget: Text(
-            s.name,
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-          ),
-          trailingIcon: Text(
-            formatMoney(s.price.toString()),
-            style: const TextStyle(color: AppColors.sub, fontSize: 12.5),
+            kServicesWithoutReferral,
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w700,
+              color: AppColors.sub,
+            ),
           ),
         ),
-      const DropdownMenuEntry<String>(
-        value: _kCustomService,
-        label: _kCustomServiceLabel,
-      ),
+      for (final s in groups.unassigned) entry(s),
     ];
   }
 
-  /// Фильтр меню услуг: по названию и по категории. «+ Своя услуга» остаётся
-  /// всегда — если в прайсе нужного нет, выход должен быть виден, а не
-  /// пропадать вместе с совпадениями.
+  /// Фильтр меню услуг: по названию и по категории.
   ///
   /// РАНЬШЕ сравнивали `toLowerCase().contains`: «печен» не находил
-  /// «Печёночные пробы», и меню показывало один «+ Своя услуга» — регистратор
-  /// заводил свою услугу с выдуманной ценой при том, что она есть в прайсе.
-  /// Теперь обе стороны проходят [normalizeForSearch], как поиск пациентов.
+  /// «Печёночные пробы». Теперь обе стороны проходят [normalizeForSearch],
+  /// как поиск пациентов.
   ///
-  /// Когда совпадений нет, первой строкой идёт неактивное пояснение: один
-  /// «+ Своя услуга» без слов не говорил, что прайс просмотрен и в нём пусто.
+  /// Заголовок «Без направления» остаётся, только если под ним что-то
+  /// нашлось. Когда совпадений нет, вместо списка — неактивное пояснение,
+  /// и оно говорит, ГДЕ искали: при выбранном направлении просмотрены только
+  /// его услуги и «Без направления», а не весь прайс.
   static List<DropdownMenuEntry<String>> _filterServices(
     List<DropdownMenuEntry<String>> entries,
     String filter,
-    Map<String, ServiceItem> byId,
-  ) {
+    Map<String, ServiceItem> byId, {
+    required bool byReferral,
+  }) {
     // Меню при перерисовке передаёт сюда уже отфильтрованный список, где
     // может лежать прежнее пояснение, — его отбрасываем и решаем заново.
     final real = [
@@ -2060,38 +2371,45 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
     ];
     final q = normalizeForSearch(filter);
     if (q.isEmpty) return real;
-    final matched = [
-      for (final e in real)
-        if (e.value != _kCustomService &&
-            (normalizeForSearch(e.label).contains(q) ||
-                normalizeForSearch(byId[e.value]?.category ?? '').contains(q)))
-          e,
-    ];
-    final custom = [
-      for (final e in real)
-        if (e.value == _kCustomService) e,
-    ];
-    // Пояснение — только при непустом прайсе: меню держит по ключу на пункт
-    // полного списка, и строка сверх него уронила бы его. Пустой прайс и так
-    // виден по меню из одного «+ Своя услуга».
-    if (matched.isEmpty && byId.isNotEmpty) {
+    final out = <DropdownMenuEntry<String>>[];
+    DropdownMenuEntry<String>? header;
+    for (final e in real) {
+      if (e.value == _kGroupUnassigned) {
+        header = e;
+        continue;
+      }
+      final hit =
+          normalizeForSearch(e.label).contains(q) ||
+          normalizeForSearch(byId[e.value]?.category ?? '').contains(q);
+      if (!hit) continue;
+      if (header != null) {
+        out.add(header);
+        header = null;
+      }
+      out.add(e);
+    }
+    // Пояснение — вместо пустого списка: меню держит по ключу на пункт
+    // полного списка, и строка сверх него уронила бы его; одна строка
+    // взамен непустого списка — в пределах.
+    if (out.isEmpty && real.isNotEmpty) {
+      final where = byReferral
+          ? 'Среди услуг этого направления'
+          : 'В действующем прайсе';
       return [
         DropdownMenuEntry<String>(
           value: _kNoServiceMatch,
-          label: 'В действующем прайсе нет «${filter.trim()}»',
+          label: '$where нет «${filter.trim()}»',
           enabled: false,
           labelWidget: Text(
-            'В действующем прайсе нет «${filter.trim()}» — выберите '
-            '«$_kCustomServiceLabel»',
+            '$where нет «${filter.trim()}»',
             maxLines: 2,
             overflow: TextOverflow.ellipsis,
             style: const TextStyle(color: AppColors.sub, fontSize: 12.5),
           ),
         ),
-        ...custom,
       ];
     }
-    return [...matched, ...custom];
+    return out;
   }
 
   /// Какой пункт подсветить (и выбрать по Enter) — первый подходящий в том
@@ -2110,80 +2428,300 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
     return i < 0 ? null : i;
   }
 
-  /// Поле услуги с поиском (прайс + «своя услуга»). Услуга, за которую платит
-  /// пациент. При выборе своей услуги показывает поля названия и цены.
+  /// Смена направления: услуга другого направления сбрасывается.
+  ///
+  /// Иначе на экране «Вакцинация», а в приём ушла бы выбранная раньше
+  /// «Фиброскан печени». Услуга «Без направления» подходит любому и
+  /// остаётся.
+  void _onReferralChanged(String? key, List<ServiceItem> catalog) {
+    final s = _selectedService(catalog);
+    final drop =
+        _serviceId != null && (s == null || !serviceFitsReferral(s, key));
+    setState(() {
+      _referral = key;
+      if (drop) _serviceId = null;
+      _serviceError = null;
+    });
+    // Текст — после: слушатель поля видит уже сброшенный выбор.
+    if (drop) _serviceText.clear();
+  }
+
+  /// Поле «Направление» — справочник клиники.
+  ///
+  /// Обязательно, пока у клиники есть хоть одно направление для выбора.
+  /// Нет ни одного (все скрыты или их разделы выключены) — поле не
+  /// требуется, и вместо него подсказка, где их настроить: заставлять
+  /// выбирать из пустого списка значило бы закрыть регистрацию.
+  ///
+  /// Справочник не загрузился — так и говорим, с повтором, а не показываем
+  /// «не настроены»: пустой и незагруженный список — разные вещи.
+  Widget _referralField(
+    AsyncValue<List<ReferralKind>> kinds,
+    List<ReferralKind> selectable,
+    List<ServiceItem> catalog,
+  ) {
+    if (!kinds.hasValue) {
+      final err = kinds.error;
+      return InputDecorator(
+        decoration: InputDecoration(
+          labelText: 'Направление',
+          isDense: true,
+          errorText: err == null
+              ? null
+              : 'Список направлений не загрузился: ${friendlyError(err)}',
+          errorMaxLines: 3,
+        ),
+        child: err == null
+            ? const Row(
+                children: [
+                  SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+                  SizedBox(width: 8),
+                  Text('загружается…', style: TextStyle(color: AppColors.sub)),
+                ],
+              )
+            : Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton(
+                  onPressed: () => ref.invalidate(allReferralKindsProvider),
+                  child: const Text('Повторить'),
+                ),
+              ),
+      );
+    }
+    if (selectable.isEmpty && _referral == null) {
+      return const InputDecorator(
+        decoration: InputDecoration(
+          labelText: 'Направление (необязательно)',
+          isDense: true,
+        ),
+        child: Text(
+          kReferralsNotConfigured,
+          style: TextStyle(color: AppColors.sub, fontSize: 13),
+        ),
+      );
+    }
+    final allLoad = ref.watch(allReferralKindsProvider).valueOrNull;
+    final choices = referralChoices(
+      selectable: selectable,
+      all: <ReferralKind>[...?kinds.valueOrNull, ...?allLoad?.kinds],
+      // Уже выбранное оставляем, даже если направление скрыли или его
+      // раздел выключили при открытой форме: выпадашка, чьего значения нет
+      // среди пунктов, падает с ошибкой. Оно помечено «(архив)».
+      keep: <String?>[_referral],
+    );
+    return DropdownButtonFormField<String>(
+      key: ValueKey('referral_$_formGen'),
+      initialValue: _referral,
+      isExpanded: true,
+      decoration: InputDecoration(
+        labelText: selectable.isEmpty
+            ? 'Направление (необязательно)'
+            : 'Направление',
+        isDense: true,
+        // Список из пустого кэша без связи — стандартный, а не клиники:
+        // говорим это, а не выдаём догадку за справочник.
+        helperText: referralsUnverified(allLoad) ? kReferralsUnverified : null,
+        helperMaxLines: 2,
+        helperStyle: referralsUnverified(allLoad)
+            ? const TextStyle(color: AppColors.amber, fontSize: 12)
+            : null,
+      ),
+      items: [
+        for (final c in choices)
+          DropdownMenuItem(
+            value: c.key,
+            child: Text(
+              c.label,
+              overflow: TextOverflow.ellipsis,
+              style: c.retired ? const TextStyle(color: AppColors.sub) : null,
+            ),
+          ),
+      ],
+      onChanged: (v) => _onReferralChanged(v, catalog),
+      validator: (v) =>
+          (v == null && selectable.isNotEmpty) ? 'Выберите направление' : null,
+    );
+  }
+
+  /// Поле услуги с поиском: услуги выбранного направления и отдельной
+  /// группой — «Без направления» (прайс, ещё не разложенный по
+  /// направлениям: без этой группы Регистратура до настройки осталась бы без
+  /// услуг вовсе).
   ///
   /// Раньше здесь была выпадашка всего прайса без поиска: её листали на
-  /// каждого пациента. Теперь услугу находят набором части названия.
+  /// каждого пациента. Теперь услугу находят набором части названия. Свою
+  /// цену ввести нельзя (см. начало файла).
   ///
   /// Без кассы ([paymentsOn] == false) поле необязательно — см.
   /// [_validateService].
-  Widget _serviceSelector({required bool paymentsOn}) {
+  Widget _serviceSelector({
+    required bool paymentsOn,
+    required bool referralsConfigured,
+  }) {
     final services = ref.watch(activeServicesProvider);
+    final label = paymentsOn ? 'Услуга (оплата)' : 'Услуга (необязательно)';
     return AsyncValueWidget<List<ServiceItem>>(
       value: services,
       onRetry: () => ref.invalidate(activeServicesProvider),
       builder: (catalog) {
-        final byId = {for (final s in catalog) s.id: s};
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            // Ширина — явно из LayoutBuilder: так DropdownMenu ограничивает
-            // подписи пунктов шириной поля и переносит их, а не раздвигает
-            // меню за край экрана.
-            LayoutBuilder(
-              builder: (context, c) => DropdownMenu<String>(
-                key: ValueKey('service_$_formGen'),
-                width: c.maxWidth,
-                controller: _serviceText,
-                initialSelection: _serviceId,
-                enableFilter: true,
-                requestFocusOnTap: true,
-                label: Text(
-                  paymentsOn ? 'Услуга (оплата)' : 'Услуга (необязательно)',
-                ),
-                hintText: 'Начните вводить название',
-                errorText: _serviceError,
-                inputDecorationTheme: Theme.of(context).inputDecorationTheme,
-                filterCallback: (entries, filter) =>
-                    _filterServices(entries, filter, byId),
-                searchCallback: _searchServices,
-                onSelected: (v) => setState(() {
-                  _serviceId = v;
-                  _serviceError = null;
-                }),
-                dropdownMenuEntries: _entriesFor(catalog),
-              ),
+        final groups = servicesForReferral(
+          catalog,
+          _referral,
+          referralsConfigured: referralsConfigured,
+        );
+        if (groups.needsReferral || groups.isEmpty) {
+          // Выбирать не из чего — говорим почему, а не показываем пустое
+          // меню, которое выглядит сломанным.
+          final why = groups.needsReferral
+              ? kPickReferralFirst
+              : _referral != null
+              ? kReferralHasNoServices
+              : 'Прайс пуст — добавьте услуги в «Направления и услуги»';
+          return InputDecorator(
+            decoration: InputDecoration(
+              labelText: label,
+              isDense: true,
+              errorText: _serviceError,
             ),
-            if (_serviceId == _kCustomService) ...[
-              const SizedBox(height: 12),
-              TextFormField(
-                controller: _customServiceName,
-                textCapitalization: TextCapitalization.sentences,
-                decoration: const InputDecoration(
-                  labelText: 'Название услуги',
-                  isDense: true,
-                ),
-                validator: (v) =>
-                    (v == null || v.trim().isEmpty) ? 'Укажите название' : null,
-              ),
-              const SizedBox(height: 12),
-              TextFormField(
-                controller: _customServicePrice,
-                keyboardType: const TextInputType.numberWithOptions(
-                  decimal: true,
-                ),
-                inputFormatters: money(),
-                decoration: const InputDecoration(
-                  labelText: 'Цена, сом',
-                  isDense: true,
-                ),
-                validator: validatePositiveNum,
-              ),
-            ],
-          ],
+            child: Text(
+              why,
+              key: const Key('reception-service-empty'),
+              style: const TextStyle(color: AppColors.sub, fontSize: 13),
+            ),
+          );
+        }
+        final byId = {for (final s in groups.all) s.id: s};
+        final byReferral = _referral != null;
+        return LayoutBuilder(
+          // Ширина — явно из LayoutBuilder: так DropdownMenu ограничивает
+          // подписи пунктов шириной поля и переносит их, а не раздвигает
+          // меню за край экрана.
+          builder: (context, c) => DropdownMenu<String>(
+            // Ключ — и по направлению: у другого направления другие пункты,
+            // и меню строится заново, а не дофильтровывает прежние.
+            key: ValueKey('service_${_formGen}_${_referral ?? ''}'),
+            width: c.maxWidth,
+            controller: _serviceText,
+            initialSelection: _serviceId,
+            enableFilter: true,
+            requestFocusOnTap: true,
+            label: Text(label),
+            hintText: 'Начните вводить название',
+            // У направления своих услуг нет, но есть «Без направления» —
+            // выбрать можно, а настроить прайс подсказываем.
+            helperText: byReferral && groups.ofReferral.isEmpty
+                ? kReferralHasNoServices
+                : null,
+            errorText: _serviceError,
+            inputDecorationTheme: Theme.of(context).inputDecorationTheme,
+            filterCallback: (entries, filter) =>
+                _filterServices(entries, filter, byId, byReferral: byReferral),
+            searchCallback: _searchServices,
+            onSelected: (v) => setState(() {
+              _serviceId = v;
+              _serviceError = null;
+            }),
+            dropdownMenuEntries: _entriesFor(
+              catalog,
+              groups,
+              referralsConfigured: referralsConfigured,
+            ),
+          ),
         );
       },
+    );
+  }
+
+  /// Способ оплаты и исполнитель — прямо в форме, когда клиника работает
+  /// «оплата при регистрации» и у сотрудника есть право принять оплату.
+  ///
+  /// То же, что спрашивает окно оплаты у плитки ([_askPaymentMethod]), но
+  /// здесь, до нажатия: деньги берут тем же нажатием «Зарегистрировать и
+  /// оплатить», отдельного подтверждения нет — поэтому сумма, способ и
+  /// предупреждение об этом видны заранее.
+  Widget _payAtRegistrationBox(num price) {
+    final last = ref.watch(lastPayMethodProvider);
+    final method = _payMethod ?? (kPayMethods.contains(last) ? last : kPayCash);
+    final specialistsAsync = ref.watch(specialistsProvider);
+    final specialists = specialistsAsync.valueOrNull ?? const <StaffMember>[];
+    final payrollOn = ref.watch(moduleOnProvider(kModPayroll));
+    final performer = specialists.any((sp) => sp.uid == _payPerformerId)
+        ? _payPerformerId
+        : null;
+    return Container(
+      key: const Key('reception-pay-at-registration'),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: AppColors.tealBg,
+        borderRadius: BorderRadius.circular(AppColors.rField),
+        border: Border.all(color: AppColors.accent),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            'Оплата при регистрации · ${formatMoney(price.toString())}',
+            style: const TextStyle(
+              fontWeight: FontWeight.w700,
+              color: AppColors.ink,
+            ),
+          ),
+          const SizedBox(height: 2),
+          const Text(
+            'Оплата проводится тем же нажатием, без отдельного '
+            'подтверждения.',
+            style: TextStyle(fontSize: 12, color: AppColors.sub),
+          ),
+          const SizedBox(height: 8),
+          PayMethodSelector(
+            value: method,
+            onChanged: (x) => setState(() => _payMethod = x),
+          ),
+          if (specialistsAsync.hasError)
+            const Padding(
+              padding: EdgeInsets.only(top: 8),
+              child: Text(
+                'Список специалистов не загрузился — исполнитель записан не '
+                'будет.',
+                style: TextStyle(fontSize: 12, color: AppColors.red),
+              ),
+            ),
+          if (specialists.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            DropdownButtonFormField<String?>(
+              key: ValueKey('performer_$_formGen'),
+              initialValue: performer,
+              isExpanded: true,
+              decoration: InputDecoration(
+                labelText: 'Кто оказал услугу',
+                helperText: payrollOn
+                    ? 'Нужно для выработки и процента специалиста'
+                    : null,
+                isDense: true,
+              ),
+              items: [
+                const DropdownMenuItem<String?>(
+                  value: null,
+                  child: Text('не указан'),
+                ),
+                for (final sp in specialists)
+                  DropdownMenuItem<String?>(
+                    value: sp.uid,
+                    child: Text(
+                      '${sp.fullName} · ${sp.role}',
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+              ],
+              onChanged: (x) => setState(() => _payPerformerId = x),
+            ),
+          ],
+        ],
+      ),
     );
   }
 
@@ -2206,6 +2744,11 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
     // медицинская работа по ним идёт; плашка над очередью говорит, почему
     // кнопки нет и куда идти.
     final payGate = canPay ? paymentGate(cash) : ReceptionCashGate.allowed;
+    // Подписи направлений у приёмов без снимка названия — по справочнику
+    // клиники (см. [VisitTile.referralKinds]).
+    final referralKinds =
+        ref.watch(allReferralKindsProvider).valueOrNull?.kinds ??
+        const <ReferralKind>[];
     return AppCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -2320,6 +2863,7 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
                       canPrintReceipt,
                       VisitTile(
                         visit: v,
+                        referralKinds: referralKinds,
                         busy: _busyId == v.id || _writing.contains(v.id),
                         paymentsOn: paymentsOn,
                         onPay:

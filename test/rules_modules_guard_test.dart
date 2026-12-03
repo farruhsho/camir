@@ -631,6 +631,9 @@ const Map<String, String> _gatedRead = <String, String>{'audit': kModAudit};
 const Set<String> _core = <String>{
   'patients',
   'icd_codes',
+  // Направления пациента — поле карты («Картотека» — ядро), как МКБ. Клиника
+  // без «Кассы» направления всё равно ведёт и выбирает при регистрации.
+  'referral_kinds',
   'counters',
   'specialists',
   'document_issues',

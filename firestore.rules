@@ -614,9 +614,14 @@ service cloud.firestore {
       let keys = request.resource.data.diff(resource.data).affectedKeys();
       let was = resource.data.status;
       let now = request.resource.data.status;
+      // referral / referral_name закреплены вместе с остальной «шапкой»
+      // приёма: снимок названия направления пишется при записи, чтобы
+      // переименование направления не переписывало историю. Раньше смена
+      // статуса (её делает любой с visits.update) могла заодно переписать и
+      // направление, и его снимок — правилами это не ловилось.
       return !keys.hasAny(['day', 'queue_number', 'mrn', 'created_by',
                            'service_price', 'service_id', 'patient_id',
-                           'patient_name'])
+                           'patient_name', 'referral', 'referral_name'])
         && (was == 'awaiting_payment' && now == 'paid'
             ? visitPaymentOk(vid, request.resource.data.get('payment_id', ''))
             : (!keys.hasAny(['payment_id'])
@@ -1829,13 +1834,41 @@ service cloud.firestore {
     // Чтение — без модуля: прайс нужен и регистратуре (выбор услуги при
     // записи), и тем клиникам, что работают без кассы. Ведут его в кассе,
     // поэтому запись — под модулем «Касса».
+    //
+    // ПОЛЯ ПРОВЕРЯЮТСЯ. Раньше правила не смотрели ни одного поля услуги:
+    // цена строкой, нулём, минусом или вовсе без цены записывалась, клиент
+    // читал её как 0 сом, и Регистратура записывала платный приём
+    // бесплатным — мимо кассы (visitCashOk считает 0 бесплатным). Цена теперь
+    // ФИКСИРОВАННАЯ и продаётся без правки у стойки, поэтому граница здесь:
+    // число > 0 и < 10^9 сом. На правке проверяется только ЗАТРОНУТОЕ поле:
+    // старую услугу с битой ценой можно отключить, не чиня цену, а вот
+    // записать битую цену нельзя ни созданием, ни правкой.
+    // referral — ключ направления (`referral_kinds.key`), необязателен:
+    // услуги до направлений его не имеют.
+    function serviceFieldsOk(d, keys) {
+      return (!keys.hasAny(['name'])
+              || (d.name is string && d.name.trim().size() > 0
+                  && d.name.size() <= 200))
+        && (!keys.hasAny(['price'])
+            || (d.price is number && d.price > 0 && d.price < 1000000000))
+        && (!keys.hasAny(['active']) || d.active is bool)
+        && (!keys.hasAny(['referral'])
+            || d.get('referral', null) == null
+            || (d.referral is string && d.referral.size() >= 1
+                && d.referral.size() <= 40));
+    }
     match /services/{id} {
       allow read: if (hasPerm('services.read') || hasPerm('payments.create'))
         && (sameClinic() || isPlatform());
       allow create: if hasPerm('services.manage') && moduleOn('payments')
-        && createSameClinic();
+        && createSameClinic()
+        && request.resource.data.keys().hasAll(['name', 'price'])
+        && serviceFieldsOk(request.resource.data,
+                           request.resource.data.keys());
       allow update: if hasPerm('services.manage') && moduleOn('payments')
-        && sameClinic() && createSameClinic();
+        && sameClinic() && createSameClinic()
+        && serviceFieldsOk(request.resource.data,
+             request.resource.data.diff(resource.data).affectedKeys());
       allow delete: if isSuper() && moduleOn('payments') && sameClinic();
     }
 
@@ -2907,6 +2940,66 @@ service cloud.firestore {
       allow delete: if hasPerm('catalog.manage') && sameClinic();
     }
 
+    // ---- справочник направлений пациента (свой на клинику) ----
+    // Раньше направления были тремя константами в коде, и клиника не могла
+    // ни убрать «Анализы», ни завести «Вакцинацию». Теперь список ведёт сама
+    // клиника — тот, кто ведёт прайс (services.manage: Ресепшен и
+    // супер-админ; у Директора и Администратора этого права нет намеренно),
+    // потому что услуги с фиксированной ценой принадлежат направлению.
+    //
+    // Чтение — любому активному сотруднику своей клиники без права прайса:
+    // врач выбирает направление в карте, а подпись нужна всем, кто видит
+    // приём. Модулем не закрыт — направление поле карты, «Картотека» ядро
+    // (как icd_codes).
+    //
+    // Id — `{clinic_id}__{key}`: повторное наполнение стандартным набором
+    // идемпотентно, а документ не «подложить» под чужую клинику. Ключ,
+    // клиника и автор создания неизменны: по ключу старые карты и приёмы
+    // находят подпись, и его правка молча переподписала бы историю.
+    // Удаления нет — направление скрывают (active=false).
+    //
+    // target_module — раздел, куда ведёт направление; только те, у которых
+    // есть экран приёма пациента. Список совпадает с kReferralTargetRoutes
+    // (lib/features/referrals/domain/referral_kind.dart) — сверяет
+    // test/r8_referral_kinds_test.dart.
+    // Длина имени — по СЫРОЙ строке: раньше предел стоял после trim(), и
+    // имя из 80 букв, обложенное тысячами пробелов, проходило. Клиент пишет
+    // имя уже обрезанным, так что честному клиенту это ничего не меняет.
+    function referralKindOk(d) {
+      return d.key is string && d.key.matches('^[a-z0-9_-]{1,40}$')
+        && d.name is string && d.name.trim().size() >= 1
+        && d.name.size() <= 80
+        && d.active is bool
+        && d.order is int && d.order >= 0
+        && (d.get('target_module', null) == null
+            || d.target_module in ['fibroscan', 'analyses']);
+    }
+    match /referral_kinds/{id} {
+      allow read: if isActive() && (sameClinic() || isPlatform());
+      allow create: if hasPerm('services.manage') && createSameClinic()
+        && request.resource.data.keys().hasOnly(['clinic_id', 'key', 'name',
+             'active', 'order', 'target_module', 'created_by', 'created_at'])
+        && referralKindOk(request.resource.data)
+        && id == request.resource.data.clinic_id + '__'
+                 + request.resource.data.key
+        && request.resource.data.get('created_by', '') == request.auth.uid
+        && request.resource.data.get('created_at', null) == request.time;
+      allow update: if hasPerm('services.manage')
+        && sameClinic() && createSameClinic()
+        && request.resource.data.keys().hasOnly(['clinic_id', 'key', 'name',
+             'active', 'order', 'target_module', 'created_by', 'created_at',
+             'updated_by', 'updated_at'])
+        && !request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['key', 'clinic_id', 'created_by', 'created_at'])
+        // Кто и когда правил — сам автор правки и время сервера. Иначе
+        // журнал «кто скрыл направление» держался бы только на честности
+        // клиента: правку можно было подписать чужим uid или старой датой.
+        && request.resource.data.get('updated_by', '') == request.auth.uid
+        && request.resource.data.get('updated_at', null) == request.time
+        && referralKindOk(request.resource.data);
+      allow delete: if false;
+    }
+
     // ---- справочник референсов фиброскана (каталог, свой на клинику) ----
     // Правка — под модулем «Фиброскан» (справочник следует за модулем).
     match /fibroscan_refs/{id} {
@@ -2959,12 +3052,20 @@ service cloud.firestore {
     // clinicStateOk. Строка вместо списка modules или вместо отметки времени
     // paid_until дала бы ошибку вычисления в КАЖДОМ правиле — то есть
     // клиника встала бы целиком из-за опечатки в одном поле.
+    //
+    // reception_payment — как Регистратура принимает оплату: сразу при
+    // регистрации платного приёма или «через кассу» (приём ждёт оплаты).
+    // Нет поля — «через кассу». Решение о деньгах клиники, поэтому только
+    // владелец платформы и только два значения: иное клиент прочитал бы как
+    // «через кассу», а в журнале и на экране стояло бы непонятно что.
     function clinicFieldsOk() {
       return request.resource.data.get('modules', []) is list
         && request.resource.data.get('modules_v', 1) is int
         && request.resource.data.get('active', true) is bool
         && (request.resource.data.get('paid_until', null) == null
-            || request.resource.data.paid_until is timestamp);
+            || request.resource.data.paid_until is timestamp)
+        && request.resource.data.get('reception_payment', 'cashier')
+             in ['at_registration', 'cashier'];
     }
     match /clinics/{id} {
       // Через staffOk(), а не isActive(): сотрудник приостановленной или

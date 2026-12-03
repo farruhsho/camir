@@ -357,6 +357,44 @@ class ClinicsRepository {
     );
   }
 
+  /// «Оплата в Регистратуре»: [atRegistration] — регистрация платного приёма
+  /// сразу проводит оплату тем же шагом; `false` — приём ждёт оплаты
+  /// (через кассу). Пишет `reception_payment` ∈ {`at_registration`,
+  /// `cashier`} — других значений правила не примут.
+  ///
+  /// Ведёт ТОЛЬКО владелец платформы: это решение о том, как клиника
+  /// работает с деньгами, а не настройка рабочего места. Ничего не
+  /// изменилось — ничего не пишем (журнал не засоряется пустыми записями).
+  Future<void> setReceptionPayment(String clinicId, bool atRegistration) async {
+    final next = atRegistration
+        ? kReceptionPayAtRegistration
+        : kReceptionPayCashier;
+    final snap = await _clinics.doc(clinicId).get();
+    final current = snap.data();
+    // Сравниваем с СЫРЫМ полем: отсутствие поля читается как «через кассу»,
+    // но явная запись «через кассу» в документ без поля — не пустая правка,
+    // а фиксация решения владельца.
+    if (current?['reception_payment'] == next) return;
+    await _clinics.doc(clinicId).update(<String, dynamic>{
+      'reception_payment': next,
+      'updated_by': _auth.currentUser?.uid,
+      'updated_at': FieldValue.serverTimestamp(),
+    });
+    final was = readReceptionPayment(current?['reception_payment']);
+    await logAudit(
+      module: 'clinics',
+      entity: 'clinic',
+      entityId: clinicId,
+      action: 'update',
+      summary:
+          'Оплата в Регистратуре${_nameOf(current)}: '
+          '${receptionPaymentLabel(next)}'
+          '${was == next ? '' : ' (было: ${receptionPaymentLabel(was)})'}',
+      changes: <String, dynamic>{'reception_payment': next},
+      clinicId: clinicId,
+    );
+  }
+
   /// Активирует / приостанавливает клинику (флаг `active`). Данные
   /// сохраняются; у приостановленной клиники сотрудники не работают (правила
   /// закрывают им чтение и запись), владелец платформы — работает.

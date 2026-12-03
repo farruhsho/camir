@@ -1,7 +1,9 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 
 import '../../../core/widgets/koz_widgets.dart' show BadgeKind;
-import '../../patients/domain/patient.dart' show kReferralLabels;
+// С префиксом: у приёма есть свой геттер `referralLabel`, и без префикса
+// вызов общей функции внутри класса разрешился бы в него.
+import '../../referrals/domain/referral_kind.dart' as referrals;
 
 /// Статусы приёма клиники «Цадмир» (регистратура → касса → специалист).
 ///
@@ -64,6 +66,7 @@ class Visit {
     required this.birthYear,
     this.phone,
     this.referral,
+    this.referralName,
     this.serviceId,
     this.serviceName,
     this.servicePrice,
@@ -100,8 +103,14 @@ class Visit {
   final int birthYear;
   final String? phone;
 
-  /// Направление: [kReferralFibroscan] / [kReferralAnalyses] / [kReferralConsult].
+  /// Ключ направления (`ReferralKind.key`): `fibroscan`, `vaccination`, …
+  /// Старые приёмы могут нести снятое `analyses`.
   final String? referral;
+
+  /// Название направления на момент записи приёма (`referral_name`). Снимок,
+  /// как [serviceName]: переименование направления в справочнике клиники не
+  /// переписывает историю. У приёмов до справочника — `null`.
+  final String? referralName;
 
   /// Ссылка на услугу прайса (`services/{id}`) — `null` для «своей услуги».
   /// Нужна, чтобы платёж, созданный из приёма, нёс `service_id` и выручка
@@ -181,9 +190,22 @@ class Visit {
   /// Семантический цвет статуса для [StatusBadge].
   BadgeKind get statusKind => kVisitStatusKind[status] ?? BadgeKind.neutral;
 
-  /// Русская подпись направления (или `null`).
+  /// Русская подпись направления (или `null`, если направления нет).
+  ///
+  /// Снимок [referralName] важнее справочника; без снимка — подписи прежних
+  /// версий и стандартного набора, для неизвестного ключа — «Направление
+  /// «key»», а не голый английский слаг (см. [referralLabelIn]).
   String? get referralLabel =>
-      referral == null ? null : (kReferralLabels[referral] ?? referral);
+      referralLabelIn(const <referrals.ReferralKind>[]);
+
+  /// То же, с поиском по справочнику клиники [kinds] (включая скрытые) —
+  /// для экранов, у которых справочник загружен.
+  String? referralLabelIn(Iterable<referrals.ReferralKind> kinds) {
+    if (referral == null || referral!.trim().isEmpty) return null;
+    final snap = referralName?.trim();
+    if (snap != null && snap.isNotEmpty) return snap;
+    return referrals.referralLabel(referral, kinds);
+  }
 
   /// Приём ждёт оплаты.
   bool get isAwaitingPayment => status == kVisitAwaitingPayment;
@@ -251,6 +273,7 @@ class Visit {
       birthYear: readInt(map['birth_year']),
       phone: str(map['phone']),
       referral: str(map['referral']),
+      referralName: str(map['referral_name']),
       serviceId: str(map['service_id']),
       serviceName: str(map['service_name']),
       servicePrice: readNum(map['service_price']),
@@ -284,6 +307,11 @@ class Visit {
     'birth_year': birthYear,
     if (phone != null && phone!.isNotEmpty) 'phone': phone,
     if (referral != null && referral!.isNotEmpty) 'referral': referral,
+    if (referral != null &&
+        referral!.isNotEmpty &&
+        referralName != null &&
+        referralName!.isNotEmpty)
+      'referral_name': referralName,
     if (serviceId != null && serviceId!.isNotEmpty) 'service_id': serviceId,
     if (serviceName != null && serviceName!.isNotEmpty)
       'service_name': serviceName,

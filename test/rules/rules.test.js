@@ -8663,3 +8663,367 @@ describe('Модуль «ККМ»: без аппарата ККМ закрыта
     await assertSucceeds(close(KON, true));
   });
 });
+
+// ── Волна 8: направления клиники, фиксированная цена услуги, оплата в
+// Регистратуре ─────────────────────────────────────────────────────────────
+//
+// Направления были тремя константами в коде — клиника не могла убрать
+// «Анализы» и завести «Вакцинацию». Теперь это справочник клиники
+// `referral_kinds`, который ведёт держатель services.manage. Тесты — обе
+// стороны: кто должен писать — пишет, кто не должен — нет, чтение есть у
+// всех сотрудников своей клиники (врач, регистратор), у чужой — нет.
+describe('Волна 8: направления, цена услуги, оплата в Регистратуре', () => {
+  const R8A = 'r8-a';
+  const R8B = 'r8-b';
+  // Роли — ровно role_catalog.dart (ROLE_* выше). services.manage — только у
+  // Ресепшена и супер-админа.
+  const R8_STAFF = {
+    r8_super: { clinic_id: R8A, role: 'Супер-админ', is_superuser: true, permissions: [] },
+    r8_reception: { clinic_id: R8A, role: 'Ресепшен', permissions: ROLE_RECEPTION },
+    r8_cashier: { clinic_id: R8A, role: 'Кассир', permissions: ROLE_CASHIER },
+    r8_doctor: { clinic_id: R8A, role: 'Врач', permissions: ROLE_DOCTOR },
+    r8_director: { clinic_id: R8A, role: 'Директор', permissions: ROLE_DIRECTOR },
+    r8_admin: { clinic_id: R8A, role: 'Администратор', permissions: ROLE_ADMINISTRATOR },
+    r8_registrar: { clinic_id: R8A, role: 'Регистратор', permissions: ROLE_REGISTRAR },
+    r8_superB: { clinic_id: R8B, role: 'Супер-админ', is_superuser: true, permissions: [] },
+    r8_receptionB: { clinic_id: R8B, role: 'Ресепшен', permissions: ROLE_RECEPTION },
+    // Владелец платформы с домашней клиникой r8-a.
+    r8_platform: {
+      clinic_id: R8A, role: 'Владелец платформы',
+      is_superuser: true, is_platform_admin: true, permissions: [],
+    },
+  };
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      for (const [uid, data] of Object.entries(R8_STAFF)) {
+        await setDoc(doc(db, 'staff', uid), data);
+      }
+      for (const cl of [R8A, R8B]) {
+        await setDoc(doc(db, 'clinics', cl), {
+          name: `Клиника ${cl}`, modules_v: 2, modules: ALL_MODULES,
+        });
+      }
+      // Сохранённое направление клиники A — для чтения, правки и удаления.
+      await setDoc(doc(db, 'referral_kinds', `${R8A}__fibroscan`), {
+        clinic_id: R8A, key: 'fibroscan', name: 'Фиброскан', active: true,
+        order: 0, target_module: 'fibroscan', created_by: 'r8_super',
+      });
+      await setDoc(doc(db, 'referral_kinds', `${R8B}__custom`), {
+        clinic_id: R8B, key: 'custom', name: 'Свои услуги', active: true,
+        order: 5, created_by: 'r8_superB',
+      });
+      // Старая услуга с битой ценой (вписана руками в консоли).
+      await setDoc(doc(db, 'services', 'r8-svc-legacy'), {
+        clinic_id: R8A, name: 'Старая услуга', price: 0, active: true,
+      });
+      await setDoc(doc(db, 'services', 'r8-svc-ok'), {
+        clinic_id: R8A, name: 'Прививка', price: 900, active: true,
+        referral: 'vaccination',
+      });
+    });
+  });
+
+  /** Новое направление так, как его пишет ReferralKindsRepository. */
+  const kind = (uid, clinic, key, over = {}) => ({
+    clinic_id: clinic, key, name: 'Вакцинация', active: true, order: 1,
+    created_by: uid, created_at: serverTimestamp(), ...over,
+  });
+  const putKind = (uid, clinic, key, over = {}, id = `${clinic}__${key}`) =>
+    setDoc(doc(ctx(uid), 'referral_kinds', id), kind(uid, clinic, key, over));
+
+  describe('Справочник направлений: кто пишет', () => {
+    it('супер-админ и Ресепшен клиники создают направление', async () => {
+      await assertSucceeds(putKind('r8_super', R8A, 'vaccination'));
+      await assertSucceeds(putKind('r8_reception', R8A, 'test', { name: 'Тест', order: 2 }));
+      // С разделом — фиброскан.
+      await assertSucceeds(putKind('r8_reception', R8A, 'fibro2', {
+        name: 'Эластометрия', target_module: 'fibroscan',
+      }));
+      // Без раздела явным null — тоже можно.
+      await assertSucceeds(putKind('r8_reception', R8A, 'medication', {
+        name: 'Лекарство', target_module: null,
+      }));
+    });
+
+    it('Кассир, Врач, Директор, Администратор, Регистратор — отказ', async () => {
+      for (const uid of ['r8_cashier', 'r8_doctor', 'r8_director', 'r8_admin', 'r8_registrar']) {
+        await assertFails(putKind(uid, R8A, `deny-${uid.replace('r8_', '')}`));
+      }
+      // Зеркало: тот же документ Ресепшен пишет — отказ выше именно из-за
+      // права, а не из-за формы документа.
+      await assertSucceeds(putKind('r8_reception', R8A, 'deny-mirror'));
+    });
+
+    it('супер-админ ЧУЖОЙ клиники — отказ (A→B и B→A)', async () => {
+      await assertFails(putKind('r8_superB', R8A, 'from-b'));
+      await assertFails(putKind('r8_super', R8B, 'from-a'));
+      // Зеркало: в своей клинике оба пишут.
+      await assertSucceeds(putKind('r8_superB', R8B, 'own-b'));
+      await assertSucceeds(putKind('r8_super', R8A, 'own-a'));
+    });
+
+    it('владелец платформы пишет только в домашнюю клинику', async () => {
+      await assertSucceeds(putKind('r8_platform', R8A, 'plat-home'));
+      await assertFails(putKind('r8_platform', R8B, 'plat-away'));
+    });
+  });
+
+  describe('Справочник направлений: поля', () => {
+    const bad = [
+      ['ключ с заглавной', 'Vacc', {}],
+      ['ключ с пробелом', 'va cc', {}],
+      ['ключ кириллицей', 'вакцина', {}],
+      ['ключ длиннее 40', 'k'.repeat(41), {}],
+      ['пустое имя', 'b-empty', { name: '   ' }],
+      ['имя длиннее 80', 'b-long', { name: 'Я'.repeat(81) }],
+      // Предел — по сырой строке: 80 букв, обложенные пробелами, раньше
+      // проходили (длина мерилась после trim()).
+      ['80 букв, обложенные пробелами', 'b-pad', { name: `${' '.repeat(500)}${'Я'.repeat(80)}` }],
+      ['имя не строка', 'b-num', { name: 42 }],
+      ['active строкой', 'b-act', { active: 'yes' }],
+      ['order отрицательный', 'b-ord', { order: -1 }],
+      ['order дробный', 'b-frac', { order: 1.5 }],
+      ['order строкой', 'b-ords', { order: '1' }],
+      ['раздел без экрана приёма', 'b-mod', { target_module: 'payments' }],
+      ['лишнее поле (цена)', 'b-extra', { price: 500 }],
+      ['автор — другой сотрудник', 'b-author', { created_by: 'r8_cashier' }],
+      ['время создания — не серверное', 'b-time', { created_at: new Date(2020, 0, 1) }],
+    ];
+    for (const [title, key, over] of bad) {
+      it(`${title} — отказ`, async () => {
+        await assertFails(putKind('r8_reception', R8A, key, over));
+      });
+    }
+
+    it('имя ровно 80 знаков — можно (зеркало предела)', async () => {
+      await assertSucceeds(putKind('r8_reception', R8A, 'b-80', { name: 'Я'.repeat(80) }));
+    });
+
+    it('id не равен clinic__key — отказ', async () => {
+      await assertFails(putKind('r8_reception', R8A, 'idkey', {}, `${R8A}__other`));
+      await assertFails(putKind('r8_reception', R8A, 'idkey', {}, 'idkey'));
+      // Зеркало: правильный id.
+      await assertSucceeds(putKind('r8_reception', R8A, 'idkey'));
+    });
+
+    it('без ключа или без порядка — отказ', async () => {
+      const db = ctx('r8_reception');
+      const { order, ...noOrder } = kind('r8_reception', R8A, 'noorder');
+      assert.equal(order, 1);
+      await assertFails(setDoc(doc(db, 'referral_kinds', `${R8A}__noorder`), noOrder));
+      const { key, ...noKey } = kind('r8_reception', R8A, 'nokey');
+      assert.equal(key, 'nokey');
+      await assertFails(setDoc(doc(db, 'referral_kinds', `${R8A}__nokey`), noKey));
+    });
+  });
+
+  describe('Справочник направлений: правка, удаление, чтение', () => {
+    const edit = (uid, patch, id = `${R8A}__fibroscan`) =>
+      updateDoc(doc(ctx(uid), 'referral_kinds', id), {
+        ...patch, updated_by: uid, updated_at: serverTimestamp(),
+      });
+
+    it('переименование, порядок, скрытие — Ресепшен и супер-админ', async () => {
+      await assertSucceeds(edit('r8_reception', { name: 'Фиброскан печени' }));
+      await assertSucceeds(edit('r8_super', { order: 3 }));
+      await assertSucceeds(edit('r8_reception', { active: false }));
+      await assertSucceeds(edit('r8_reception', { active: true }));
+      await assertSucceeds(edit('r8_reception', { target_module: 'analyses' }));
+    });
+
+    it('правку подписывают своим uid и временем сервера', async () => {
+      const ref = doc(ctx('r8_reception'), 'referral_kinds', `${R8A}__fibroscan`);
+      // Чужой uid, без подписи, старая дата — отказ.
+      await assertFails(updateDoc(ref, {
+        name: 'Подпись чужая', updated_by: 'r8_cashier', updated_at: serverTimestamp(),
+      }));
+      // Без подписи: в документе осталась бы подпись ПРЕДЫДУЩЕЙ правки —
+      // здесь супер-админа, то есть правка Ресепшена записалась бы на него.
+      await assertSucceeds(updateDoc(doc(ctx('r8_super'), 'referral_kinds', `${R8A}__fibroscan`), {
+        order: 0, updated_by: 'r8_super', updated_at: serverTimestamp(),
+      }));
+      await assertFails(updateDoc(ref, { name: 'Без подписи', updated_at: serverTimestamp() }));
+      await assertFails(updateDoc(ref, {
+        name: 'Старая дата', updated_by: 'r8_reception', updated_at: new Date(2020, 0, 1),
+      }));
+      // Зеркало: своя подпись и время сервера.
+      await assertSucceeds(updateDoc(ref, {
+        name: 'Фиброскан', updated_by: 'r8_reception', updated_at: serverTimestamp(),
+      }));
+    });
+
+    it('ключ, клиника и автор создания неизменны', async () => {
+      await assertFails(edit('r8_reception', { key: 'fibro' }));
+      await assertFails(edit('r8_reception', { clinic_id: R8B }));
+      await assertFails(edit('r8_reception', { created_by: 'r8_reception' }));
+    });
+
+    it('правка с битым полем — отказ', async () => {
+      await assertFails(edit('r8_reception', { name: '' }));
+      await assertFails(edit('r8_reception', { order: -2 }));
+      await assertFails(edit('r8_reception', { active: 'нет' }));
+      await assertFails(edit('r8_reception', { target_module: 'kkm' }));
+      await assertFails(edit('r8_reception', { note: 'лишнее' }));
+    });
+
+    it('без права или из чужой клиники — отказ', async () => {
+      for (const uid of ['r8_cashier', 'r8_doctor', 'r8_director', 'r8_admin', 'r8_registrar']) {
+        await assertFails(edit(uid, { name: 'Чужая правка' }));
+      }
+      await assertFails(edit('r8_superB', { name: 'Чужая правка' }));
+      await assertFails(edit('r8_platform', { name: 'Чужая правка' }, `${R8B}__custom`));
+      // Зеркало: тот же патч от Ресепшена своей клиники.
+      await assertSucceeds(edit('r8_reception', { name: 'Фиброскан' }));
+    });
+
+    it('удаления нет — даже у супер-админа и владельца платформы', async () => {
+      await assertFails(deleteDoc(doc(ctx('r8_super'), 'referral_kinds', `${R8A}__fibroscan`)));
+      await assertFails(deleteDoc(doc(ctx('r8_platform'), 'referral_kinds', `${R8A}__fibroscan`)));
+      await assertFails(deleteDoc(doc(ctx('r8_reception'), 'referral_kinds', `${R8A}__fibroscan`)));
+    });
+
+    it('читают врач и регистратор своей клиники, список — тоже', async () => {
+      await assertSucceeds(getDoc(doc(ctx('r8_doctor'), 'referral_kinds', `${R8A}__fibroscan`)));
+      await assertSucceeds(getDoc(doc(ctx('r8_registrar'), 'referral_kinds', `${R8A}__fibroscan`)));
+      await assertSucceeds(getDocs(query(
+        collection(ctx('r8_registrar'), 'referral_kinds'), where('clinic_id', '==', R8A),
+      )));
+    });
+
+    it('чужая клиника не читает; владелец платформы читает любую', async () => {
+      await assertFails(getDoc(doc(ctx('r8_superB'), 'referral_kinds', `${R8A}__fibroscan`)));
+      await assertFails(getDocs(query(
+        collection(ctx('r8_receptionB'), 'referral_kinds'), where('clinic_id', '==', R8A),
+      )));
+      await assertSucceeds(getDoc(doc(ctx('r8_platform'), 'referral_kinds', `${R8B}__custom`)));
+    });
+  });
+
+  describe('Прайс: цена фиксированная и настоящая', () => {
+    const svc = (uid, over = {}) => ({
+      clinic_id: R8A, name: 'Вакцина от гепатита B', price: 1200, active: true,
+      referral: 'vaccination', created_by: uid, created_at: serverTimestamp(),
+      ...over,
+    });
+    const put = (uid, id, over) => setDoc(doc(ctx(uid), 'services', id), svc(uid, over));
+
+    it('услуга с ценой > 0 создаётся (с направлением и без)', async () => {
+      await assertSucceeds(put('r8_reception', 'r8-s1'));
+      await assertSucceeds(put('r8_super', 'r8-s2', { referral: null }));
+      const noRef = svc('r8_reception');
+      delete noRef.referral;
+      await assertSucceeds(setDoc(doc(ctx('r8_reception'), 'services', 'r8-s3'), noRef));
+    });
+
+    it('цена 0, минус, строкой, без цены, слишком большая — отказ', async () => {
+      await assertFails(put('r8_reception', 'r8-b1', { price: 0 }));
+      await assertFails(put('r8_reception', 'r8-b2', { price: -100 }));
+      await assertFails(put('r8_reception', 'r8-b3', { price: '1200' }));
+      await assertFails(put('r8_reception', 'r8-b4', { price: 1000000000 }));
+      const noPrice = svc('r8_reception');
+      delete noPrice.price;
+      await assertFails(setDoc(doc(ctx('r8_reception'), 'services', 'r8-b5'), noPrice));
+    });
+
+    it('пустое имя, битое направление, active строкой — отказ', async () => {
+      await assertFails(put('r8_reception', 'r8-b6', { name: '  ' }));
+      await assertFails(put('r8_reception', 'r8-b7', { referral: 'k'.repeat(41) }));
+      await assertFails(put('r8_reception', 'r8-b8', { referral: 7 }));
+      await assertFails(put('r8_reception', 'r8-b9', { active: 'да' }));
+    });
+
+    it('Кассир прайс не ведёт — даже с верной ценой', async () => {
+      await assertFails(put('r8_cashier', 'r8-b10'));
+    });
+
+    it('правка: цена > 0 — да, 0 или строкой — нет', async () => {
+      const upd = (uid, id, patch) => updateDoc(doc(ctx(uid), 'services', id), {
+        ...patch, updated_by: uid, updated_at: serverTimestamp(),
+      });
+      await assertSucceeds(upd('r8_reception', 'r8-svc-ok', { price: 950, referral: 'vaccination' }));
+      await assertFails(upd('r8_reception', 'r8-svc-ok', { price: 0 }));
+      await assertFails(upd('r8_reception', 'r8-svc-ok', { price: '950' }));
+      await assertFails(upd('r8_reception', 'r8-svc-ok', { name: '' }));
+      // Старую услугу с битой ценой можно отключить, не чиня цену…
+      await assertSucceeds(upd('r8_reception', 'r8-svc-legacy', { active: false }));
+      // …и переименовать (цена не затронута), но записать битую цену
+      // заново — нет.
+      await assertSucceeds(upd('r8_reception', 'r8-svc-legacy', { name: 'Старая услуга (архив)' }));
+      await assertFails(upd('r8_reception', 'r8-svc-legacy', { price: -1 }));
+      await assertSucceeds(upd('r8_reception', 'r8-svc-legacy', { price: 400 }));
+    });
+  });
+
+  describe('Оплата в Регистратуре — настройка владельца платформы', () => {
+    const setMode = (uid, clinic, mode) => updateDoc(doc(ctx(uid), 'clinics', clinic), {
+      reception_payment: mode, updated_by: uid, updated_at: serverTimestamp(),
+    });
+
+    it('владелец платформы ставит «при регистрации» и «через кассу»', async () => {
+      await assertSucceeds(setMode('r8_platform', R8B, 'at_registration'));
+      await assertSucceeds(setMode('r8_platform', R8B, 'cashier'));
+      await assertSucceeds(setMode('r8_platform', R8A, 'at_registration'));
+    });
+
+    it('супер-админ клиники сам себе режим не меняет', async () => {
+      await assertFails(setMode('r8_super', R8A, 'cashier'));
+      await assertFails(setMode('r8_superB', R8B, 'at_registration'));
+    });
+
+    it('чужое значение — отказ даже владельцу', async () => {
+      await assertFails(setMode('r8_platform', R8B, 'instant'));
+      await assertFails(setMode('r8_platform', R8B, true));
+      await assertFails(setMode('r8_platform', R8B, ''));
+    });
+
+    it('новая клиника с режимом — только из двух значений', async () => {
+      const db = ctx('r8_platform');
+      await assertFails(setDoc(doc(db, 'clinics', 'r8-new-bad'), {
+        name: 'Новая', modules_v: 2, modules: ALL_MODULES, reception_payment: 'cash',
+      }));
+      await assertSucceeds(setDoc(doc(db, 'clinics', 'r8-new-ok'), {
+        name: 'Новая', modules_v: 2, modules: ALL_MODULES,
+        reception_payment: 'at_registration',
+      }));
+    });
+  });
+
+  describe('Приём: снимок названия направления', () => {
+    it('приём с referral и referral_name записывается', async () => {
+      await assertSucceeds(setDoc(doc(ctx('r8_registrar'), 'visits', 'r8-v1'), {
+        clinic_id: R8A, mrn: 'R8-1', patient_name: 'Иванов И.', birth_year: 1980,
+        referral: 'vaccination', referral_name: 'Вакцинация',
+        status: 'awaiting_payment', queue_number: 1, day: dayKey(),
+        created_by: 'r8_registrar', created_at: serverTimestamp(),
+      }));
+    });
+
+    // Снимок пишется при записи и не переписывается сменой статуса: иначе
+    // «переименование не переписывает историю» держалось бы на клиенте.
+    it('смена статуса не переписывает направление и его снимок', async () => {
+      await testEnv.withSecurityRulesDisabled(async (c) => {
+        for (const id of ['r8-v2', 'r8-v3', 'r8-v4']) {
+          await setDoc(doc(c.firestore(), 'visits', id), {
+            clinic_id: R8A, mrn: 'R8-2', patient_name: 'Петров П.', birth_year: 1975,
+            referral: 'vaccination', referral_name: 'Вакцинация',
+            status: 'awaiting_payment', queue_number: 2, day: dayKey(),
+            created_by: 'r8_registrar',
+          });
+        }
+      });
+      const db = ctx('r8_registrar');
+      await assertFails(updateDoc(doc(db, 'visits', 'r8-v2'), {
+        status: 'cancelled', cancel_reason: 'Ушёл', referral_name: 'Прививка',
+      }));
+      await assertFails(updateDoc(doc(db, 'visits', 'r8-v3'), {
+        status: 'cancelled', cancel_reason: 'Ушёл', referral: 'test',
+      }));
+      // Зеркало: та же отмена без правки направления проходит.
+      await assertSucceeds(updateDoc(doc(db, 'visits', 'r8-v4'), {
+        status: 'cancelled', cancel_reason: 'Ушёл',
+      }));
+    });
+  });
+});

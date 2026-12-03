@@ -4,6 +4,7 @@ import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/formatters.dart';
 import '../../../core/widgets/detail_sheet.dart';
 import '../../../core/widgets/koz_widgets.dart';
+import '../../referrals/domain/referral_kind.dart';
 import '../domain/visit.dart';
 
 /// Плитка приёма для списка «Сегодня» регистратуры: пациент, услуга, статус и
@@ -33,10 +34,22 @@ class VisitTile extends StatelessWidget {
     this.onNoShow,
     this.onCall,
     this.onOpenCard,
+    this.referralKinds = const <ReferralKind>[],
   });
 
   final Visit visit;
   final bool busy;
+
+  /// Справочник направлений клиники (включая скрытые) — для подписи
+  /// направления у приёма БЕЗ снимка `referral_name` (записанного до
+  /// справочника или старой версией программы). Снимок важнее: он — то, что
+  /// видел регистратор, и переименование направления его не переписывает.
+  /// Пусто — подписи прежних версий и стандартного набора (см.
+  /// [Visit.referralLabelIn]).
+  final List<ReferralKind> referralKinds;
+
+  /// Подпись направления приёма (или `null`).
+  String? get _referralLabel => visit.referralLabelIn(referralKinds);
 
   /// Подключена ли у клиники «Касса».
   ///
@@ -114,7 +127,7 @@ class VisitTile extends StatelessWidget {
         DetailRow('№ карты', v.mrn),
         DetailRow('Год рождения', '${v.birthYear}'),
         if (v.phone != null) DetailRow('Телефон', v.phone!),
-        DetailRow('Направление', v.referralLabel ?? ''),
+        DetailRow('Направление', _referralLabel ?? ''),
         DetailRow.section('Услуга'),
         DetailRow('Наименование', v.serviceName ?? ''),
         if (v.servicePrice != null)
@@ -208,10 +221,10 @@ class VisitTile extends StatelessWidget {
                       crossAxisAlignment: CrossAxisAlignment.end,
                       children: [
                         StatusBadge(_statusLabel, kind: _statusKind),
-                        if (visit.referralLabel != null) ...[
+                        if (_referralLabel != null) ...[
                           const SizedBox(height: 6),
                           Pill(
-                            label: visit.referralLabel!,
+                            label: _referralLabel!,
                             color: AppColors.tealDark,
                             bg: AppColors.tealBg,
                           ),
@@ -319,7 +332,7 @@ class VisitTile extends StatelessWidget {
         ?callButton,
         if (onRoute != null)
           _ActionButton(
-            label: 'Направить: ${visit.referralLabel}',
+            label: 'Направить: $_referralLabel',
             icon: Icons.arrow_forward,
             style: _ActionStyle.primary,
             busy: busy,

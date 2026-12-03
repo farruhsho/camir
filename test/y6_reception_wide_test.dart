@@ -12,6 +12,8 @@ import 'package:cadmir/features/payments/application/cash_providers.dart';
 import 'package:cadmir/features/payments/data/services_repository.dart';
 import 'package:cadmir/features/payments/domain/service_item.dart';
 import 'package:cadmir/features/reception/presentation/reception_screen.dart';
+import 'package:cadmir/features/referrals/data/referral_kinds_repository.dart';
+import 'package:cadmir/features/referrals/domain/referral_kind.dart';
 import 'package:cadmir/features/staff/data/staff_repository.dart';
 import 'package:cadmir/features/staff/domain/staff_member.dart';
 import 'package:cadmir/features/visits/data/visit_repository.dart';
@@ -73,6 +75,18 @@ Widget _app(AuthUser user) => ProviderScope(
       (ref) => Stream<List<Visit>>.value(const <Visit>[]),
     ),
     activeServicesProvider.overrideWith((ref) async => const <ServiceItem>[]),
+    // Направления — справочник клиники (волна 8). Без подмены форма
+    // строилась бы с «не загрузился» (Firebase в тестах нет), и ширину
+    // проверяли бы не у той выпадашки, что видит регистратор.
+    allReferralKindsProvider.overrideWith(
+      (ref) async => const ReferralKindsLoad(
+        kinds: kStandardReferralKinds,
+        standardFallback: true,
+      ),
+    ),
+    activeReferralKindsProvider.overrideWith(
+      (ref) async => kStandardReferralKinds,
+    ),
     cabinetsProvider.overrideWith((ref) async => const <Cabinet>[]),
     specialistsProvider.overrideWith((ref) async => const <StaffMember>[]),
   ],

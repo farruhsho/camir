@@ -6,9 +6,11 @@ import 'package:cadmir/core/utils/date_range.dart';
 import 'package:cadmir/features/auth/application/auth_controller.dart';
 import 'package:cadmir/features/auth/data/auth_repository.dart';
 import 'package:cadmir/features/auth/domain/auth_user.dart';
+import 'package:cadmir/core/auth/clinic_types.dart'
+    show kModAnalyses, kModFibroscan;
 import 'package:cadmir/features/patients/domain/patient.dart';
-import 'package:cadmir/features/patients/presentation/patients_screen.dart'
-    show referralChoices;
+import 'package:cadmir/features/reception/domain/reception_referrals.dart';
+import 'package:cadmir/features/referrals/domain/referral_kind.dart';
 import 'package:cadmir/features/reports/domain/period_report.dart';
 import 'package:cadmir/features/staff/data/staff_repository.dart';
 import 'package:cadmir/features/staff/domain/staff_member.dart';
@@ -252,34 +254,99 @@ void main() {
     });
   });
 
+  // Раньше эта группа пинала три зашитые константы и kReferralLabels.length:
+  // список направлений жил в коде, и «Анализы» нельзя было убрать без
+  // выпуска программы. Теперь список — справочник клиники (`referral_kinds`),
+  // и проверяем ОТБОР по нему (тот же в карте и в Регистратуре) и что
+  // снятые «Анализы» в старой карте видны, а не пропадают молча.
   group('Направление в форме карты', () {
-    test('без «Лаборатории» «Анализы» не предлагаются', () {
-      final keys = referralChoices(
-        referralOn: const {kReferralAnalyses: false, kReferralFibroscan: true},
-        keep: const <String?>{null},
-      ).map((e) => e.key);
+    List<String> keysOf(List<ReferralChoice> c) => [for (final x in c) x.key];
+    bool allOn(String _) => true;
+
+    test('«Анализы» не предлагаются: в стандартном списке их нет', () {
+      final keys = keysOf(
+        referralChoices(
+          selectable: selectableReferralKinds(kStandardReferralKinds, allOn),
+          all: kStandardReferralKinds,
+        ),
+      );
       expect(keys, isNot(contains(kReferralAnalyses)));
-      expect(keys, contains(kReferralFibroscan));
+      expect(keys, <String>[
+        'fibroscan',
+        'vaccination',
+        'test',
+        'consultation',
+        'medication',
+        'custom',
+      ]);
+    });
+
+    test('без «Фиброскана» направление в него не предлагается', () {
+      final keys = keysOf(
+        referralChoices(
+          selectable: selectableReferralKinds(
+            kStandardReferralKinds,
+            (m) => m != kModFibroscan,
+          ),
+          all: kStandardReferralKinds,
+        ),
+      );
+      expect(keys, isNot(contains(kReferralFibroscan)));
       // Направление без своего раздела показывается всегда.
       expect(keys, contains(kReferralConsult));
     });
 
-    test('записанное в карту направление остаётся в списке', () {
-      final keys = referralChoices(
-        referralOn: const {kReferralAnalyses: false, kReferralFibroscan: false},
-        keep: const <String?>{kReferralAnalyses},
-      ).map((e) => e.key);
-      expect(keys, contains(kReferralAnalyses));
-      expect(keys, isNot(contains(kReferralFibroscan)));
+    test('записанное в карту «analyses» остаётся — как «Анализы (архив)»', () {
+      final choices = referralChoices(
+        selectable: selectableReferralKinds(kStandardReferralKinds, allOn),
+        all: kStandardReferralKinds,
+        keep: const <String?>[kReferralAnalyses],
+      );
+      final kept = choices.singleWhere((c) => c.key == kReferralAnalyses);
+      expect(kept.label, 'Анализы (архив)');
+      expect(kept.retired, isTrue);
+      // Выбираемые — без пометки.
+      expect(
+        choices.where((c) => c.key == kReferralFibroscan).single.retired,
+        isFalse,
+      );
     });
 
-    test('при включённых модулях — все направления', () {
-      expect(
+    test('направление клиники с разделом «Лаборатория» скрыто без неё', () {
+      const lab = ReferralKind(
+        id: 'c1__lab',
+        key: 'lab',
+        name: 'Лаборатория',
+        targetModule: kModAnalyses,
+      );
+      final keys = keysOf(
         referralChoices(
-          referralOn: const {kReferralAnalyses: true, kReferralFibroscan: true},
-          keep: const <String?>{},
-        ).length,
-        kReferralLabels.length,
+          selectable: selectableReferralKinds(<ReferralKind>[
+            lab,
+            ...kStandardReferralKinds,
+          ], (m) => m != kModAnalyses),
+          all: kStandardReferralKinds,
+        ),
+      );
+      expect(keys, isNot(contains('lab')));
+    });
+
+    test('скрытое направление в карте — под своим именем с пометкой', () {
+      const hidden = ReferralKind(
+        id: 'c1__vaccination',
+        key: 'vaccination',
+        name: 'Прививки',
+        active: false,
+      );
+      final all = <ReferralKind>[hidden, ...kStandardReferralKinds.skip(2)];
+      final choices = referralChoices(
+        selectable: selectableReferralKinds(all, allOn),
+        all: all,
+        keep: const <String?>['vaccination'],
+      );
+      expect(
+        choices.singleWhere((c) => c.key == 'vaccination').label,
+        'Прививки (архив)',
       );
     });
   });

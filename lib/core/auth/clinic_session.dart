@@ -29,6 +29,7 @@ import '../../features/payments/data/refunds_repository.dart';
 import '../../features/payments/data/expenses_repository.dart';
 import '../../features/payments/data/payments_repository.dart';
 import '../../features/payments/data/services_repository.dart';
+import '../../features/referrals/data/referral_kinds_repository.dart';
 import '../../features/staff/data/staff_repository.dart';
 import '../../features/visits/data/visit_repository.dart';
 import '../navigation/patient_intents.dart';
@@ -57,6 +58,11 @@ final List<ProviderOrFamily> kClinicScopedProviders = <ProviderOrFamily>[
   expenseCategoriesProvider,
   activeServicesProvider,
   allServicesProvider,
+  // Справочник направлений клиники (Регистратура, карта, «Направления и
+  // услуги»). Без сброса владелец платформы после переключения клиники
+  // выбирал бы направления ПРЕЖНЕЙ клиники, и в приём легли бы её ключи.
+  allReferralKindsProvider,
+  activeReferralKindsProvider,
   analysesListProvider,
   fibroscanListProvider,
   warehouseStockProvider,
@@ -94,6 +100,11 @@ final List<ProviderOrFamily> kClinicScopedProviders = <ProviderOrFamily>[
   // следующий вошедший из клиники без аппарата не должен получить его по
   // признаку прежней клиники ни на мгновение.
   kkmEnabledProvider,
+  // «Оплата в Регистратуре» активной клиники — тот же довод, что у ККМ: он
+  // решает, проводит ли регистрация платного приёма деньги сразу. Следующий
+  // вошедший из клиники «через кассу» не должен получить приём денег при
+  // регистрации по признаку прежней клиники ни на мгновение.
+  payAtRegistrationProvider,
   // Список специалистов для выбора исполнителя при оплате. Поймано сторожем
   // (test/clinic_scope_guard_test.dart) в тот же день, когда провайдер
   // появился, — ровно для этого он и написан.

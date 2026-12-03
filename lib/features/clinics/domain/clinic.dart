@@ -2,6 +2,25 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 
 import '../../../core/auth/clinic_types.dart';
 
+/// Регистратура: регистрация платного приёма сразу проводит оплату тем же
+/// шагом — без отдельного «Оплатить» (так хочет главная клиника).
+const String kReceptionPayAtRegistration = 'at_registration';
+
+/// Регистратура: приём ждёт оплаты в очереди, деньги принимают отдельным
+/// шагом. Поведение всех клиник до появления настройки.
+const String kReceptionPayCashier = 'cashier';
+
+/// Значение `reception_payment` из документа; всё, кроме
+/// [kReceptionPayAtRegistration], — [kReceptionPayCashier]. Те же два
+/// значения принимают правила (`clinicFieldsOk`).
+String readReceptionPayment(dynamic raw) => raw == kReceptionPayAtRegistration
+    ? kReceptionPayAtRegistration
+    : kReceptionPayCashier;
+
+/// Подпись режима оплаты Регистратуры для экрана и журнала.
+String receptionPaymentLabel(String mode) =>
+    mode == kReceptionPayAtRegistration ? 'при регистрации' : 'через кассу';
+
 /// Клиника-арендатор (tenant) мульти-клиничной системы «Цадмир» — документ
 /// коллекции Firestore `clinics/{id}`.
 ///
@@ -36,6 +55,7 @@ class Clinic {
     this.stampPng,
     this.active = true,
     this.createdAt,
+    this.receptionPayment = kReceptionPayCashier,
   }) : storedModules = storedModules ?? modules;
 
   /// Id документа `clinics/{id}` — он же `clinic_id` в данных этой клиники.
@@ -90,6 +110,17 @@ class Clinic {
   final bool active;
 
   final DateTime? createdAt;
+
+  /// Как Регистратура принимает оплату: [kReceptionPayAtRegistration] или
+  /// [kReceptionPayCashier] (поле `reception_payment`, ведёт ТОЛЬКО владелец
+  /// платформы в «Клиники»). Нет поля или в нём непонятное значение —
+  /// «через кассу»: так работали все клиники до появления настройки, и
+  /// неизвестное значение не должно молча включить приём денег при
+  /// регистрации.
+  final String receptionPayment;
+
+  /// Регистрация платного приёма сразу проводит оплату тем же шагом.
+  bool get payAtRegistration => receptionPayment == kReceptionPayAtRegistration;
 
   /// Справочный профиль клиники (метка, шаблон модулей и т.п.).
   ClinicType get typeInfo => clinicTypeFor(type);
@@ -176,6 +207,7 @@ class Clinic {
       // при миграции, могла не получить явный флаг).
       active: map['active'] != false,
       createdAt: readTs(map['created_at']),
+      receptionPayment: readReceptionPayment(map['reception_payment']),
     );
   }
 }
