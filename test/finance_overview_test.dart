@@ -1,3 +1,4 @@
+import 'package:cadmir/core/charts/charts.dart';
 import 'package:cadmir/core/utils/date_range.dart';
 import 'package:cadmir/core/utils/period_presets.dart';
 import 'package:cadmir/features/auth/application/auth_controller.dart';
@@ -12,8 +13,8 @@ import 'package:cadmir/features/finance/presentation/operations_sheet.dart';
 import 'package:cadmir/features/finance/presentation/overview/kpi_cards.dart';
 import 'package:cadmir/features/finance/presentation/overview/overview_data.dart';
 import 'package:cadmir/features/finance/presentation/overview/overview_tab.dart';
+import 'package:cadmir/features/finance/presentation/overview/time_charts.dart';
 import 'package:cadmir/features/payments/data/open_shift.dart';
-import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -266,6 +267,55 @@ void main() {
       await _closeSheet(tester);
     });
 
+    testWidgets('главная цифра — «Чистые поступления» расчёта, нажатие — '
+        'та же расшифровка', (tester) async {
+      _size(tester, const Size(1400, 1000));
+      final load = _load();
+      final l = load.compute();
+      await tester.pumpWidget(_app(load));
+      await tester.pumpAndSettle();
+      final hero = find.byKey(const ValueKey<String>('kpi-netReceipts'));
+      expect(find.byType(KpiHeroCard), findsOneWidget);
+      expect(
+        find.descendant(
+          of: hero,
+          matching: find.text(financeMoney(l.totals.netReceipts)),
+        ),
+        findsOneWidget,
+      );
+      // Все двенадцать показателей на месте — главная цифра их не заменила.
+      for (final s in kOverviewKpis) {
+        expect(
+          find.byKey(ValueKey<String>('kpi-${s.metric.name}')),
+          findsOneWidget,
+          reason: s.metric.name,
+        );
+      }
+      await tester.tap(hero);
+      await tester.pumpAndSettle();
+      expect(_inSheet(find.text('Иванова Анна')), findsOneWidget);
+      expect(_inSheet(find.text('Хозтовары')), findsNothing);
+    });
+
+    testWidgets('столбцы «Поступило» = строки расчёта; прошедший период не '
+        '«ещё идёт»', (tester) async {
+      _size(tester, const Size(1400, 1000));
+      final load = _load();
+      final l = load.compute();
+      await tester.pumpWidget(_app(load));
+      await tester.pumpAndSettle();
+      final chart = tester.widget<ColumnChart>(
+        find.descendant(
+          of: find.byKey(const ValueKey<String>('chart-revenue')),
+          matching: find.byType(ColumnChart),
+        ),
+      );
+      final sum = chart.columns.fold<num>(0, (s, c) => s + c.aboveKnown);
+      expect(sum, l.totals.receivedTotal);
+      // 20.11 при «сегодня» 03.12 — день закрыт, штриховки нет.
+      expect(chart.columns.any((c) => c.running), isFalse);
+    });
+
     testWidgets('касса закрыта — пересчёт при закрытии, а не «—» (C7)', (
       tester,
     ) async {
@@ -342,7 +392,7 @@ void main() {
       final flow = find.byKey(const ValueKey<String>('chart-flow'));
       await _scrollTo(tester, flow);
       expect(
-        find.descendant(of: flow, matching: find.byType(BarChart)),
+        find.descendant(of: flow, matching: find.byType(FlowColumnChart)),
         findsNothing,
       );
       expect(
@@ -407,16 +457,22 @@ void main() {
       final bucket = l.buckets(LedgerGroup.day).single;
       final chart = find.descendant(
         of: find.byKey(const ValueKey<String>('chart-revenue')),
-        matching: find.byType(BarChart),
+        matching: find.byType(ColumnChart),
       );
       expect(chart, findsOneWidget);
       final r = tester.getRect(chart);
-      // Одна точка — одна группа по центру области построения (слева —
-      // подписи оси шириной OverviewBarChart.leftReserved).
-      const left = 50.0;
+      // Одна точка — один столбец по центру области построения (слева —
+      // подписи оси шириной 48 px у широкого графика).
+      const left = 48.0;
       await tester.tapAt(
         Offset(r.left + left + (r.width - left) / 2, r.top + r.height / 2),
       );
+      await tester.pumpAndSettle();
+      // Касание выбирает столбец и показывает подсказку с действием
+      // «Подробнее ›» (ColumnChart): расшифровку открывает оно, а не первое
+      // касание — раньше касание открывало её сразу.
+      expect(find.text(ColumnChart.moreLabel), findsOneWidget);
+      await tester.tap(find.text(ColumnChart.moreLabel));
       await tester.pumpAndSettle();
       expect(find.byType(OperationsView), findsOneWidget);
       expect(
@@ -434,7 +490,7 @@ void main() {
       await tester.tap(
         find.descendant(
           of: find.byKey(const ValueKey<String>('chart-revenue')),
-          matching: find.byTooltip('Показать таблицей'),
+          matching: find.text('Таблица'),
         ),
       );
       await tester.pumpAndSettle();

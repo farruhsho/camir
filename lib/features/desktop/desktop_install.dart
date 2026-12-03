@@ -15,6 +15,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../core/theme/app_colors.dart';
+import '../../core/theme/app_typography.dart';
 import 'desktop_platform.dart';
 
 /// Адрес программы, который открывает ярлык. Тот же, что `$CadmirSite` в
@@ -191,7 +192,13 @@ class DesktopInstallSheet extends StatelessWidget {
       children: [
         Text(
           'Цадмир на рабочем столе',
-          style: textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w700),
+          // Шрифты переменные: жирность задаёт ось wght. Стили темы несут
+          // её сами (800 у titleLarge), и copyWith(fontWeight:) без оси
+          // оставлял заголовок на 800.
+          style: textTheme.titleLarge?.copyWith(
+            fontWeight: FontWeight.w700,
+            fontVariations: AppTypography.weight(FontWeight.w700),
+          ),
         ),
         const SizedBox(height: 12),
         if (!env.canInstall)
@@ -495,7 +502,10 @@ class _TargetLineState extends State<_TargetLine> {
         children: [
           Text(
             'Объект для ярлыка «${widget.label}»',
-            style: const TextStyle(fontWeight: FontWeight.w600),
+            style: TextStyle(
+              fontWeight: FontWeight.w600,
+              fontVariations: AppTypography.weight(FontWeight.w600),
+            ),
           ),
           const SizedBox(height: 6),
           SelectableText(
@@ -528,9 +538,11 @@ class _Section extends StatelessWidget {
       padding: const EdgeInsets.only(bottom: 8),
       child: Text(
         title,
-        style: Theme.of(
-          context,
-        ).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+        // Ось wght вместе с fontWeight — см. заголовок листа.
+        style: Theme.of(context).textTheme.titleMedium?.copyWith(
+          fontWeight: FontWeight.w700,
+          fontVariations: AppTypography.weight(FontWeight.w700),
+        ),
       ),
     );
   }
@@ -558,7 +570,10 @@ class _Bullet extends StatelessWidget {
                 children: [
                   TextSpan(
                     text: '$title — ',
-                    style: const TextStyle(fontWeight: FontWeight.w700),
+                    style: TextStyle(
+                      fontWeight: FontWeight.w700,
+                      fontVariations: AppTypography.weight(FontWeight.w700),
+                    ),
                   ),
                   TextSpan(text: text),
                 ],
@@ -589,9 +604,10 @@ class _Step extends StatelessWidget {
             backgroundColor: AppColors.tealBg,
             child: Text(
               '$number',
-              style: const TextStyle(
+              style: TextStyle(
                 fontSize: 12,
                 fontWeight: FontWeight.w700,
+                fontVariations: AppTypography.weight(FontWeight.w700),
                 color: AppColors.tealDark,
               ),
             ),

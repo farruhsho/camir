@@ -5,8 +5,8 @@ import '../domain/ledger_operation.dart';
 /// Движок бухгалтерских отчётов «Финансов» (PLAN.md §5): таблица с
 /// колонками, поиском, сортировкой, группировкой, итогами и расшифровкой.
 ///
-/// ЗАЧЕМ ОДИН ДВИЖОК. Четырнадцать отчётов, каждый со своей таблицей, —
-/// это четырнадцать мест, где «итого» считается по-своему. Так уже было в
+/// ЗАЧЕМ ОДИН ДВИЖОК. Пятнадцать отчётов, каждый со своей таблицей, — это
+/// пятнадцать мест, где «итого» считается по-своему. Так уже было в
 /// кассе: средний чек считался тремя формулами, и сверить экран с выгрузкой
 /// было нельзя. Здесь итог, подытог группы, экран, Excel и PDF строятся из
 /// ОДНОЙ [ReportTable]: что видно на экране (с поиском, фильтрами,
@@ -52,6 +52,7 @@ class ReportColumn {
     this.signed = false,
     this.primary = false,
     this.width,
+    this.unknownBlanksTotal = false,
   }) : assert(!groupOnly || (groupable && !summable));
 
   final String key;
@@ -84,6 +85,16 @@ class ReportColumn {
 
   /// Относительная ширина (экран, PDF, Excel). `null` — по типу.
   final double? width;
+
+  /// Строка с неизвестным значением делает итог колонки неизвестным («—»),
+  /// а не «не менее суммы известных».
+  ///
+  /// ЗАЧЕМ. Правило «неизвестное — итог не менее» верно для сумм, которые
+  /// не бывают отрицательными: недостающая строка может только прибавить.
+  /// Вклад услуги (отчёт 15) бывает и убытком, процент врачам — минусом
+  /// (возврат), и неизвестная строка могла бы итог как поднять, так и
+  /// опустить: «не менее» было бы неправдой.
+  final bool unknownBlanksTotal;
 
   bool get isNumeric =>
       type == ReportValueType.money ||
@@ -129,6 +140,103 @@ class ReportText implements Comparable<ReportText> {
   String toString() => text;
 }
 
+/// С какой стороны известна величина-граница.
+enum ReportBoundKind {
+  /// «не менее X»: настоящее значение X или больше.
+  atLeast,
+
+  /// «не более X»: настоящее значение X или меньше.
+  atMost,
+}
+
+/// Значение ячейки, известное только с одной стороны: «не менее 1 360»,
+/// «не более 46 190».
+///
+/// ЗАЧЕМ ОТДЕЛЬНЫЙ ТИП. До отчёта 15 «не менее» жило только в ИТОГЕ колонки
+/// ([ReportTotals.partial], [ReportData.partialColumns]), а у ячейки было два
+/// состояния: число (точно) или `null` («—»). Вклад услуги, у которой у части
+/// позиций нормы нет цены, — это не «—» (верхняя граница известна и полезна)
+/// и не число (оно было бы завышенным, как в старой «Марже по услугам», где
+/// такой вклад печатался точным). Граница — значение САМОЙ ячейки, поэтому
+/// её печатают все, кто печатает ячейку: таблица, карточка телефона, Excel,
+/// PDF, — и итог колонки знает, что сумма с такой строкой тоже граница.
+class ReportBound implements Comparable<ReportBound> {
+  const ReportBound.atLeast(this.value, {this.reason})
+    : kind = ReportBoundKind.atLeast;
+  const ReportBound.atMost(this.value, {this.reason})
+    : kind = ReportBoundKind.atMost;
+
+  final num value;
+  final ReportBoundKind kind;
+
+  /// Почему граница — словами, ВМЕСТО числа в ячейке («ставка не задана»).
+  ///
+  /// ЗАЧЕМ. Процент врачам услуги, у которой ни у одной строки ставка не
+  /// известна, — это нижняя граница 0: для итога и вклада она верна («не
+  /// менее» + известные = «не менее», вклад «не более»). Но в ячейке «не
+  /// менее 0» читалось как измеренная цифра, хотя за ней ноль известных
+  /// строк — подставленный ноль, против ТЗ §2 («ставка не задана»). Печать
+  /// берёт слово, арифметика (итоги, сортировка, графики) — число.
+  final String? reason;
+
+  bool get isAtMost => kind == ReportBoundKind.atMost;
+
+  /// «не менее» / «не более».
+  String get word =>
+      kind == ReportBoundKind.atLeast ? kReportAtLeast : kReportAtMost;
+
+  @override
+  int compareTo(ReportBound other) => value.compareTo(other.value);
+
+  @override
+  bool operator ==(Object other) =>
+      other is ReportBound &&
+      other.value == value &&
+      other.kind == kind &&
+      other.reason == reason;
+
+  @override
+  int get hashCode => Object.hash(value, kind, reason);
+
+  @override
+  String toString() =>
+      reason == null ? '$word $value' : '$word $value ($reason)';
+}
+
+/// «не менее» — нижняя граница.
+const String kReportAtLeast = 'не менее';
+
+/// «не более» — верхняя граница.
+const String kReportAtMost = 'не более';
+
+/// Значение неизвестно — и почему, одним-двумя словами: «нет норм», «скрыто
+/// правами», «модуль выключен».
+///
+/// ЗАЧЕМ. «—» говорит «не посчитано», но не почему; причина жила бы только
+/// в шапке отчёта, а выгрузка уносит строку отдельно от шапки. Для итогов,
+/// сортировки и графиков это то же «неизвестно», что `null`: в сумму не
+/// входит и не превращается в ноль.
+class ReportUnknown {
+  const ReportUnknown(this.word);
+
+  final String word;
+
+  @override
+  bool operator ==(Object other) =>
+      other is ReportUnknown && other.word == word;
+
+  @override
+  int get hashCode => word.hashCode;
+
+  @override
+  String toString() => word;
+}
+
+/// Числовое значение ячейки — точное число или граница; `null` — числа нет
+/// (неизвестно, слово, текст).
+num? reportNumericOf(Object? v) =>
+    v is num ? v : (v is ReportBound ? v.value : null);
+
 /// Ключевая цифра отчёта над таблицей («Уникальных пациентов: 14»).
 class ReportFigure {
   const ReportFigure(
@@ -137,7 +245,9 @@ class ReportFigure {
     this.type = ReportValueType.money,
     this.hint,
     this.signed = false,
-  });
+    this.partial = false,
+    this.atMost = false,
+  }) : assert(!(partial && atMost));
 
   final String label;
 
@@ -146,6 +256,42 @@ class ReportFigure {
   final ReportValueType type;
   final String? hint;
   final bool signed;
+
+  /// Счёт по неполным данным — «не менее». Плитка и чип печатают это у
+  /// самого числа.
+  ///
+  /// Раньше оговорка жила только в [hint] («не менее: данные прочитаны не
+  /// все»), а подсказка видна лишь при наведении: на телефоне и в чипе
+  /// хвоста ряда «Уникальных пациентов 6» выглядело точным числом.
+  final bool partial;
+
+  /// Верхняя граница — «не более» («Вклад всех услуг» при неполной
+  /// себестоимости). Печатается у самого числа, как и [partial].
+  final bool atMost;
+}
+
+/// Цифра [f] текстом с оговоркой у самого числа: «не менее 6», «не более
+/// 46 190 сом»; не посчитано — «не посчитано», а не ноль.
+///
+/// Одна функция для чипа над таблицей и для шапки выгрузки: раньше выгрузка
+/// печатала цифру по неполным данным без «не менее» (оговорка оставалась
+/// только в подсказке), и файл выглядел точнее экрана.
+String reportFigureText(ReportFigure f, {bool currency = true}) {
+  final v = f.value;
+  if (v == null) return 'не посчитано';
+  final pre = f.atMost
+      ? '$kReportAtMost '
+      : (f.partial ? '$kReportAtLeast ' : '');
+  return pre +
+      switch (f.type) {
+        ReportValueType.money => reportMoney(
+          v,
+          currency: currency,
+          signed: f.signed,
+        ),
+        ReportValueType.percent => '${reportNumber(v)} %',
+        _ => reportNumber(v),
+      };
 }
 
 /// Строка отчёта.
@@ -169,6 +315,12 @@ class ReportRow {
   ///    не указана): «—» на экране, итог колонки — «не менее»;
   ///  * ключа нет — НЕ ПРИМЕНИМО (у возврата нет графы «Приход»): пустая
   ///    ячейка, итог колонки от этого не становится неполным.
+  ///
+  /// И два «почти известно» (отчёт 15):
+  ///  * [ReportUnknown] — неизвестно, со словом почему («нет норм»): для
+  ///    итогов и сортировки — как `null`;
+  ///  * [ReportBound] — граница «не менее X» / «не более X»: итог колонки
+  ///    с такой строкой — тоже граница ([ReportTotals.upper]).
   final Map<String, Object?> values;
 
   /// Расшифровка строки до операций. `null` — расшифровки нет.
@@ -275,6 +427,8 @@ class ReportData {
     this.unavailable,
     this.failedSections = const <String>[],
     this.emptyText = 'За период строк нет',
+    this.partialColumns = const <String>{},
+    this.sortPresets = const <ReportSortPreset>[],
   });
 
   /// Отчёт показать нельзя в принципе (модуль выключен, нет права) — текст.
@@ -286,7 +440,9 @@ class ReportData {
       summary = const <ReportFigure>[],
       unavailable = message,
       failedSections = const <String>[],
-      emptyText = '';
+      emptyText = '',
+      partialColumns = const <String>{},
+      sortPresets = const <ReportSortPreset>[];
 
   final List<ReportColumn> columns;
   final List<ReportRow> rows;
@@ -310,7 +466,29 @@ class ReportData {
   /// Что сказать о пустой таблице при ПОЛНЫХ данных.
   final String emptyText;
 
+  /// Колонки, чей раздел прочитан не весь: их итог и подытоги — «не менее»,
+  /// даже если у каждой показанной строки значение нашлось.
+  ///
+  /// ЗАЧЕМ. Итог помечался неполным только по «—» в строках. При усечённых
+  /// платежах «Итого» «Поступило» печаталось точным, если каждый день
+  /// случайно содержал платёж, а один день из одного возврата переключал
+  /// его в «не менее»; плитка над таблицей при этом всегда говорила «не
+  /// менее». Выгрузка уносила «точный» итог из неполных данных.
+  final Set<String> partialColumns;
+
+  /// Порядки строк, названные словами («Растут сильнее всего»): в меню
+  /// «Порядок» — первыми, до «колонка ↑/↓».
+  final List<ReportSortPreset> sortPresets;
+
   bool get isUnavailable => unavailable != null;
+
+  /// Названный порядок, совпадающий с выбранным в [view]; `null` — нет.
+  ReportSortPreset? sortPresetOf(ReportViewState view) {
+    for (final p in sortPresets) {
+      if (p.key == view.sortKey && p.ascending == view.ascending) return p;
+    }
+    return null;
+  }
 
   ReportColumn? column(String key) {
     for (final c in columns) {
@@ -318,6 +496,23 @@ class ReportData {
     }
     return null;
   }
+}
+
+/// Порядок строк, названный словами: «Растут сильнее всего» — это
+/// «изменение начисленного по убыванию».
+///
+/// ЗАЧЕМ. Меню «Порядок» предлагало только «колонка ↑/↓»: чтобы увидеть
+/// падающие услуги, бухгалтеру надо было догадаться, что это «Изм.
+/// начисленного, сом ↑». Названный порядок — тот же ключ сортировки, но
+/// словами задачи, и в выгрузку уходит его имя.
+class ReportSortPreset {
+  const ReportSortPreset(this.label, this.key, {this.ascending = false});
+
+  final String label;
+
+  /// Колонка сортировки.
+  final String key;
+  final bool ascending;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -368,6 +563,7 @@ class ReportTotals {
   const ReportTotals({
     required this.values,
     this.partial = const <String>{},
+    this.upper = const <String>{},
     required this.count,
     this.voidedCount = 0,
   });
@@ -378,6 +574,12 @@ class ReportTotals {
   /// Колонки, где у части строк значения нет: итог — «не меньше».
   final Set<String> partial;
 
+  /// Колонки, где итог — верхняя граница: у части строк значение «не более»
+  /// ([ReportBound.atMost]), остальные точны. «Итого» вклада печатается
+  /// «не более 46 190» — а не точным числом, как если бы граница строки
+  /// растворилась в сумме.
+  final Set<String> upper;
+
   /// Строк в итоге (без погашенных).
   final int count;
 
@@ -386,6 +588,7 @@ class ReportTotals {
 
   num? operator [](String key) => values[key];
   bool isPartial(String key) => partial.contains(key);
+  bool isUpper(String key) => upper.contains(key);
 }
 
 enum ReportLineKind { group, row, subtotal }
@@ -532,7 +735,7 @@ ReportTable buildReportTable(ReportData data, ReportViewState view) {
     });
     for (final label in order) {
       final rows = groups[label]!;
-      final t = totalsOf(rows, shown);
+      final t = totalsOf(rows, shown, partialColumns: data.partialColumns);
       lines.add(ReportLine.group(label, t));
       lines.addAll(rows.map(ReportLine.row));
       lines.add(ReportLine.subtotal(label, t));
@@ -541,7 +744,7 @@ ReportTable buildReportTable(ReportData data, ReportViewState view) {
   return ReportTable(
     columns: shown,
     lines: lines,
-    totals: totalsOf(found, shown),
+    totals: totalsOf(found, shown, partialColumns: data.partialColumns),
     sourceCount: data.rows.length,
     view: view,
     groupColumn: groupCol,
@@ -553,9 +756,24 @@ ReportTable buildReportTable(ReportData data, ReportViewState view) {
 /// Значение `null` в строке — «неизвестно», а не ноль: итог по такой
 /// колонке помечается частичным («не меньше»), а если неизвестны все — сам
 /// становится `null`.
-ReportTotals totalsOf(Iterable<ReportRow> rows, List<ReportColumn> cols) {
+///
+/// [partialColumns] — колонки неполного раздела ([ReportData.partialColumns]):
+/// их известный итог — «не менее», даже если «—» в строках нет.
+///
+/// Границы в строках ([ReportBound]): сумма точных чисел и границ одной
+/// стороны — граница той же стороны («не более» + точные = «не более»).
+/// Границы РАЗНЫХ сторон в одной колонке (или «не более» рядом с «не менее»
+/// неполного раздела) — итог «—»: сумма «не менее 10» и «не более 20» не
+/// ограничена ни сверху, ни снизу. У колонки [ReportColumn.unknownBlanksTotal]
+/// неизвестная строка делает итог «—».
+ReportTotals totalsOf(
+  Iterable<ReportRow> rows,
+  List<ReportColumn> cols, {
+  Set<String> partialColumns = const <String>{},
+}) {
   final sums = <String, num?>{};
   final partial = <String>{};
+  final upper = <String>{};
   var count = 0, voided = 0;
   final live = <ReportRow>[];
   for (final r in rows) {
@@ -568,23 +786,41 @@ ReportTotals totalsOf(Iterable<ReportRow> rows, List<ReportColumn> cols) {
   }
   for (final c in cols.where((c) => c.summable)) {
     num sum = 0;
-    var known = 0, unknown = 0;
+    var known = 0, unknown = 0, atLeast = 0, atMost = 0;
     for (final r in live) {
       if (!r.applies(c.key)) continue;
       final v = r[c.key];
       if (v is num) {
         sum += v;
         known++;
+      } else if (v is ReportBound) {
+        sum += v.value;
+        known++;
+        if (v.isAtMost) {
+          atMost++;
+        } else {
+          atLeast++;
+        }
       } else {
         unknown++;
       }
     }
-    if (unknown > 0) partial.add(c.key);
-    sums[c.key] = (known == 0 && unknown > 0) ? null : _round2(sum);
+    num? value = (known == 0 && unknown > 0) ? null : _round2(sum);
+    final blank = unknown > 0 && c.unknownBlanksTotal;
+    final lowerSide =
+        atLeast > 0 ||
+        (unknown > 0 && !c.unknownBlanksTotal) ||
+        (value != null && partialColumns.contains(c.key));
+    final upperSide = atMost > 0;
+    if (blank || (lowerSide && upperSide)) value = null;
+    if (!blank && !upperSide && lowerSide) partial.add(c.key);
+    if (value != null && upperSide) upper.add(c.key);
+    sums[c.key] = value;
   }
   return ReportTotals(
     values: sums,
     partial: partial,
+    upper: upper,
     count: count,
     voidedCount: voided,
   );
@@ -598,13 +834,23 @@ num _round2(num v) {
 }
 
 /// Сравнение значений колонки; `null` — всегда в конце.
+///
+/// Граница ([ReportBound]) сравнивается своим числом: «не более 46 190»
+/// стоит рядом с 46 190 (о том, что это граница, говорит сама ячейка).
+/// Неизвестное со словом ([ReportUnknown]) — как `null`, в конце: иначе
+/// слово «нет норм» сравнивалось бы с числами как текст и вставало между
+/// ними наугад.
 int compareReportValues(Object? a, Object? b, {bool ascending = true}) {
+  if (a is ReportUnknown) a = null;
+  if (b is ReportUnknown) b = null;
   if (a == null && b == null) return 0;
   if (a == null) return 1;
   if (b == null) return -1;
+  final na = reportNumericOf(a);
+  final nb = reportNumericOf(b);
   int c;
-  if (a is num && b is num) {
-    c = a.compareTo(b);
+  if (na != null && nb != null) {
+    c = na.compareTo(nb);
   } else if (a is ReportText && b is ReportText) {
     c = a.compareTo(b);
   } else {
@@ -623,6 +869,8 @@ bool reportRowMatches(ReportRow r, List<ReportColumn> cols, String q) {
   bool has(String s) => s.toLowerCase().contains(q);
   for (final c in cols) {
     final v = r[c.key];
+    if (v is ReportUnknown && has(v.word)) return true;
+    if (v is ReportBound && v.reason != null && has(v.reason!)) return true;
     if (v == null || c.isNumeric) continue;
     if (has(formatReportValue(v, c))) return true;
   }
@@ -633,8 +881,8 @@ bool reportRowMatches(ReportRow r, List<ReportColumn> cols, String q) {
     return false;
   }
   for (final c in cols) {
-    final v = r[c.key];
-    if (v is! num || c.type == ReportValueType.percent) continue;
+    final v = reportNumericOf(r[c.key]);
+    if (v == null || c.type == ReportValueType.percent) continue;
     final abs = v.abs();
     final plain = abs == abs.roundToDouble()
         ? abs.toInt().toString()
@@ -651,8 +899,13 @@ bool reportRowMatches(ReportRow r, List<ReportColumn> cols, String q) {
 final NumberFormat _num = NumberFormat.decimalPattern('ru')
   ..maximumFractionDigits = 2;
 
-/// Число с разрядами: «12 500», «12 500,5».
-String reportNumber(num v) => _num.format(v);
+/// Число с разрядами: «12 500», «12 500,5», «−10,7».
+///
+/// Минус — знаком «−» (U+2212), как у денег ([reportMoney]) и графиков.
+/// NumberFormat ставит дефис: отрицательная маржинальность печаталась
+/// «-10,7 %» в таблице, карточках и выгрузке — рядом с «−2 400» в соседней
+/// колонке и «−10,7 %» на графике.
+String reportNumber(num v) => v < 0 ? '−${_num.format(-v)}' : _num.format(v);
 
 /// Деньги: «12 500» (единица — в заголовке колонки) или «12 500 сом».
 String reportMoney(num v, {bool currency = false, bool signed = false}) {
@@ -660,6 +913,10 @@ String reportMoney(num v, {bool currency = false, bool signed = false}) {
   final sign = v < 0 ? '−' : (signed && v > 0 ? '+' : '');
   return '$sign$abs${currency ? ' сом' : ''}';
 }
+
+/// Число со знаком: «+1», «−33,3», «0».
+String _signedNumber(num v) =>
+    '${v > 0 ? '+' : (v < 0 ? '−' : '')}${_num.format(v.abs())}';
 
 /// ISO-день → «ДД.ММ.ГГГГ»; иначе как есть.
 String reportDate(String iso) {
@@ -675,15 +932,32 @@ String reportCellText(ReportRow r, ReportColumn c, {bool currency = false}) =>
 /// Значение ячейки текстом. `null` — «—»: значения нет, и это не ноль.
 String formatReportValue(Object? v, ReportColumn c, {bool currency = false}) {
   if (v == null) return '—';
+  // Неизвестное — его словом («нет норм»); граница — с оговоркой у самого
+  // числа («не более 46 190»). Через эту функцию печатают таблица,
+  // карточки телефона, Excel и PDF — поэтому оговорка едет везде.
+  if (v is ReportUnknown) return v.word;
+  if (v is ReportBound) {
+    final reason = v.reason;
+    if (reason != null) return reason;
+    return '${v.word} ${formatReportValue(v.value, c, currency: currency)}';
+  }
   switch (c.type) {
     case ReportValueType.money:
       return v is num
           ? reportMoney(v, currency: currency, signed: c.signed)
           : v.toString();
+    // Количество и проценты со знаком — изменения к прошлому периоду
+    // («+1», «−100 %»). Без знака «−700» печаталось через дефис-минус
+    // NumberFormat, а рост — без «+», и «33,3 %» роста не отличалось от
+    // доли.
     case ReportValueType.number:
-      return v is num ? reportNumber(v) : v.toString();
+      return v is num
+          ? (c.signed ? _signedNumber(v) : reportNumber(v))
+          : v.toString();
     case ReportValueType.percent:
-      return v is num ? '${reportNumber(v)} %' : v.toString();
+      return v is num
+          ? '${c.signed ? _signedNumber(v) : reportNumber(v)} %'
+          : v.toString();
     case ReportValueType.date:
       return reportDate(v.toString());
     case ReportValueType.text:
@@ -692,7 +966,8 @@ String formatReportValue(Object? v, ReportColumn c, {bool currency = false}) {
   }
 }
 
-/// Итог колонки текстом: частичный — «не менее 12 500».
+/// Итог колонки текстом: частичный — «не менее 12 500», верхняя граница —
+/// «не более 46 190».
 String formatReportTotal(
   ReportTotals t,
   ReportColumn c, {
@@ -700,6 +975,7 @@ String formatReportTotal(
 }) {
   final v = t[c.key];
   final text = formatReportValue(v, c, currency: currency);
-  if (v != null && t.isPartial(c.key)) return 'не менее $text';
+  if (v != null && t.isUpper(c.key)) return '$kReportAtMost $text';
+  if (v != null && t.isPartial(c.key)) return '$kReportAtLeast $text';
   return text;
 }

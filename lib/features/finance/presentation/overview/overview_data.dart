@@ -1,4 +1,5 @@
 import '../../../../core/utils/date_range.dart';
+import '../../../../core/utils/period_presets.dart' show weekStart;
 import '../../domain/finance_ledger.dart';
 import '../../domain/ledger_operation.dart';
 
@@ -98,12 +99,12 @@ String? unmatchedSlotsNote(List<TimeSlot> slots) {
   final list = bad
       .map(
         (s) =>
-            '${s.current.label} (${s.current.days} дн.) ↔ '
+            '${s.current.label} (${s.current.days} дн.) против '
             '${s.unmatched!.label} (${s.unmatched!.days} дн.)',
       )
       .join('; ');
   return 'Неполные недели и месяцы с разным числом дней с прошлым периодом '
-      'не сравниваются — столбец прошлого периода у них не показан: $list.';
+      'не сравниваются — линия прошлого периода у них прервана: $list.';
 }
 
 /// Подпись оси X строки [b]: у недели — её первый день В ПЕРИОДЕ, а не
@@ -112,6 +113,23 @@ String timeAxisLabelOf(LedgerBucket b) => timeAxisLabel(
   b.group == LedgerGroup.week ? (b.startIso ?? b.key) : b.key,
   b.group,
 );
+
+/// Строка разреза по времени «ещё идёт»: в ней сегодняшний день (сегодня,
+/// текущая неделя, месяц, год). Её сумма вырастет до конца дня, и столбец
+/// рисуется штриховкой: полный столбец рядом с «вчера» читался бы как
+/// провал, которого нет. [today] `null` — неизвестно, ничего не помечаем.
+bool isRunningBucket(LedgerBucket b, DateTime? today) {
+  if (today == null) return false;
+  final iso = DateRange.iso(today);
+  final key = switch (b.group) {
+    LedgerGroup.day => iso,
+    LedgerGroup.week => DateRange.iso(weekStart(today)),
+    LedgerGroup.month => iso.substring(0, 7),
+    LedgerGroup.year => iso.substring(0, 4),
+    _ => null,
+  };
+  return key != null && b.key == key;
+}
 
 /// Короткая подпись оси X для ключа разреза по времени.
 String timeAxisLabel(String key, LedgerGroup group) {
@@ -168,6 +186,43 @@ bool opResult(LedgerOperation o) => opNet(o) || opExpense(o);
 
 /// Прямые продажи — база среднего чека.
 bool opDirectSale(LedgerOperation o) => o.type == LedgerOpType.sale;
+
+/// Оплата долга по счёту.
+bool opDebtPayment(LedgerOperation o) => o.type == LedgerOpType.debtPayment;
+
+/// Счёт, выставленный в долг.
+bool opInvoice(LedgerOperation o) => o.type == LedgerOpType.invoice;
+
+/// Части столбца строки [b] разреза по времени [group]: «Поступило» —
+/// (прямые продажи, оплата долгов), «Начислено» ([accrued]) — (продажи,
+/// счета в долг).
+///
+/// Своей формулы денег здесь нет: части — `Drilldown.received`/`accrued`
+/// операций расшифровки ТОЙ ЖЕ строки, отобранных по виду. Их сумма равна
+/// значению строки (`LedgerBucket.received`/`accrued`) — это сверяет тест,
+/// иначе высота столбца разошлась бы с таблицей и расшифровкой. Строка без
+/// значения (раздел не загрузился) — `(null, null)`: части неизвестны, а не
+/// нули.
+(num?, num?) revenueParts(
+  FinanceLedger ledger,
+  LedgerGroup group,
+  LedgerBucket b, {
+  required bool accrued,
+}) {
+  final total = accrued ? b.accrued : b.received;
+  if (total == null) return (null, null);
+  final d = ledger.drill(group, b.key);
+  if (accrued) {
+    return (
+      filterDrill(d, opDirectSale).accrued,
+      filterDrill(d, opInvoice).accrued,
+    );
+  }
+  return (
+    filterDrill(d, opDirectSale).received,
+    filterDrill(d, opDebtPayment).received,
+  );
+}
 
 /// Расшифровка [d], суженная до операций [keep]. Операции не пересчитываются
 /// — только отбираются, поэтому сумма отобранного равна столбцу ряда.

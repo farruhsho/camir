@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/auth/clinic_scope.dart';
+import '../../../core/theme/app_typography.dart';
 import 'finance_colors.dart';
 import '../../../core/utils/date_range.dart';
 import '../../../core/utils/period_presets.dart';
@@ -98,8 +99,13 @@ class FinancePeriodBar extends ConsumerWidget {
                         children: [
                           Text(
                             caption,
+                            // Ось wght вместе с весом (Golos Text —
+                            // переменный шрифт, см. AppTypography).
                             style: TextStyle(
                               fontWeight: FontWeight.w700,
+                              fontVariations: AppTypography.weight(
+                                FontWeight.w700,
+                              ),
                               color: context.fc.ink,
                               fontSize: 13.5,
                             ),

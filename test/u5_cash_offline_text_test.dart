@@ -184,7 +184,9 @@ void main() {
   });
 
   group('сторож: признак «из кэша» доходит до состояния кассы', () {
-    String src(String p) => File(p).readAsStringSync();
+    // LF при любой выписке: с core.autocrlf=true файл бывает в CRLF, и
+    // поиск многострочных фрагментов промахивался при верном коде.
+    String src(String p) => File(p).readAsStringSync().replaceAll('\r\n', '\n');
 
     test('подписка старой схемы несёт isFromCache', () {
       final s = src('lib/features/payments/data/cash_register_repository.dart');

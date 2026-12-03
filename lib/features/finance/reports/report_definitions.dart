@@ -11,8 +11,11 @@ import '../domain/finance_ledger.dart';
 import '../domain/ledger_operation.dart';
 import 'report_context.dart';
 import 'report_engine.dart';
+import 'report_service_change.dart';
+import 'report_service_kpi.dart';
 
-/// Четырнадцать бухгалтерских отчётов (PLAN.md §5).
+/// Пятнадцать бухгалтерских отчётов (PLAN.md §5; 15-й — «Прибыльность
+/// услуг», ТЗ «KPI по услугам»).
 ///
 /// Каждый отчёт — функция над [ReportContext]: строки берутся из операций и
 /// разрезов [FinanceLedger], а не из своих формул. Расшифровка строки —
@@ -36,6 +39,8 @@ class ReportDefinition {
     required this.build,
     this.permission,
     this.module,
+    this.deniedReason,
+    this.moduleOffReason,
   });
 
   /// Устойчивый код: 'income', 'cashbook', 'audit'.
@@ -66,6 +71,18 @@ class ReportDefinition {
 
   /// Модуль клиники, без которого отчёт не показывается и не запрашивается.
   final String? module;
+
+  /// Почему отчёт скрыт без [permission] — словами для списка отчётов
+  /// («нет права на журнал изменений»). `null` — общая фраза с кодом права.
+  ///
+  /// ЗАЧЕМ ПОЛЕ. Причина была зашита в списке одна на всех: «нет права на
+  /// журнал изменений» и «выключен модуль журнала» — для ЛЮБОГО скрытого
+  /// отчёта. Пока скрываться мог только «Аудит действий», это было правдой;
+  /// любой следующий отчёт с правом или модулем получил бы чужую причину.
+  final String? deniedReason;
+
+  /// Почему отчёт скрыт без [module]; `null` — общая фраза.
+  final String? moduleOffReason;
 
   String get fullTitle => '$number. $title';
 }
@@ -107,6 +124,19 @@ class OpSums {
   int qty = 0;
   int ops = 0;
   int voided = 0;
+
+  /// Сколько НЕпогашенных операций каждого вида нашлось: начислений
+  /// (продажи и счета), счетов, возвратов, расходов, изъятий, внесений.
+  /// Поступлений — [checks]. Нужны правилу неполных данных ([_foundOr]):
+  /// раньше их не было, и при усечённом разделе строка, где не нашлось ни
+  /// одной операции вида, показывала 0 — «не было», хотя её операции могли
+  /// просто не попасть в выборку.
+  int accrualOps = 0;
+  int invoiceOps = 0;
+  int refundOps = 0;
+  int expenseOps = 0;
+  int withdrawalOps = 0;
+  int depositOps = 0;
   MethodAmounts receivedBy = MethodAmounts.zero;
   MethodAmounts expensesBy = MethodAmounts.zero;
 
@@ -132,6 +162,7 @@ class OpSums {
         received += a;
         receivedBy = receivedBy + o.effectiveAmounts;
         checks++;
+        accrualOps++;
         qty += o.sliceQty ?? 0;
       case LedgerOpType.debtPayment:
         received += a;
@@ -141,16 +172,22 @@ class OpSums {
       case LedgerOpType.invoice:
         accrued += a;
         invoiced += a;
+        accrualOps++;
+        invoiceOps++;
         qty += o.sliceQty ?? 0;
       case LedgerOpType.refund:
         refunds += a;
+        refundOps++;
       case LedgerOpType.expense:
         expenses += a;
         expensesBy = expensesBy + o.effectiveAmounts;
+        expenseOps++;
       case LedgerOpType.withdrawal:
         withdrawals += a;
+        withdrawalOps++;
       case LedgerOpType.deposit:
         deposits += a;
+        depositOps++;
       case LedgerOpType.correctionIn:
         correctionsIn += a;
       case LedgerOpType.correctionOut:
@@ -161,7 +198,55 @@ class OpSums {
   num get net => received - refunds;
 }
 
-num? _ok(bool failed, num v) => failed ? null : v;
+/// Сумма (или счёт) одного вида операций в строке — правилом отчётов 3–5
+/// (`_Flow.values`, «Поступило» отчёта 5). Заменила прежнюю `_ok(failed,
+/// v)`, которая знала только СБОЙ раздела:
+///  * раздел вида не загрузился ([failed]) — `null`;
+///  * раздел прочитан не весь ([partial]) и в строке не нашлось ни одной
+///    операции вида ([found] = 0) — `null`: её операции могли не попасть в
+///    выборку, и 0 читался бы как «не было»;
+///  * иначе найденное — «не меньше», о чём говорит предупреждение отчёта.
+///
+/// Раньше отчёты 1, 2, 6, 9–12 обнуляли только при СБОЕ раздела: у способа
+/// или дня, где при усечённых платежах нашёлся один возврат, отчёт 6 писал
+/// «Поступило 0», а отчёт 3 о том же дне — «—».
+///
+/// Части найденного («из них оплата долгов», «наличными», «Платежей»,
+/// «Количество») идут ЗА своей суммой, а не своим правилом: сумма известна
+/// — известна и её разбивка по найденным операциям. Иначе часть стала бы
+/// «—» при известной сумме, и стопка графика разошлась бы с «Итого».
+num? _foundOr(bool failed, bool partial, num v, int found) =>
+    failed || (partial && found == 0) ? null : v;
+
+/// Прочитан ли не весь хотя бы один из разделов [sections] (упавший — не
+/// «неполный»: его значения уже `null`).
+bool _anyPartial(LedgerCompleteness c, Iterable<String> sections) =>
+    sections.any((s) => !c.isFailed(s) && c.isPartial(s));
+
+/// Колонки неполного раздела для [ReportData.partialColumns]: колонка →
+/// разделы, из которых она складывается. Упавший раздел сюда не входит —
+/// его значения уже «—» (а не «не менее»).
+///
+/// Раньше «Итого» помечалось «не менее» только по «—» в строках: при
+/// усечённых платежах итог «Поступило» выходил точным, если каждый день
+/// случайно содержал платёж, и неполным, если один день был из одного
+/// возврата, — а плитка над таблицей всегда говорила «не менее».
+Set<String> _partialCols(
+  LedgerCompleteness c,
+  Map<String, Iterable<String>> bySections,
+) => <String>{
+  for (final e in bySections.entries)
+    if (_anyPartial(c, e.value)) e.key,
+};
+
+/// Предупреждение о величинах, которые по части операций не посчитать:
+/// разности, доли, средние, группы ABC. «Не менее» у них было бы неправдой
+/// — по прочитанной части они могли бы оказаться и больше, и меньше (то же
+/// правило, что у сальдо отчётов 3–4).
+String _derivedPartialWarning(String what) =>
+    'Данные прочитаны не все: $what — «—», а не число. По части операций '
+    'они могли бы оказаться и больше, и меньше, поэтому «не менее» здесь '
+    'было бы неправдой.';
 
 /// Предупреждения о неполноте разделов [sections] — словами, как их
 /// пишет расчёт.
@@ -601,6 +686,12 @@ ReportData _buildIncome(ReportContext ctx, Map<String, String?> f) {
   final payF = c.isFailed(kSecPayments);
   final invF = c.isFailed(kSecInvoices);
   final refF = c.isFailed(kSecRefunds);
+  final accF = payF || invF;
+  final payP = _anyPartial(c, const <String>[kSecPayments]);
+  final invP = _anyPartial(c, const <String>[kSecInvoices]);
+  final refP = _anyPartial(c, const <String>[kSecRefunds]);
+  final accP = payP || invP;
+  final derived = <String>[];
   final rows = <ReportRow>[];
   late final List<ReportColumn> cols;
   final notes = <String>[
@@ -650,25 +741,43 @@ ReportData _buildIncome(ReportContext ctx, Map<String, String?> f) {
       if (ops.isEmpty) continue;
       built.add((b, ops, OpSums.of(ops)));
     }
-    final abc = (payF || invF)
+    // Группа ABC — доля строки в начисленном; по части операций доли не
+    // ограничены ни в какую сторону, и класс по ним был бы выдумкой.
+    final abc = (accF || accP)
         ? const <String, ReportText>{}
         : abcClasses(<String, num>{
             for (final (b, _, s) in built)
               if (_abcEligible(b.key)) b.key: s.accrued,
           });
     for (final (b, ops, s) in built) {
-      final accrued = _ok(payF || invF, s.accrued);
-      final refunds = _ok(refF, s.refunds);
+      // «Возвраты без разбивки» — остаток возвратов: начислений в нём не
+      // бывает по устройству разреза, и его 0 — «не бывает», а не «не
+      // нашлось».
+      final rest = b.key == kUnallocatedRefundKey;
+      final accrued = _foundOr(accF, accP && !rest, s.accrued, s.accrualOps);
+      final refunds = _foundOr(refF, refP, s.refunds, s.refundOps);
       rows.add(
         ReportRow(
           id: b.key,
           values: <String, Object?>{
             'name': b.label,
-            'qty': s.qty,
+            // Количество — из тех же продаж и счетов, что «Начислено», и
+            // неизвестно вместе с ним. Раньше здесь стояло s.qty без
+            // проверки: при упавших «Платежах» «Итого» показывало
+            // количество одних счетов как полное, а плитка «Услуг оказано»
+            // рядом говорила «не посчитано».
+            'qty': accrued == null ? null : s.qty,
             'accrued': accrued,
-            'avg': (accrued == null || s.qty == 0) ? null : accrued / s.qty,
+            // Средняя цена по части операций не ограничена — «—».
+            'avg': (accrued == null || accP || s.qty == 0)
+                ? null
+                : accrued / s.qty,
             'refunds': refunds,
-            'net': (accrued == null || refunds == null)
+            // Разность по неполным данным не ограничена снизу (возвраты
+            // «не меньше» — значит разность «не больше»), а «Итого» со
+            // «—» в части строк сказало бы «не менее» — неправду. Поэтому
+            // при любом неполном разделе «—» во всех строках.
+            'net': (accrued == null || refunds == null || accP || refP)
                 ? null
                 : accrued - refunds,
             'abc': abc[b.key],
@@ -677,6 +786,8 @@ ReportData _buildIncome(ReportContext ctx, Map<String, String?> f) {
         ),
       );
     }
+    if (accP) derived.addAll(const <String>['средние цены', 'группы ABC']);
+    if (accP || refP) derived.add('«за вычетом возвратов»');
     notes.add(_abcNote);
     notes.add(
       'Поступления по услугам не раскладываются: оплата долга не привязана '
@@ -759,8 +870,12 @@ ReportData _buildIncome(ReportContext ctx, Map<String, String?> f) {
       ];
       if (ops.isEmpty) continue;
       final s = OpSums.of(ops);
-      final received = _ok(payF, s.received);
-      final refunds = _ok(refF, s.refunds);
+      // Неполный раздел и ни одной операции вида в строке — «—», а не 0
+      // (см. _foundOr): день из одного возврата при усечённых платежах
+      // раньше показывал «Поступило 0», а отчёт 3 о том же дне — «—».
+      final accrued = _foundOr(accF, accP, s.accrued, s.accrualOps);
+      final received = _foundOr(payF, payP, s.received, s.checks);
+      final refunds = _foundOr(refF, refP, s.refunds, s.refundOps);
       rows.add(
         ReportRow(
           id: b.key,
@@ -768,15 +883,23 @@ ReportData _buildIncome(ReportContext ctx, Map<String, String?> f) {
             'period': view == 'day'
                 ? b.key
                 : ReportText(b.label, sortKey: b.key),
-            'accrued': _ok(payF || invF, s.accrued),
-            'invoiced': _ok(invF, s.invoiced),
+            'accrued': accrued,
+            // Часть начисленного: при известном начисленном — разбивка
+            // найденного. При упавших платежах начисленное «—», а счета
+            // свои и известны (так было и раньше); «—» — когда счета не
+            // загрузились или прочитаны не все и в строке их не нашлось.
+            'invoiced': (invF || (accrued == null && invP && s.invoiceOps == 0))
+                ? null
+                : s.invoiced,
             'received': received,
-            'debt': _ok(payF, s.debtCollected),
+            'debt': received == null ? null : s.debtCollected,
             'refunds': refunds,
-            'net': (received == null || refunds == null)
+            // Разность по неполным данным — «—» во всех строках (см.
+            // «По услугам»).
+            'net': (received == null || refunds == null || payP || refP)
                 ? null
                 : received - refunds,
-            'checks': _ok(payF, s.checks),
+            'checks': received == null ? null : s.checks,
             ...switch (view) {
               'week' => <String, Object?>{
                 if (_spansMonths(l.range))
@@ -793,6 +916,7 @@ ReportData _buildIncome(ReportContext ctx, Map<String, String?> f) {
         ),
       );
     }
+    if (payP || refP) derived.add('«чистые поступления»');
     notes.add('Дни без начислений, поступлений и возвратов не показаны.');
   }
 
@@ -800,29 +924,53 @@ ReportData _buildIncome(ReportContext ctx, Map<String, String?> f) {
   return ReportData(
     columns: cols,
     rows: rows,
-    warnings: _warningsFor(ctx, _incomeSections),
+    warnings: <String>[
+      ..._warningsFor(ctx, _incomeSections),
+      if (derived.isNotEmpty) _derivedPartialWarning(derived.join(', ')),
+    ],
     failedSections: _failedLabels(c, _incomeSections),
     notes: notes,
+    // Цифры сводки — показатели ledger (их же показывает «Обзор»); по
+    // неполным данным раньше они стояли как точные. Счёт по части — «не
+    // менее», средний чек — может сдвинуться в любую сторону.
     summary: <ReportFigure>[
       ReportFigure(
         'Уникальных пациентов',
         t.patients,
         type: ReportValueType.number,
-        hint: 'по платежам и приёмам периода, без фильтров',
+        hint: _joinHints(<String>[
+          'по платежам и приёмам периода, без фильтров',
+          ?_lowerBoundHint(ctx, LedgerMetric.patients),
+        ]),
+        partial: l.isPartial(LedgerMetric.patients),
       ),
       ReportFigure(
         'Средний чек',
         t.averageCheck,
-        hint: 'прямые продажи без оплат долга',
+        hint: _joinHints(<String>[
+          'прямые продажи без оплат долга',
+          if (l.isPartial(LedgerMetric.averageCheck)) _kPartialRatioHint,
+        ]),
       ),
       if (t.anonymousChecks != null && t.anonymousChecks! > 0)
         ReportFigure(
           'Чеков без карты пациента',
           t.anonymousChecks,
           type: ReportValueType.number,
+          hint: _lowerBoundHint(ctx, LedgerMetric.received),
+          partial: l.isPartial(LedgerMetric.received),
         ),
     ],
     emptyText: 'За период начислений, поступлений и возвратов нет',
+    partialColumns: _partialCols(c, const <String, List<String>>{
+      'received': <String>[kSecPayments],
+      'debt': <String>[kSecPayments],
+      'checks': <String>[kSecPayments],
+      'accrued': <String>[kSecPayments, kSecInvoices],
+      'qty': <String>[kSecPayments, kSecInvoices],
+      'invoiced': <String>[kSecInvoices],
+      'refunds': <String>[kSecRefunds],
+    }),
   );
 }
 
@@ -871,6 +1019,7 @@ ReportData _buildExpenses(ReportContext ctx, Map<String, String?> f) {
   final method = f['method'];
   final staff = f['staff'];
   final failed = c.isFailed(kSecExpenses);
+  final partial = _anyPartial(c, _expenseSections);
   final ops = <LedgerOperation>[
     for (final o in _expenseOps(ctx))
       if (_byStaff(o, staff) && (method == null || o.amounts.of(method) != 0))
@@ -992,16 +1141,23 @@ ReportData _buildExpenses(ReportContext ctx, Map<String, String?> f) {
     for (final e in entries) {
       final s = OpSums.of(e.value);
       final cash = s.expensesBy.cash;
+      // Раздел прочитан не весь: у статьи (дня), где не нашлось ни одного
+      // действующего расхода, сумма и счёт — «—», а не 0 (см. _foundOr);
+      // «наличными», «безналичными» и «Операций» — разбивка найденного и
+      // идут за суммой. «Сторнировано» — свой вид: не нашлось погашенных —
+      // «—». Раньше при неполном разделе статья из одного погашенного
+      // расхода показывала «Расходы 0, операций 0».
+      final amount = _foundOr(failed, partial, s.expenses, s.expenseOps);
       rows.add(
         ReportRow(
           id: e.key,
           values: <String, Object?>{
             'name': labels[e.key],
-            'amount': _ok(failed, s.expenses),
-            'cash': _ok(failed, cash),
-            'noncash': _ok(failed, s.expenses - cash),
-            'count': s.ops - s.voided,
-            'voided': s.voidedAmount,
+            'amount': amount,
+            'cash': amount == null ? null : cash,
+            'noncash': amount == null ? null : s.expenses - cash,
+            'count': amount == null ? null : s.ops - s.voided,
+            'voided': _foundOr(failed, partial, s.voidedAmount, s.voided),
             if (!byCategory) ...dayGroupValues(e.key, ctx.range),
           },
           drill: _drillOf(
@@ -1023,6 +1179,13 @@ ReportData _buildExpenses(ReportContext ctx, Map<String, String?> f) {
       'Выплаты процента врачам проводятся расходом кассы и входят сюда.',
     ],
     emptyText: 'За период расходов нет',
+    partialColumns: _partialCols(c, const <String, List<String>>{
+      'amount': <String>[kSecExpenses],
+      'cash': <String>[kSecExpenses],
+      'noncash': <String>[kSecExpenses],
+      'count': <String>[kSecExpenses],
+      'voided': <String>[kSecExpenses],
+    }),
   );
 }
 
@@ -1143,6 +1306,15 @@ class _Flow {
       _cashflowSections.any((s) => !c.isFailed(s) && c.isPartial(s));
 }
 
+/// Колонки отчётов 3 и 4 — по разделам, для [ReportData.partialColumns].
+const Map<String, List<String>> _flowColumnSections = <String, List<String>>{
+  'received': <String>[kSecPayments],
+  'refunds': <String>[kSecRefunds],
+  'expenses': <String>[kSecExpenses],
+  'withdrawals': <String>[kSecWithdrawals],
+  'deposits': <String>[kSecAdjustments],
+};
+
 /// Предупреждение отчётов 3 и 4 о сальдо по неполным данным — словами, чего
 /// нет и почему это не ноль.
 List<String> _flowPartialWarnings(LedgerCompleteness c) => <String>[
@@ -1168,6 +1340,20 @@ String? _cashMovementHint(ReportContext ctx) =>
 
 String? _joinHints(List<String> parts) =>
     parts.isEmpty ? null : parts.join(' · ');
+
+/// Подсказка к счётчику сводки, посчитанному по неполным данным: найденное
+/// — «не менее». Едет в выгрузку и подсказку; на экране то же говорит
+/// [ReportFigure.partial] у самого числа.
+const String kLowerBoundHint = 'не менее: данные прочитаны не все';
+
+String? _lowerBoundHint(ReportContext ctx, LedgerMetric m) =>
+    ctx.ledger.isPartial(m) ? kLowerBoundHint : null;
+
+/// Подсказка к средней или доле сводки, посчитанной по неполным данным: по
+/// части операций она может сдвинуться в любую сторону — «не менее» было
+/// бы неправдой.
+const String _kPartialRatioHint =
+    'по неполным данным — может измениться в любую сторону';
 
 const List<ReportColumn> _flowColumns = <ReportColumn>[
   ReportColumn(
@@ -1434,6 +1620,7 @@ ReportData _buildCashflow(ReportContext ctx, Map<String, String?> f) {
       ..._flowPartialWarnings(c),
     ],
     failedSections: _failedLabels(c, _cashflowSections),
+    partialColumns: _partialCols(c, _flowColumnSections),
     notes: const <String>[
       'Сальдо = поступило − возвраты − расходы − изъятия + внесения ± '
           'корректировки. У наличных это движение денег в ящиках кассы за '
@@ -1735,6 +1922,8 @@ ReportData _buildCashbook(ReportContext ctx, Map<String, String?> f) {
   }
 
   final t = ctx.totals;
+  final diffsUnknown =
+      c.isFailed(kSecShifts) || _anyPartial(c, const <String>[kSecShifts]);
   final closedDiffs = <num>[
     for (final line in l.shiftLines)
       if (line.shift != null &&
@@ -1750,6 +1939,7 @@ ReportData _buildCashbook(ReportContext ctx, Map<String, String?> f) {
       ..._flowPartialWarnings(c),
     ],
     failedSections: _failedLabels(c, _cashbookSections),
+    partialColumns: _partialCols(c, _flowColumnSections),
     notes: notes,
     summary: <ReportFigure>[
       ReportFigure(
@@ -1769,7 +1959,20 @@ ReportData _buildCashbook(ReportContext ctx, Map<String, String?> f) {
                     'может измениться'
               : 'ожидаемый остаток открытой смены',
         ),
-      if (closedDiffs.isNotEmpty)
+      // Сумма расхождений — со знаком: по части смен она не ограничена ни
+      // снизу, ни сверху. Раньше при усечённых сменах здесь стояла сумма
+      // прочитанных как точная, а при упавших цифра пропадала молча.
+      if (diffsUnknown)
+        ReportFigure(
+          'Расхождения закрытых смен',
+          null,
+          signed: true,
+          hint: c.isFailed(kSecShifts)
+              ? 'не посчитано: смены не загрузились — это НЕ ноль'
+              : 'не посчитано: смены прочитаны не все — по части смен сумма '
+                    'могла бы быть и больше, и меньше',
+        )
+      else if (closedDiffs.isNotEmpty)
         ReportFigure(
           'Расхождения закрытых смен',
           closedDiffs.fold<num>(0, (s, d) => s + d),
@@ -1987,6 +2190,14 @@ ReportData _buildShifts(ReportContext ctx, Map<String, String?> f) {
             'снимком не проверена — это не значит, что расхождений нет.',
     ],
     failedSections: _failedLabels(c, _shiftSections),
+    // Платежи прочитаны не все — «Итого» «Поступило» «не менее», даже если у
+    // каждой смены нашёлся платёж. Раньше отчёт 5 этот столбец не помечал и
+    // печатал «2 700» точным, а отчёт 4 по тем же данным — «не менее 2 700».
+    // Усечённые смены отдельно не нужны: платежи недочитанной смены уходят в
+    // строку «не загружена», где «Поступило» и так «не менее» или «—».
+    partialColumns: _partialCols(c, const <String, List<String>>{
+      'received': <String>[kSecPayments],
+    }),
     notes: const <String>[
       '«Ожидалось по снимку» — что касса записала при закрытии; «Пересчёт '
           'системы» — то же по сегодняшним документам. Разница — повод '
@@ -2066,6 +2277,8 @@ ReportData _buildMethods(ReportContext ctx, Map<String, String?> f) {
   final staff = f['staff'];
   final payF = c.isFailed(kSecPayments);
   final refF = c.isFailed(kSecRefunds);
+  final payP = _anyPartial(c, const <String>[kSecPayments]);
+  final refP = _anyPartial(c, const <String>[kSecRefunds]);
   // Отбор «Вид операции»: колонки другого вида НЕ ПРИМЕНИМЫ (пустая
   // ячейка), а не нулевые — «Возвраты: 0» при отборе «Оплаты» читалось бы
   // как «возвратов не было».
@@ -2135,20 +2348,33 @@ ReportData _buildMethods(ReportContext ctx, Map<String, String?> f) {
   );
 
   Map<String, Object?> moneyValues(OpSums s) {
-    final received = _ok(payF, s.received);
-    final refunds = _ok(refF, s.refunds);
+    // «Поступило» — тем же правилом, что отчёт 3 (_Flow.values) и отчёт 5:
+    // платежи прочитаны не все и у способа (дня) не нашлось ни одного
+    // платежа — «—», а не 0. Раньше здесь «—» было только при СБОЕ
+    // раздела, и способ × день из одного возврата при усечённых платежах
+    // показывал «Поступило 0», а отчёт 3 о том же дне — «—».
+    final received = _foundOr(payF, payP, s.received, s.checks);
+    final refunds = _foundOr(refF, refP, s.refunds, s.refundOps);
     return <String, Object?>{
       if (showIn) 'received': received,
-      if (showIn) 'checks': _ok(payF, s.checks),
+      // «Платежей» — счёт найденных платежей, идёт за «Поступило».
+      if (showIn) 'checks': received == null ? null : s.checks,
       if (showOut) 'refunds': refunds,
+      // «Чистыми» — разность (или −возвраты): по неполным данным она не
+      // ограничена снизу, а «Итого» со «—» в части строк сказало бы «не
+      // менее» — неправду. Поэтому при неполном вычитаемом или
+      // уменьшаемом разделе — «—» во всех строках, как сальдо отчёта 3.
       'net': switch ((showIn, showOut)) {
         (true, true) =>
-          (received == null || refunds == null) ? null : received - refunds,
+          (received == null || refunds == null || payP || refP)
+              ? null
+              : received - refunds,
         (true, false) => received,
-        _ => refunds == null ? null : -refunds,
+        _ => (refunds == null || refP) ? null : -refunds,
       },
+      // Доля по части платежей не ограничена ни в какую сторону.
       if (showIn)
-        'share': (received == null || payF || totalReceived == 0)
+        'share': (received == null || payP || totalReceived == 0)
             ? null
             : received / totalReceived * 100,
     };
@@ -2182,6 +2408,29 @@ ReportData _buildMethods(ReportContext ctx, Map<String, String?> f) {
       final cell = view == 'type' ? o.type.name : o.day;
       (cells[cell] ??= <LedgerOperation>[]).add(o);
     }
+    // «По видам»: пара способа и вида, чей раздел не загрузился (или
+    // прочитан не весь, а операций вида у способа не нашлось), — строкой с
+    // «—», а не отсутствием строки. Раньше строк у таких пар не было, графа
+    // не применялась ни к одной строке, и «Итого», выгрузка и закреплённый
+    // итог телефона печатали «Возвраты 0» при упавших возвратах («Поступило
+    // 0» — при упавших платежах), а расходящиеся полосы рядом — «—».
+    // Разрез «По способам» так уже делал (_foundOr).
+    final missing = <String>{};
+    if (view == 'type' && kPayMethods.contains(k)) {
+      for (final t in <LedgerOpType>[
+        if (type == null || type == 'sale') LedgerOpType.sale,
+        if (type == null || type == 'debt') LedgerOpType.debtPayment,
+        if (showOut) LedgerOpType.refund,
+      ]) {
+        if (cells.containsKey(t.name)) continue;
+        final refund = t == LedgerOpType.refund;
+        final failed = refund ? refF : payF;
+        final partial = refund ? refP : payP;
+        if (!failed && !partial) continue;
+        missing.add(t.name);
+        cells[t.name] = <LedgerOperation>[];
+      }
+    }
     // Виды — в порядке перечисления (оплата, оплата долга, возврат), дни —
     // по календарю.
     int typeIndex(String name) =>
@@ -2201,6 +2450,35 @@ ReportData _buildMethods(ReportContext ctx, Map<String, String?> f) {
       final cellLabel = opType == null
           ? reportDate(cell)
           : kLedgerOpTypeLabels[opType]!;
+      if (missing.contains(cell)) {
+        final refund = opType == LedgerOpType.refund;
+        final failed = refund ? refF : payF;
+        rows.add(
+          ReportRow(
+            id: '$k|$cell',
+            values: <String, Object?>{
+              'name': ReportText(label, sortKey: '${_methodOrder(k)}'),
+              'kind': ReportText(cellLabel, sortKey: '${opType!.index}'),
+              if (refund)
+                'refunds': null
+              else ...<String, Object?>{
+                'received': null,
+                'checks': null,
+                'share': null,
+              },
+              'net': null,
+              'channel': channelOf(k),
+            },
+            marks: <String>[
+              failed
+                  ? 'раздел не загрузился — сумма неизвестна, это не ноль'
+                  : 'прочитано не всё — операции этого вида могли не попасть '
+                        'в выборку',
+            ],
+          ),
+        );
+        continue;
+      }
       // У пары «Наличные × Возврат» нет графы «Поступило»: неприменимо, а не 0.
       final v = moneyValues(s);
       if (opType == LedgerOpType.refund) {
@@ -2229,11 +2507,27 @@ ReportData _buildMethods(ReportContext ctx, Map<String, String?> f) {
     }
   }
   final t = ctx.totals;
+  final derived = <String>[
+    if (showIn && payP) 'доли поступлений',
+    if ((showOut && refP) || (showIn && showOut && payP)) '«чистыми»',
+  ];
   return ReportData(
     columns: cols,
     rows: rows,
-    warnings: _warningsFor(ctx, _methodSections),
+    warnings: <String>[
+      ..._warningsFor(ctx, _methodSections),
+      if (derived.isNotEmpty) _derivedPartialWarning(derived.join(' и ')),
+    ],
     failedSections: _failedLabels(c, _methodSections),
+    partialColumns: _partialCols(c, <String, List<String>>{
+      'received': <String>[kSecPayments],
+      'refunds': <String>[kSecRefunds],
+      // При отборе «Оплаты» и «Оплаты долгов» «Чистыми» — это «Поступило»
+      // (возвратов в отборе нет): раньше одна и та же сумма в соседних
+      // графах читалась «не менее 14 000» и точным «14 000». При обоих видах
+      // и при отборе «Возвраты» «Чистыми» по неполным данным уже «—».
+      if (showIn && !showOut) 'net': <String>[kSecPayments],
+    }),
     notes: <String>[
       'Смешанная оплата разложена по способам: один чек попадает в две '
           'строки, поэтому «Платежей» по строкам не складывается.',
@@ -2250,6 +2544,9 @@ ReportData _buildMethods(ReportContext ctx, Map<String, String?> f) {
           'Платежей за период',
           t.paymentsCount,
           type: ReportValueType.number,
+          // Счёт по части платежей — «не менее»; раньше стоял как точный.
+          hint: _lowerBoundHint(ctx, LedgerMetric.received),
+          partial: l.isPartial(LedgerMetric.received),
         ),
     ],
     emptyText: 'За период поступлений и возвратов нет',
@@ -2393,6 +2690,9 @@ ReportData _buildRefunds(ReportContext ctx, Map<String, String?> f) {
             'частичный) не определён. Суммы возвратов верны.',
     ],
     failedSections: _failedLabels(c, _refundSections),
+    partialColumns: _partialCols(c, const <String, List<String>>{
+      'amount': <String>[kSecRefunds],
+    }),
     notes: const <String>[
       'Возврат относится к дню возврата, а не к дню платежа.',
       'Старая схема — платёж, переведённый в статус «возвращён» до появления '
@@ -2407,6 +2707,23 @@ ReportData _buildRefunds(ReportContext ctx, Map<String, String?> f) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 const Set<String> _receivableSections = <String>{kSecReceivables};
+
+/// Ключ пациента строки долга — значение строки ВНЕ колонок (в таблицу и
+/// выгрузку не идёт): по нему график и плитка считают пациентов.
+///
+/// Раньше считали различные ИМЕНА: каждый счёт без карты — «Без карты»,
+/// каждый безымянный приём — «Без имени», и три долга трёх разных людей
+/// читались «1 пациент»; однофамильцы сливались.
+const String kReceivablePatientKey = 'patientKey';
+
+/// Карта пациента, иначе № карты, иначе сам документ (аноним — отдельный
+/// человек: свести два анонимных долга в одного было бы догадкой).
+String receivablePatientKey(String? patientId, String? mrn, String doc) {
+  if (patientId != null && patientId.isNotEmpty) return patientId;
+  final m = mrn?.trim() ?? '';
+  if (m.isNotEmpty) return 'mrn:$m';
+  return doc;
+}
 
 const List<ReportFilterOption> _ageOptions = <ReportFilterOption>[
   ReportFilterOption('a30', '0–30 дней'),
@@ -2557,6 +2874,11 @@ ReportData _buildReceivables(ReportContext ctx, Map<String, String?> f) {
               'kind': 'Счёт',
               'day': inv.day,
               'patient': patient.isEmpty ? 'Без карты' : patient,
+              kReceivablePatientKey: receivablePatientKey(
+                inv.patientId,
+                inv.mrn,
+                'invoices/${inv.id}',
+              ),
               'services': inv.itemsSummary,
               'accrued': inv.total,
               'paid': b.paid,
@@ -2597,6 +2919,11 @@ ReportData _buildReceivables(ReportContext ctx, Map<String, String?> f) {
               'patient': v.patientName.trim().isEmpty
                   ? 'Без имени'
                   : v.patientName.trim(),
+              kReceivablePatientKey: receivablePatientKey(
+                v.patientId,
+                v.mrn,
+                'visits/${v.id}',
+              ),
               'services': v.serviceName,
               // Цена не указана — начислено и долг НЕИЗВЕСТНЫ (null), а не
               // ноль; оплачено же точно ничего: приём ждёт оплаты.
@@ -2681,6 +3008,11 @@ ReportData _buildReceivables(ReportContext ctx, Map<String, String?> f) {
             'приёмы оплаченными в Регистратуре.',
     ],
     failedSections: _failedLabels(c, _receivableSections),
+    partialColumns: _partialCols(ctx.completeness, const <String, List<String>>{
+      'accrued': <String>[kSecReceivables],
+      'paid': <String>[kSecReceivables],
+      'due': <String>[kSecReceivables],
+    }),
     notes: <String>[
       'Задолженность — на ${reportDate(ageAsOf)}. Долг по счёту — арифметика '
           '(сумма счёта минус оставшиеся у клиники оплаты), а не статус счёта.',
@@ -2881,6 +3213,51 @@ ReportData _buildSlice(
   final byService = group == LedgerGroup.service;
   final accF = c.isFailed(kSecPayments) || c.isFailed(kSecInvoices);
   final refF = c.isFailed(kSecRefunds);
+  // Неполнота — только тех разделов, чьи операции в строках: при отборе
+  // «Счета в долг» нет ни продаж, ни возвратов, при «Прямых продажах» —
+  // счетов.
+  final accP = _anyPartial(c, switch (accrual) {
+    'sale' => const <String>[kSecPayments],
+    'invoice' => const <String>[kSecInvoices],
+    _ => const <String>[kSecPayments, kSecInvoices],
+  });
+  final refInRows = accrual != 'invoice';
+  final refP = refInRows && _anyPartial(c, const <String>[kSecRefunds]);
+
+  /// Значения строки (пары) по суммам [s]; [rest] — остаток «Возвраты без
+  /// разбивки»: начислений в нём не бывает по устройству разреза, его 0 —
+  /// «не бывает», а не «не нашлось».
+  ///
+  /// Раньше «Услуг» стояло s.qty без проверки: при упавших «Платежах»
+  /// «Итого» показывало количество одних счетов как полное, а плитка
+  /// «Услуг оказано» рядом говорила «не посчитано», и график «По
+  /// количеству» рисовал столбцы. Теперь количество — из тех же продаж и
+  /// счетов, что «Начислено», и неизвестно вместе с ним; при неполном
+  /// разделе строка без найденных начислений — «—» (см. _foundOr), доли,
+  /// средние и разность по части операций — «—» (не ограничены).
+  Map<String, Object?> sliceValues(
+    OpSums s,
+    num totalAccrued, {
+    required bool rest,
+    required bool withAvg,
+  }) {
+    final accrued = _foundOr(accF, accP && !rest, s.accrued, s.accrualOps);
+    final refunds = _foundOr(refF, refP, s.refunds, s.refundOps);
+    return <String, Object?>{
+      'qty': accrued == null ? null : s.qty,
+      'accrued': accrued,
+      if (withAvg)
+        'avg': (accrued == null || accP || s.qty == 0) ? null : accrued / s.qty,
+      'refunds': refunds,
+      'net': (accrued == null || refunds == null || accP || refP)
+          ? null
+          : accrued - refunds,
+      'share': (accrued == null || accP || totalAccrued == 0)
+          ? null
+          : accrued / totalAccrued * 100,
+    };
+  }
+
   bool keep(LedgerOperation o) {
     if (!_byStaff(o, staff)) return false;
     return switch (accrual) {
@@ -2992,7 +3369,8 @@ ReportData _buildSlice(
       built.add((b, ops, OpSums.of(ops)));
     }
     totalAccrued = built.fold<num>(0, (s, x) => s + x.$3.accrued);
-    final abc = accF
+    // Класс ABC — по долям; по части операций они не ограничены.
+    final abc = (accF || accP)
         ? const <String, ReportText>{}
         : abcClasses(<String, num>{
             for (final (b, _, s) in built)
@@ -3004,15 +3382,12 @@ ReportData _buildSlice(
           id: b.key.isEmpty ? '~unlinked' : b.key,
           values: <String, Object?>{
             'name': b.label,
-            'qty': s.qty,
-            'accrued': _ok(accF, s.accrued),
-            if (byService)
-              'avg': (accF || s.qty == 0) ? null : s.accrued / s.qty,
-            'refunds': _ok(refF, s.refunds),
-            'net': (accF || refF) ? null : s.accrued - s.refunds,
-            'share': (accF || totalAccrued == 0)
-                ? null
-                : s.accrued / totalAccrued * 100,
+            ...sliceValues(
+              s,
+              totalAccrued,
+              rest: b.key == kUnallocatedRefundKey,
+              withAvg: byService,
+            ),
             'abc': abc[b.key],
           },
           drill: _drillOf(b.label, ops),
@@ -3067,25 +3442,40 @@ ReportData _buildSlice(
           values: <String, Object?>{
             'name': mainText,
             'cross': otherText,
-            'qty': s.qty,
-            'accrued': _ok(accF, s.accrued),
-            'avg': (accF || s.qty == 0) ? null : s.accrued / s.qty,
-            'refunds': _ok(refF, s.refunds),
-            'net': (accF || refF) ? null : s.accrued - s.refunds,
-            'share': (accF || totalAccrued == 0)
-                ? null
-                : s.accrued / totalAccrued * 100,
+            ...sliceValues(
+              s,
+              totalAccrued,
+              rest: main == kUnallocatedRefundKey,
+              withAvg: true,
+            ),
           },
           drill: _drillOf('$mainText · $otherText', cells[k]!),
         ),
       );
     }
   }
+  final derived = <String>[
+    if (accP) ...<String>[
+      'доли начисленного',
+      if (byService || pairs) 'средние цены',
+      if (!pairs) 'группы ABC',
+    ],
+    if (accP || refP) '«за вычетом возвратов»',
+  ];
   return ReportData(
     columns: cols,
     rows: rows,
-    warnings: _warningsFor(ctx, _sliceSections),
+    warnings: <String>[
+      ..._warningsFor(ctx, _sliceSections),
+      if (derived.isNotEmpty) _derivedPartialWarning(derived.join(', ')),
+    ],
     failedSections: _failedLabels(c, _sliceSections),
+    // Флаги — те же, что у строк: неполнота только разделов, чьи операции
+    // в строках (отбор «Счета в долг» — без платежей и возвратов).
+    partialColumns: <String>{
+      if (accP) ...const <String>['accrued', 'qty'],
+      if (refP) 'refunds',
+    },
     notes: <String>[
       'Начислено — по строкам чеков и счетов после скидок. Если сумма чека '
           'не совпадает с суммой строк, разница — строкой '
@@ -3128,13 +3518,44 @@ final ReportDefinition kReportServices = ReportDefinition(
   number: 10,
   title: 'По услугам',
   description:
-      'Количество, начислено, средняя цена и возвраты по каждой услуге '
-      'прайса — итогом или в разрезе «услуга × врач».',
+      'Количество, начислено, средняя цена, возвраты и изменение к '
+      'прошлому периоду по каждой услуге прайса — итогом или в разрезе '
+      '«услуга × врач».',
   group: kReportGroupSlices,
   sections: _sliceSections,
   filtersOf: (ctx) => _sliceFilters(ctx, LedgerGroup.service),
-  build: (ctx, f) => _buildSlice(ctx, f, group: LedgerGroup.service),
+  build: _buildServices,
 );
+
+/// Разрез «по услугам» отчёта 10 БЕЗ колонок изменения — основа отчёта 15
+/// «Прибыльность услуг»: та же чистая выручка, то же количество, те же
+/// строки-остатки и те же правила неполных данных. Своей формулы выручки у
+/// отчёта 15 нет — поэтому его «Чистая выручка» не может разойтись с «За
+/// вычетом возвратов» отчёта 10.
+ReportData buildServicesSlice(ReportContext ctx, Map<String, String?> f) =>
+    _buildSlice(ctx, f, group: LedgerGroup.service);
+
+/// Отчёт 10: разрез по услугам и — в разрезе «Итого по услуге» при
+/// включённом сравнении — изменение каждой услуги к прошлому периоду
+/// ([withServiceChange]).
+///
+/// Прошлый период строится ЭТИМ ЖЕ разрезом с теми же отборами: своей
+/// формулы «что было раньше» нет, и строки сравниваются по id услуги
+/// прайса. Строится, только когда изменение можно посчитать: при неполных
+/// данных любой стороны оно «—», и прошлый отчёт был бы лишней работой.
+ReportData _buildServices(ReportContext ctx, Map<String, String?> f) {
+  final data = buildServicesSlice(ctx, f);
+  final prev = ctx.previous.ctx;
+  final ready =
+      f['view'] != 'cross' &&
+      serviceChangeStatus(ctx, f['accrual']) == ServiceChangeStatus.ready;
+  return withServiceChange(
+    data,
+    ctx: ctx,
+    filters: f,
+    previous: ready && prev != null ? buildServicesSlice(prev, f) : null,
+  );
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 11. По клиникам (филиалам)
@@ -3235,6 +3656,10 @@ ReportData _buildClinics(ReportContext ctx, Map<String, String?> f) {
   final accF = payF || c.isFailed(kSecInvoices);
   final refF = c.isFailed(kSecRefunds);
   final expF = c.isFailed(kSecExpenses);
+  final payP = _anyPartial(c, const <String>[kSecPayments]);
+  final accP = _anyPartial(c, const <String>[kSecPayments, kSecInvoices]);
+  final refP = _anyPartial(c, const <String>[kSecRefunds]);
+  final expP = _anyPartial(c, const <String>[kSecExpenses]);
   // По способу (отбором или разрезом) начисление не делится: счёт в долг
   // способа не имеет, а продажа — это и начисление, и деньги одновременно.
   // Графа «Начислено» в таком виде не применима.
@@ -3322,19 +3747,32 @@ ReportData _buildClinics(ReportContext ctx, Map<String, String?> f) {
       : l.drill(LedgerGroup.method, method).operations;
 
   Map<String, Object?> values(OpSums s) {
-    final received = _ok(payF, s.received);
-    final refunds = _ok(refF, s.refunds);
-    final expenses = _ok(expF, s.expenses);
+    // Неполный раздел и ни одной операции вида в строке — «—», а не 0 (см.
+    // _foundOr). Раньше «—» было только при сбое: клиника × день из одних
+    // расходов при усечённых платежах показывала «Поступило 0».
+    final received = _foundOr(payF, payP, s.received, s.checks);
+    final refunds = _foundOr(refF, refP, s.refunds, s.refundOps);
+    final expenses = _foundOr(expF, expP, s.expenses, s.expenseOps);
     return <String, Object?>{
-      if (has('accrued')) 'accrued': _ok(accF, s.accrued),
+      if (has('accrued'))
+        'accrued': _foundOr(accF, accP, s.accrued, s.accrualOps),
       if (has('received')) 'received': received,
       if (has('refunds')) 'refunds': refunds,
       if (has('expenses')) 'expenses': expenses,
+      // Результат — величина со знаком: по неполным данным не ограничен ни
+      // снизу, ни сверху, как сальдо отчёта 3, — «—» во всех строках.
       if (types == null)
-        'result': (received == null || refunds == null || expenses == null)
+        'result':
+            (received == null ||
+                refunds == null ||
+                expenses == null ||
+                payP ||
+                refP ||
+                expP)
             ? null
             : received - refunds - expenses,
-      if (has('checks')) 'checks': _ok(payF, s.checks),
+      // «Платежей» — счёт найденных платежей, идёт за «Поступило».
+      if (has('checks')) 'checks': received == null ? null : s.checks,
     };
   }
 
@@ -3411,8 +3849,22 @@ ReportData _buildClinics(ReportContext ctx, Map<String, String?> f) {
   return ReportData(
     columns: cols,
     rows: rows,
-    warnings: _warningsFor(ctx, _clinicSections),
+    warnings: <String>[
+      ..._warningsFor(ctx, _clinicSections),
+      if (types == null && (payP || refP || expP))
+        _derivedPartialWarning('«Результат»'),
+    ],
     failedSections: _failedLabels(c, _clinicSections),
+    partialColumns: <String>{
+      if (payP) 'received',
+      // «Платежей» — счёт найденных платежей: при усечённых платежах он
+      // «не менее», как в отчётах 1 и 12. Раньше его «Итого» было точным
+      // рядом с «Поступило не менее».
+      if (payP) 'checks',
+      if (accP) 'accrued',
+      if (refP) 'refunds',
+      if (expP) 'expenses',
+    },
     notes: <String>[
       'Филиалы в системе ведутся как отдельные клиники. Сводку по всем '
           'клиникам видит владелец платформы (переключатель «все клиники» '
@@ -3442,12 +3894,29 @@ ReportData _buildClinics(ReportContext ctx, Map<String, String?> f) {
 // 12. По кассирам
 // ─────────────────────────────────────────────────────────────────────────────
 
+// Счета в долг входят в «Операций» (см. пояснение отчёта), поэтому и их
+// раздел — раздел отчёта: раньше его здесь не было, и при упавших счетах
+// отчёт молчал, а «Операций» считало без них.
 const Set<String> _cashierSections = <String>{
   kSecPayments,
+  kSecInvoices,
   kSecRefunds,
   kSecExpenses,
   kSecWithdrawals,
   kSecAdjustments,
+};
+
+/// Раздел расчёта, из которого приходят операции вида.
+const Map<LedgerOpType, String> _sectionOfType = <LedgerOpType, String>{
+  LedgerOpType.sale: kSecPayments,
+  LedgerOpType.debtPayment: kSecPayments,
+  LedgerOpType.invoice: kSecInvoices,
+  LedgerOpType.refund: kSecRefunds,
+  LedgerOpType.expense: kSecExpenses,
+  LedgerOpType.withdrawal: kSecWithdrawals,
+  LedgerOpType.deposit: kSecAdjustments,
+  LedgerOpType.correctionIn: kSecAdjustments,
+  LedgerOpType.correctionOut: kSecAdjustments,
 };
 
 final ReportDefinition kReportCashiers = ReportDefinition(
@@ -3510,7 +3979,14 @@ ReportData _buildCashiers(ReportContext ctx, Map<String, String?> f) {
   final types = _typesOf(f['type']);
   final clinic = ctx.multiClinic ? f['clinic'] : null;
   final payF = c.isFailed(kSecPayments);
+  final payP = _anyPartial(c, const <String>[kSecPayments]);
   bool has(String col) => _colApplies(col, types);
+  // «Операций» складывает все виды в отборе: упал раздел хоть одного из
+  // них — счёт неполон и «—». Раньше при упавших платежах здесь стоял счёт
+  // одних расходов и возвратов, как будто платежей не было.
+  final opsFailed = <String>{
+    for (final t in types ?? LedgerOpType.values) _sectionOfType[t]!,
+  }.any(c.isFailed);
   final cols = <ReportColumn>[
     ReportColumn(
       'name',
@@ -3607,23 +4083,37 @@ ReportData _buildCashiers(ReportContext ctx, Map<String, String?> f) {
       if (keep(o)) o,
   ];
 
+  /// Сумма вида из раздела [section] — правилом _foundOr: неполный раздел
+  /// и ни одной операции вида у сотрудника — «—», а не 0. Раньше «—» было
+  /// только при сбое, и у завхоза, который платежей не принимает, при
+  /// усечённых платежах стояло «Поступило 0» как факт.
+  num? kind(String section, num v, int found) => _foundOr(
+    c.isFailed(section),
+    _anyPartial(c, <String>[section]),
+    v,
+    found,
+  );
+
   Map<String, Object?> values(OpSums s) {
     final cash = s.receivedBy.cash;
+    final received = _foundOr(payF, payP, s.received, s.checks);
     return <String, Object?>{
-      if (has('checks')) 'checks': _ok(payF, s.checks),
-      if (has('received')) 'received': _ok(payF, s.received),
+      // «Платежей», «наличными», «безналичными» — разбивка найденного, идут
+      // за «Поступило».
+      if (has('checks')) 'checks': received == null ? null : s.checks,
+      if (has('received')) 'received': received,
       if (has('cash') && method == null) ...<String, Object?>{
-        'cash': _ok(payF, cash),
-        'noncash': _ok(payF, s.received - cash),
+        'cash': received == null ? null : cash,
+        'noncash': received == null ? null : s.received - cash,
       },
-      if (has('refunds')) 'refunds': _ok(c.isFailed(kSecRefunds), s.refunds),
+      if (has('refunds')) 'refunds': kind(kSecRefunds, s.refunds, s.refundOps),
       if (has('expenses'))
-        'expenses': _ok(c.isFailed(kSecExpenses), s.expenses),
+        'expenses': kind(kSecExpenses, s.expenses, s.expenseOps),
       if (has('withdrawals'))
-        'withdrawals': _ok(c.isFailed(kSecWithdrawals), s.withdrawals),
+        'withdrawals': kind(kSecWithdrawals, s.withdrawals, s.withdrawalOps),
       if (has('deposits'))
-        'deposits': _ok(c.isFailed(kSecAdjustments), s.deposits),
-      'ops': s.ops,
+        'deposits': kind(kSecAdjustments, s.deposits, s.depositOps),
+      'ops': opsFailed ? null : s.ops,
     };
   }
 
@@ -3720,6 +4210,19 @@ ReportData _buildCashiers(ReportContext ctx, Map<String, String?> f) {
     rows: rows,
     warnings: _warningsFor(ctx, _cashierSections),
     failedSections: _failedLabels(c, _cashierSections),
+    partialColumns: _partialCols(c, <String, List<String>>{
+      'received': const <String>[kSecPayments],
+      'checks': const <String>[kSecPayments],
+      'cash': const <String>[kSecPayments],
+      'noncash': const <String>[kSecPayments],
+      'refunds': const <String>[kSecRefunds],
+      'expenses': const <String>[kSecExpenses],
+      'withdrawals': const <String>[kSecWithdrawals],
+      'deposits': const <String>[kSecAdjustments],
+      'ops': <String>{
+        for (final t in types ?? LedgerOpType.values) _sectionOfType[t]!,
+      }.toList(),
+    }),
     notes: <String>[
       'Сотрудник — тот, кто провёл операцию: принял оплату, оформил возврат, '
           'записал расход.',
@@ -3923,6 +4426,16 @@ ReportData _buildRegistry(ReportContext ctx, Map<String, String?> f) {
     rows: rows,
     warnings: _warningsFor(ctx, _registrySections),
     failedSections: _failedLabels(c, _registrySections),
+    partialColumns: _partialCols(c, <String, List<String>>{
+      'inflow': <String>{
+        for (final t in _inflowTypes) _sectionOfType[t]!,
+      }.toList(),
+      'outflow': <String>{
+        for (final t in _outflowTypes) _sectionOfType[t]!,
+      }.toList(),
+      'debt': const <String>[kSecInvoices],
+      'amount': <String>[if (type != null) _sectionOfType[type]!],
+    }),
     notes: const <String>[
       'Приход — оплаты, оплаты долгов, внесения и корректировки в плюс. '
           'Расход — возвраты, расходы, изъятия и корректировки в минус. Счёт '
@@ -3988,6 +4501,8 @@ final ReportDefinition kReportAudit = ReportDefinition(
   sections: const <String>{},
   permission: 'audit.read',
   module: kModAudit,
+  deniedReason: 'нет права на журнал изменений',
+  moduleOffReason: 'у клиники выключен модуль журнала',
   filtersOf: (ctx) {
     final entries = <AuditEntry>[
       for (final e in ctx.audit?.entries ?? const <AuditEntry>[])
@@ -4108,7 +4623,8 @@ ReportData _buildAudit(ReportContext ctx, Map<String, String?> f) {
 // Реестр отчётов
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Все 14 отчётов в порядке PLAN.md §5.
+/// Все 15 отчётов в порядке PLAN.md §5; 15-й — «Прибыльность услуг» (ТЗ
+/// «KPI по услугам», этап 2).
 final List<ReportDefinition> kFinanceReports = <ReportDefinition>[
   kReportIncome,
   kReportExpenses,
@@ -4124,6 +4640,7 @@ final List<ReportDefinition> kFinanceReports = <ReportDefinition>[
   kReportCashiers,
   kReportRegistry,
   kReportAudit,
+  kReportServiceKpi,
 ];
 
 ReportDefinition? reportById(String id) {

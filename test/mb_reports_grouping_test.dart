@@ -13,7 +13,7 @@ import 'package:cadmir/features/payments/domain/invoice.dart';
 import 'package:cadmir/features/payments/domain/payment.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-/// C6: у каждого из 14 отчётов — фильтры и группировка, а подытоги групп
+/// C6: у каждого из 15 отчётов — фильтры и группировка, а подытоги групп
 /// складываются в итог без двойного счёта (смешанная оплата, возвраты).
 ///
 /// ЗАЧЕМ. У семи отчётов группировки не было вовсе, у «По клиникам» и «По
@@ -305,7 +305,7 @@ void main() {
     expect(totals.debtCollected, 2000);
   });
 
-  group('у каждого из 14 отчётов есть фильтры и группировка', () {
+  group('у каждого из 15 отчётов есть фильтры и группировка', () {
     for (final def in kFinanceReports) {
       test(def.fullTitle, () {
         final filters = def.filtersOf(ctx);

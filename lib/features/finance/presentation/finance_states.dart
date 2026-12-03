@@ -19,16 +19,41 @@ import '../domain/finance_ledger.dart';
 /// Здесь эта развилка решена один раз: «пусто» говорится только про
 /// полностью загруженный раздел.
 
-/// Деньги для экрана: «12 500 сом». `null` — «—»: значение не посчитано, и
-/// это не ноль.
-String financeMoney(num? v, {String empty = '—'}) =>
-    v == null ? empty : formatMoney(v.toString());
+/// Сумма, округлённая для ЭКРАНА: до тыйына (два знака), с [whole] — до
+/// целого сома.
+///
+/// ЗАЧЕМ. Деньги печатались как `formatMoney(v.toString())`, а формат
+/// показывает до трёх знаков после запятой: средний чек 1 065 800 ÷ 368
+/// выходил «2 896,196 сом», его изменение — «+73,843 сом». Тысячных долей
+/// сома не бывает, а средний чек точнее сома не читают. Округляется только
+/// ПОДПИСЬ: расчёт, суммы таблиц и выгрузки (Excel, PDF, печать) берут
+/// значение расчёта как есть.
+///
+/// Ноль после округления — без знака: «−0 сом» читался бы как возврат.
+num financeDisplayAmount(num v, {bool whole = false}) {
+  if (whole) return v.round();
+  // Поправка на представление: 1234,565 хранится как 1234,56499…, и без неё
+  // половина тыйына уходила бы вниз.
+  final cents = (v.abs() * 100 + 1e-7).round();
+  if (cents == 0) return 0;
+  return (v < 0 ? -cents : cents) / 100;
+}
+
+/// Деньги для экрана: «12 500 сом», «1 234,57 сом»; [whole] — целым сомом
+/// (средние: «Средний чек»). `null` — «—»: значение не посчитано, и это не
+/// ноль.
+String financeMoney(num? v, {String empty = '—', bool whole = false}) =>
+    v == null
+    ? empty
+    : formatMoney(financeDisplayAmount(v, whole: whole).toString());
 
 /// Деньги со знаком: «+1 200 сом», «−300 сом» (знак минус, а не дефис).
-String financeMoneySigned(num v) {
-  final abs = formatMoney(v.abs().toString());
-  if (v > 0) return '+$abs';
-  if (v < 0) return '−$abs';
+/// Знак — по ОКРУГЛЁННОЙ сумме: «−0,004» — это «0 сом», а не «−0 сом».
+String financeMoneySigned(num v, {bool whole = false}) {
+  final r = financeDisplayAmount(v, whole: whole);
+  final abs = formatMoney(r.abs().toString());
+  if (r > 0) return '+$abs';
+  if (r < 0) return '−$abs';
   return abs;
 }
 

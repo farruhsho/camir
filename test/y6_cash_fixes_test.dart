@@ -58,7 +58,9 @@ String _deviceDay(DateTime utc, Duration offset) =>
     localTodayIso(utc.add(offset));
 
 String _body(String path, String start) {
-  final src = File(path).readAsStringSync();
+  // LF при любой выписке: с core.autocrlf=true файл бывает в CRLF, и поиск
+  // `'\n  /// '` промахивался при верном коде.
+  final src = File(path).readAsStringSync().replaceAll('\r\n', '\n');
   final at = src.indexOf(start);
   expect(at, isNonNegative, reason: '$start в $path');
   final next = src.indexOf('\n  /// ', at + start.length);
@@ -311,7 +313,7 @@ void main() {
     test('комментарий localTodayIso больше не обещает окно для смены', () {
       final src = File(
         'lib/features/payments/data/cash_docs.dart',
-      ).readAsStringSync();
+      ).readAsStringSync().replaceAll('\r\n', '\n');
       final at = src.indexOf('String localTodayIso(');
       expect(at, isNonNegative);
       // Doc-комментарий прямо над функцией.

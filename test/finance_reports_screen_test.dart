@@ -23,14 +23,14 @@ class _FakeAuth extends AuthController {
   AuthState build() => AuthState(AuthStatus.authenticated, user);
 }
 
-FinanceLoad _load() {
+FinanceLoad _load({bool paymentsTruncated = false}) {
   final now = DateTime.now();
   final range = PeriodSelection.of(PeriodPreset.thisMonth).range;
   final day = DateRange.iso(now);
   final raw = ClinicRaw(
     clinicId: 'c1',
     clinicName: 'Цадмир',
-    payments: RawSection(<RawDoc>[
+    payments: RawSection(truncated: paymentsTruncated, <RawDoc>[
       (
         id: 'p1',
         data: <String, dynamic>{
@@ -106,8 +106,8 @@ FinanceLoad _load() {
   );
 }
 
-Widget _app(AuthUser user) {
-  final load = _load();
+Widget _app(AuthUser user, {bool paymentsTruncated = false}) {
+  final load = _load(paymentsTruncated: paymentsTruncated);
   final ledger = load.compute();
   return ProviderScope(
     overrides: [
@@ -153,7 +153,7 @@ void main() {
   for (final size in <Size>[const Size(375, 812), const Size(1400, 900)]) {
     final w = size.width.toInt();
 
-    testWidgets('список 14 отчётов и открытый отчёт — $w px', (tester) async {
+    testWidgets('список 15 отчётов и открытый отчёт — $w px', (tester) async {
       _size(tester, size);
       await tester.pumpWidget(_app(_accountant));
       await tester.pumpAndSettle();
@@ -170,6 +170,8 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.text('Финансовые операции (реестр)'), findsOneWidget);
+      // 15-й отчёт (ТЗ «KPI по услугам») — в списке, в «Разрезах».
+      expect(find.text('Прибыльность услуг'), findsOneWidget);
       await tester.scrollUntilVisible(
         find.text('Доходы'),
         -300,
@@ -193,12 +195,30 @@ void main() {
         expect(find.text('Итого (1)'), findsOneWidget);
       }
 
-      // Строка → расшифровка до операций.
-      final row = find.text(today);
+      // Строка → расшифровка до операций. Над строками теперь плитки и
+      // график: на телефоне строка списка строится только при прокрутке.
+      // Карточка сегодняшнего дня на телефоне подписана «· сегодня» (как в
+      // макете) — ищем по началу подписи.
+      final row = w < 760 ? find.textContaining(today) : find.text(today);
+      await tester.scrollUntilVisible(
+        row,
+        300,
+        scrollable: find.byType(Scrollable).first,
+      );
       await tester.ensureVisible(row.first);
       await tester.pumpAndSettle();
       await tester.tap(row.first);
       await tester.pumpAndSettle();
+      if (w < 760) {
+        // Телефон: карточка короткая, нажатие раскрывает её на месте до всех
+        // колонок; расшифровка — кнопкой раскрытой карточки.
+        expect(find.text('Иванова Анна'), findsNothing);
+        final drill = find.text('Операции строки');
+        await tester.ensureVisible(drill);
+        await tester.pumpAndSettle();
+        await tester.tap(drill);
+        await tester.pumpAndSettle();
+      }
       expect(find.text('Иванова Анна'), findsOneWidget);
       await tester.tap(find.byTooltip('Закрыть'));
       await tester.pumpAndSettle();
@@ -273,5 +293,44 @@ void main() {
     expect(find.text('PDF'), findsNothing);
     expect(find.text('Печать'), findsNothing);
     expect(find.byTooltip('Выгрузить отчёт'), findsNothing);
+  });
+
+  // Проверка сверщика: цифра карточки стала крупной (Manrope 20), а по
+  // усечённым платежам печаталась без оговорки — «1 120 600 сом» читалось
+  // как полный итог. Оговорка «не менее» едет вместе с цифрой.
+  testWidgets('платежи усечены — цифра карточки «не менее», а не итог', (
+    tester,
+  ) async {
+    _size(tester, const Size(1400, 900));
+    await tester.pumpWidget(_app(_accountant, paymentsTruncated: true));
+    await tester.pumpAndSettle();
+    final card = find.ancestor(
+      of: find.text('Доходы'),
+      matching: find.byType(InkWell),
+    );
+    expect(
+      find.descendant(
+        of: card.first,
+        matching: find.textContaining('не менее'),
+      ),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('полные данные — без оговорки «не менее»', (tester) async {
+    _size(tester, const Size(1400, 900));
+    await tester.pumpWidget(_app(_accountant));
+    await tester.pumpAndSettle();
+    final card = find.ancestor(
+      of: find.text('Доходы'),
+      matching: find.byType(InkWell),
+    );
+    expect(
+      find.descendant(
+        of: card.first,
+        matching: find.textContaining('не менее'),
+      ),
+      findsNothing,
+    );
   });
 }

@@ -1,29 +1,49 @@
-import 'dart:math' as math;
-
-import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/material.dart';
 
+import '../../../../core/charts/charts.dart';
 import '../../domain/finance_ledger.dart';
 import '../finance_states.dart';
 import '../operations_sheet.dart';
 import 'overview_data.dart';
-import 'overview_palette.dart';
 import 'overview_widgets.dart';
 
-/// Разрезы «не по времени»: способы оплаты (кольцо) и рейтинги — услуги,
-/// исполнители, кассиры, клиники, статьи расходов (горизонтальные столбцы).
+/// Разрезы «не по времени»: способы оплаты (полоса долей) и рейтинги —
+/// услуги, исполнители, кассиры, клиники, статьи расходов (горизонтальные
+/// полосы общего набора `RankedBars`).
 ///
 /// Рейтинги собраны из виджетов, а не из столбчатой диаграммы: длинное
 /// название услуги («Эластометрия печени с CAP, повторная…») должно
-/// обрезаться многоточием с полной подсказкой, а каждая строка — быть
-/// нормальной целью для пальца и для чтения с экрана. Повёрнутая диаграмма
-/// подписи осей так не умеет.
+/// обрезаться многоточием, а каждая строка — быть нормальной целью для
+/// пальца и для чтения с экрана. Тот же `RankedBars` стоит в отчётах — «По
+/// врачам» на «Обзоре» и в отчёте выглядят одинаково.
 
 // ─────────────────────────────────────────────────────────────────────────────
 // (г) Способы оплаты
 // ─────────────────────────────────────────────────────────────────────────────
 
-class MethodsCard extends StatefulWidget {
+/// Порядок способов — постоянный (наличные, карта, перевод, не распознан):
+/// цвет и место следуют способу, а не сумме, и полоса за разные периоды
+/// сравнима глазами.
+const List<String> kMethodOrder = <String>[
+  'cash',
+  'card',
+  'transfer',
+  'unknown',
+];
+
+int _methodRank(String key) {
+  final i = kMethodOrder.indexOf(key);
+  return i < 0 ? kMethodOrder.length : i;
+}
+
+/// Способы оплаты: высокая полоса долей (доля — в блоке, если помещается)
+/// и строки со способом, числом платежей, возвратами и суммой. Строка
+/// нажимается — операции способа.
+///
+/// Раньше здесь было кольцо: доли 49 % и 34 % на нём не сравнить глазами,
+/// а «Перевод» был янтарным, как расходы. Полоса читается слева направо, а
+/// цвета — общие для «Обзора», отчётов и дашборда.
+class MethodsCard extends StatelessWidget {
   const MethodsCard({
     super.key,
     required this.current,
@@ -34,25 +54,19 @@ class MethodsCard extends StatefulWidget {
   final String periodLabel;
 
   @override
-  State<MethodsCard> createState() => _MethodsCardState();
-}
-
-class _MethodsCardState extends State<MethodsCard> {
-  int _hover = -1;
-
-  @override
   Widget build(BuildContext context) {
-    final p = FinancePalette.of(context);
-    final l = widget.current;
+    final p = ChartPalette.of(context);
+    final l = current;
     final buckets = l.buckets(LedgerGroup.method);
     const sections = <String>{kSecPayments};
-    Widget card(Widget child, {Widget? footer}) => OverviewCard(
-      key: const ValueKey<String>('chart-methods'),
-      title: 'Способы оплаты',
-      subtitle: 'поступило по способам, сом и доля',
-      footer: footer,
-      child: child,
-    );
+    Widget card(Widget child, {String? subtitle, Widget? footer}) =>
+        OverviewCard(
+          key: const ValueKey<String>('chart-methods'),
+          title: 'Способы оплаты',
+          subtitle: subtitle ?? 'поступило по способам, сом и доля',
+          footer: footer,
+          child: child,
+        );
 
     if (buckets.any((b) => b.received == null)) {
       return card(
@@ -66,7 +80,7 @@ class _MethodsCardState extends State<MethodsCard> {
         buckets
             .where((b) => (b.received ?? 0) != 0 || (b.refunds ?? 0) != 0)
             .toList()
-          ..sort((a, b) => b.received!.compareTo(a.received!));
+          ..sort((a, b) => _methodRank(a.key).compareTo(_methodRank(b.key)));
     final total = rows.fold<num>(
       0,
       (s, b) => b.received! > 0 ? s + b.received! : s,
@@ -80,120 +94,62 @@ class _MethodsCardState extends State<MethodsCard> {
       );
       return card(ChartMessage(text, problem: text != complete));
     }
-    final pie = <LedgerBucket>[
-      for (final b in rows)
-        if (b.received! > 0) b,
-    ];
 
     void open(LedgerBucket b) => showOperations(
       context,
       l.drill(LedgerGroup.method, b.key),
-      subtitle: widget.periodLabel,
+      subtitle: periodLabel,
     );
 
-    final donut = SizedBox(
-      width: 170,
-      height: 170,
-      child: Stack(
-        alignment: Alignment.center,
-        children: [
-          PieChart(
-            duration: const Duration(milliseconds: 200),
-            PieChartData(
-              sectionsSpace: 2,
-              centerSpaceRadius: 54,
-              startDegreeOffset: -90,
-              pieTouchData: PieTouchData(
-                mouseCursorResolver: (e, r) =>
-                    (r?.touchedSection?.touchedSectionIndex ?? -1) < 0
-                    ? MouseCursor.defer
-                    : SystemMouseCursors.click,
-                touchCallback: (event, response) {
-                  final i = response?.touchedSection?.touchedSectionIndex ?? -1;
-                  if (event is FlTapUpEvent) {
-                    if (i >= 0 && i < pie.length) open(pie[i]);
-                    return;
-                  }
-                  final next = event.isInterestedForInteractions ? i : -1;
-                  if (next != _hover) setState(() => _hover = next);
-                },
-              ),
-              sections: <PieChartSectionData>[
-                for (var i = 0; i < pie.length; i++)
-                  PieChartSectionData(
-                    value: pie[i].received!.toDouble(),
-                    color: p.method(pie[i].key),
-                    radius: i == _hover ? 30 : 24,
-                    showTitle: false,
-                  ),
-              ],
-            ),
-          ),
-          IgnorePointer(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                SizedBox(
-                  width: 96,
-                  child: FittedBox(
-                    fit: BoxFit.scaleDown,
-                    child: Text(
-                      financeMoney(total),
-                      style: TextStyle(
-                        fontWeight: FontWeight.w800,
-                        fontSize: 15,
-                        color: p.ink,
-                        fontFeatures: const [FontFeature.tabularFigures()],
-                      ),
-                    ),
-                  ),
-                ),
-                Text('поступило', style: TextStyle(fontSize: 11, color: p.sub)),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-
-    final legend = Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        for (final b in rows)
-          _MethodRow(
-            bucket: b,
-            color: p.method(b.key),
-            share: b.received! > 0 ? b.received! / total : null,
-            onTap: () => open(b),
-          ),
-      ],
-    );
+    Color color(String key) => p.tone(methodTone(key));
+    // Платежи прочитаны не все: суммы способов — нижние границы, а доли от
+    // неполного целого могли бы оказаться и больше, и меньше. Раньше полоса
+    // и строки печатали «27 %», «31 %», «43 %» рядом с «поступило не менее
+    // … · доли» — те же доли, которые отчёт 6 по тем же данным пишет «—».
+    final partial = l.completeness.isPartial(kSecPayments);
 
     return card(
-      LayoutBuilder(
-        builder: (context, c) {
-          if (c.maxWidth >= 440) {
-            return Row(
-              crossAxisAlignment: CrossAxisAlignment.center,
-              children: [
-                donut,
-                const SizedBox(width: 16),
-                Expanded(child: legend),
-              ],
-            );
-          }
-          return Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Center(child: donut),
-              const SizedBox(height: 12),
-              legend,
+      subtitle:
+          'поступило ${partial ? 'не менее ' : ''}'
+          '${financeMoney(total)}${partial ? '' : ' · доли'}',
+      Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SegmentedBar(
+            sharesHidden: partial,
+            segments: <BarSegment>[
+              for (final b in rows)
+                if (b.received! > 0)
+                  BarSegment(
+                    b.label,
+                    b.received,
+                    color(b.key),
+                    text: partial
+                        ? null
+                        : chartPercent(b.received! / total * 100),
+                  ),
             ],
-          );
-        },
+          ),
+          const SizedBox(height: 8),
+          for (var i = 0; i < rows.length; i++)
+            _MethodRow(
+              bucket: rows[i],
+              color: color(rows[i].key),
+              share: !partial && rows[i].received! > 0
+                  ? rows[i].received! / total
+                  : null,
+              partial: partial,
+              last: i == rows.length - 1,
+              onTap: () => open(rows[i]),
+            ),
+        ],
       ),
-      footer: l.completeness.isPartial(kSecPayments)
-          ? const PartialNote('Платежи прочитаны не все — суммы не меньше.')
+      footer: partial
+          ? const PartialNote(
+              'Платежи прочитаны не все — суммы не меньше показанных, а '
+              'доли не посчитаны: от неполной суммы они могли бы оказаться '
+              'и больше, и меньше.',
+            )
           : null,
     );
   }
@@ -205,22 +161,36 @@ class _MethodRow extends StatelessWidget {
     required this.color,
     required this.share,
     required this.onTap,
+    required this.last,
+    this.partial = false,
   });
 
   final LedgerBucket bucket;
   final Color color;
   final double? share;
+
+  /// Платежи прочитаны не все: счёт платежей способа — «не менее».
+  final bool partial;
+  final bool last;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
-    final p = FinancePalette.of(context);
+    final p = ChartPalette.of(context);
     final refunds = bucket.refunds ?? 0;
+    final meta = <String>[
+      if (share != null) chartPercent(share! * 100),
+      'платежей: ${partial ? 'не менее ' : ''}${bucket.payments}',
+      if (refunds != 0) 'возвраты −${financeMoney(refunds)}',
+    ].join(' · ');
     return InkWell(
       borderRadius: BorderRadius.circular(8),
       onTap: onTap,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 4),
+      child: Container(
+        padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 2),
+        decoration: BoxDecoration(
+          border: last ? null : Border(bottom: BorderSide(color: p.grid)),
+        ),
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -242,26 +212,23 @@ class _MethodRow extends StatelessWidget {
                 children: [
                   Text(
                     bucket.label,
-                    style: TextStyle(fontWeight: FontWeight.w700, color: p.ink),
+                    style: ChartText.body(
+                      14,
+                      color: p.ink,
+                      weight: FontWeight.w600,
+                    ),
                   ),
                   Text(
-                    <String>[
-                      if (share != null) '${percentText(share! * 100)}%',
-                      'чеков: ${bucket.payments}',
-                      if (refunds != 0) 'возвраты ${financeMoney(refunds)}',
-                    ].join(' · '),
-                    style: TextStyle(fontSize: 11.5, color: p.sub),
+                    meta,
+                    style: ChartText.body(12, color: p.sub, tabular: true),
                   ),
                 ],
               ),
             ),
+            const SizedBox(width: 8),
             Text(
               financeMoney(bucket.received),
-              style: TextStyle(
-                fontWeight: FontWeight.w800,
-                color: p.ink,
-                fontFeatures: const [FontFeature.tabularFigures()],
-              ),
+              style: ChartText.number(14, color: p.ink),
             ),
             Icon(Icons.chevron_right, size: 18, color: p.muted),
           ],
@@ -275,8 +242,9 @@ class _MethodRow extends StatelessWidget {
 // (д)–(и) Рейтинги
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Рейтинг строк разреза горизонтальными столбцами: топ и «Прочие», порядок
-/// по сумме или по количеству, «показать все», нажатие — расшифровка.
+/// Рейтинг строк разреза горизонтальными полосами (`RankedBars`): первые 8 и
+/// «Прочие» серым, «Показать все», порядок по сумме или по количеству,
+/// нажатие на строку — расшифровка.
 class RankedCard extends StatefulWidget {
   const RankedCard({
     super.key,
@@ -300,7 +268,7 @@ class RankedCard extends StatefulWidget {
   final FinanceLedger ledger;
   final LedgerGroup group;
 
-  /// Значение столбца строки (`null` — раздел не загрузился).
+  /// Значение строки (`null` — раздел не загрузился).
   final num? Function(LedgerBucket b) value;
   final Color color;
 
@@ -326,45 +294,34 @@ class RankedCard extends StatefulWidget {
 
 class _RankedCardState extends State<RankedCard> {
   RankSort _sort = RankSort.value;
-  bool _all = false;
 
   @override
   Widget build(BuildContext context) {
-    final p = FinancePalette.of(context);
+    final p = ChartPalette.of(context);
     final l = widget.ledger;
     final buckets = l.buckets(widget.group);
     final byKey = <String, LedgerBucket>{for (final b in buckets) b.key: b};
+    // Все строки по порядку, без свёртки: «Прочие (N)» и «Показать все»
+    // делает `RankedBars`, и сумма показанных строк с «Прочими» равна сумме
+    // всех строк.
     final chart = rankBuckets(
       buckets,
       value: widget.value,
       sort: _sort,
-      top: _all ? null : 8,
+      top: null,
       extraKey: widget.extraKey,
     );
+    final byQty = widget.sortable && _sort == RankSort.qty;
     final actions = <Widget>[
       if (widget.sortable && !chart.failed && !chart.isEmpty)
-        SegmentedButton<RankSort>(
-          showSelectedIcon: false,
-          style: SegmentedButton.styleFrom(
-            visualDensity: VisualDensity.compact,
-            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-            textStyle: const TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-          segments: const <ButtonSegment<RankSort>>[
-            ButtonSegment<RankSort>(
-              value: RankSort.value,
-              label: Text('По сумме'),
-            ),
-            ButtonSegment<RankSort>(
-              value: RankSort.qty,
-              label: Text('По количеству'),
-            ),
+        ChartSegmented<RankSort>(
+          semanticLabel: 'Порядок рейтинга',
+          options: const <(RankSort, String)>[
+            (RankSort.value, 'Сумма'),
+            (RankSort.qty, 'Кол-во'),
           ],
-          selected: <RankSort>{_sort},
-          onSelectionChanged: (s) => setState(() => _sort = s.first),
+          value: _sort,
+          onChanged: (v) => setState(() => _sort = v),
         ),
     ];
 
@@ -382,42 +339,44 @@ class _RankedCardState extends State<RankedCard> {
       );
       body = ChartMessage(text, problem: text != widget.emptyText);
     } else {
-      final maxV = chart.rows.fold<num>(0, (m, r) => math.max(m, r.value));
+      final rows = chart.rows;
       final extra = chart.extra;
+      String? note(RankedRow r) {
+        final b = byKey[r.keys.single];
+        final text = <String>[
+          if (widget.sortable)
+            byQty ? financeMoney(r.value) : 'кол-во: ${r.qty}',
+          if (chart.refundsKnown && r.refunds != 0)
+            'возвраты −${financeMoney(r.refunds)}',
+          if (widget.detail != null && b != null) ?widget.detail!(b),
+        ].join(' · ');
+        return text.isEmpty ? null : text;
+      }
+
       body = Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          for (final r in chart.rows)
-            _RankRow(
-              row: r,
-              color: r.isOthers ? p.previous : widget.color,
-              fraction: maxV > 0 ? math.max(0, r.value) / maxV : 0,
-              share: chart.shareOf(r),
-              showQty: widget.sortable,
-              refundsKnown: chart.refundsKnown,
-              detail: r.isOthers || widget.detail == null
-                  ? null
-                  : (byKey[r.keys.single] == null
-                        ? null
-                        : widget.detail!(byKey[r.keys.single]!)),
-              onTap: () => showOperations(
-                context,
-                drillRankedRow(l, widget.group, r),
-                subtitle: widget.periodLabel,
-              ),
-            ),
-          if (chart.hiddenCount > 0 || _all)
-            Align(
-              alignment: Alignment.centerLeft,
-              child: TextButton(
-                onPressed: () => setState(() => _all = !_all),
-                child: Text(
-                  _all
-                      ? 'Свернуть'
-                      : 'Показать все (${chart.rows.length - 1 + chart.hiddenCount})',
+          RankedBars(
+            key: ValueKey<RankSort>(_sort),
+            color: widget.color,
+            // На телефоне — первые 5: восемь строк с пометками занимали
+            // полтора экрана, и карточка ниже терялась.
+            topN: MediaQuery.sizeOf(context).width < kOverviewPhone ? 5 : 8,
+            format: byQty ? chartCount : (v) => financeMoney(v),
+            items: <RankedItem>[
+              for (final r in rows)
+                RankedItem(
+                  label: r.label,
+                  value: byQty ? r.qty : r.value,
+                  note: note(r),
                 ),
-              ),
+            ],
+            onTap: (i) => showOperations(
+              context,
+              drillRankedRow(l, widget.group, rows[i]),
+              subtitle: widget.periodLabel,
             ),
+          ),
           if (extra != null)
             InkWell(
               borderRadius: BorderRadius.circular(8),
@@ -426,8 +385,12 @@ class _RankedCardState extends State<RankedCard> {
                 l.drill(widget.group, extra.keys.single),
                 subtitle: widget.periodLabel,
               ),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 4),
+              child: Container(
+                margin: const EdgeInsets.only(top: 6),
+                padding: const EdgeInsets.fromLTRB(2, 10, 2, 4),
+                decoration: BoxDecoration(
+                  border: Border(top: BorderSide(color: p.grid)),
+                ),
                 child: Row(
                   children: [
                     Icon(Icons.undo, size: 16, color: p.sub),
@@ -435,16 +398,12 @@ class _RankedCardState extends State<RankedCard> {
                     Expanded(
                       child: Text(
                         widget.extraLabel ?? extra.label,
-                        style: TextStyle(fontSize: 12.5, color: p.sub),
+                        style: ChartText.body(13, color: p.sub),
                       ),
                     ),
                     Text(
                       financeMoneySigned(-extra.refunds),
-                      style: TextStyle(
-                        fontWeight: FontWeight.w700,
-                        color: p.ink,
-                        fontFeatures: const [FontFeature.tabularFigures()],
-                      ),
+                      style: ChartText.number(13.5, color: p.ink),
                     ),
                     Icon(Icons.chevron_right, size: 18, color: p.muted),
                   ],
@@ -456,114 +415,14 @@ class _RankedCardState extends State<RankedCard> {
     }
     return OverviewCard(
       title: widget.title,
-      subtitle: widget.subtitle,
+      subtitle: byQty
+          ? '${widget.subtitle} · по количеству услуг'
+          : widget.subtitle,
       actions: actions,
       footer: !chart.failed && widget.sections.any(l.completeness.isPartial)
           ? const PartialNote('Данные неполные — суммы не меньше показанных.')
           : null,
       child: body,
-    );
-  }
-}
-
-class _RankRow extends StatelessWidget {
-  const _RankRow({
-    required this.row,
-    required this.color,
-    required this.fraction,
-    required this.share,
-    required this.showQty,
-    required this.refundsKnown,
-    required this.onTap,
-    this.detail,
-  });
-
-  final RankedRow row;
-  final Color color;
-  final double fraction;
-  final double? share;
-  final bool showQty;
-  final bool refundsKnown;
-  final String? detail;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final p = FinancePalette.of(context);
-    final meta = <String>[
-      if (share != null) '${percentText(share! * 100)}%',
-      if (showQty) 'кол-во: ${row.qty}',
-      if (refundsKnown && row.refunds != 0)
-        'возвраты ${financeMoney(row.refunds)}',
-      ?detail,
-    ];
-    return Semantics(
-      button: true,
-      label: '${row.label}: ${financeMoney(row.value)}',
-      child: InkWell(
-        borderRadius: BorderRadius.circular(8),
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 4),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
-                children: [
-                  Expanded(
-                    child: Tooltip(
-                      message: row.label,
-                      child: Text(
-                        row.label,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontWeight: FontWeight.w600,
-                          fontSize: 13,
-                          color: p.ink,
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Text(
-                    financeMoney(row.value),
-                    style: TextStyle(
-                      fontWeight: FontWeight.w800,
-                      fontSize: 13,
-                      color: p.ink,
-                      fontFeatures: const [FontFeature.tabularFigures()],
-                    ),
-                  ),
-                  Icon(Icons.chevron_right, size: 16, color: p.muted),
-                ],
-              ),
-              const SizedBox(height: 4),
-              ClipRRect(
-                borderRadius: BorderRadius.circular(4),
-                child: Container(
-                  height: 8,
-                  color: p.line,
-                  alignment: Alignment.centerLeft,
-                  child: FractionallySizedBox(
-                    widthFactor: fraction.clamp(0.0, 1.0),
-                    heightFactor: 1,
-                    child: Container(color: color),
-                  ),
-                ),
-              ),
-              if (meta.isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(top: 3),
-                  child: Text(
-                    meta.join(' · '),
-                    style: TextStyle(fontSize: 11.5, color: p.sub),
-                  ),
-                ),
-            ],
-          ),
-        ),
-      ),
     );
   }
 }
