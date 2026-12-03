@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -34,6 +35,7 @@ import 'package:excel/excel.dart' as xls;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:pdf/pdf.dart' show PdfPageFormat;
 import 'package:pdf/widgets.dart' as pw;
 
 import 'report_visuals_helpers.dart';
@@ -673,6 +675,91 @@ void main() {
     });
   });
 
+  // ── PDF-R1: перенос заголовков таблицы PDF ───────────────────────────
+  //
+  // Пакет `pdf` пробует перенос по слогам только там, где слово началось:
+  // остаток «численного» после «Доля на-» шире всей графы, и пакет рвал
+  // его посреди без дефиса — «Доля на- / численно / го». Тест читает
+  // слова, которые пакет НА САМОМ ДЕЛЕ положил в файл, и собирает из них
+  // подпись обратно: строка, кончающаяся посреди слова, обязана кончаться
+  // дефисом.
+  group('PDF-R1: заголовки PDF — перенос посреди слова только с дефисом', () {
+    final fontBytes = File('fonts/GolosText.ttf').readAsBytesSync();
+
+    ReportExportMeta meta(ReportDefinition def, ReportData d) =>
+        ReportExportMeta(
+          title: def.fullTitle,
+          clinic: 'Цадмир',
+          period: '01.12.2026 – 10.12.2026',
+          generatedAt: _today,
+          generatedBy: 'Главбух',
+          warnings: d.warnings,
+          notes: d.notes,
+          summary: d.summary,
+        );
+
+    for (final def in <ReportDefinition>[
+      kReportServices,
+      kReportServiceKpi,
+      ...kFinanceReports.where(
+        (d) => d != kReportServices && d != kReportServiceKpi,
+      ),
+    ]) {
+      test('${def.number}. ${def.title}', () async {
+        final ctx = _ctx();
+        final d = buildReport(def, ctx);
+        final table = buildReportTable(d, const ReportViewState());
+        if (table.isEmpty) return;
+        final pdf = await buildReportPdf(
+          table: table,
+          meta: meta(def, d),
+          brand: PdfBrand.fallback,
+          font: pw.Font.ttf(ByteData.view(fontBytes.buffer)),
+        );
+        final labels = <String>[
+          for (final c in table.columns) c.label,
+          if (_pdfHasMarks(table)) 'Пометки',
+        ];
+        final heads = _pdfHeaderLines(pdf, table, labels.length);
+        for (var i = 0; i < labels.length; i++) {
+          final lines = heads[i];
+          expect(
+            _joinPdfLines(lines),
+            labels[i],
+            reason: '${labels[i]}: ${lines.join(' / ')}',
+          );
+        }
+      });
+    }
+
+    test('отчёт 10 со сравнением и пометками — 13 граф, «Доля '
+        'начисленного» без обрыва', () async {
+      final d = _services(_ctx());
+      final table = buildReportTable(d, const ReportViewState());
+      expect(_pdfHasMarks(table), isTrue);
+      expect(table.columns.length + 1, 13);
+      final pdf = await buildReportPdf(
+        table: table,
+        meta: meta(kReportServices, d),
+        brand: PdfBrand.fallback,
+        font: pw.Font.ttf(ByteData.view(fontBytes.buffer)),
+      );
+      final heads = _pdfHeaderLines(pdf, table, 13);
+      final i = table.columns.indexWhere((c) => c.label == 'Доля начисленного');
+      expect(i, greaterThan(0));
+      final lines = heads[i];
+      expect(_joinPdfLines(lines), 'Доля начисленного', reason: '$lines');
+      for (final l in lines.take(lines.length - 1)) {
+        expect(
+          l.endsWith('-') ||
+              'Доля начисленного'.split(' ').contains(l.split(' ').last),
+          isTrue,
+          reason: '$lines',
+        );
+      }
+    });
+  });
+
   group('график: отметка прошлого периода у каждой полосы', () {
     RankedSpec rank(ReportVisual v, String label) =>
         variantOf(v, 'services-rank', label).spec as RankedSpec;
@@ -1167,3 +1254,181 @@ const AuthUser _accountant = AuthUser(
   fullName: 'Бухгалтер',
   permissions: <String>['finance.view', 'finance.export', 'payments.read'],
 );
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Чтение PDF: слова заголовка таблицы так, как их разложил пакет `pdf`
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Есть ли в выгрузке графа «Пометки» — тем же правилом, что
+/// `report_export.dart` (`_hasMarks`).
+bool _pdfHasMarks(ReportTable t) =>
+    t.rows.any((r) => r.voided || r.marks.isNotEmpty) ||
+    t.totals.partial.isNotEmpty ||
+    t.totals.upper.isNotEmpty;
+
+/// Строки подписи, собранные обратно: «на-» + «численного» → «начисленного»,
+/// иначе — через пробел. Обрыв без дефиса даёт лишний пробел посреди слова.
+String _joinPdfLines(List<String> lines) {
+  final b = StringBuffer();
+  for (var i = 0; i < lines.length; i++) {
+    final l = lines[i];
+    final last = i == lines.length - 1;
+    if (!last && l.endsWith('-')) {
+      b.write(l.substring(0, l.length - 1));
+    } else {
+      b.write(l);
+      if (!last) b.write(' ');
+    }
+  }
+  return b.toString();
+}
+
+/// Потоки PDF — распакованные (FlateDecode) или как есть.
+List<String> _pdfStreams(Uint8List pdf) {
+  final out = <String>[];
+  final text = latin1.decode(pdf);
+  final start = RegExp('stream\r?\n');
+  var pos = 0;
+  while (true) {
+    final m = start.firstMatch(text.substring(pos));
+    if (m == null) break;
+    final from = pos + m.end;
+    if (pos + m.start >= 3 &&
+        text.substring(pos + m.start - 3, pos + m.start) == 'end') {
+      pos = from;
+      continue;
+    }
+    final to = text.indexOf('endstream', from);
+    if (to < 0) break;
+    final raw = pdf.sublist(from, to);
+    try {
+      out.add(latin1.decode(zlib.decode(raw), allowInvalid: true));
+    } on Object {
+      out.add(latin1.decode(raw, allowInvalid: true));
+    }
+    pos = to + 'endstream'.length;
+  }
+  return out;
+}
+
+/// Заголовок таблицы на первой странице: по графам [n] — строки сверху
+/// вниз. Слова заголовка — бирюзовые (0x0B7468) и кеглем таблицы.
+List<List<String>> _pdfHeaderLines(Uint8List pdf, ReportTable table, int n) {
+  final streams = _pdfStreams(pdf);
+  final cmap = <int, String>{};
+  for (final s in streams.where((s) => s.contains('beginbfchar'))) {
+    for (final m in RegExp(
+      r'<([0-9A-Fa-f]{4})>\s*<([0-9A-Fa-f]{4,8})>',
+    ).allMatches(s)) {
+      cmap[int.parse(m.group(1)!, radix: 16)] = String.fromCharCode(
+        int.parse(m.group(2)!, radix: 16),
+      );
+    }
+  }
+  final token = RegExp(
+    r'\[<([0-9A-Fa-f]*)>\]\s*TJ|(-?\d*\.?\d+)|(/[^\s/\[\]<>()]+)|([A-Za-z*]+)',
+  );
+  List<double> mul(List<double> m, List<double> c) => <double>[
+    m[0] * c[0] + m[1] * c[2],
+    m[0] * c[1] + m[1] * c[3],
+    m[2] * c[0] + m[3] * c[2],
+    m[2] * c[1] + m[3] * c[3],
+    m[4] * c[0] + m[5] * c[2] + c[4],
+    m[4] * c[1] + m[5] * c[3] + c[5],
+  ];
+  bool teal(List<double> c) =>
+      (c[0] - 0x0B / 255).abs() < 0.003 &&
+      (c[1] - 0x74 / 255).abs() < 0.003 &&
+      (c[2] - 0x68 / 255).abs() < 0.003;
+  final sizes = <double>{6.5, 7.0, 7.8, 8.6};
+
+  // Потоки содержимого страниц: в них текст «BT … Tf … Td [<…>]TJ ET».
+  // Двоичный поток шрифта тоже может случайно содержать «TJ» — по нему
+  // не идём.
+  final content = RegExp(r'BT /\S+ [\d.]+ Tf ');
+  for (final s in streams.where(content.hasMatch)) {
+    final words = <(double, double, String)>[];
+    var ctm = <double>[1, 0, 0, 1, 0, 0];
+    final stack = <List<double>>[];
+    var fill = <double>[0, 0, 0];
+    var size = 0.0;
+    var tx = 0.0, ty = 0.0;
+    final nums = <double>[];
+    for (final m in token.allMatches(s)) {
+      if (m.group(1) != null) {
+        final hex = m.group(1)!;
+        final b = StringBuffer();
+        for (var i = 0; i + 4 <= hex.length; i += 4) {
+          b.write(cmap[int.parse(hex.substring(i, i + 4), radix: 16)] ?? '?');
+        }
+        if (teal(fill) && sizes.contains(size)) {
+          words.add((
+            ctm[0] * tx + ctm[2] * ty + ctm[4],
+            ctm[1] * tx + ctm[3] * ty + ctm[5],
+            b.toString(),
+          ));
+        }
+        nums.clear();
+      } else if (m.group(2) != null) {
+        nums.add(double.parse(m.group(2)!));
+      } else if (m.group(3) != null) {
+        // Имя ресурса (шрифт) — операнд Tf.
+      } else {
+        switch (m.group(4)) {
+          case 'q':
+            stack.add(ctm);
+          case 'Q' when stack.isNotEmpty:
+            ctm = stack.removeLast();
+          case 'cm' when nums.length >= 6:
+            ctm = mul(nums.sublist(nums.length - 6), ctm);
+          case 'rg' when nums.length >= 3:
+            fill = nums.sublist(nums.length - 3);
+          case 'BT':
+            tx = 0;
+            ty = 0;
+          case 'Tf' when nums.isNotEmpty:
+            size = nums.last;
+          case 'Td' when nums.length >= 2:
+            tx += nums[nums.length - 2];
+            ty += nums[nums.length - 1];
+        }
+        nums.clear();
+      }
+    }
+    if (words.isEmpty) continue;
+
+    // Границы граф — как у `pw.Table` с FlexColumnWidth: доля ширины
+    // страницы без полей 28 + 28.
+    final flex = <double>[
+      for (final c in table.columns) c.effectiveWidth,
+      if (n > table.columns.length) 20,
+    ];
+    final landscape = n > 6;
+    final page = landscape ? PdfPageFormat.a4.landscape : PdfPageFormat.a4;
+    final total = flex.fold<double>(0, (a, b) => a + b);
+    final edges = <double>[28];
+    for (final f in flex) {
+      edges.add(edges.last + f / total * (page.width - 56));
+    }
+    // Бирюзовым кеглем таблицы на странице написан только заголовок.
+    final out = <List<String>>[for (var i = 0; i < n; i++) <String>[]];
+    for (var i = 0; i < n; i++) {
+      final mine = <(double, double, String)>[
+        for (final w in words)
+          if (w.$1 >= edges[i] - 0.01 && w.$1 < edges[i + 1]) w,
+      ];
+      final ys = <double>{
+        for (final w in mine) (w.$2 * 10).round() / 10,
+      }.toList()..sort((a, b) => b.compareTo(a));
+      for (final y in ys) {
+        final line = <(double, double, String)>[
+          for (final w in mine)
+            if (((w.$2 * 10).round() / 10) == y) w,
+        ]..sort((a, b) => a.$1.compareTo(b.$1));
+        out[i].add(line.map((w) => w.$3).join(' '));
+      }
+    }
+    return out;
+  }
+  fail('В PDF не нашлось заголовка таблицы');
+}

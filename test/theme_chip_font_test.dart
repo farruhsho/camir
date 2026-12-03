@@ -47,5 +47,46 @@ void main() {
         expect(rich.text.style?.fontFamily, AppTypography.golos, reason: label);
       }
     });
+
+    // Тот же класс дефекта, что у чипов: M3 берёт
+    // `filledButtonTheme.style.textStyle` (button_style_button.dart: widget
+    // ?? theme ?? default, без слияния) и `snackBarTheme.contentTextStyle`
+    // (DefaultTextStyle снэкбара) КАК ЕСТЬ. Семейства в них не было — и
+    // «Готово», «Провести оплату» и все уведомления внизу экрана в вебе
+    // шли шрифтом движка, а соседняя TextButton — Golos Text.
+    testWidgets('CARDS-R6: подпись FilledButton и текст SnackBar — Golos Text '
+        '(${dark ? 'тёмная' : 'светлая'} тема)', (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: dark ? KozTheme.dark() : KozTheme.light(),
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => Column(
+                children: <Widget>[
+                  FilledButton(onPressed: () {}, child: const Text('Готово')),
+                  TextButton(
+                    onPressed: () => ScaffoldMessenger.of(
+                      context,
+                    ).showSnackBar(const SnackBar(content: Text('Сохранено'))),
+                    child: const Text('Показать'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('Показать'));
+      await tester.pumpAndSettle();
+      for (final label in const <String>['Готово', 'Сохранено', 'Показать']) {
+        final rich = tester.widget<RichText>(
+          find.descendant(
+            of: find.text(label),
+            matching: find.byType(RichText),
+          ),
+        );
+        expect(rich.text.style?.fontFamily, AppTypography.golos, reason: label);
+      }
+    });
   }
 }

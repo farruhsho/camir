@@ -1587,7 +1587,9 @@ class _PinnedTotals extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final s = summary;
-    final main = s == null ? null : reportCardTotalColumn(table.columns, s);
+    final main = s == null
+        ? null
+        : reportCardTotalColumn(table.columns, s, totals: table.totals);
     return Material(
       key: const ValueKey<String>('report-pinned-totals'),
       elevation: 6,
@@ -1715,7 +1717,11 @@ class _PinnedTotals extends StatelessWidget {
 
   /// Прежняя полоса: первые три суммируемые колонки подряд.
   Widget _columns(BuildContext context) {
-    final sums = table.columns.where((c) => c.summable).toList();
+    // Графа, не применимая ни к одной строке, — не «0» и не пустая подпись
+    // ([ReportColumn.blankTotalIfNoneApply]).
+    final sums = table.columns
+        .where((c) => c.summable && !table.totals.isInapplicable(c.key))
+        .toList();
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
       child: Row(

@@ -8,7 +8,10 @@ import 'package:cadmir/features/finance/domain/finance_ledger.dart';
 import 'package:cadmir/features/finance/domain/payment_refund.dart';
 import 'package:cadmir/features/finance/domain/service_contribution.dart';
 import 'package:cadmir/features/finance/presentation/reports/report_table.dart'
-    show kReportCardSummaries, reportCardTotalFigureTexts;
+    show
+        kReportCardSummaries,
+        reportCardTotalColumn,
+        reportCardTotalFigureTexts;
 import 'package:cadmir/features/finance/reports/report_context.dart';
 import 'package:cadmir/features/finance/reports/report_definitions.dart';
 import 'package:cadmir/features/finance/reports/report_engine.dart';
@@ -1597,6 +1600,233 @@ void main() {
       );
       expect(cell.hyphenation, isNotNull);
       expect(cell.hyphenation!('Маржинальность'), hasLength(4));
+    });
+  });
+
+  // ── Ревью регресса 249cb25: границы, которые остались точными ──────────
+  group('ревью 249cb25: возвраты без разбивки и остатки', () {
+    ReportFigure fig(ReportData d, String label) =>
+        d.summary.firstWhere((f) => f.label == label);
+    ReportFigureSpec tile(ReportVisual v, String label) =>
+        v.stats.firstWhere((f) => f.label == label);
+
+    // Фиброскан 1 000 у врача А (20 %), расходники 100; частичный возврат
+    // 900 не разложен по услугам. Вклад строки 700 — без этого возврата;
+    // настоящий — 700 − 900 + не более 180 возвращённого процента < 0:
+    // услуга убыточна наверняка.
+    ReportContext bigRefundCtx() => _ctxOf(
+      _input(
+        _range,
+        <Payment>[
+          _pay('F1', 3, <PaymentItem>[
+            _item('fib', 1000, doc: 'dA'),
+          ], refunded: 900),
+        ],
+        refunds: <PaymentRefund>[_refund('R1', 'F1', 900, 5)],
+      ),
+      sources: _sources(),
+    );
+
+    test('CODE-R1: «Убыточных услуг» при возвратах без разбивки — «не '
+        'менее», лучшая услуга — «не более», ABC — не «основные 80 %»', () {
+      final d = _kpi(bigRefundCtx());
+      expect(_row(d, 'fib')[kKpiColContribution], 700);
+      final t = buildReportTable(d, const ReportViewState());
+      expect(t.totals.isUpper(kKpiColContribution), isTrue);
+      // Возврат может только уменьшить вклад: убыточных — нижняя граница.
+      final losses = fig(d, kKpiFigureLosses);
+      expect(losses.value, 0);
+      expect(losses.partial, isTrue);
+      expect(
+        _params(d).any((p) => p.contains('не менее 0')),
+        isTrue,
+        reason: '${_params(d)}',
+      );
+      final v = serviceKpiVisual(
+        visualInputFor(kReportServiceKpi, bigRefundCtx()),
+      )!;
+      expect(tile(v, kKpiFigureLosses).partial, isTrue);
+      // Лучшая услуга — та же «не более», что главная цифра с одной
+      // услугой: 700 точным рядом с «не более 700» спорило бы само с собой.
+      final best = tile(v, kKpiTileBest);
+      expect(best.value, 700);
+      expect(best.atMost, isTrue);
+      final abc = _row(d, 'fib')[kKpiColAbc] as ReportText;
+      expect(abc.key, 'A');
+      expect(abc.text, isNot('A — основные 80 %'));
+      expect(abc.text, contains('среди точных'));
+      expect(
+        d.warnings.any(
+          (w) =>
+              w.contains('Возвраты без разбивки') &&
+              w.contains('убыточных услуг — «не менее»'),
+        ),
+        isTrue,
+        reason: '${d.warnings}',
+      );
+    });
+
+    test('CODE-R1: без возвратов без разбивки — «Убыточных услуг» и лучшая '
+        'услуга точные, как раньше', () {
+      final ctx = _ctxOf(
+        _input(_range, <Payment>[
+          _pay('F1', 3, <PaymentItem>[_item('fib', 1000, doc: 'dA')]),
+        ]),
+        sources: _sources(),
+      );
+      final d = _kpi(ctx);
+      expect(fig(d, kKpiFigureLosses).partial, isFalse);
+      final v = serviceKpiVisual(visualInputFor(kReportServiceKpi, ctx))!;
+      expect(tile(v, kKpiTileBest).atMost, isFalse);
+      expect(
+        (_row(d, 'fib')[kKpiColAbc] as ReportText).text,
+        'A — основные 80 %',
+      );
+    });
+
+    test('CODE-R2: вклад всех услуг «—» — предупреждение о возвратах не '
+        'называет его «не более»', () {
+      final ctx = _ctxOf(
+        _input(
+          _range,
+          <Payment>[
+            _pay('U1', 3, <PaymentItem>[
+              _item('uzi', 1500, doc: 'dA', name: 'УЗИ печени'),
+            ], refunded: 1000),
+            // Норм у консультации нет — вклад «нет норм», итог «—».
+            _pay('C1', 4, <PaymentItem>[_item('cons', 800, doc: 'dB')]),
+          ],
+          refunds: <PaymentRefund>[_refund('R1', 'U1', 1000, 5)],
+        ),
+        sources: _sources(),
+      );
+      final d = _kpi(ctx);
+      final t = buildReportTable(d, const ReportViewState());
+      expect(t.totals[kKpiColContribution], isNull);
+      expect(fig(d, kKpiFigureTotal).value, isNull);
+      final w = d.warnings.firstWhere(
+        (w) => w.contains('Возвраты без разбивки'),
+      );
+      expect(w, isNot(contains('Вклад всех услуг — «не более»')));
+      expect(w, contains('не посчитан'));
+    });
+
+    test('CODE-R3: остаток «Не разложено по прайсу» только из отменённого '
+        'счёта — не строка с нулями', () {
+      final input = LedgerInput(
+        range: _range,
+        today: _today,
+        invoices: <Invoice>[
+          Invoice(
+            id: 'IX',
+            clinicId: 'c1',
+            patientName: 'Пациент IX',
+            items: const <PaymentItem>[
+              PaymentItem(service: 'Своя услуга', price: 300),
+            ],
+            total: 300,
+            status: kInvoiceCancelled,
+            cancelReason: 'ошибка регистратора',
+            day: '2026-12-04',
+            createdBy: 'k1',
+            createdAt: DateTime(2026, 12, 4, 12),
+          ),
+        ],
+        staffNames: const <String, String>{'k1': 'Кассир'},
+        clinicNames: const <String, String>{'c1': 'Цадмир'},
+      );
+      final ctx = _ctxOf(input, sources: _sources());
+      // Отчёт 10 держит остаток (с нулями) — значит, причина не в данных.
+      final base = buildReport(kReportServices, ctx);
+      expect(base.rows.where((r) => r.id == '~unlinked'), isNotEmpty);
+      final d = _kpi(ctx);
+      expect(d.rows, isEmpty, reason: '${d.rows.map((r) => r.id)}');
+    });
+
+    test('CODE-R4: подытог и итог поиска по одним остаткам — графы вклада '
+        'пустые, а не «0»', () {
+      final ctx = _ctxOf(
+        _input(
+          _range,
+          <Payment>[
+            _pay('U1', 3, <PaymentItem>[
+              _item('uzi', 1500, doc: 'dA', name: 'УЗИ печени'),
+            ], refunded: 1000),
+          ],
+          refunds: <PaymentRefund>[_refund('R1', 'U1', 1000, 5)],
+        ),
+        sources: _sources(),
+      );
+      final d = _kpi(ctx);
+      const empty = <String>[
+        kKpiColMaterials,
+        kKpiColPercent,
+        kKpiColContribution,
+      ];
+      // Группа ABC «—» — только «Возвраты без разбивки».
+      final grouped = buildReportTable(
+        d,
+        const ReportViewState(groupKey: kKpiColAbc),
+      );
+      final sub = grouped.lines.firstWhere(
+        (l) =>
+            l.kind == ReportLineKind.subtotal &&
+            l.totals!.count == 1 &&
+            reportNumericOf(l.totals![kKpiColNet]) == -1000,
+      );
+      for (final k in empty) {
+        expect(formatReportTotal(sub.totals!, d.column(k)!), '', reason: k);
+      }
+      // Поиск «без разбивки» — итог по одной строке остатка.
+      final found = buildReportTable(
+        d,
+        const ReportViewState(query: 'без разбивки'),
+      );
+      expect(found.rowCount, 1);
+      for (final k in empty) {
+        expect(formatReportTotal(found.totals, d.column(k)!), '', reason: k);
+      }
+      // Телефон: закреплённый итог — выручка, а не «вклад» с пустым числом;
+      // «расходники 0» и «процент врачам 0» не печатаются.
+      final card = kReportCardSummaries['service_kpi']!;
+      expect(
+        reportCardTotalColumn(found.columns, card, totals: found.totals)?.key,
+        kKpiColNet,
+      );
+      final texts = reportCardTotalFigureTexts(
+        found.totals,
+        found.columns,
+        card,
+      );
+      expect(
+        texts.where((t) => t.contains('расходники') || t.contains('процент')),
+        isEmpty,
+        reason: '$texts',
+      );
+      // Без поиска итог вклада прежний — «не более 1 166».
+      final all = buildReportTable(d, const ReportViewState());
+      expect(
+        _n(formatReportTotal(all.totals, d.column(kKpiColContribution)!)),
+        'не более 1 166',
+      );
+      // Excel: в «ИТОГО» поиска графы вклада — пустые, а не 0.
+      final book = xls.Excel.decodeBytes(encodeReportWorkbook(found, _meta(d)));
+      final sheet = book.tables[safeSheetName(kReportServiceKpi.fullTitle)]!;
+      final head = sheet.rows.firstWhere(
+        (r) => r.isNotEmpty && r.first?.value?.toString() == 'Услуга',
+      );
+      final itog = sheet.rows.firstWhere(
+        (r) =>
+            r.isNotEmpty &&
+            (r.first?.value?.toString() ?? '').startsWith('ИТОГО'),
+      );
+      for (final k in empty) {
+        final i = head.indexWhere(
+          (c) => c?.value?.toString() == d.column(k)!.label,
+        );
+        expect(i, greaterThan(0), reason: k);
+        expect(itog[i]?.value?.toString() ?? '', '', reason: k);
+      }
     });
   });
 }

@@ -296,6 +296,8 @@ ReportVisual? serviceKpiVisual(ReportVisualInput input) {
   }
 
   final scope = input.searching ? 'весь отчёт, без учёта поиска' : null;
+  // Частичные возвраты без разбивки: вклад строк — без них.
+  final refundsCut = input.data.upperColumns.containsKey(kKpiColContribution);
   final margin = fig(kKpiFigureMargin);
   final losses = fig(kKpiFigureLosses);
   final coverage = fig(kKpiFigureCoverage);
@@ -335,10 +337,13 @@ ReportVisual? serviceKpiVisual(ReportVisualInput input) {
     final rest = inexact > 0
         ? 'у $inexact ${_ofServices(inexact)} вклад неточный'
         : null;
-    if (named == null && rest == null) {
+    // «Не менее» у числа — и почему: возврат без разбивки мог сделать
+    // убыточной услугу, чей вклад в строке выше нуля.
+    final refunds = refundsCut ? 'есть возвраты без разбивки' : null;
+    if (named == null && rest == null && refunds == null) {
       return 'только с точным вкладом';
     }
-    return <String>[?named, ?rest].join(' · ');
+    return <String>[?named, ?rest, ?refunds].join(' · ');
   }
 
   final stats = <ReportFigureSpec>[
@@ -350,7 +355,7 @@ ReportVisual? serviceKpiVisual(ReportVisualInput input) {
       scope: scope,
       hint: margin?.hint,
     ),
-    _bestTile(input, current, found),
+    _bestTile(input, current, found, refundsCut: refundsCut),
     ReportFigureSpec(
       label: kKpiFigureLosses,
       value: losses?.value,
@@ -400,11 +405,17 @@ ReportVisual? serviceKpiVisual(ReportVisualInput input) {
 /// прошлой продажи» вклад точен, и раньше при клинике без норм плитка
 /// называла лучшей услугой «УЗИ печени −1 200» — услугу, которую в периоде
 /// не оказывали, с минусом, который сама строка называет возвратом.
+///
+/// [refundsCut] — в периоде есть частичные возвраты без разбивки: они
+/// уменьшают вклад какой-то услуги, может быть и лучшей. Число — «не
+/// более», как главная цифра. Раньше плитка печатала «700 · Фиброскан»
+/// точным рядом с главной «не более 700» той же единственной услуги.
 ReportFigureSpec _bestTile(
   ReportVisualInput input,
   List<ReportRow> all,
-  String? found,
-) {
+  String? found, {
+  required bool refundsCut,
+}) {
   final current = <ReportRow>[
     for (final r in all)
       if (!_isRefundOnly(r)) r,
@@ -434,6 +445,7 @@ ReportFigureSpec _bestTile(
   return ReportFigureSpec(
     label: kKpiTileBest,
     value: bestV,
+    atMost: refundsCut && bestV != null,
     sub: best != null
         ? cellText(best, kKpiColName)
         : (current.isEmpty

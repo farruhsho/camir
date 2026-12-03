@@ -147,11 +147,16 @@ List<ReportColumn> serviceKpiColumns({required bool withDiff}) =>
       ),
       // Расходники не бывают отрицательными: неизвестная строка может
       // только прибавить — итог «не менее» (обычное правило).
+      // У остатков («Возвраты без разбивки», «Не разложено по прайсу»)
+      // расходников, процента и вклада нет — не посчитаны, а не 0: подытог
+      // или итог поиска по одним остаткам — пустой, а не «0»
+      // ([ReportColumn.blankTotalIfNoneApply]).
       const ReportColumn(
         kKpiColMaterials,
         'Расходники, сом',
         type: ReportValueType.money,
         summable: true,
+        blankTotalIfNoneApply: true,
       ),
       // Процент бывает минусом (возврат прошлого чека) — неизвестная
       // строка делает итог «—».
@@ -161,6 +166,7 @@ List<ReportColumn> serviceKpiColumns({required bool withDiff}) =>
         type: ReportValueType.money,
         summable: true,
         unknownBlanksTotal: true,
+        blankTotalIfNoneApply: true,
       ),
       const ReportColumn(
         kKpiColContribution,
@@ -168,6 +174,7 @@ List<ReportColumn> serviceKpiColumns({required bool withDiff}) =>
         type: ReportValueType.money,
         summable: true,
         unknownBlanksTotal: true,
+        blankTotalIfNoneApply: true,
       ),
       const ReportColumn(
         kKpiColPerUnit,
@@ -396,6 +403,20 @@ ReportData buildServiceKpi(ReportContext ctx, Map<String, String?> f) {
     return kpiRound2(c.contribution.value! - pc.contribution.value!);
   }
 
+  // ── Частичные возвраты без разбивки. Возврат уменьшает выручку (а с ней
+  // и вклад) какой-то услуги, но какой — в документе не сказано, и делить
+  // его пропорционально — догадка. Строка остатка вклада не несёт, поэтому
+  // раньше итог вклада печатался точным: «Итого» вклада больше «Итого»
+  // чистой выручки, главная цифра, маржинальность и Excel («данные
+  // полные») — завышенные, как точные. Возврат может только уменьшить вклад
+  // (процент возвращается не больше суммы) — итог «не более».
+  num refundsCut = 0;
+  for (final r in base.rows) {
+    if (r.id != kUnallocatedRefundKey || _onlyVoided(r)) continue;
+    final n = reportNumericOf(r[kKpiColNet]);
+    if (n != null && n < 0) refundsCut -= n;
+  }
+
   // ── Группа ABC — только среди услуг с ТОЧНЫМ вкладом (ТЗ). Когда у
   // части услуг вклад не точен, подпись говорит, среди кого считали:
   // «A — основные 80 %» обещало долю ВСЕГО вклада, и услуга на 0,2 % от
@@ -413,7 +434,10 @@ ReportData buildServiceKpi(ReportContext ctx, Map<String, String?> f) {
     for (final e in provided.entries)
       if (e.value.contribution.isExact) e.key: e.value.contribution.value!,
   };
-  final amongExact = exact.length < provided.length;
+  // Возвраты без разбивки уменьшают вклад какой-то услуги: доли от вклада
+  // строк — не доли настоящего вклада. Раньше «A — основные 80 %» стояло
+  // точным при «не более» у итога — в таблице и в Excel.
+  final amongExact = exact.length < provided.length || refundsCut > 0;
   final abc = exact.isEmpty
       ? const <String, ReportText>{}
       : <String, ReportText>{
@@ -428,6 +452,12 @@ ReportData buildServiceKpi(ReportContext ctx, Map<String, String?> f) {
   final residual = <ReportRow>[];
   for (final r in base.rows) {
     if (isResidualServiceRow(r.id)) {
+      // Остаток, у которого в периоде только погашенное (отменённый счёт со
+      // строкой без прайса), — не начисление. Раньше он шёл строкой
+      // «Не разложено по прайсу · выручка 0»: таблица не пустела, и вместо
+      // «За период начислений по услугам нет» сводка и выгрузка печатали
+      // «Вклад всех услуг 0 сом» — из одной отменённой записи.
+      if (_onlyVoided(r)) continue;
       residual.add(
         ReportRow(
           id: r.id,
@@ -550,21 +580,19 @@ ReportData buildServiceKpi(ReportContext ctx, Map<String, String?> f) {
   final rows = <ReportRow>[for (final e in ordered) e.$2, ...residual];
   final columns = serviceKpiColumns(withDiff: withDiff);
 
-  // ── Частичные возвраты без разбивки. Возврат уменьшает выручку (а с ней
-  // и вклад) какой-то услуги, но какой — в документе не сказано, и делить
-  // его пропорционально — догадка. Строка остатка вклада не несёт, поэтому
-  // раньше итог вклада печатался точным: «Итого» вклада больше «Итого»
-  // чистой выручки, главная цифра, маржинальность и Excel («данные
-  // полные») — завышенные, как точные. Возврат может только уменьшить вклад
-  // (процент возвращается не больше суммы) — итог «не более».
-  num refundsCut = 0;
-  for (final r in residual) {
-    final n = reportNumericOf(r[kKpiColNet]);
-    if (r.id == kUnallocatedRefundKey && n != null && n < 0) refundsCut -= n;
-  }
   final upperColumns = refundsCut > 0
       ? const <String, String>{kKpiColContribution: kKpiUpperRefunds}
       : const <String, String>{};
+  // Итог — тем же движком, что «Итого» таблицы: сводка и предупреждение не
+  // могут разойтись с ним.
+  final totals = totalsOf(rows, columns, upperColumns: upperColumns);
+  final summary = _summary(
+    cur,
+    rows,
+    totals,
+    sources,
+    refundsCut: refundsCut > 0,
+  );
 
   return ReportData(
     columns: columns,
@@ -575,12 +603,7 @@ ReportData buildServiceKpi(ReportContext ctx, Map<String, String?> f) {
       ..._baseWarnings(cur),
       ..._sourceWarnings(sources),
       ..._rowWarnings(cur.byId.values),
-      if (refundsCut > 0)
-        'Частичные возвраты на ${reportMoney(refundsCut)} сом не разложены '
-            'по услугам («Возвраты без разбивки»): они уменьшают выручку и '
-            'вклад какой-то услуги, но какой — в документе не сказано. Вклад '
-            'всех услуг — «не более», маржинальность не считается; вклад в '
-            'строках услуг — без этих возвратов.',
+      if (refundsCut > 0) _refundsWarning(refundsCut, totals, summary),
       ...?_previousWarning(
         p.state,
         withDiff,
@@ -593,7 +616,7 @@ ReportData buildServiceKpi(ReportContext ctx, Map<String, String?> f) {
       if (base.partialColumns.contains(kKpiColQty)) kKpiColQty,
     },
     upperColumns: upperColumns,
-    summary: _summary(cur, rows, columns, sources, upperColumns),
+    summary: summary,
     notes: <String>[
       kKpiNoteNotProfit,
       'Вклад не складывается с «Итогом» кассы и «Финансовым результатом»: '
@@ -622,7 +645,8 @@ ReportData buildServiceKpi(ReportContext ctx, Map<String, String?> f) {
           'вклада: у них нет ни услуги, ни норм. Их чистая выручка входит в '
           '«Итого», вклад — нет. Частичный возврат при этом уменьшает вклад '
           'какой-то услуги, поэтому при «Возвратах без разбивки» итог вклада '
-          '— «не более».',
+          '— «не более», «Убыточных услуг» — «не менее», а группы ABC и '
+          'лучшая услуга — по вкладу строк, без этих возвратов.',
       // Без скобок вокруг подписи: в ней свои («прошлый месяц (ноябрь
       // 2026)»), и выходило «к прошлому периоду (прошлый месяц (ноябрь
       // 2026))» — на экране и в PDF.
@@ -664,17 +688,18 @@ const String kKpiFigureMargin = 'Маржинальность';
 const String kKpiFigureLosses = 'Убыточных услуг';
 const String kKpiFigureCoverage = 'Покрыто нормами';
 
+/// [t] — итог строк [rows] ([totalsOf]); [refundsCut] — в периоде есть
+/// частичные возвраты без разбивки по услугам.
 List<ReportFigure> _summary(
   _Period cur,
   List<ReportRow> rows,
-  List<ReportColumn> columns,
-  ServiceKpiSources sources,
-  Map<String, String> upperColumns,
-) {
+  ReportTotals t,
+  ServiceKpiSources sources, {
+  required bool refundsCut,
+}) {
   // Итог вклада — тем же движком, что «Итого» таблицы: цифра над таблицей
   // и строка итога не могут разойтись (и граница от частичных возвратов —
   // та же).
-  final t = totalsOf(rows, columns, upperColumns: upperColumns);
   final total = t[kKpiColContribution];
   final upper = t.isUpper(kKpiColContribution);
   final services = <ReportRow>[
@@ -748,7 +773,11 @@ List<ReportFigure> _summary(
       anyExact ? losses : null,
       type: ReportValueType.number,
       hint: 'только с полной себестоимостью и точным процентом',
-      partial: anyExact && !allExact,
+      // Возврат без разбивки может только уменьшить вклад — и сделать
+      // убыточной услугу, у которой вклад строки выше нуля. Раньше число
+      // оставалось точным: «Убыточных услуг: 0» на плитке, в Excel и PDF
+      // при Фиброскане 1 000 и возврате 900 — убыточном наверняка.
+      partial: anyExact && (!allExact || refundsCut),
     ),
     ReportFigure(
       kKpiFigureCoverage,
@@ -765,6 +794,35 @@ List<ReportFigure> _summary(
 // ─────────────────────────────────────────────────────────────────────────────
 // Неполнота словами
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// Предупреждение о частичных возвратах без разбивки на [cut] сом.
+///
+/// «Не более» — только когда итог вклада и правда граница
+/// ([ReportTotals.isUpper]). Раньше фраза стояла при любом итоге: у клиники,
+/// где у части услуг нет норм, итог вклада «—», сводка «не посчитано», а
+/// строкой выше — «Вклад всех услуг — «не более»»: шапка спорила с цифрой,
+/// и читатель искал число, которого нет.
+///
+/// То же — о «Убыточных услуг»: «не менее» только при посчитанном числе.
+String _refundsWarning(
+  num cut,
+  ReportTotals totals,
+  List<ReportFigure> summary,
+) {
+  final losses = summary.firstWhere((f) => f.label == kKpiFigureLosses);
+  final bounds = <String>[
+    totals.isUpper(kKpiColContribution)
+        ? 'Вклад всех услуг — «не более», маржинальность не считается'
+        : 'Вклад всех услуг не посчитан, а посчитанный был бы «не более»',
+    if (losses.value != null) 'убыточных услуг — «не менее»',
+    'вклад в строках услуг, группы ABC и «Лучшая услуга» — без этих '
+        'возвратов.',
+  ];
+  return 'Частичные возвраты на ${reportMoney(cut)} сом не разложены по '
+      'услугам («Возвраты без разбивки»): они уменьшают выручку и вклад '
+      'какой-то услуги, но какой — в документе не сказано. '
+      '${bounds.join('; ')}';
+}
 
 List<String> _baseWarnings(_Period cur) => <String>[
   if (!cur.qtyExact)

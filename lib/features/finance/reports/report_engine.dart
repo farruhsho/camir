@@ -53,6 +53,7 @@ class ReportColumn {
     this.primary = false,
     this.width,
     this.unknownBlanksTotal = false,
+    this.blankTotalIfNoneApply = false,
   }) : assert(!groupOnly || (groupable && !summable));
 
   final String key;
@@ -95,6 +96,19 @@ class ReportColumn {
   /// (возврат), и неизвестная строка могла бы итог как поднять, так и
   /// опустить: «не менее» было бы неправдой.
   final bool unknownBlanksTotal;
+
+  /// Ни к одной строке итога графа не применима — итог печатается пустым,
+  /// как и её ячейки, а не «0».
+  ///
+  /// ЗАЧЕМ. Сумма по пустому списку — ноль, и в отчётах 1–14 он честен: у
+  /// возврата нет «Прихода», и прихода у группы одних возвратов
+  /// действительно 0. У отчёта 15 иначе: у остатков («Возвраты без
+  /// разбивки», «Не разложено по прайсу») вклад, расходники и процент не
+  /// посчитаны, а не равны нулю. Подытог группы ABC «—» и итог поиска «без
+  /// разбивки» печатали «Вклад 0» рядом с «Чистая выручка −1 000» — на
+  /// экране, в Excel и PDF. Само число итога не меняется (для сводки и
+  /// графиков сумма по нулю услуг — 0, и это сказано словами там же).
+  final bool blankTotalIfNoneApply;
 
   bool get isNumeric =>
       type == ReportValueType.money ||
@@ -580,6 +594,7 @@ class ReportTotals {
     this.rowBounds = const <String>{},
     this.gaps = const <String>{},
     this.upperReasons = const <String, String>{},
+    this.inapplicable = const <String>{},
     required this.count,
     this.voidedCount = 0,
   });
@@ -614,6 +629,10 @@ class ReportTotals {
   /// ([ReportData.upperColumns]): колонка → причина словами.
   final Map<String, String> upperReasons;
 
+  /// Графы [ReportColumn.blankTotalIfNoneApply], не применимые ни к одной
+  /// строке итога: печатаются пустыми ([formatReportTotal], Excel).
+  final Set<String> inapplicable;
+
   /// Строк в итоге (без погашенных).
   final int count;
 
@@ -623,6 +642,7 @@ class ReportTotals {
   num? operator [](String key) => values[key];
   bool isPartial(String key) => partial.contains(key);
   bool isUpper(String key) => upper.contains(key);
+  bool isInapplicable(String key) => inapplicable.contains(key);
 }
 
 enum ReportLineKind { group, row, subtotal }
@@ -826,6 +846,7 @@ ReportTotals totalsOf(
   final rowBounds = <String>{};
   final gaps = <String>{};
   final upperReasons = <String, String>{};
+  final inapplicable = <String>{};
   var count = 0, voided = 0;
   final live = <ReportRow>[];
   for (final r in rows) {
@@ -858,6 +879,11 @@ ReportTotals totalsOf(
       }
     }
     num? value = (known == 0 && unknown > 0) ? null : _round2(sum);
+    if (c.blankTotalIfNoneApply && known == 0 && unknown == 0 && count > 0) {
+      inapplicable.add(c.key);
+      sums[c.key] = value;
+      continue;
+    }
     final blank = unknown > 0 && c.unknownBlanksTotal;
     final gap =
         (unknown > 0 && !c.unknownBlanksTotal) ||
@@ -885,6 +911,7 @@ ReportTotals totalsOf(
     rowBounds: rowBounds,
     gaps: gaps,
     upperReasons: upperReasons,
+    inapplicable: inapplicable,
     count: count,
     voidedCount: voided,
   );
@@ -1037,6 +1064,8 @@ String formatReportTotal(
   ReportColumn c, {
   bool currency = false,
 }) {
+  // Графа не применима ни к одной строке — пусто, как её ячейки.
+  if (t.isInapplicable(c.key)) return '';
   final v = t[c.key];
   final text = formatReportValue(v, c, currency: currency);
   if (v != null && t.isUpper(c.key)) return '$kReportAtMost $text';

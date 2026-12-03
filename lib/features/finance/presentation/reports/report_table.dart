@@ -934,13 +934,22 @@ String? _refundsResidualMain(ReportRow r) =>
     : null;
 
 /// Главная колонка итога: первый суммируемый кандидат сводки в таблице.
+///
+/// [totals] — итог, к которому подбирается главная графа: графа, не
+/// применимая ни к одной его строке ([ReportTotals.isInapplicable]),
+/// пропускается. Иначе поиск «без разбивки» в отчёте 15 закреплял внизу
+/// «вклад» с пустым числом (а раньше — с «0»), хотя у найденной строки есть
+/// только выручка.
 ReportColumn? reportCardTotalColumn(
   List<ReportColumn> cols,
-  ReportCardSummary s,
-) {
+  ReportCardSummary s, {
+  ReportTotals? totals,
+}) {
   for (final k in s.main) {
     final c = _columnOf(cols, k);
-    if (c != null && c.summable) return c;
+    if (c == null || !c.summable) continue;
+    if (totals != null && totals.isInapplicable(c.key)) continue;
+    return c;
   }
   return null;
 }
@@ -1043,7 +1052,7 @@ List<String> reportCardTotalFigureTexts(
   List<ReportColumn> cols,
   ReportCardSummary s,
 ) {
-  final main = reportCardTotalColumn(cols, s);
+  final main = reportCardTotalColumn(cols, s, totals: t);
   final explicit = s.totalFigures;
   final limit = explicit?.length ?? 2;
   final out = <String>[];
@@ -1051,6 +1060,9 @@ List<String> reportCardTotalFigureTexts(
     if (out.length == limit) break;
     final c = _columnOf(cols, f.key);
     if (c == null || !c.summable || c == main) continue;
+    // Не применима ни к одной строке — не «0» ([ReportColumn
+    // .blankTotalIfNoneApply]).
+    if (t.isInapplicable(f.key)) continue;
     final v = t[f.key];
     if (f.hideZero && v == 0 && !t.isPartial(f.key)) continue;
     out.add(
@@ -1517,7 +1529,11 @@ class ReportTotalsCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final sums = columns.where((c) => c.summable).toList();
+    // Графа, не применимая ни к одной строке итога, — без строки, а не
+    // подписью с пустым числом ([ReportColumn.blankTotalIfNoneApply]).
+    final sums = columns
+        .where((c) => c.summable && !totals.isInapplicable(c.key))
+        .toList();
     return Container(
       padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
       decoration: BoxDecoration(
