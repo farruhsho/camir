@@ -10,7 +10,7 @@ import 'chart_text.dart';
 
 /// Вид метки в легенде.
 enum ChartLegendKind {
-  /// Квадрат цвета ряда.
+  /// Квадрат цвета ряда (столбцы, полосы).
   swatch,
 
   /// Короткая линия (прошлый период).
@@ -25,6 +25,25 @@ enum ChartLegendKind {
   /// Точка с линией (сальдо дня, пересчитано): метка на той же оси, что и
   /// столбцы, — не отдельный ряд-столбец.
   dot,
+
+  /// Вертикальная полоса-диапазон (наличные в ящике: от открытия до
+  /// закрытия смены) — уровень, не сумма.
+  rangeBar,
+
+  /// Пустое кольцо — точка, значение которой неизвестно (расхождение смены
+  /// не посчитано): не ноль и не «всё в порядке».
+  ring,
+
+  /// Серая штриховка «перемещение» (изъятия, внесения) — та же, что у
+  /// `ColumnSeriesStyle.move` и шага «перемещение» в «мосте». Не путать с
+  /// [unknown]: у той белый фон и рамка.
+  move,
+
+  /// Одинокая точка с кольцом цвета фона, БЕЗ линии: «Результат» строки
+  /// расходящихся полос, «Пересчитано» у уровней смены. Раньше они шли
+  /// пунктом [dot] — «линия с точкой», — а на графике линии нет: метка
+  /// легенды не совпадала с меткой графика.
+  point,
 }
 
 /// Пункт легенды.
@@ -40,15 +59,85 @@ class ChartLegendItem {
   final Color color;
   final ChartLegendKind kind;
 
-  bool get isSeries => kind == ChartLegendKind.swatch;
+  /// Метка ряда (квадрат, полоса-диапазон): у единственной такой метки
+  /// легенда лишняя, если на графике нет меток другого вида.
+  bool get isSeries =>
+      kind == ChartLegendKind.swatch || kind == ChartLegendKind.rangeBar;
+
+  /// Вид метки на графике для правила «квадраты — от двух»; `null` —
+  /// состояние («ещё идёт», «не загрузилось»), а не отдельная метка.
+  String? get markKind => switch (kind) {
+    ChartLegendKind.swatch => 'bar',
+    ChartLegendKind.rangeBar => 'range',
+    ChartLegendKind.dot || ChartLegendKind.point => 'dot',
+    ChartLegendKind.line => 'line',
+    ChartLegendKind.move => 'hatch',
+    ChartLegendKind.ring => 'ring',
+    ChartLegendKind.running || ChartLegendKind.unknown => null,
+  };
 }
+
+/// Фон штриховки «перемещение» — как у шага «перемещение» в «мосте»
+/// (`WaterfallRows`): [ChartPalette.moveBg] (`#E4EAE7` в светлой теме,
+/// дорожка — в тёмной).
+Color chartMoveBackground(ChartPalette p) => p.moveBg;
+
+/// Штриховка «неизвестно» (не загрузилось, не посчитано): серые полосы по
+/// фону карточки с рамкой. Одна на все графики набора.
+///
+/// Раньше один и тот же вызов `paintHatch(background: p.unknownBg, stripe:
+/// p.unknownStripe, border: p.unknownStripe)` был переписан в девяти местах
+/// (столбцы, полосы, рейтинг, клетки, уровни…): поправить вид «неизвестно»
+/// значило найти все девять.
+void paintUnknownHatch(
+  Canvas canvas,
+  RRect area,
+  ChartPalette p, {
+  double stripeWidth = 1.5,
+  double period = 4,
+  Color? stripe,
+}) => paintHatch(
+  canvas,
+  area,
+  background: p.unknownBg,
+  stripe: stripe ?? p.unknownStripe,
+  stripeWidth: stripeWidth,
+  period: period,
+  border: p.unknownStripe,
+);
+
+/// Штриховка «перемещение» (изъятия, внесения): полосы `p.muted` (`#8C9C97`)
+/// по [chartMoveBackground], без рамки. Одна на столбцы (`ColumnSeriesStyle.move`)
+/// и легенду ([ChartLegendKind.move]); у «неизвестно» — другая: белый фон и
+/// рамка.
+///
+/// [stripe] — свой цвет полос у шага «моста» со своим тоном; по умолчанию
+/// `p.muted`. Столбцы и легенда его не передают.
+void paintMoveHatch(
+  Canvas canvas,
+  RRect area,
+  ChartPalette p, {
+  Color? stripe,
+}) => paintHatch(
+  canvas,
+  area,
+  background: chartMoveBackground(p),
+  stripe: stripe ?? p.muted,
+);
 
 /// Легенда графика.
 ///
-/// Ряды (квадраты) — только когда их два и больше: у одного ряда легенда
-/// лишняя, его называет заголовок. Состояния (линия прошлого периода,
-/// штриховка «ещё идёт», «не загрузилось») показываются всегда, если
-/// встречаются на графике: без подписи штриховку не прочитать.
+/// Квадраты рядов показываются, когда на графике две метки и больше: два
+/// ряда ИЛИ метки разного вида (полоса-диапазон и точка, столбец и линия
+/// прошлого периода). У одного ряда без других меток легенда лишняя — его
+/// называет заголовок. Раньше считались только ряды: у «наличных в ящике»
+/// легенда показывала точку «пересчитано», а полосу — нет. Состояния
+/// (штриховка «ещё идёт», «не загрузилось») и метки не-рядов (линия,
+/// точка, кольцо, перемещение) показываются всегда, если встречаются на
+/// графике: без подписи их не прочитать.
+///
+/// Пункты переносятся на новые строки, длинная подпись — по словам; метка
+/// стоит у ПЕРВОЙ строки подписи.
 class ChartLegend extends StatelessWidget {
   const ChartLegend({super.key, required this.items, this.compact = false});
 
@@ -58,9 +147,14 @@ class ChartLegend extends StatelessWidget {
   /// Пункты, которые легенда действительно покажет.
   static List<ChartLegendItem> visibleItems(List<ChartLegendItem> items) {
     final series = items.where((i) => i.isSeries).length;
+    final kinds = <String>{
+      for (final i in items)
+        if (i.markKind != null) i.markKind!,
+    };
+    final showSeries = series >= 2 || kinds.length >= 2;
     return <ChartLegendItem>[
       for (final i in items)
-        if (!i.isSeries || series >= 2) i,
+        if (!i.isSeries || showSeries) i,
     ];
   }
 
@@ -69,7 +163,19 @@ class ChartLegend extends StatelessWidget {
     final shown = visibleItems(items);
     if (shown.isEmpty) return const SizedBox.shrink();
     final p = ChartPalette.of(context);
-    final style = ChartText.body(compact ? 11.5 : 12.5, color: p.sub);
+    final style = DefaultTextStyle.of(
+      context,
+    ).style.merge(ChartText.body(compact ? 11.5 : 12.5, color: p.sub));
+    // Высота первой строки подписи этим стилем и масштабом шрифта: метка
+    // ставится по её середине, а не по середине перенесённого абзаца.
+    final tp = TextPainter(
+      text: TextSpan(text: 'Ag', style: style),
+      textDirection: TextDirection.ltr,
+      textScaler: MediaQuery.textScalerOf(context),
+      maxLines: 1,
+    )..layout();
+    final lineH = tp.height;
+    tp.dispose();
     return Wrap(
       spacing: compact ? 12 : 18,
       runSpacing: 6,
@@ -78,11 +184,15 @@ class ChartLegend extends StatelessWidget {
         for (final i in shown)
           Row(
             mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              _mark(i, p),
+              SizedBox(
+                height: lineH,
+                child: Center(child: _mark(i, p)),
+              ),
               const SizedBox(width: 6),
-              // Длинная подпись («Цена не указана — сумма неизвестна») на
-              // телефоне переносится, а не вылезает за край карточки.
+              // Длинная подпись («Прошлый период · 05.10.2026 – 03.11.2026»)
+              // на телефоне переносится, а не вылезает за край карточки.
               Flexible(child: Text(i.label, style: style)),
             ],
           ),
@@ -101,6 +211,26 @@ class ChartLegend extends StatelessWidget {
             borderRadius: BorderRadius.circular(3),
           ),
         );
+      case ChartLegendKind.rangeBar:
+        return Container(
+          width: 6,
+          height: 13,
+          decoration: BoxDecoration(
+            color: i.color,
+            borderRadius: BorderRadius.circular(3),
+          ),
+        );
+      case ChartLegendKind.ring:
+        return Container(
+          width: 10,
+          height: 10,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            border: Border.all(color: i.color, width: 1.6),
+          ),
+        );
+      case ChartLegendKind.move:
+        return HatchSwatch(background: chartMoveBackground(p), stripe: p.muted);
       case ChartLegendKind.line:
         return Container(width: 16, height: 2, color: i.color);
       case ChartLegendKind.running:
@@ -110,6 +240,16 @@ class ChartLegend extends StatelessWidget {
           background: p.unknownBg,
           stripe: p.unknownStripe,
           border: p.unknownStripe,
+        );
+      case ChartLegendKind.point:
+        return Container(
+          width: 10,
+          height: 10,
+          decoration: BoxDecoration(
+            color: i.color,
+            shape: BoxShape.circle,
+            border: Border.all(color: p.surface, width: 1.5),
+          ),
         );
       case ChartLegendKind.dot:
         return SizedBox(
@@ -150,6 +290,7 @@ class ChartSegmented<T> extends StatelessWidget {
     required this.onChanged,
     this.semanticLabel,
     this.compact = false,
+    this.scroll = false,
   });
 
   final List<(T, String)> options;
@@ -158,30 +299,43 @@ class ChartSegmented<T> extends StatelessWidget {
   final String? semanticLabel;
   final bool compact;
 
+  /// Не помещается в ширину — листается вбок, подписи целиком. Раньше
+  /// сегменты только сжимались с многоточием: три варианта отчёта
+  /// «Возвраты» на телефоне читались «Кто оформ…».
+  final bool scroll;
+
   @override
   Widget build(BuildContext context) {
     final p = ChartPalette.of(context);
+    final track = Container(
+      padding: const EdgeInsets.all(3),
+      decoration: BoxDecoration(
+        color: p.segTrack,
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          // Flexible: в узкой карточке сегменты сжимаются с многоточием, а
+          // не вылезают за край ([scroll] — листаются целиком).
+          for (var i = 0; i < options.length; i++) ...[
+            if (i > 0) const SizedBox(width: 2),
+            scroll
+                ? _segment(context, p, options[i])
+                : Flexible(child: _segment(context, p, options[i])),
+          ],
+        ],
+      ),
+    );
     return Semantics(
       container: true,
       label: semanticLabel,
-      child: Container(
-        padding: const EdgeInsets.all(3),
-        decoration: BoxDecoration(
-          color: p.segTrack,
-          borderRadius: BorderRadius.circular(999),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            // Flexible: в узкой карточке сегменты сжимаются с многоточием,
-            // а не вылезают за край.
-            for (var i = 0; i < options.length; i++) ...[
-              if (i > 0) const SizedBox(width: 2),
-              Flexible(child: _segment(context, p, options[i])),
-            ],
-          ],
-        ),
-      ),
+      child: scroll
+          ? SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: track,
+            )
+          : track,
     );
   }
 
@@ -430,10 +584,23 @@ class ChartTip {
 /// Подсказка: тёмная плашка, радиус 10. Значение, видное только в
 /// подсказке, есть ещё и в таблице — подсказка не единственный путь.
 class ChartTooltipBox extends StatelessWidget {
-  const ChartTooltipBox({super.key, required this.tip, this.maxWidth = 260});
+  const ChartTooltipBox({
+    super.key,
+    required this.tip,
+    this.maxWidth = 260,
+    this.actionLabel,
+    this.onAction,
+  });
 
   final ChartTip tip;
   final double maxWidth;
+
+  /// Действие внизу подсказки («Подробнее ›») — для касания: на телефоне
+  /// первое касание показывает подсказку, а расшифровка открывается отсюда.
+  /// Показывается, только если задан [onAction]; полоса во всю ширину и не
+  /// ниже 36 px — чтобы попасть пальцем.
+  final String? actionLabel;
+  final VoidCallback? onAction;
 
   @override
   Widget build(BuildContext context) {
@@ -490,6 +657,39 @@ class ChartTooltipBox extends StatelessWidget {
                   ],
                 ),
               ),
+            if (onAction != null) ...[
+              // Черта отделяет действие от цифр: без неё «Подробнее ›»
+              // читалось бы ещё одной строкой подсказки.
+              Container(
+                height: 1,
+                margin: const EdgeInsets.only(top: 8),
+                color: p.tooltipSub.withValues(alpha: 0.35),
+              ),
+              Semantics(
+                button: true,
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: onAction,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(
+                      minHeight: 36,
+                      minWidth: double.infinity,
+                    ),
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: Text(
+                        actionLabel ?? 'Подробнее ›',
+                        style: ChartText.body(
+                          12.5,
+                          color: p.tooltipFg,
+                          weight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
           ],
         ),
       ),

@@ -335,6 +335,15 @@ void main() {
       );
       expect(ranked.dividers.first.$2, contains('$pct % начисленного'));
       expect(v.hero!.sub, contains('$pct % начисленного'));
+      // «Не разложено по прайсу» под рейтингом — со своей долей от того
+      // же итога.
+      final restPct = reportNumber(
+        double.parse((unlinked / total * 100).toStringAsFixed(0)),
+      );
+      expect(
+        ranked.residual.firstWhere((r) => r.rowId == kUnlinkedKey).note,
+        contains('$restPct % начисленного'),
+      );
     });
 
     testWidgets('доля строки на графике — от «Итого» таблицы', (tester) async {
@@ -431,6 +440,183 @@ void main() {
         ),
       );
       expect(_time(week, 'Поступило').hasPrevious, isFalse);
+    });
+
+    // Дни сопоставляются по номеру. О более ДЛИННОМ прошлом периоде пометка
+    // была, а о более КОРОТКОМ — нет: линия сравнения просто обрывалась
+    // посреди графика, и обрыв читался как «в прошлом периоде дальше был
+    // ноль».
+    test('прошлый период короче — сказано, что линия кончается раньше', () {
+      final short = _ctx(
+        range: DateRange(DateTime(2026, 11, 28), DateTime(2026, 11, 30)),
+        payments: <Payment>[_pay('B1', 28, 1000, month: 11)],
+        refunds: const <PaymentRefund>[],
+        invoices: const <Invoice>[],
+      );
+      final v = _visual(visualInputFor(kReportIncome, _ctx(), previous: short));
+      final spec = _time(v, 'Поступило');
+      // Три дня прошлого — на первых трёх столбцах, дальше линии нет.
+      expect(spec.slots.map((s) => s.previous), <num?>[
+        1000,
+        0,
+        0,
+        null,
+        null,
+        null,
+        null,
+      ]);
+      final notes = variantOf(
+        v,
+        'income-time',
+        'Поступило',
+      ).notes.map((n) => n.text);
+      expect(
+        notes,
+        contains(
+          'Прошлый период короче (дней: 3 против 7) — линия сравнения '
+          'заканчивается раньше.',
+        ),
+      );
+      expect(notes, isNot(contains(contains('Прошлый период длиннее'))));
+      // Равные периоды — ни той, ни другой пометки.
+      final same = _visual(
+        visualInputFor(kReportIncome, _ctx(), previous: _prevCtx()),
+      );
+      expect(
+        variantOf(same, 'income-time', 'Поступило').notes.map((n) => n.text),
+        isNot(contains(contains('Прошлый период короче'))),
+      );
+    });
+
+    // Макет: в легенде «Прошлые 30 дней», а не безликое «Прошлый период»; в
+    // подсказке — то же название.
+    test('линия прошлого периода подписана его названием', () {
+      final v = _visual(
+        visualInputFor(
+          kReportIncome,
+          _ctx(),
+          previous: _prevCtx(),
+          previousLabel: 'предыдущие 7 дней (24.11.2026 – 30.11.2026)',
+        ),
+      );
+      final spec = _time(v, 'Поступило');
+      expect(spec.previousLabel, 'Предыдущие 7 дней');
+      expect(_time(v, 'Начислено').previousLabel, 'Предыдущие 7 дней');
+      final first = spec.slots.first;
+      expect(
+        first.tip.map((l) => l.text),
+        contains(startsWith('предыдущие 7 дней: ')),
+      );
+      expect(
+        first.tip.map((l) => l.text),
+        isNot(contains(startsWith('прошлый период'))),
+      );
+      // Подпись без дат в скобках — целиком.
+      expect(
+        previousPeriodName(
+          ReportComparison(
+            data: const ReportData(
+              columns: <ReportColumn>[],
+              rows: <ReportRow>[],
+            ),
+            table: buildReportTable(
+              const ReportData(columns: <ReportColumn>[], rows: <ReportRow>[]),
+              const ReportViewState(),
+            ),
+            range: _range,
+            completeness: const LedgerCompleteness(),
+            label: 'вчера',
+            versus: 'к прошлому',
+          ),
+        ),
+        'вчера',
+      );
+    });
+
+    test('сегодняшний день подписан «сегодня», строка позже — датой', () {
+      final v = _visual(
+        visualInputFor(
+          kReportIncome,
+          _ctx(payments: <Payment>[..._payments, _pay('F1', 9, 400)]),
+        ),
+      );
+      final spec = _time(v, 'Поступило');
+      final today = spec.slots.firstWhere((s) => s.key == _todayIso);
+      expect(today.axisLabel, 'сегодня');
+      expect(today.title, 'пн, 07.12.2026');
+      expect(spec.slots.first.axisLabel, '01.12');
+      // Строка позже сегодня — на графике (иначе сумма разошлась бы с
+      // «Итого»), но подписана своей датой, а не «сегодня».
+      final future = spec.slots.firstWhere((s) => s.key == _d(9));
+      expect(future.axisLabel, '09.12');
+      expect(future.running, isFalse);
+      expect(spec.slots.where((s) => s.axisLabel == 'сегодня'), hasLength(1));
+      // Недели и месяцы — без «сегодня».
+      for (final view in <String>['week', 'month']) {
+        final t = _time(
+          _visual(
+            visualInputFor(
+              kReportIncome,
+              _ctx(),
+              filters: <String, String?>{'view': view},
+            ),
+          ),
+          'Поступило',
+        );
+        expect(t.slots.map((s) => s.axisLabel), isNot(contains('сегодня')));
+      }
+    });
+
+    // Макет телефона: «Чистые поступления · 30 дней» — на узком экране нет
+    // строки периода рядом с цифрой. Подпись периода — отдельным полем:
+    // на широком экране период уже написан в строке фильтра, и подпись
+    // главной цифры там прежняя.
+    test('главная цифра несёт короткое название периода', () {
+      final v = _visual(visualInputFor(kReportIncome, _ctx()));
+      expect(v.hero!.label, 'Чистые поступления');
+      expect(v.hero!.period, '10 дней');
+      final services = _visual(
+        visualInputFor(
+          kReportIncome,
+          _ctx(),
+          filters: const <String, String?>{'view': 'service'},
+        ),
+      );
+      expect(services.hero!.period, '10 дней');
+      expect(
+        reportPeriodShort(
+          DateRange(DateTime(2026, 11, 4), DateTime(2026, 12, 3)),
+        ),
+        '30 дней',
+      );
+      expect(
+        reportPeriodShort(
+          DateRange(DateTime(2026, 12, 1), DateTime(2026, 12, 31)),
+        ),
+        'декабрь 2026',
+      );
+      expect(
+        reportPeriodShort(
+          DateRange(DateTime(2026, 1, 1), DateTime(2026, 12, 31)),
+        ),
+        '2026 год',
+      );
+      expect(
+        reportPeriodShort(DateRange.day(DateTime(2026, 12, 3))),
+        '03.12.2026',
+      );
+      expect(
+        reportPeriodShort(
+          DateRange(DateTime(2026, 12, 1), DateTime(2026, 12, 2)),
+        ),
+        '2 дня',
+      );
+      expect(
+        reportPeriodShort(
+          DateRange(DateTime(2026, 1, 1), DateTime(2026, 1, 21)),
+        ),
+        '21 день',
+      );
     });
 
     test('прошлый период не загрузился — сказано словами', () {

@@ -2,6 +2,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import 'chart_card.dart' show paintMoveHatch, paintUnknownHatch;
 import 'chart_palette.dart';
 import 'chart_text.dart';
 
@@ -18,7 +19,8 @@ class RankedItem {
 
   final String label;
 
-  /// `null` — сумма неизвестна: полосы нет, вместо числа «—».
+  /// `null` — сумма неизвестна: вместо полосы серая штриховка 28 px, вместо
+  /// числа «—», и доли всего рейтинга не печатаются (см. [RankedBars]).
   final num? value;
 
   /// Части полосы (наличными | безналичными) — стопкой в длине [value],
@@ -90,6 +92,13 @@ RankedOthers? rankedOthers(List<RankedItem> items, int topN) {
 ///
 /// Полосы одного цвета: длина уже показывает сумму, разные цвета здесь только
 /// мешали бы. Строки упорядочены вызывающим (обычно по убыванию).
+///
+/// Сумма строки неизвестна (`null`) — на месте полосы серая штриховка
+/// [unknownStubWidth] px с рамкой (как заглушка «не загрузилось» у
+/// столбцов), справа «—», и доли НЕ печатаются ни у одной строки (суммы
+/// остаются), а под рейтингом сказано почему. Раньше у такой строки было
+/// пустое место — оно читалось как ноль, — а доли остальных считались от
+/// известной суммы и молча завышались (как было у `SegmentedBar`).
 class RankedBars extends StatefulWidget {
   const RankedBars({
     super.key,
@@ -104,7 +113,27 @@ class RankedBars extends StatefulWidget {
     this.onTap,
     this.semanticLabel,
     this.partColors,
+    this.sharesHidden = false,
+    this.hatched = false,
   });
+
+  /// Полосы — серой штриховкой «перемещение» (изъятия, внесения), как шаг
+  /// «моста» и ряд-перемещение столбцов, а не заливкой [color].
+  final bool hatched;
+
+  /// Доли не печатать: база — нижняя граница (раздел прочитан не весь).
+  ///
+  /// Раньше доли прятались только при строке с неизвестной суммой. При
+  /// усечённом разделе у строк с операциями суммы есть, и полосы печатали
+  /// «6 500 · 71 %» от неполной суммы — а таблица под графиком в колонке
+  /// «Доля» писала «—» и предупреждала, что по части операций долю не
+  /// посчитать. Доля от нижней границы может оказаться и больше, и меньше.
+  final bool sharesHidden;
+
+  /// Подпись под рейтингом при [sharesHidden].
+  static const String partialSharesNote =
+      'Доли не посчитаны: данные прочитаны не все — доля от неполной суммы '
+      'могла бы оказаться и больше, и меньше.';
 
   final List<RankedItem> items;
   final Color color;
@@ -113,11 +142,34 @@ class RankedBars extends StatefulWidget {
   /// ступень (как «оплата долгов» к «Поступило»): одна величина — один тон.
   final List<Color>? partColors;
 
-  /// Цвета частей по умолчанию: тон и его светлая ступень к фону.
-  static List<Color> defaultPartColors(Color color, ChartPalette p) => <Color>[
-    color,
-    Color.lerp(color, p.surface, p.dark ? 0.42 : 0.45)!,
-  ];
+  /// Ширина заглушки «сумма неизвестна».
+  static const double unknownStubWidth = 28;
+
+  /// Цвета частей по умолчанию: тон и его светлая ступень.
+  ///
+  /// У «Поступило» и «Начислено» — утверждённые ступени палитры
+  /// ([ChartPalette.debtPayments], [ChartPalette.accruedInvoices]): раньше
+  /// здесь считалась своя (`#7BC9C1` вместо `#7CCBBF`), и «безналичными» в
+  /// рейтинге кассиров было не того цвета, что «оплата долгов» на графике.
+  /// У остальных — светлее основного в обеих темах (на тёмной карточке
+  /// ступень к фону сливалась с линией прошлого периода; проверено
+  /// validate_palette.js: расходы, результат, перевод — ΔE ≥ 16 к основному).
+  static List<Color> defaultPartColors(Color color, ChartPalette p) {
+    if (color == p.income) return <Color>[color, p.debtPayments];
+    if (color == p.accrued) return <Color>[color, p.accruedInvoices];
+    return <Color>[
+      color,
+      Color.lerp(color, const Color(0xFFFFFFFF), p.dark ? 0.5 : 0.45)!,
+    ];
+  }
+
+  /// Подпись под рейтингом, когда доли не печатаются.
+  static String sharesHiddenNote(int unknown) {
+    final word = unknown % 10 == 1 && unknown % 100 != 11 ? 'строки' : 'строк';
+    return 'Доли не посчитаны: сумма неизвестна у $unknown $word («—» — не '
+        'ноль), а доля от неполной суммы была бы завышена.';
+  }
+
   final int topN;
   final List<RankedDivider> dividers;
   final List<RankedResidual> residual;
@@ -147,6 +199,14 @@ class _RankedBarsState extends State<RankedBars> {
     final shown = others == null ? items : items.take(widget.topN).toList();
     final known = items.fold<num>(0, (s, i) => s + (i.value ?? 0));
     final base = widget.total ?? known;
+    // Хоть одна сумма неизвестна (в том числе в свёрнутом хвосте) — долей
+    // нет ни у кого: от известной суммы они завышены, а от заданной базы
+    // [RankedBars.total] не сходятся с полосами, которых нет.
+    final unknownCount = items.where((i) => i.value == null).length;
+    final noShares = unknownCount > 0 || widget.sharesHidden;
+    final hiddenNote = unknownCount > 0
+        ? RankedBars.sharesHiddenNote(unknownCount)
+        : RankedBars.partialSharesNote;
     num maxV = 0;
     for (final i in shown) {
       if (i.value != null) maxV = math.max(maxV, i.value!);
@@ -160,7 +220,7 @@ class _RankedBarsState extends State<RankedBars> {
         !others.partial &&
         others.sum <= maxV;
     String share(num? v) {
-      if (v == null || base <= 0) return '';
+      if (v == null || base <= 0 || noShares) return '';
       return ' · ${chartPercent(v / base * 100)}';
     }
 
@@ -179,6 +239,7 @@ class _RankedBarsState extends State<RankedBars> {
           share: share(it.value),
           note: it.note,
           frac: it.value == null || maxV <= 0 ? null : it.value! / maxV,
+          unknown: it.value == null,
           color: it.color ?? widget.color,
           parts: it.parts,
           partColors:
@@ -209,7 +270,8 @@ class _RankedBarsState extends State<RankedBars> {
       label:
           widget.semanticLabel ??
           'Рейтинг: ${items.length} строк, первое место — '
-              '${items.isEmpty ? 'нет' : items.first.label}.',
+              '${items.isEmpty ? 'нет' : items.first.label}.'
+              '${noShares ? ' $hiddenNote' : ''}',
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -226,6 +288,14 @@ class _RankedBarsState extends State<RankedBars> {
                 child: Text(
                   _all ? 'Свернуть' : 'Показать все (${items.length})',
                 ),
+              ),
+            ),
+          if (noShares && base > 0)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text(
+                hiddenNote,
+                style: ChartText.body(11.5, color: p.sub, height: 1.35),
               ),
             ),
           if (widget.residual.isNotEmpty)
@@ -303,6 +373,7 @@ class _RankedBarsState extends State<RankedBars> {
     required String share,
     String? note,
     required double? frac,
+    bool unknown = false,
     required Color color,
     bool muted = false,
     VoidCallback? onTap,
@@ -363,7 +434,19 @@ class _RankedBarsState extends State<RankedBars> {
                   ],
                 ),
                 const SizedBox(height: 5),
-                _bar(p, frac, color, parts: parts, partColors: partColors),
+                if (unknown)
+                  _unknownBar(p)
+                else
+                  _bar(
+                    p,
+                    frac,
+                    color,
+                    parts: parts,
+                    partColors: partColors,
+                    // «Прочие» — серым, как всегда; строки рейтинга
+                    // перемещений — штриховкой «моста».
+                    hatched: widget.hatched && !muted,
+                  ),
                 if (note != null) ...[
                   const SizedBox(height: 3),
                   Text(note, style: ChartText.body(11.5, color: p.sub)),
@@ -385,14 +468,26 @@ class _RankedBarsState extends State<RankedBars> {
     );
   }
 
-  // Полосы нет (сумма неизвестна или «Прочие» только числом) — нет и
-  // дорожки: пустая дорожка читалась бы как ноль.
+  /// Сумма неизвестна: серая штриховка с рамкой у начала полосы, без
+  /// дорожки (пустая дорожка читалась бы как ноль).
+  Widget _unknownBar(ChartPalette p) => Align(
+    alignment: Alignment.centerLeft,
+    child: SizedBox(
+      width: RankedBars.unknownStubWidth,
+      height: 10,
+      child: CustomPaint(painter: _RankedUnknownPainter(p)),
+    ),
+  );
+
+  // «Прочие» только числом — нет ни полосы, ни дорожки: пустая дорожка
+  // читалась бы как ноль.
   Widget _bar(
     ChartPalette p,
     double? frac,
     Color color, {
     List<num?> parts = const <num?>[],
     List<Color> partColors = const <Color>[],
+    bool hatched = false,
   }) => frac == null
       ? const SizedBox(height: 4)
       : SizedBox(
@@ -461,19 +556,62 @@ class _RankedBarsState extends State<RankedBars> {
                       top: 0,
                       bottom: 0,
                       width: math.min(w, c.maxWidth),
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(
-                          color: color,
-                          borderRadius: const BorderRadius.horizontal(
-                            right: Radius.circular(4),
-                            left: Radius.circular(2),
-                          ),
-                        ),
-                      ),
+                      child: hatched
+                          ? CustomPaint(painter: _RankedMovePainter(p))
+                          : DecoratedBox(
+                              decoration: BoxDecoration(
+                                color: color,
+                                borderRadius: const BorderRadius.horizontal(
+                                  right: Radius.circular(4),
+                                  left: Radius.circular(2),
+                                ),
+                              ),
+                            ),
                     ),
                 ],
               );
             },
           ),
         );
+}
+
+/// Полоса-перемещение — штриховка «моста».
+class _RankedMovePainter extends CustomPainter {
+  _RankedMovePainter(this.p);
+
+  final ChartPalette p;
+
+  @override
+  void paint(Canvas canvas, Size size) => paintMoveHatch(
+    canvas,
+    RRect.fromRectAndCorners(
+      Offset.zero & size,
+      topLeft: const Radius.circular(2),
+      bottomLeft: const Radius.circular(2),
+      topRight: const Radius.circular(4),
+      bottomRight: const Radius.circular(4),
+    ),
+    p,
+  );
+
+  @override
+  bool shouldRepaint(_RankedMovePainter old) => old.p != p;
+}
+
+/// Заглушка «сумма неизвестна» — та же серая штриховка с рамкой, что у
+/// столбцов (`ColumnMarkKind.unknown`) и у части полосы (`SegmentedBar`).
+class _RankedUnknownPainter extends CustomPainter {
+  _RankedUnknownPainter(this.p);
+
+  final ChartPalette p;
+
+  @override
+  void paint(Canvas canvas, Size size) => paintUnknownHatch(
+    canvas,
+    RRect.fromRectAndRadius(Offset.zero & size, const Radius.circular(3)),
+    p,
+  );
+
+  @override
+  bool shouldRepaint(_RankedUnknownPainter old) => old.p != p;
 }

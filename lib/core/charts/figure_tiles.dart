@@ -308,6 +308,107 @@ class HeroFigureTile extends StatelessWidget {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Цифра-чип
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Цифра одной строкой — пилюлей под рядом плиток: «Уникальных пациентов
+/// 145 · вся клиника».
+///
+/// ЗАЧЕМ. Ряд плиток держит не больше шести клеток (главная — две). Цифра,
+/// которой в ряду не нашлось места, раньше уходила одинокой плиткой во
+/// второй ряд — полупустая строка под главной цифрой на 1280–1440 px.
+/// Чипом она остаётся видна, но не спорит с плитками.
+///
+/// `null` — «не посчитано» словами (не «0»); частичное — «не менее».
+class FigureChip extends StatelessWidget {
+  const FigureChip({
+    super.key,
+    required this.label,
+    required this.value,
+    this.unit = 'сом',
+    this.partial = false,
+    this.signed = false,
+    this.scope,
+    this.tooltip,
+    this.format,
+  });
+
+  final String label;
+  final num? value;
+  final String unit;
+  final bool partial;
+  final bool signed;
+
+  /// Пометка охвата («вся клиника»): показатель не следует за отбором.
+  final String? scope;
+
+  /// Пояснение при наведении (что считается, без каких фильтров).
+  final String? tooltip;
+  final String Function(num v, {bool signed})? format;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = ChartPalette.of(context);
+    final v = value;
+    final known = v != null;
+    final f =
+        format ??
+        (num x, {bool signed = false}) => chartMoney(x, signed: signed);
+    final valueText = known
+        ? '${partial ? 'не менее ' : ''}${f(v, signed: signed)}'
+              '${unit.isEmpty ? '' : ' $unit'}'
+        : 'не посчитано';
+    final chip = Container(
+      padding: const EdgeInsets.fromLTRB(14, 8, 14, 8),
+      decoration: BoxDecoration(
+        color: p.surface,
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: p.border),
+      ),
+      child: Wrap(
+        spacing: 8,
+        runSpacing: 2,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          Text(
+            label,
+            style: ChartText.body(12.5, color: p.sub, weight: FontWeight.w600),
+          ),
+          Text(
+            valueText,
+            style: known
+                ? ChartText.number(15, color: p.ink, tabular: false)
+                // «не посчитано» и пометка охвата — цветом [ChartPalette.sub]
+                // (5,3:1 на белом). Раньше — p.muted (#8C9C97, 2,87:1), а
+                // это слова со смыслом: «не в итогах», «вся клиника».
+                // Приглушённый цвет макета — только у номеров мест и «—».
+                : ChartText.body(13, color: p.sub, weight: FontWeight.w700),
+          ),
+          if (scope != null)
+            Text(
+              '· ${scope!}',
+              style: ChartText.body(
+                11.5,
+                color: p.sub,
+                weight: FontWeight.w600,
+              ),
+            ),
+        ],
+      ),
+    );
+    final body = Semantics(
+      container: true,
+      label:
+          '$label: $valueText${scope == null ? '' : ', $scope'}'
+          '${tooltip == null ? '' : ', $tooltip'}',
+      child: ExcludeSemantics(child: chip),
+    );
+    if (tooltip == null || tooltip!.isEmpty) return body;
+    return Tooltip(message: tooltip!, child: body);
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Плитка показателя
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -401,9 +502,10 @@ class StatTile extends StatelessWidget {
                     text: known ? f(v, signed: signed) : 'не посчитано',
                     style: known
                         ? ChartText.number(compact ? 19 : 24, color: p.ink)
+                        // См. [FigureChip]: смысловой текст — не приглушённым.
                         : ChartText.body(
                             compact ? 15 : 17,
-                            color: p.muted,
+                            color: p.sub,
                             weight: FontWeight.w700,
                           ),
                   ),
@@ -438,7 +540,7 @@ class StatTile extends StatelessWidget {
               scope!,
               style: ChartText.body(
                 11.5,
-                color: p.muted,
+                color: p.sub,
                 weight: FontWeight.w600,
               ),
             ),

@@ -195,7 +195,9 @@ void main() {
 
       // Строка → расшифровка до операций. Над строками теперь плитки и
       // график: на телефоне строка списка строится только при прокрутке.
-      final row = find.text(today);
+      // Карточка сегодняшнего дня на телефоне подписана «· сегодня» (как в
+      // макете) — ищем по началу подписи.
+      final row = w < 760 ? find.textContaining(today) : find.text(today);
       await tester.scrollUntilVisible(
         row,
         300,
@@ -205,6 +207,16 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(row.first);
       await tester.pumpAndSettle();
+      if (w < 760) {
+        // Телефон: карточка короткая, нажатие раскрывает её на месте до всех
+        // колонок; расшифровка — кнопкой раскрытой карточки.
+        expect(find.text('Иванова Анна'), findsNothing);
+        final drill = find.text('Операции строки');
+        await tester.ensureVisible(drill);
+        await tester.pumpAndSettle();
+        await tester.tap(drill);
+        await tester.pumpAndSettle();
+      }
       expect(find.text('Иванова Анна'), findsOneWidget);
       await tester.tap(find.byTooltip('Закрыть'));
       await tester.pumpAndSettle();

@@ -468,6 +468,12 @@ void main() {
         Offset(r.left + left + (r.width - left) / 2, r.top + r.height / 2),
       );
       await tester.pumpAndSettle();
+      // Касание выбирает столбец и показывает подсказку с действием
+      // «Подробнее ›» (ColumnChart): расшифровку открывает оно, а не первое
+      // касание — раньше касание открывало её сразу.
+      expect(find.text(ColumnChart.moreLabel), findsOneWidget);
+      await tester.tap(find.text(ColumnChart.moreLabel));
+      await tester.pumpAndSettle();
       expect(find.byType(OperationsView), findsOneWidget);
       expect(
         _inSheet(find.text('Поступило · ${bucket.label}')),

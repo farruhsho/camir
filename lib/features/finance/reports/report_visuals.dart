@@ -1,6 +1,6 @@
 import '../../../core/charts/chart_tone.dart';
 import '../../../core/utils/date_range.dart';
-import '../../../core/utils/period_presets.dart' show weekStart;
+import '../../../core/utils/period_presets.dart' show periodLabel, weekStart;
 import '../domain/finance_ledger.dart'
     show LedgerCompleteness, kLedgerSectionLabels;
 import 'report_context.dart';
@@ -70,6 +70,53 @@ class ReportComparison {
 
   /// «к прошлому», «к тем же дням прошлого месяца».
   final String versus;
+}
+
+/// Название прошлого периода без дат: «предыдущие 30 дней (05.10.2026 –
+/// 03.11.2026)» → «предыдущие 30 дней». Даты уже написаны в строке периода
+/// над отчётом; в легенде и подсказке нужно имя.
+///
+/// ЗАЧЕМ. Раньше линия сравнения подписывалась постоянным «Прошлый
+/// период», а макет («Прошлые 30 дней») и строка периода говорили, КАКОЙ
+/// это период; при «Этом месяце» безликое «прошлый» не отличало «весь
+/// ноябрь» от «тех же дней ноября».
+String previousPeriodName(ReportComparison p) {
+  final l = p.label.trim();
+  final i = l.indexOf(' (');
+  final name = (i > 0 ? l.substring(0, i) : l).trim();
+  return name.isEmpty ? 'прошлый период' : name;
+}
+
+/// Подпись линии прошлого периода в легенде: [previousPeriodName] с
+/// заглавной буквы — «Предыдущие 30 дней».
+String previousLegendLabel(ReportComparison p) {
+  final n = previousPeriodName(p);
+  return '${n[0].toUpperCase()}${n.substring(1)}';
+}
+
+/// Короткое название периода для подписи главной цифры на телефоне:
+/// «30 дней», «декабрь 2026», «2026 год», «03.12.2026».
+///
+/// Целый месяц и целый год — словами (как строка периода), иначе — число
+/// дней: у пресета «30 дней» это его же имя, а у произвольного периода —
+/// его длина (даты — в строке периода).
+String reportPeriodShort(DateRange range) {
+  // Месяц, год и один день — той же подписью, что строка периода.
+  final named = periodLabel(range, bare: true);
+  if (!named.contains('–')) return named;
+  final r = range.normalized();
+  final n =
+      DateTime.utc(
+        r.to.year,
+        r.to.month,
+        r.to.day,
+      ).difference(DateTime.utc(r.from.year, r.from.month, r.from.day)).inDays +
+      1;
+  final m10 = n % 10, m100 = n % 100;
+  final word = m10 == 1 && m100 != 11
+      ? 'день'
+      : (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14) ? 'дня' : 'дней');
+  return '$n $word';
 }
 
 /// Всё, из чего строится наглядная часть отчёта.
@@ -184,9 +231,33 @@ class ReportFigureSpec {
     this.delta,
     this.sparkline,
     this.hint,
+    this.period,
+    this.muted = false,
+    this.whole = false,
   });
 
   final String label;
+
+  /// Показывать деньги целым сомом («2 896 сом», а не «2 896,2»): для
+  /// средних. Значение не округляется — только подпись; выгрузка и таблица
+  /// остаются точными. Так же плитка «Средний чек» на «Обзоре».
+  final bool whole;
+
+  /// Цифра ВНЕ итогов (сторнировано, погашено): бриф просит её приглушённым
+  /// чипом «Сторнировано: X сом — не в итогах», а не плиткой наравне с
+  /// итогами. Представление, которое чипа не умеет, показывает её обычной
+  /// плиткой — с той же подписью «не в итогах» в [sub].
+  final bool muted;
+
+  /// Короткое название периода цифры ([reportPeriodShort]: «30 дней»,
+  /// «декабрь 2026»); `null` — не подписывать.
+  ///
+  /// Макет телефона подписывает главную цифру «Чистые поступления · 30
+  /// дней»: на узком экране строка периода уезжает за край, и цифра без
+  /// неё читалась бы как «за всё время». На широком экране период уже
+  /// написан в строке фильтра — там [label] остаётся прежним; поэтому
+  /// период — отдельным полем, а не частью [label].
+  final String? period;
 
   /// `null` — не посчитано (раздел не загрузился). Это не ноль.
   final num? value;
@@ -244,13 +315,29 @@ class ReportChartProblem {
 
 /// Сумма ряда графика: известная часть и число неизвестных точек.
 class ChartSum {
-  const ChartSum(this.value, {this.known = 0, this.unknown = 0});
+  const ChartSum(
+    this.value, {
+    this.known = 0,
+    this.unknown = 0,
+    this.lowerBound = false,
+  });
 
   final num value;
   final int known;
   final int unknown;
 
-  bool get partial => unknown > 0;
+  /// Сумма — нижняя граница, даже если «—» на графике нет: раздел ряда
+  /// прочитан не весь. Так же, как «Итого» таблицы по
+  /// [ReportData.partialColumns]: раньше «Итого» и график считались
+  /// неполными только по «—» в строках.
+  final bool lowerBound;
+
+  bool get partial => unknown > 0 || lowerBound;
+
+  /// Та же сумма, помеченная нижней границей при [bound].
+  ChartSum bounded(bool bound) => bound
+      ? ChartSum(value, known: known, unknown: unknown, lowerBound: true)
+      : this;
 
   /// `null` — ни одной известной точки при неизвестных.
   num? get orNull => known == 0 && unknown > 0 ? null : value;
@@ -279,11 +366,36 @@ num _round2(num v) {
 
 /// Ряд графика: ключ (для проверки сумм), подпись и смысловой цвет.
 class ReportSeries {
-  const ReportSeries(this.key, this.label, this.tone);
+  const ReportSeries(
+    this.key,
+    this.label,
+    this.tone, {
+    this.move = false,
+    this.partial = false,
+  });
 
   final String key;
   final String label;
   final ChartTone tone;
+
+  /// Раздел ряда прочитан не весь: известные значения — нижние границы.
+  /// Сумма ряда ([ReportChartSpec.sumOf]) — «не менее», подписи чисел
+  /// столбцов из этого ряда — «не менее …».
+  final bool partial;
+
+  /// Тот же ряд с пометкой [partial].
+  ReportSeries withPartial(bool value) => value == partial
+      ? this
+      : ReportSeries(key, label, tone, move: move, partial: value);
+
+  /// Перемещение (изъятия, внесения): не доход и не расход — рисуется серой
+  /// штриховкой «моста», а не сплошной заливкой [tone].
+  ///
+  /// ЗАЧЕМ. Раньше на графиках «По дням» отчётов 3 и 4 изъятия и внесения
+  /// были сплошным серым — тем же цветом, что свёрнутый хвост «Прочие», — а
+  /// в «мосте» того же отчёта перемещение штриховано. Один смысл выглядел
+  /// двумя способами, и легенды двух видов отчёта не совпадали.
+  final bool move;
 }
 
 /// Строка подсказки.
@@ -315,10 +427,15 @@ class ColumnSlotSpec {
     this.running = false,
     this.tip = const <ReportTipLine>[],
     this.marker,
+    this.sublabel,
   });
 
   /// Ключ календаря (ISO-день, понедельник недели, `YYYY-MM`) или корзины.
   final String key;
+
+  /// Вторая, приглушённая строка под [axisLabel]: «14 пациентов» под
+  /// корзиной возраста долга (макет Receivables). `null` — строки нет.
+  final String? sublabel;
 
   /// Точка со знаком на той же оси (сальдо дня) — из СВОЕЙ колонки строки,
   /// а не разностью столбцов; `null` — не посчитано (точки нет).
@@ -429,13 +546,13 @@ ChartSum _slotSum(
   if (a >= 0) {
     return chartSumOf(<num?>[
       for (final s in slots) a < s.above.length ? s.above[a] : 0,
-    ]);
+    ]).bounded(above[a].partial);
   }
   final b = below.indexWhere((s) => s.key == key);
   if (b >= 0) {
     return chartSumOf(<num?>[
       for (final s in slots) b < s.below.length ? s.below[b] : 0,
-    ]);
+    ]).bounded(below[b].partial);
   }
   return const ChartSum(0);
 }
@@ -502,12 +619,28 @@ final class RankedSpec extends ReportChartSpec {
     this.othersComparable = true,
     this.topN = 8,
     this.parts = const <ReportSeries>[],
+    this.sharesPartial = false,
+    this.move = false,
   });
+
+  /// Ряд — перемещение (изъятия, внесения): полосы серой штриховкой
+  /// «моста», как в отчётах 3–4 и полосе реестра, а не заливкой [tone].
+  final bool move;
 
   final String seriesKey;
   final String seriesLabel;
   final ChartTone tone;
   final List<RankedEntry> items;
+
+  /// База долей — нижняя граница: раздел ряда прочитан не весь. Доли не
+  /// печатаются, под рейтингом сказано почему, и сумма ряда — «не менее»
+  /// ([sumOf] неполная).
+  ///
+  /// Раньше доли прятались только при строке с «—». При усечённом разделе у
+  /// строк с операциями суммы есть, и полосы печатали «6 500 · 71 %» от
+  /// неполной суммы, а таблица под графиком в колонке «Доля» — «—» с
+  /// предупреждением, что по части операций долю не посчитать.
+  final bool sharesPartial;
 
   /// Ряды частей полосы (стопка в одном тоне: тон и его светлая ступень);
   /// пусто — полоса одним цветом.
@@ -528,25 +661,67 @@ final class RankedSpec extends ReportChartSpec {
     if (part >= 0) {
       return chartSumOf(<num?>[
         for (final i in items) part < i.parts.length ? i.parts[part] : 0,
-      ]);
+      ]).bounded(sharesPartial || parts[part].partial);
     }
     if (key != seriesKey) return const ChartSum(0);
     return chartSumOf(<num?>[
       for (final i in items) i.value,
       for (final r in residual)
         if (r.inTotal) r.value,
-    ]);
+    ]).bounded(sharesPartial);
   }
 }
 
+/// Строки-остатки рейтинга, входящие в итог («Не разложено по прайсу»,
+/// «Без исполнителя»), — с долей начисленного в пометке: «… · 9 %
+/// начисленного». Доля — от той же базы, что у полос ([pctOf]).
+///
+/// ЗАЧЕМ. Бриф отчёта «По услугам»: остаток под рейтингом — «со своей долей
+/// начисленного». Раньше строка говорила только, ЧТО это за остаток, а
+/// насколько он велик против целого — приходилось считать в уме; при
+/// крупном остатке рейтинг услуг объяснял лишь часть денег, и это не было
+/// видно. Остатки вне итога (возвраты без разбивки) доли не получают.
+List<RankedResidualSpec> withResidualShares(
+  List<RankedResidualSpec> residual,
+  String? Function(num part) pctOf,
+) => <RankedResidualSpec>[
+  for (final r in residual)
+    () {
+      final v = r.value;
+      final pct = !r.inTotal || v == null || v <= 0 ? null : pctOf(v);
+      if (pct == null) return r;
+      return RankedResidualSpec(
+        label: r.label,
+        value: r.value,
+        note: r.note == null
+            ? '$pct начисленного'
+            : '${r.note} · $pct начисленного',
+        inTotal: r.inTotal,
+        negative: r.negative,
+        rowId: r.rowId,
+      );
+    }(),
+];
+
 /// Часть целого.
 class SegmentSpec {
-  const SegmentSpec(this.key, this.label, this.value, this.tone, {this.note});
+  const SegmentSpec(
+    this.key,
+    this.label,
+    this.value,
+    this.tone, {
+    this.note,
+    this.move = false,
+  });
 
   final String key;
   final String label;
   final num? value;
   final ChartTone tone;
+
+  /// Перемещение (изъятия, внесения): серая штриховка «моста», как в
+  /// отчётах 3–4, а не заливка [tone].
+  final bool move;
 
   /// Пометка в строке под полосой: «возвраты −5 200 · чистыми 607 200».
   final String? note;
@@ -577,7 +752,32 @@ final class SegmentsSpec extends ReportChartSpec {
 }
 
 /// Вид шага «моста».
-enum ReportWaterfallKind { inflow, outflow, move, saldo }
+enum ReportWaterfallKind {
+  /// Пришло: шаг вправо; величина положительная.
+  inflow,
+
+  /// Ушло (возвраты, расходы): шаг влево; величина положительная.
+  outflow,
+
+  /// Перемещение (изъятия, внесения): со знаком, серой штриховкой — не
+  /// доход и не расход.
+  move,
+
+  /// Корректировка остатка («найдена купюра +50», «−20 при пересчёте»): со
+  /// знаком, как в таблице, сплошной полосой своего тона
+  /// ([WaterfallStepSpec.tone]); «+» — шаг вправо, «−» — влево.
+  ///
+  /// ЗАЧЕМ ОТДЕЛЬНЫЙ ВИД. Раньше корректировка шла видом [move] — серой
+  /// штриховкой «перемещение, не доход и не расход». Но найденная купюра —
+  /// не перемещение между ящиком и сейфом: денег в кассе действительно
+  /// стало больше. А на графике «По дням» те же корректировки уже были
+  /// своим цветом — один и тот же шаг выглядел в двух видах отчёта
+  /// по-разному.
+  correction,
+
+  /// Итог (сальдо): от нуля до своего значения.
+  saldo,
+}
 
 class WaterfallStepSpec {
   const WaterfallStepSpec(
@@ -612,12 +812,181 @@ final class WaterfallSpec extends ReportChartSpec {
   ]);
 }
 
+/// Цифра строки расходящихся полос ТЕКСТОМ, не полосой: «Остаток наличных
+/// 12 400». Для уровней «на сейчас»: остатки разных клиник не складываются,
+/// и полоса рядом с суммами за период сравнивала бы несравнимое.
+class DivergingFigureSpec {
+  const DivergingFigureSpec(
+    this.label,
+    this.value, {
+    this.signed = false,
+    this.partial = false,
+  });
+
+  final String label;
+
+  /// `null` — не посчитано («—», не ноль).
+  final num? value;
+  final bool signed;
+  final bool partial;
+}
+
+/// Строка расходящихся полос: части вправо и влево (величины ≥ 0, по рядам
+/// [DivergingSpec.right]/[DivergingSpec.left]) и точка со знаком на той же
+/// оси — всё из ячеек ОДНОЙ строки таблицы (или пар этой строки).
+class DivergingRowSpec {
+  const DivergingRowSpec({
+    required this.label,
+    this.rowId,
+    this.right = const <num?>[],
+    this.left = const <num?>[],
+    this.marker,
+    this.figures = const <DivergingFigureSpec>[],
+  });
+
+  final String label;
+
+  /// Строка таблицы — для расшифровки; `null` — строки одной нет.
+  final String? rowId;
+
+  /// `null` — неизвестно: штриховка и «—», а не ноль.
+  final List<num?> right;
+  final List<num?> left;
+
+  /// Точка со знаком (результат) — из СВОЕЙ колонки; `null` — точки нет.
+  final num? marker;
+  final List<DivergingFigureSpec> figures;
+}
+
+/// Расходящиеся полосы на ОДНОЙ оси сом: по строке — части вправо от нуля
+/// (поступило; оплаты и оплаты долгов), части влево (возвраты, расходы) и
+/// точка (результат). Отчёт 11 «По клиникам» и отчёт 6 «По видам».
+///
+/// ЗАЧЕМ ВМЕСТО РЕЙТИНГОВ. Раньше «По клиникам» был тремя рейтингами (по
+/// одному на графу) с возвратами, расходами и результатом приглушённым
+/// текстом: увидеть, какая клиника много принесла, но много и потратила,
+/// можно было только переключая варианты и сверяя числа. «По видам» отчёта
+/// 6 рисовал возвраты числом под полосой — при возвратах в сотую долю
+/// поступлений их не было видно вовсе. Одна ось показывает приход и уход
+/// строки рядом, а результат — точкой на той же шкале.
+final class DivergingSpec extends ReportChartSpec {
+  const DivergingSpec({
+    required this.rows,
+    required this.right,
+    this.left = const <ReportSeries>[],
+    this.marker,
+    this.valueType = ReportValueType.money,
+  });
+
+  /// Строки в порядке показа (сортирует построитель).
+  final List<DivergingRowSpec> rows;
+  final List<ReportSeries> right;
+  final List<ReportSeries> left;
+
+  /// Ряд точек [DivergingRowSpec.marker]; `null` — точек нет.
+  final ReportSeries? marker;
+  final ReportValueType valueType;
+
+  @override
+  ChartSum sumOf(String key) {
+    if (key == marker?.key) {
+      return chartSumOf(<num?>[
+        for (final r in rows) r.marker,
+      ]).bounded(marker!.partial);
+    }
+    final a = right.indexWhere((s) => s.key == key);
+    if (a >= 0) {
+      return chartSumOf(<num?>[
+        for (final r in rows) a < r.right.length ? r.right[a] : 0,
+      ]).bounded(right[a].partial);
+    }
+    final b = left.indexWhere((s) => s.key == key);
+    if (b >= 0) {
+      return chartSumOf(<num?>[
+        for (final r in rows) b < r.left.length ? r.left[b] : 0,
+      ]).bounded(left[b].partial);
+    }
+    return const ChartSum(0);
+  }
+}
+
+/// Панель малых графиков: сущность (клиника) и её значения по ОБЩИМ слотам
+/// [SmallMultiplesSpec.slots]. `null` — неизвестно (штриховка, не ноль).
+class SmallPanelSpec {
+  const SmallPanelSpec({
+    required this.key,
+    required this.label,
+    required this.values,
+    this.partial = const <int>{},
+  });
+
+  final String key;
+  final String label;
+  final List<num?> values;
+
+  /// Слоты, где значение — нижняя граница («не менее»).
+  final Set<int> partial;
+}
+
+/// Малые графики: по мини-графику столбцов на сущность, на ОДНОЙ шкале у
+/// всех (и это сказано словами). Первые [topN] и «Прочие (N)» сворачивает
+/// представление; модель отдаёт все панели — по убыванию итога.
+///
+/// ЗАЧЕМ ВМЕСТО СТОПКИ. «Клиника × день» был одной стопкой по клиникам:
+/// динамику второй и третьей клиники приходилось читать по ломаной
+/// середине столбца, а маленькая клиника терялась в верхнем слое. Свой
+/// график на клинику с общей шкалой показывает и динамику каждой, и её
+/// размер против соседей.
+final class SmallMultiplesSpec extends ReportChartSpec {
+  const SmallMultiplesSpec({
+    required this.seriesKey,
+    required this.tone,
+    required this.slots,
+    required this.panels,
+    this.topN = 5,
+    this.valueType = ReportValueType.money,
+  });
+
+  /// Колонка таблицы, которую складывают панели.
+  final String seriesKey;
+  final ChartTone tone;
+
+  /// Слоты календаря (общие для всех панелей); ключи — как у строк.
+  final List<CalendarSlot> slots;
+  final List<SmallPanelSpec> panels;
+  final int topN;
+  final ReportValueType valueType;
+
+  /// Панель с днями «не менее» ([SmallPanelSpec.partial]) делает сумму
+  /// нижней границей — как «Итого» таблицы по неполному разделу.
+  @override
+  ChartSum sumOf(String key) {
+    if (key != seriesKey) return const ChartSum(0);
+    return chartSumOf(<num?>[
+      for (final p in panels) ...p.values,
+    ]).bounded(panels.any((p) => p.partial.isNotEmpty));
+  }
+}
+
 /// Клетка тепловой карты: `value == null` — неизвестно.
 class HeatValue {
-  const HeatValue(this.value, {this.rowId});
+  const HeatValue(
+    this.value, {
+    this.rowId,
+    this.tip = const <ReportTipLine>[],
+    this.partial = false,
+  });
 
   final num? value;
   final String? rowId;
+
+  /// Клетка сложена из известных и неизвестных строк («Прочие» при
+  /// усечённом разделе): [value] — нижняя граница, «≥».
+  final bool partial;
+
+  /// Подсказка клетки (количество, начислено, средняя цена) — из ячеек
+  /// строк этой клетки; пусто — подсказки нет.
+  final List<ReportTipLine> tip;
 }
 
 /// Тепловая карта строки × колонки. Клетка `null` — данных нет вовсе.
@@ -628,6 +997,7 @@ final class HeatSpec extends ReportChartSpec {
     required this.columns,
     required this.cells,
     this.valueType = ReportValueType.money,
+    this.sectionPartial = false,
   });
 
   final String seriesKey;
@@ -636,14 +1006,32 @@ final class HeatSpec extends ReportChartSpec {
   final List<List<HeatValue?>> cells;
   final ReportValueType valueType;
 
+  /// Раздел ряда прочитан не весь: сумма карты — «не менее» (как «Итого»).
+  final bool sectionPartial;
+
+  /// Клетка «не менее» ([HeatValue.partial]) делает сумму неполной: её
+  /// число — нижняя граница. Раньше такая клетка складывалась как точная,
+  /// и сумма карты при усечённом разделе выглядела полной, а «Итого»
+  /// таблицы говорило «не менее».
   @override
   ChartSum sumOf(String key) {
     if (key != seriesKey) return const ChartSum(0);
-    return chartSumOf(<num?>[
+    final s = chartSumOf(<num?>[
       for (final r in cells)
         for (final c in r)
           if (c != null) c.value,
     ]);
+    final partialCells = <HeatValue>[
+      for (final r in cells)
+        for (final c in r)
+          if (c != null && c.partial && c.value != null) c,
+    ].length;
+    return ChartSum(
+      s.value,
+      known: s.known,
+      unknown: s.unknown + partialCells,
+      lowerBound: sectionPartial,
+    );
   }
 }
 
@@ -1008,10 +1396,15 @@ List<CalendarSlot> reportCalendar(
     final iso = DateRange.iso(d);
     switch (unit) {
       case ReportTimeUnit.day:
+        // Сегодняшний столбец подписан «сегодня», как в макете: раньше под
+        // ним стояла дата, и заштрихованный «ещё идёт» столбец приходилось
+        // сверять с календарём, чтобы понять, почему он ниже соседей.
+        // Неделя и месяц остаются датой и месяцем: «сегодня» под столбцом
+        // недели было бы неправдой о шести других днях.
         out.add(
           CalendarSlot(
             key: iso,
-            axisLabel: _dm(d),
+            axisLabel: iso == todayIso ? 'сегодня' : _dm(d),
             title: '${_kWd[d.weekday - 1]}, ${DateRange.dmy(d)}',
             running: iso == todayIso,
           ),
@@ -1061,6 +1454,11 @@ class TimeSeriesDef {
   /// Значение ряда в строке — ТОЛЬКО из её ячеек.
   final num? Function(ReportRow r) valueOf;
   final Set<String> sections;
+
+  /// Ряд для графика: раздел прочитан не весь — [ReportSeries.partial]
+  /// (подписи столбцов «не менее», сумма ряда — нижняя граница).
+  ReportSeries seriesFor(LedgerCompleteness c) =>
+      series.withPartial(sectionsPartial(c, sections));
 }
 
 /// Столбцы по календарю из показанных строк таблицы.
@@ -1166,7 +1564,14 @@ CalendarSlot _slotFor(
   if (d == null) {
     return CalendarSlot(key: key, axisLabel: key, title: key, running: false);
   }
-  final cal = reportCalendar(DateRange(d, d), d, unit);
+  // «Сегодня» для календаря из одного дня — следующий день: строка вне
+  // календаря (дата позже сегодня) не идёт и не должна подписываться
+  // «сегодня», а календарь подписывает так свой сегодняшний день.
+  final cal = reportCalendar(
+    DateRange(d, d),
+    DateTime(d.year, d.month, d.day + 1),
+    unit,
+  );
   if (cal.isEmpty) {
     return CalendarSlot(key: key, axisLabel: key, title: key, running: false);
   }
@@ -1260,6 +1665,17 @@ List<ReportChartNote> timeChartNotes(
               ReportChartNote(
                 'Прошлый период длиннее (дней: $prv против $cur) — линия '
                 'сравнения показывает его первые $cur дн.',
+                kind: ReportNoteKind.info,
+              ),
+            );
+          } else if (prv < cur && prv > 0) {
+            // Обратный случай (март против февраля): раньше о нём молчали,
+            // и линия просто обрывалась посреди графика — обрыв читался
+            // как «дальше в прошлом периоде был ноль».
+            out.add(
+              ReportChartNote(
+                'Прошлый период короче (дней: $prv против $cur) — линия '
+                'сравнения заканчивается раньше.',
                 kind: ReportNoteKind.info,
               ),
             );

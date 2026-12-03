@@ -14,15 +14,19 @@ import '../../../core/widgets/koz_widgets.dart';
 import '../../auth/application/auth_controller.dart';
 import '../../clinics/data/clinics_repository.dart';
 import '../../finance/domain/finance_ledger.dart';
+import '../../finance/presentation/finance_states.dart' show financeMoney;
 import '../../payments/domain/payment.dart';
 import '../../visits/domain/visit.dart';
 import '../data/dashboard_repository.dart';
 
-String _som(num v) => formatMoney(v.toString());
+/// Сумма для экрана — до тыйына ([financeMoney]). Раньше здесь стоял
+/// `formatMoney(v.toString())`, и дробная сумма печаталась с тремя знаками
+/// после запятой.
+String _som(num v) => financeMoney(v);
 
 /// Сумма или прочерк: `null` — показатель не посчитан (раздел не
-/// загрузился), и это НЕ ноль.
-String _somOr(num? v) => v == null ? '—' : _som(v);
+/// загрузился), и это НЕ ноль. [whole] — целым сомом (средний чек).
+String _somOr(num? v, {bool whole = false}) => financeMoney(v, whole: whole);
 
 /// Короткая подпись дня недели (Пн…Вс) для оси графика.
 String _weekday(DateTime d) =>
@@ -206,7 +210,8 @@ List<Widget> _kpiCards(DashboardData data) {
       KpiCard(
         icon: Icons.calculate_outlined,
         // Средний чек без чеков не «0», а «нет чеков» — делить было не на что.
-        value: _somOr(m.averageCheckToday),
+        // Целым сомом: «1 000,333 сом» точнее сома никто не читает.
+        value: _somOr(m.averageCheckToday, whole: true),
         label:
             (m.averageCheckToday == null &&
                 !m.failedToday(LedgerMetric.averageCheck))
@@ -218,7 +223,12 @@ List<Widget> _kpiCards(DashboardData data) {
       icon: Icons.person_add_alt_1_outlined,
       value: count(data.newPatientsToday),
       label: 'Новых пациентов',
-      trend: '∑ ${count(data.totalPatients)}',
+      // Словом, а не знаком «∑»: в Golos Text его нет, и на месте знака
+      // рисовался пустой квадрат. «из 1 840», а не «всего 1 840»: на самой
+      // узкой телефонной сетке в две колонки плашке остаётся ~80 px, и
+      // «всего 1 840» (≈ 88 px в Golos) переполняло строку плитки; «из
+      // 12 840» (≈ 75 px) помещается (тест на 344 px с настоящим шрифтом).
+      trend: 'из ${count(data.totalPatients)}',
     ),
     if (!data.off(kModReception))
       KpiCard(

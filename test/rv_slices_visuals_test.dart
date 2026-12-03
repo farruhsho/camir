@@ -1,3 +1,4 @@
+import 'package:cadmir/app/theme.dart';
 import 'package:cadmir/core/charts/chart_tone.dart';
 import 'package:cadmir/core/utils/date_range.dart';
 import 'package:cadmir/features/audit/data/audit_repository.dart';
@@ -5,6 +6,7 @@ import 'package:cadmir/features/audit/domain/audit_entry.dart';
 import 'package:cadmir/features/finance/domain/cash_adjustment.dart';
 import 'package:cadmir/features/finance/domain/finance_ledger.dart';
 import 'package:cadmir/features/finance/domain/payment_refund.dart';
+import 'package:cadmir/features/finance/presentation/reports/report_visual_view.dart';
 import 'package:cadmir/features/finance/reports/report_context.dart';
 import 'package:cadmir/features/finance/reports/report_definitions.dart';
 import 'package:cadmir/features/finance/reports/report_engine.dart';
@@ -15,6 +17,7 @@ import 'package:cadmir/features/payments/domain/cash_shift.dart';
 import 'package:cadmir/features/payments/domain/cash_withdrawal.dart';
 import 'package:cadmir/features/payments/domain/invoice.dart';
 import 'package:cadmir/features/payments/domain/payment.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'report_visuals_helpers.dart';
@@ -348,7 +351,9 @@ ReportContext _ctx({
 }
 
 /// Владелец, «все клиники»: три филиала.
-ReportContext _multiCtx() {
+ReportContext _multiCtx([
+  LedgerCompleteness completeness = const LedgerCompleteness(),
+]) {
   final pays = <Payment>[
     ..._payments,
     _pay(
@@ -410,6 +415,7 @@ ReportContext _multiCtx() {
       'c2': 'Цадмир — Ош',
       'c3': 'Цадмир — Каракол',
     },
+    completeness: completeness,
   );
   return ReportContext(
     ledger: FinanceLedger.compute(input),
@@ -542,6 +548,81 @@ void main() {
       // Пустая клетка — «услуг не было» (null), а не ноль.
       expect(heat.cells.expand((r) => r).where((c) => c == null), isNotEmpty);
     });
+
+    // Бриф «По врачам»: подсказка клетки — количество, начислено и средняя
+    // цена. Раньше у клетки подсказки не было вовсе: «сколько услуг» на
+    // карте «Сумма» узнавалось только из таблицы.
+    test(
+      'врач × услуга: подсказка клетки — кол-во, начислено, средняя цена',
+      () {
+        final input = visualInputFor(
+          kReportPerformers,
+          _ctx(),
+          filters: const <String, String?>{'view': 'cross'},
+        );
+        final heat =
+            variantOf(
+                  _visual('performers', input),
+                  'performers-cross',
+                  'Сумма',
+                ).spec
+                as HeatSpec;
+        final single = heat.cells
+            .expand((r) => r)
+            .whereType<HeatValue>()
+            .firstWhere((c) => c.rowId != null);
+        final row = input.table.rows.firstWhere((r) => r.id == single.rowId);
+        final tip = single.tip.map((l) => l.text).toList();
+        expect(tip, contains('начислено ${tipMoney(cellNum(row, 'accrued'))}'));
+        expect(tip, contains('услуг ${reportNumber(cellNum(row, 'qty')!)}'));
+        // Средняя цена — из СВОЕЙ колонки строки, не частным в графике.
+        expect(tip, contains('средняя цена ${tipMoney(cellNum(row, 'avg'))}'));
+        // Клетка «Прочие» (несколько пар) — без средней цены: её пришлось бы
+        // считать формулой графика.
+        final group = heat.cells
+            .expand((r) => r)
+            .whereType<HeatValue>()
+            .firstWhere((c) => c.rowId == null);
+        expect(
+          group.tip.map((l) => l.text).join(' '),
+          isNot(contains('средняя')),
+        );
+        expect(
+          group.tip.map((l) => l.text).join(' '),
+          contains('строк таблицы: '),
+        );
+      },
+    );
+
+    // Макет «По врачам»: «Возвраты 8 300 · по 3 врачам»; бриф «По
+    // услугам»: «Не разложено по прайсу» — строкой под рейтингом С ДОЛЕЙ
+    // начисленного. Раньше строка-остаток говорила только, что это такое,
+    // а сколько это от целого — приходилось считать в уме.
+    for (final def in <ReportDefinition>[kReportPerformers, kReportServices]) {
+      test('${def.id}: остаток — с долей, возвраты — по скольким', () {
+        final input = visualInputFor(def, _ctx());
+        final v = _visual(def.id, input);
+        final total = input.table.totals['accrued']!;
+        final sum = variantOf(v, '${def.id}-rank', 'Сумма').spec as RankedSpec;
+        final rest = sum.residual.firstWhere((r) => r.inTotal);
+        final pct = reportNumber(
+          double.parse((rest.value! / total * 100).toStringAsFixed(0)),
+        );
+        expect(rest.note, contains('$pct % начисленного'));
+        // Возвраты без разбивки в начисленное не входят — доли у них нет.
+        expect(
+          sum.residual.firstWhere((r) => !r.inTotal).note,
+          isNot(contains('% начисленного')),
+        );
+        // Возврат P4 (УЗИ, врач d3) — у одного; R1 — без разбивки.
+        expect(
+          _stat(v, 'Возвраты').sub,
+          def.id == 'performers'
+              ? 'по 1 врачу · в т. ч. без разбивки 300'
+              : 'по 1 услуге · в т. ч. без разбивки 300',
+        );
+      });
+    }
 
     test('по услугам: средняя цена — из колонки отчёта, текстом', () {
       final input = visualInputFor(kReportServices, _ctx());
@@ -707,68 +788,239 @@ void main() {
       expect(d4.above, <num?>[0]);
     });
 
-    test('несколько клиник: рейтинг, клиника × способ, клиника × день', () {
+    test('несколько клиник: расходящиеся полосы = «Итого» по каждой графе', () {
       final ctx = _multiCtx();
       final rank = visualInputFor(kReportClinics, ctx);
       final v = _visual('clinics', rank);
-      final spec = variantOf(v, 'clinics-rank', 'Поступило').spec as RankedSpec;
+      final t = rank.table.totals;
+      final spec = variantOf(v, 'clinics-rank', 'Деньги').spec as DivergingSpec;
+      expect(spec.right.map((s) => s.key).toList(), <String>['received']);
+      expect(spec.left.map((s) => s.key).toList(), <String>[
+        'refunds',
+        'expenses',
+      ]);
+      expect(spec.right.single.tone, ChartTone.income);
+      expect(spec.left.map((s) => s.tone).toList(), <ChartTone>[
+        ChartTone.refunds,
+        ChartTone.expense,
+      ]);
+      expect(spec.marker?.key, 'result');
+      expect(spec.marker?.tone, ChartTone.result);
+      // Поступило вправо, возвраты и расходы влево, точка — результат: суммы
+      // каждой графы равны «Итого» таблицы.
+      expectChartMatchesTotals(spec, t, const <String, List<String>>{
+        'received': <String>['received'],
+        'refunds': <String>['refunds'],
+        'expenses': <String>['expenses'],
+        'result': <String>['result'],
+      });
+      // По убыванию поступлений.
+      final rec = <num?>[for (final r in spec.rows) r.right.single];
+      for (var i = 1; i < rec.length; i++) {
+        expect(rec[i]! <= rec[i - 1]!, isTrue, reason: '$rec');
+      }
+      expect(spec.rows.first.label, 'Цадмир');
+      expect(spec.rows.first.rowId, isNotNull);
+      // Результат — точкой из своей колонки, не разностью полос.
+      final row = rank.table.rows.firstWhere((r) => r.id == 'c1');
+      expect(spec.rows.first.marker, row['result']);
+      // Остаток наличных — текстом у строки, никогда не полосой; у клиники
+      // без остатка — «—», а не 0.
+      final cash = <String, num?>{
+        for (final r in spec.rows) r.label: r.figures.single.value,
+      };
+      expect(spec.rows.first.figures.single.label, 'Остаток наличных');
+      expect(cash, <String, num?>{
+        'Цадмир': 1200,
+        'Цадмир — Ош': 3000,
+        'Цадмир — Каракол': null,
+      });
+      final notes = variantOf(
+        v,
+        'clinics-rank',
+        'Деньги',
+      ).notes.map((n) => n.text).join(' ');
+      expect(notes, contains('не складывается'));
+      // Начислено — своим вариантом-рейтингом (это не деньги кассы).
+      final acc = variantOf(v, 'clinics-rank', 'Начислено').spec as RankedSpec;
+      expectChartMatchesTotals(acc, t, const <String, List<String>>{
+        'accrued': <String>['accrued'],
+      });
+      // Остатки разных клиник плиткой не складываются.
+      expect(v.stats.map((s) => s.label), isNot(contains('Остаток наличных')));
+    });
+
+    test('несколько клиник, поиск двух — полосы только найденных', () {
+      final searched = visualInputFor(
+        kReportClinics,
+        _multiCtx(),
+        query: 'Цадмир —',
+      );
+      expect(searched.table.rowCount, 2);
+      final spec =
+          variantOf(_visual('clinics', searched), 'clinics-rank', 'Деньги').spec
+              as DivergingSpec;
+      expect(spec.rows.map((r) => r.label).toSet(), <String>{
+        'Цадмир — Ош',
+        'Цадмир — Каракол',
+      });
       expectChartMatchesTotals(
         spec,
-        rank.table.totals,
+        searched.table.totals,
         const <String, List<String>>{
           'received': <String>['received'],
-        },
-      );
-      expect(spec.items.first.label, 'Цадмир');
-      expect(
-        spec.items.first.note,
-        contains('остаток наличных ${reportMoney(1200)}'),
-      );
-      final exp = variantOf(v, 'clinics-rank', 'Расходы').spec as RankedSpec;
-      expectChartMatchesTotals(
-        exp,
-        rank.table.totals,
-        const <String, List<String>>{
           'expenses': <String>['expenses'],
         },
       );
-      // Остатки разных клиник плиткой не складываются.
-      expect(v.stats.map((s) => s.label), isNot(contains('Остаток наличных')));
+    });
 
+    test('несколько клиник × способ: полоса из способов = «Итого»', () {
       final method = visualInputFor(
         kReportClinics,
-        ctx,
+        _multiCtx(),
         filters: const <String, String?>{'view': 'method'},
       );
-      final heat =
+      final spec =
           variantOf(
                 _visual('clinics', method),
                 'clinics-methods',
                 'Поступило',
               ).spec
-              as HeatSpec;
+              as DivergingSpec;
+      // Способы — в постоянном порядке кассы и своими цветами.
+      expect(spec.right.map((s) => s.key).toList(), <String>[
+        kPayCash,
+        kPayCard,
+        kPayTransfer,
+      ]);
+      expect(spec.right.map((s) => s.tone).toList(), <ChartTone>[
+        ChartTone.cash,
+        ChartTone.card,
+        ChartTone.transfer,
+      ]);
+      expect(spec.left, isEmpty);
+      expect(spec.rows, hasLength(3));
       expectChartMatchesTotals(
-        heat,
+        spec,
         method.table.totals,
+        <String, List<String>>{
+          'received': <String>[for (final s in spec.right) s.key],
+        },
+      );
+      final exp =
+          variantOf(
+                _visual('clinics', method),
+                'clinics-methods',
+                'Расходы',
+              ).spec
+              as DivergingSpec;
+      expectChartMatchesTotals(exp, method.table.totals, <String, List<String>>{
+        'expenses': <String>[for (final s in exp.right) s.key],
+      });
+    });
+
+    test('несколько клиник × день: малые графики на общей шкале', () {
+      final day = visualInputFor(
+        kReportClinics,
+        _multiCtx(),
+        filters: const <String, String?>{'view': 'day'},
+      );
+      final spec =
+          variantOf(_visual('clinics', day), 'clinics-days', 'Поступило').spec
+              as SmallMultiplesSpec;
+      expect(spec.seriesKey, 'received');
+      expect(spec.tone, ChartTone.income);
+      expect(spec.topN, 5);
+      expect(spec.panels, hasLength(3));
+      expectChartMatchesTotals(
+        spec,
+        day.table.totals,
         const <String, List<String>>{
           'received': <String>['received'],
         },
       );
-      expect(heat.rows, hasLength(3));
+      // Панели — по убыванию итога; у всех те же слоты календаря.
+      num total(SmallPanelSpec p) =>
+          p.values.fold<num>(0, (a, v) => a + (v ?? 0));
+      for (var i = 1; i < spec.panels.length; i++) {
+        expect(total(spec.panels[i]) <= total(spec.panels[i - 1]), isTrue);
+      }
+      for (final p in spec.panels) {
+        expect(p.values, hasLength(spec.slots.length));
+      }
+      // Календарь — до сегодня, сегодняшний — «ещё идёт».
+      expect(spec.slots.last.key, _todayIso);
+      expect(spec.slots.last.running, isTrue);
+      // День без операций при полных данных — ноль, а не «—».
+      final i4 = spec.slots.indexWhere((s) => s.key == _d(4));
+      final osh = spec.panels.firstWhere((p) => p.label == 'Цадмир — Ош');
+      expect(osh.values[i4], 0);
 
-      final day = visualInputFor(
+      // «Платежи» прочитаны не все — день без строк у клиники неизвестен.
+      final partial = visualInputFor(
         kReportClinics,
-        ctx,
+        _multiCtx(const LedgerCompleteness(truncated: <String>{kSecPayments})),
         filters: const <String, String?>{'view': 'day'},
       );
-      final days =
+      final ps =
+          variantOf(
+                _visual('clinics', partial),
+                'clinics-days',
+                'Поступило',
+              ).spec
+              as SmallMultiplesSpec;
+      final osh2 = ps.panels.firstWhere((p) => p.label == 'Цадмир — Ош');
+      expect(osh2.values[ps.slots.indexWhere((s) => s.key == _d(4))], isNull);
+      expectChartMatchesTotals(
+        ps,
+        partial.table.totals,
+        const <String, List<String>>{
+          'received': <String>['received'],
+        },
+      );
+    });
+
+    test('несколько клиник × день, поиск — только найденные клиники', () {
+      final day = visualInputFor(
+        kReportClinics,
+        _multiCtx(),
+        filters: const <String, String?>{'view': 'day'},
+        query: 'Ош',
+      );
+      final spec =
           variantOf(_visual('clinics', day), 'clinics-days', 'Поступило').spec
-              as TimeColumnsSpec;
-      expectChartMatchesTotals(days, day.table.totals, <String, List<String>>{
-        'received': <String>[for (final s in days.above) s.key],
-      });
-      expect(days.above, hasLength(3));
-      expectNoFutureSlots(days, _todayIso);
+              as SmallMultiplesSpec;
+      expect(spec.panels.map((p) => p.label).toList(), <String>['Цадмир — Ош']);
+      expectChartMatchesTotals(
+        spec,
+        day.table.totals,
+        const <String, List<String>>{
+          'received': <String>['received'],
+        },
+      );
+    });
+
+    // Одна клиника — плитки, а не полоса во всю ширину. Раньше «одна»
+    // считалась по ВСЕМ строкам отчёта: поиск, оставивший одну клинику,
+    // рисовал рейтинг из одной полосы.
+    test('несколько клиник, поиск оставил одну — плитки без рейтинга', () {
+      final one = visualInputFor(kReportClinics, _multiCtx(), query: 'Ош');
+      expect(one.table.rowCount, 1);
+      final v = _visual('clinics', one);
+      expect(v.charts, isEmpty);
+      expect(v.hero!.value, one.table.totals['result']);
+      // Ничего не нашлось — слова «по запросу», а не пустое место.
+      final none = visualInputFor(
+        kReportClinics,
+        _multiCtx(),
+        query: 'нет-такого',
+      );
+      final p = variantOf(
+        _visual('clinics', none),
+        'clinics-rank',
+        'Деньги',
+      ).problem;
+      expect(p?.title, contains('По запросу'));
     });
 
     test('клиника × способ без строк — слова, а не пропавший график', () {
@@ -809,7 +1061,7 @@ void main() {
       expect(f?.message, contains('«Платежи»'));
     });
 
-    test('«Расходы» не загрузились: рейтинг расходов — сообщение', () {
+    test('«Расходы» не загрузились: расходы штриховкой, результата нет', () {
       final ctx = _multiCtx();
       final failed = ReportContext(
         ledger: FinanceLedger.compute(
@@ -833,12 +1085,22 @@ void main() {
         multiClinic: true,
       );
       final v = _visual('clinics', visualInputFor(kReportClinics, failed));
+      final money = variantOf(v, 'clinics-rank', 'Деньги');
+      // Поступления известны — полосы есть; расходы — штриховкой «—» у
+      // каждой клиники, точки результата нет: это не ноль.
+      expect(money.problem, isNull);
+      final spec = money.spec as DivergingSpec;
+      final e = spec.left.indexWhere((s) => s.key == 'expenses');
+      for (final r in spec.rows) {
+        expect(r.left[e], isNull, reason: r.label);
+        expect(r.marker, isNull, reason: r.label);
+        expect(r.right.single, isNotNull, reason: r.label);
+      }
       expect(
-        variantOf(v, 'clinics-rank', 'Расходы').problem?.kind,
-        ReportProblemKind.failed,
+        money.notes.map((n) => n.text).join(' '),
+        contains('«Расходы» не загрузились'),
       );
       expect(v.hero!.value, isNull, reason: 'результат без расходов');
-      expect(variantOf(v, 'clinics-rank', 'Поступило').problem, isNull);
     });
   });
 
@@ -939,11 +1201,16 @@ void main() {
                 'Виды',
               ).spec
               as SegmentsSpec;
-      expect(
-        rank.tone,
-        mix.segments.firstWhere((s) => s.label.startsWith('Изъятие')).tone,
-      );
+      // Изъятие — перемещение, а не доход и не расход: и в рейтинге
+      // кассиров, и в полосе реестра оно серой штриховкой «моста», как в
+      // отчётах 3–4. Раньше изъятия здесь были фиолетовыми (cat6 — это
+      // «Карта» и «Результат» в соседних отчётах), а в 3–4 — штриховкой.
+      final seg = mix.segments.firstWhere((s) => s.label.startsWith('Изъятие'));
+      expect(rank.move, isTrue);
+      expect(seg.move, isTrue);
       expect(rank.tone, isNot(ChartTone.saldo));
+      expect(rank.tone, isNot(ChartTone.cat6));
+      expect(rank.tone, isNot(ChartTone.cat7));
     });
 
     test('один кассир: плитки без графика', () {
@@ -960,6 +1227,73 @@ void main() {
       final v = _visual('cashiers', input);
       expect(v.charts, isEmpty);
       expect(v.hero!.value, input.table.totals['received']);
+    });
+
+    // «Один кассир» считался по всем строкам отчёта вместе с «Автор не
+    // указан»: кассир и операции без автора давали «двоих», и рисовался
+    // рейтинг из одной полосы; поиск по имени — тоже.
+    test('один названный кассир — плитки, без рейтинга из одной полосы', () {
+      final input = visualInputFor(
+        kReportCashiers,
+        _ctx(
+          payments: <Payment>[
+            for (final p in _payments)
+              if (p.createdBy == 'k1') p,
+            _pay(
+              'N1',
+              4,
+              300,
+              by: '',
+              items: <PaymentItem>[_item('cons', 300)],
+            ),
+          ],
+          refunds: const <PaymentRefund>[],
+          invoices: const <Invoice>[],
+          expenses: const <CashExpense>[],
+        ),
+        filters: const <String, String?>{'type': 'sale'},
+      );
+      expect(input.table.rowCount, 2, reason: 'кассир и «Автор не указан»');
+      expect(_visual('cashiers', input).charts, isEmpty);
+
+      final searched = visualInputFor(kReportCashiers, _ctx(), query: 'Вторая');
+      expect(searched.table.rowCount, 1);
+      final v = _visual('cashiers', searched);
+      expect(v.charts, isEmpty);
+      expect(v.hero!.value, searched.table.totals['received']);
+      // Поиск без совпадений — слова, а не пустое место.
+      final none = visualInputFor(kReportCashiers, _ctx(), query: 'нет-такого');
+      expect(
+        variantOf(
+          _visual('cashiers', none),
+          'cashiers-rank',
+          'Поступило',
+        ).problem?.title,
+        contains('По запросу'),
+      );
+    });
+
+    test('кассир × день: «сегодня» под сегодняшним днём, позже — дата', () {
+      final input = visualInputFor(
+        kReportCashiers,
+        _ctx(
+          payments: <Payment>[
+            ..._payments,
+            _pay('F1', 9, 400, items: <PaymentItem>[_item('cons', 400)]),
+          ],
+        ),
+        filters: const <String, String?>{'view': 'day'},
+      );
+      final spec =
+          _visual('cashiers', input).charts.single.variants.single.spec
+              as TimeColumnsSpec;
+      expect(
+        spec.slots.firstWhere((s) => s.key == _todayIso).axisLabel,
+        'сегодня',
+      );
+      final future = spec.slots.firstWhere((s) => s.key == _d(9));
+      expect(future.axisLabel, '09.12');
+      expect(future.running, isFalse);
     });
 
     test('кассир × смена и × день: стопка по кассирам = «Итого»', () {
@@ -1062,7 +1396,10 @@ void main() {
       );
       final ok = _visual('cashiers', complete).charts.single.variants.single;
       expect(ok.problem?.kind, ReportProblemKind.empty);
-      expect(ok.problem?.title, 'За период операций нет');
+      // Отбор вида задан — говорим об отборе, а не «за период операций
+      // нет» (сверщик: отбор прятал строки, а график говорил, что операций
+      // не было). Слова «нет» и «отбор» — правда и здесь.
+      expect(ok.problem?.title, contains('отбором'));
 
       final failed = visualInputFor(
         kReportCashiers,
@@ -1099,6 +1436,8 @@ void main() {
       expect(t.totals.voidedCount, 2);
       expect(voided.value, 999 + 700);
       expect(voided.sub, contains('не в итогах'));
+      expect(voided.muted, isTrue);
+      expect(_stat(v, 'Операций').muted, isFalse);
       // Спарклайн «операций по дням» — по календарю до сегодня.
       expect(_stat(v, 'Операций').sparkline, hasLength(7));
       expect(_stat(v, 'Операций').sparkline![3], 0, reason: '04.12');
@@ -1116,7 +1455,7 @@ void main() {
       expect(seg.segments.first.label, contains(' — '));
     });
 
-    test('корректировки «+» и «−» — свои цвета, не серые «Прочие»', () {
+    test('корректировки и перемещения — цветом смысла, как в отчётах 3–4', () {
       CashAdjustment corr(String id, String type, int day) => CashAdjustment(
         id: id,
         clinicId: 'c1',
@@ -1153,11 +1492,27 @@ void main() {
           startsWith('Корректировка −'),
         ]),
       );
-      final tones = <ChartTone>[for (final s in seg.segments) s.tone];
-      expect(tones.toSet(), hasLength(tones.length), reason: '$tones');
-      expect(tones, isNot(contains(ChartTone.other)));
       final sum = seg.segments.fold<num>(0, (s, x) => s + (x.value ?? 0));
       expect(sum, input.table.totals.count);
+      // Цвет — по смыслу, как в отчётах 3–4: корректировки обоих знаков —
+      // пурпурные (cat4, «Корректировки» «моста» и «По дням»), изъятия и
+      // внесения — серая штриховка перемещения. Сверщик: «Изъятия» были
+      // фиолетовыми (cat6 = «Карта», «Результат»), «Корректировка −» —
+      // коричневой (cat7 = «Перевод»): один цвет — два смысла.
+      SegmentSpec of(String prefix) =>
+          seg.segments.firstWhere((s) => s.label.startsWith(prefix));
+      expect(of('Корректировка +').tone, ChartTone.cat4);
+      expect(of('Корректировка −').tone, ChartTone.cat4);
+      expect(of('Изъятие').move, isTrue);
+      expect(of('Корректировка +').move, isFalse);
+      // Ни один вид не взял цвет денежного смысла другого.
+      for (final x in seg.segments) {
+        expect(
+          <ChartTone>[ChartTone.cat6, ChartTone.cat7].contains(x.tone),
+          isFalse,
+          reason: x.label,
+        );
+      }
     });
 
     test('отбор по виду: одна плитка суммы, полосы видов нет', () {
@@ -1257,5 +1612,58 @@ void main() {
       final input = visualInputFor(kReportAudit, ctx);
       expect(reportVisualFor('audit')!.build(input), isNull);
     });
+  });
+
+  // Расходящиеся полосы, полосы способов и малые графики по-настоящему
+  // рисуются на настоящих строках отчёта — широко и на телефоне, в светлой
+  // и тёмной теме, с каждым вариантом карточки: без переполнений и ошибок.
+  group('по клиникам: карточки рисуются', () {
+    for (final view in <String>['clinic', 'method', 'day']) {
+      testWidgets('несколько клиник, разрез $view', (tester) async {
+        final v = _visual(
+          'clinics',
+          visualInputFor(
+            kReportClinics,
+            _multiCtx(),
+            filters: <String, String?>{'view': view},
+          ),
+        );
+        for (final (width, dark) in <(double, bool)>[
+          (1280, false),
+          (390, true),
+        ]) {
+          tester.view.physicalSize = Size(width, 2400);
+          tester.view.devicePixelRatio = 1;
+          addTearDown(tester.view.reset);
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: dark ? KozTheme.dark() : KozTheme.light(),
+              home: Scaffold(
+                body: SingleChildScrollView(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      for (final ch in v.charts)
+                        for (var i = 0; i < ch.variants.length; i++)
+                          ReportChartView(
+                            chart: ch,
+                            prefs: ReportVisualPrefs(
+                              variants: <String, int>{ch.id: i},
+                            ),
+                            onPrefs: (_) {},
+                            onDrill: (_) {},
+                            compact: width < 760,
+                          ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull, reason: '$view $width');
+        }
+      });
+    }
   });
 }

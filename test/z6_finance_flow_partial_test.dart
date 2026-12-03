@@ -391,7 +391,25 @@ void main() {
                 reason: c.key,
               );
               // Итог по неполной колонке — «не менее», а не точное число.
-              expect(table.totals.isPartial(c.key), unknown > 0, reason: c.key);
+              // Колонка неполного раздела — «не менее» и без «—» в строках:
+              // раньше это зависело от того, нашлась ли в каждой строке
+              // операция вида (сверщик «honesty»: один день из одного
+              // возврата переключал итог «Поступило»).
+              const sectionOf = <String, String>{
+                'received': kSecPayments,
+                'refunds': kSecRefunds,
+                'expenses': kSecExpenses,
+                'withdrawals': kSecWithdrawals,
+                'deposits': kSecAdjustments,
+              };
+              final sec = sectionOf[c.key];
+              final sectionPartial =
+                  sec != null && ctx.completeness.isPartial(sec);
+              expect(
+                table.totals.isPartial(c.key),
+                unknown > 0 || sectionPartial,
+                reason: c.key,
+              );
             }
             // Сальдо (движение) со знаком по неполным данным — «—» везде.
             if (table.columns.any((c) => c.key == 'saldo')) {

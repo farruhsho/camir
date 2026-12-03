@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 
 import '../../../../core/charts/charts.dart';
+import '../../reports/report_definitions.dart' show kLowerBoundHint;
 import '../../reports/report_engine.dart';
 import '../../reports/report_visuals.dart';
 
@@ -36,12 +37,18 @@ class ReportVisualPrefs {
       );
 }
 
-String _figureNumber(num v, ReportValueType type, {bool signed = false}) =>
-    switch (type) {
-      ReportValueType.money => chartMoney(v, signed: signed),
-      ReportValueType.percent => '${chartCount(v)} %',
-      _ => chartCount(v),
-    };
+/// Число плитки. [whole] — деньги целым сомом (средний чек): округляется
+/// только подпись, значение модели остаётся точным.
+String _figureNumber(
+  num v,
+  ReportValueType type, {
+  bool signed = false,
+  bool whole = false,
+}) => switch (type) {
+  ReportValueType.money => chartMoney(whole ? v.round() : v, signed: signed),
+  ReportValueType.percent => '${chartCount(v)} %',
+  _ => chartCount(v),
+};
 
 String _unitOf(ReportValueType type) =>
     type == ReportValueType.money ? 'сом' : '';
@@ -59,9 +66,73 @@ FigureDelta? _delta(ReportDelta? d, ReportValueType type, {bool long = false}) {
 // Плитки
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Цифра ряда плиток: показатель модели или цифра [ReportData.summary].
+class _Fig {
+  const _Fig({
+    required this.label,
+    required this.value,
+    required this.type,
+    this.partial = false,
+    this.signed = false,
+    this.sub,
+    this.scope,
+    this.delta,
+    this.sparkline,
+    this.hint,
+    this.muted = false,
+    this.whole = false,
+  });
+
+  final String label;
+  final num? value;
+  final ReportValueType type;
+  final bool partial;
+  final bool signed;
+  final String? sub;
+  final String? scope;
+  final ReportDelta? delta;
+  final List<num?>? sparkline;
+  final String? hint;
+
+  /// Цифра вне итогов ([ReportFigureSpec.muted]) — чипом, не плиткой.
+  final bool muted;
+  final bool whole;
+
+  /// Можно ли показать чипом без потерь: у чипа нет места под изменение к
+  /// прошлому периоду, спарклайн и пояснение. Раньше хвост ряда шёл чипом
+  /// всегда, и «Средний чек» терял и изменение, и оговорку «по неполным
+  /// данным — может измениться в любую сторону» (она уходила в подсказку,
+  /// которой на телефоне не видно).
+  ///
+  /// Пояснение чип показывает сам — рядом с охватом ([ReportFiguresView]).
+  bool get chipSafe => muted || (delta == null && sparkline == null);
+}
+
+/// Пояснение цифры сводки без «не менее: данные прочитаны не все» — когда
+/// это уже сказано у самого числа ([ReportFigure.partial]).
+String? _withoutLowerBound(String? hint) {
+  if (hint == null) return null;
+  final rest = <String>[
+    for (final p in hint.split(' · '))
+      if (p.trim() != kLowerBoundHint) p,
+  ];
+  return rest.isEmpty ? null : rest.join(' · ');
+}
+
+/// Наибольшее число клеток в ряду плиток (главная цифра — две клетки).
+const int _kMaxFigureCells = 6;
+
 /// Главная цифра и плитки показателей. Цифры [ReportData.summary], которых
 /// нет среди плиток модели (показатели всей клиники: «Уникальных
-/// пациентов»), — тоже плитками, с пометкой «вся клиника».
+/// пациентов»), — тоже, с пометкой «вся клиника».
+///
+/// Ряд — не больше [_kMaxFigureCells] клеток; плитки — своей высоты,
+/// прижаты кверху. Цифры, оставшиеся «хвостом» неполного последнего ряда
+/// (меньше половины ряда), — чипами под рядом ([FigureChip]).
+///
+/// Раньше плитки тянулись до высоты главной цифры (пустые белые поля под
+/// числом), а «Уникальных пациентов» на 1280–1440 px уходили одинокой
+/// плиткой во второй ряд.
 class ReportFiguresView extends StatelessWidget {
   const ReportFiguresView({
     super.key,
@@ -77,26 +148,64 @@ class ReportFiguresView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final hero = visual.hero;
-    final tiles = <Widget>[
-      for (final f in visual.stats) _stat(f),
+    final all = <_Fig>[
+      for (final f in visual.stats)
+        _Fig(
+          label: f.label,
+          value: f.value,
+          type: f.type,
+          partial: f.partial,
+          signed: f.signed,
+          sub: f.sub,
+          scope: f.scope,
+          delta: f.delta,
+          sparkline: f.sparkline,
+          hint: f.hint,
+          muted: f.muted,
+          whole: f.whole,
+        ),
       for (final f in summary)
         if (!visual.usedSummary.contains(f.label))
-          StatTile(
+          _Fig(
             label: f.label,
             value: f.value,
-            unit: _unitOf(f.type),
+            type: f.type,
             signed: f.signed,
-            sub: f.hint,
+            // Счёт по неполным данным — «не менее» у самого числа. Раньше
+            // оговорка была только в подсказке (`hint`), и в чипе хвоста
+            // ряда «Уникальных пациентов 6» выглядело точным. Та же
+            // оговорка в пояснении была бы повтором — она уходит из него.
+            partial: f.partial,
+            sub: f.partial ? _withoutLowerBound(f.hint) : f.hint,
+            hint: f.hint,
             scope: 'вся клиника',
-            compact: compact,
-            format: (v, {bool signed = false}) =>
-                _figureNumber(v, f.type, signed: signed),
           ),
     ];
+    // Цифры вне итогов («Сторнировано», «Погашено») — приглушёнными чипами
+    // под плитками, а не плиткой наравне с итогами (бриф: «Сторнировано: X
+    // сом — не в итогах»). Раньше они стояли обычной плиткой, и «999 сом»
+    // рядом с «Расходы за период» читались как ещё одна статья.
+    final figs = <_Fig>[
+      for (final f in all)
+        if (!f.muted) f,
+    ];
+    final muted = <_Fig>[
+      for (final f in all)
+        if (f.muted) f,
+    ];
+    // Телефон: строка периода над отчётом уезжает за край, и главная цифра
+    // без периода читалась бы как «за всё время» (макет: «Чистые
+    // поступления · 30 дней»). На широком экране период написан в строке
+    // фильтра — подпись прежняя.
+    final heroLabel = hero == null
+        ? ''
+        : (compact && hero.period != null
+              ? '${hero.label} · ${hero.period}'
+              : hero.label);
     final heroTile = hero == null
         ? null
         : HeroFigureTile(
-            label: hero.label,
+            label: heroLabel,
             value: hero.value,
             unit: _unitOf(hero.type),
             partial: hero.partial,
@@ -106,7 +215,7 @@ class ReportFiguresView extends StatelessWidget {
             sparkline: hero.sparkline,
             compact: compact,
             format: (v, {bool signed = false}) =>
-                _figureNumber(v, hero.type, signed: signed),
+                _figureNumber(v, hero.type, signed: signed, whole: hero.whole),
           );
     return Semantics(
       container: true,
@@ -116,57 +225,120 @@ class ReportFiguresView extends StatelessWidget {
           const gap = 12.0;
           final w = box.maxWidth;
           if (compact || w < 560) {
+            // Телефон: по две плитки в ряд; нечётная — чипом, а не половиной
+            // пустого ряда. Чипом — только цифра, которой нечего терять
+            // ([_Fig.chipSafe]): последняя такая, а не просто последняя.
+            _Fig? odd;
+            if (figs.length.isOdd && figs.length > 1) {
+              odd = figs.lastWhere((f) => f.chipSafe, orElse: () => figs.last);
+              if (!odd.chipSafe) odd = null;
+            }
+            final tiles = <_Fig>[
+              for (final f in figs)
+                if (!identical(f, odd)) f,
+            ];
             return Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 ?heroTile,
-                if (heroTile != null && tiles.isNotEmpty)
+                if (heroTile != null && figs.isNotEmpty)
                   const SizedBox(height: 10),
-                ..._rows(tiles, 2, w, 10),
+                ..._rows([for (final f in tiles) _tile(f)], 2, w, 10),
+                if (odd != null || muted.isNotEmpty) ...[
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      ?_chipOrNull(odd),
+                      for (final f in muted) _chip(f),
+                    ],
+                  ),
+                ],
               ],
             );
           }
-          // Как сетка макета: колонки от 190 px, главная цифра — на две.
-          final cells = (heroTile == null ? 0 : 2) + tiles.length;
+          // Как сетка макета: колонки от 190 px, главная цифра — на две; не
+          // больше шести клеток в ряду.
+          final heroSpan = heroTile == null ? 0 : 2;
+          final cells = heroSpan + figs.length;
           final fit = math.max(2, ((w + gap) / (190 + gap)).floor());
-          final cols = math.max(2, math.min(fit, cells));
+          final cols = math.max(
+            2,
+            math.min(math.min(fit, _kMaxFigureCells), cells),
+          );
           final cell = (w - (cols - 1) * gap) / cols;
-          final items = <(Widget, int)>[
-            if (heroTile != null) (heroTile, 2),
-            for (final t in tiles) (t, 1),
-          ];
-          final rows = <Widget>[];
-          var row = <Widget>[];
-          var used = 0;
-          void flush() {
-            if (row.isEmpty) return;
-            rows.add(
-              IntrinsicHeight(
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: row,
-                ),
+          // Раскладка по рядам: (цифры ряда, занято клеток).
+          final rows = <List<_Fig>>[];
+          var used = heroSpan;
+          var row = <_Fig>[];
+          for (final f in figs) {
+            if (used + 1 > cols) {
+              rows.add(row);
+              row = <_Fig>[];
+              used = 0;
+            }
+            row.add(f);
+            used++;
+          }
+          rows.add(row);
+          // Хвост: неполный последний ряд меньше половины — чипами, если
+          // его цифрам нечего терять ([_Fig.chipSafe]); иначе остаётся рядом
+          // плиток.
+          var chips = <_Fig>[];
+          if (rows.length > 1 &&
+              rows.last.length * 2 < cols &&
+              rows.last.every((f) => f.chipSafe)) {
+            chips = rows.removeLast();
+          }
+          chips = <_Fig>[...chips, ...muted];
+          Widget sized(Widget child, int span) =>
+              SizedBox(width: cell * span + gap * (span - 1), child: child);
+          final lines = <Widget>[];
+          for (var i = 0; i < rows.length; i++) {
+            // Плитки ряда — одной высоты, как в сетке макета (CSS grid
+            // тянет клетки ряда до самой высокой). Раньше каждая была своей
+            // высоты, и низы плиток одного ряда шли лесенкой. Главная цифра
+            // — своей высоты (она выше по замыслу).
+            final tiles = <Widget>[for (final f in rows[i]) sized(_tile(f), 1)];
+            lines.add(
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (i == 0 && heroTile != null) ...[
+                    sized(heroTile, 2),
+                    if (tiles.isNotEmpty) const SizedBox(width: gap),
+                  ],
+                  if (tiles.isNotEmpty)
+                    IntrinsicHeight(
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          for (var j = 0; j < tiles.length; j++) ...[
+                            if (j > 0) const SizedBox(width: gap),
+                            tiles[j],
+                          ],
+                        ],
+                      ),
+                    ),
+                ],
               ),
             );
-            row = <Widget>[];
-            used = 0;
           }
-
-          for (final (wgt, span) in items) {
-            if (used + span > cols) flush();
-            if (row.isNotEmpty) row.add(const SizedBox(width: gap));
-            row.add(
-              SizedBox(width: cell * span + gap * (span - 1), child: wgt),
-            );
-            used += span;
-          }
-          flush();
           return Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              for (var i = 0; i < rows.length; i++) ...[
+              for (var i = 0; i < lines.length; i++) ...[
                 if (i > 0) const SizedBox(height: gap),
-                rows[i],
+                lines[i],
+              ],
+              if (chips.isNotEmpty) ...[
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [for (final f in chips) _chip(f)],
+                ),
               ],
             ],
           );
@@ -197,7 +369,7 @@ class ReportFiguresView extends StatelessWidget {
     return out;
   }
 
-  Widget _stat(ReportFigureSpec f) => StatTile(
+  Widget _tile(_Fig f) => StatTile(
     label: f.label,
     value: f.value,
     unit: _unitOf(f.type),
@@ -216,13 +388,349 @@ class ReportFiguresView extends StatelessWidget {
     compact: compact,
     tooltip: f.hint,
     format: (v, {bool signed = false}) =>
-        _figureNumber(v, f.type, signed: signed),
+        _figureNumber(v, f.type, signed: signed, whole: f.whole),
   );
+
+  Widget? _chipOrNull(_Fig? f) => f == null ? null : _chip(f);
+
+  /// Чип: хвост ряда плиток или цифра вне итогов. Пояснение ([_Fig.sub])
+  /// видно в самом чипе рядом с охватом — никогда не только в подсказке:
+  /// подсказки на телефоне не видно, а в пояснении живут оговорки («не в
+  /// итогах», «не менее: данные прочитаны не все»).
+  Widget _chip(_Fig f) => FigureChip(
+    label: f.label,
+    value: f.value,
+    unit: _unitOf(f.type),
+    partial: f.partial,
+    signed: f.signed,
+    scope: f.muted
+        ? (f.sub ?? f.scope)
+        : (<String>[?f.scope, ?f.sub].join(' · ').isEmpty
+              ? null
+              : <String>[?f.scope, ?f.sub].join(' · ')),
+    tooltip: f.hint,
+    format: (v, {bool signed = false}) =>
+        _figureNumber(v, f.type, signed: signed, whole: f.whole),
+  );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Графики отчёта: раскладка
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// С какой ширины два графика отчёта встают рядом.
+const double kReportChartPairWidth = 900;
+
+/// Можно ли поставить график в пару: не по времени и не «широкий» (мосты,
+/// тепловая карта, ленты смен тянутся на всю ширину). У всех вариантов.
+bool _pairable(ReportChart ch) => ch.variants.every(
+  (v) => switch (v.spec) {
+    BucketColumnsSpec() || RankedSpec() || SegmentsSpec() => true,
+    _ => false,
+  },
+);
+
+/// Графики отчёта друг под другом; два соседних графика НЕ по времени
+/// (корзины, рейтинг, полоса частей) на ширине от [kReportChartPairWidth] —
+/// рядом, в две равные колонки (сетка макета `minmax(420px, 1fr)`).
+///
+/// Раньше «Возраст долга» (четыре столбца) растягивался на всю ширину
+/// карточки — ~1250 px, почти пустых, — а «Крупнейшие должники» уходили
+/// под него.
+class ReportChartsArea extends StatelessWidget {
+  const ReportChartsArea({
+    super.key,
+    required this.charts,
+    required this.prefs,
+    required this.onPrefs,
+    required this.onDrill,
+    this.onRetry,
+    this.compact = false,
+  });
+
+  final List<ReportChart> charts;
+  final ReportVisualPrefs prefs;
+  final ValueChanged<ReportVisualPrefs> onPrefs;
+  final void Function(String rowId) onDrill;
+  final VoidCallback? onRetry;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    final gap = compact ? 12.0 : 18.0;
+    Widget view(ReportChart ch) => ReportChartView(
+      chart: ch,
+      prefs: prefs,
+      onPrefs: onPrefs,
+      onDrill: onDrill,
+      onRetry: onRetry,
+      compact: compact,
+    );
+    return LayoutBuilder(
+      builder: (context, box) {
+        final pairs = !compact && box.maxWidth >= kReportChartPairWidth;
+        final out = <Widget>[];
+        for (var i = 0; i < charts.length; i++) {
+          if (out.isNotEmpty) out.add(SizedBox(height: gap));
+          final ch = charts[i];
+          if (pairs &&
+              i + 1 < charts.length &&
+              _pairable(ch) &&
+              _pairable(charts[i + 1])) {
+            // Без IntrinsicHeight: графики меряют себя LayoutBuilder'ом, а
+            // он не отдаёт собственную высоту заранее. Карточки — своей
+            // высоты, прижаты кверху.
+            out.add(
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(child: view(ch)),
+                  const SizedBox(width: 16),
+                  Expanded(child: view(charts[i + 1])),
+                ],
+              ),
+            );
+            i++;
+            continue;
+          }
+          out.add(view(ch));
+        }
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: out,
+        );
+      },
+    );
+  }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Карточка графика
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// Ширина слота графика по сменам и по времени — как её передаёт
+/// [ReportChartView] в график (телефон шире: палец).
+double _slotWidth(bool compact) => compact ? 26 : 22;
+
+/// Прокручивается ли вбок график из [slots] слотов в карточке шириной
+/// [width]: та же арифметика, что у самих графиков (поля [ChartCard] 14/22
+/// px с каждой стороны, слот не уже [_slotWidth]). [axisWidth] — полоса
+/// подписей оси, как её меряет сам график ([reportAxisWidth]); `null` —
+/// прежние 34/48 px.
+///
+/// Раньше ось всегда считалась 34/48 px, а графики меряют её по самой
+/// широкой подписи деления («−100 тыс» — шире): у границы график
+/// листался, а подписи «листайте влево» не было.
+bool reportChartScrolls(
+  int slots,
+  double width, {
+  required bool compact,
+  double? axisWidth,
+}) {
+  if (!width.isFinite) return false;
+  final inner = width - (compact ? 28 : 44);
+  final axis = axisWidth ?? (inner < 520 ? 34.0 : 48.0);
+  return slots * _slotWidth(compact) > inner - axis;
+}
+
+/// Ширина полосы подписей оси графика [spec] в карточке шириной [width] —
+/// той же меркой, что у самого графика ([ColumnChart.gutterFor],
+/// [axisGutterFor]). `null` — у графика нет оси слотов.
+double? reportAxisWidth(
+  ReportChartSpec spec,
+  double width, {
+  required bool compact,
+  required TextStyle base,
+  required TextScaler scaler,
+}) {
+  if (!width.isFinite) return null;
+  final inner = width - (compact ? 28 : 44);
+  final narrow = inner < 520;
+  final tick = base.merge(
+    ChartText.body(
+      narrow ? 10 : 11,
+      color: const Color(0xFF000000),
+      tabular: true,
+    ),
+  );
+  switch (spec) {
+    case TimeColumnsSpec():
+      final money = spec.valueType == ReportValueType.money;
+      String count(num v) => spec.valueType == ReportValueType.percent
+          ? '${chartCount(v)} %'
+          : chartCount(v);
+      return ColumnChart.gutterFor(
+        columns: <ColumnDatum>[
+          for (final s in spec.slots)
+            ColumnDatum(
+              label: s.axisLabel,
+              above: s.above,
+              below: s.below,
+              previous: s.previous,
+              marker: spec.marker == null ? null : s.marker,
+            ),
+        ],
+        narrow: narrow,
+        base: base,
+        scaler: scaler,
+        axisFormat: money ? chartCompact : count,
+      );
+    case LevelRangeSpec():
+      return axisGutterFor(
+        ticks: LevelRangeChart.scaleOf(<LevelDatum>[
+          for (final s in spec.slots)
+            LevelDatum(label: s.axisLabel, from: s.from, to: s.to, dot: s.dot),
+        ]).ticks,
+        style: tick,
+        scaler: scaler,
+      );
+    case LollipopSpec():
+      return axisGutterFor(
+        ticks: LollipopChart.scaleOf(<LollipopDatum>[
+          for (final x in spec.points)
+            LollipopDatum(label: x.axisLabel, value: x.value),
+        ]).ticks,
+        style: tick,
+        scaler: scaler,
+      );
+    default:
+      return null;
+  }
+}
+
+/// Подпись карточки графика: своя подпись варианта (единица в ней уже есть:
+/// «сом · …», «записей · …»), а без неё — единица по типу значения. Если
+/// график прокручивается — спереди «листайте влево — ранние дни / недели /
+/// месяцы / смены».
+///
+/// Раньше на телефоне подпись столбцов ЗАМЕНЯЛАСЬ строкой «… · сом» — и у
+/// счёта записей журнала («Записи по дням») единицей стояли сомы, а
+/// пояснение «части столбца — модули» пропадало. Леденцы и уровни смен
+/// подсказки не имели вовсе, хотя тоже открываются на последних сменах.
+String? reportChartSubtitle(
+  ReportChartVariant v, {
+  required double width,
+  bool compact = false,
+  TextStyle base = const TextStyle(),
+  TextScaler scaler = TextScaler.noScaling,
+}) {
+  final spec = v.spec;
+  final (int slots, String early, ReportValueType type) = switch (spec) {
+    TimeColumnsSpec() => (
+      spec.slots.length,
+      switch (spec.unit) {
+        ReportTimeUnit.day => 'ранние дни',
+        ReportTimeUnit.week => 'ранние недели',
+        ReportTimeUnit.month => 'ранние месяцы',
+      },
+      spec.valueType,
+    ),
+    LevelRangeSpec() => (
+      spec.slots.length,
+      'ранние смены',
+      ReportValueType.money,
+    ),
+    LollipopSpec() => (
+      spec.points.length,
+      'ранние смены',
+      ReportValueType.money,
+    ),
+    // Лента смен переносится по строкам, а не прокручивается.
+    _ => (0, '', ReportValueType.money),
+  };
+  if (slots == 0) return v.subtitle;
+  final unit = switch (type) {
+    ReportValueType.money => 'сом',
+    ReportValueType.percent => '%',
+    _ => '',
+  };
+  final sub = v.subtitle ?? (unit.isEmpty ? null : unit);
+  final axis = reportAxisWidth(
+    spec,
+    width,
+    compact: compact,
+    base: base,
+    scaler: scaler,
+  );
+  if (!reportChartScrolls(slots, width, compact: compact, axisWidth: axis)) {
+    return sub;
+  }
+  final hint = 'листайте влево — $early';
+  return sub == null ? hint : '$hint · $sub';
+}
+
+/// Легенда «моста»: только виды шагов, которые нарисованы.
+///
+/// * шаг со своим тоном (пришло, возвраты, расходы, корректировки, сальдо)
+///   — своим пунктом с подписью шага; перемещение со своим тоном —
+///   штриховкой этого тона, как на полосе;
+/// * перемещения без тона (серая штриховка) — одним пунктом, подпись — из
+///   шагов, которые есть: «Перемещения (изъятия)»;
+/// * неизвестный шаг — «Не посчитано — не ноль».
+///
+/// Раньше пункт перемещений был зашит строкой «Перемещения (изъятия,
+/// внесения)»: при одних изъятиях легенда обещала внесения, а
+/// корректировки, нарисованные той же штриховкой, в подписи не значились.
+List<ChartLegendItem> waterfallLegend(WaterfallSpec spec, ChartPalette p) {
+  final seen = <String>{};
+  final items = <ChartLegendItem>[];
+  final moves = <String>[];
+  var moveAt = -1;
+  var unknown = false;
+  for (final (_, list) in spec.panels) {
+    for (final s in list) {
+      if (s.value == null) unknown = true;
+      if (!seen.add(s.key)) continue;
+      final tone = s.tone;
+      final move = s.kind == ReportWaterfallKind.move;
+      if (tone == null) {
+        if (move) {
+          if (moveAt < 0) moveAt = items.length;
+          moves.add(s.label.toLowerCase());
+        } else {
+          // Шаг без своего тона рисуется цветом вида — им же в легенде.
+          items.add(
+            ChartLegendItem(s.label, switch (s.kind) {
+              ReportWaterfallKind.outflow => p.expense,
+              ReportWaterfallKind.saldo => p.saldo,
+              _ => p.income,
+            }),
+          );
+        }
+        continue;
+      }
+      items.add(
+        ChartLegendItem(
+          s.label,
+          p.tone(tone),
+          kind: move ? ChartLegendKind.running : ChartLegendKind.swatch,
+        ),
+      );
+    }
+  }
+  if (moves.isNotEmpty) {
+    // Штриховка «перемещение» — та же, что у шага моста и у ряда-перемещения
+    // на графике «По дням». Раньше пункт рисовался штриховкой «ещё идёт»
+    // (другой фон), и легенда не совпадала с тем, что нарисовано.
+    items.insert(
+      moveAt,
+      ChartLegendItem(
+        'Перемещения (${moves.join(', ')})',
+        p.muted,
+        kind: ChartLegendKind.move,
+      ),
+    );
+  }
+  return <ChartLegendItem>[
+    ...items,
+    if (unknown)
+      ChartLegendItem(
+        'Не посчитано — не ноль',
+        p.unknownStripe,
+        kind: ChartLegendKind.unknown,
+      ),
+  ];
+}
 
 /// Карточка графика отчёта: варианты, «График | Таблица», легенда, сам
 /// график или сообщение вместо него, пометки о неполноте.
@@ -258,6 +766,8 @@ class ReportChartView extends StatelessWidget {
         ChartSegmented<int>(
           semanticLabel: 'Показатель',
           compact: compact,
+          // Телефон: варианты не сжимаются в «Кто оформ…» — листаются.
+          scroll: compact,
           options: <(int, String)>[
             for (var i = 0; i < n; i++) (i, chart.variants[i].label),
           ],
@@ -297,35 +807,40 @@ class ReportChartView extends StatelessWidget {
             )
           : _specView(context, p, v.spec);
     }
-    final subtitle = compact && v.spec is TimeColumnsSpec
-        ? _phoneSubtitle(v)
-        : v.subtitle;
-    return ChartCard(
-      title: v.title,
-      subtitle: subtitle,
-      actions: actions,
-      legend: problem == null ? _legend(p, v.spec) : const <ChartLegendItem>[],
-      notes: <ChartNoteData>[
-        for (final note in v.notes)
-          ChartNoteData(
-            note.text,
-            kind: switch (note.kind) {
-              ReportNoteKind.info => ChartNoteKind.info,
-              ReportNoteKind.partial => ChartNoteKind.partial,
-              ReportNoteKind.failed => ChartNoteKind.failed,
-            },
-          ),
-      ],
-      footer: compact ? null : v.footer,
-      compact: compact,
-      child: body,
+    // Ширина нужна только подписи: прокручивается ли график (тогда —
+    // подсказка «листайте влево»).
+    return LayoutBuilder(
+      builder: (context, box) => ChartCard(
+        title: v.title,
+        subtitle: show && problem == null
+            ? reportChartSubtitle(
+                v,
+                width: box.maxWidth,
+                compact: compact,
+                base: DefaultTextStyle.of(context).style,
+                scaler: MediaQuery.textScalerOf(context),
+              )
+            : v.subtitle,
+        actions: actions,
+        legend: problem == null
+            ? _legend(p, v.spec)
+            : const <ChartLegendItem>[],
+        notes: <ChartNoteData>[
+          for (final note in v.notes)
+            ChartNoteData(
+              note.text,
+              kind: switch (note.kind) {
+                ReportNoteKind.info => ChartNoteKind.info,
+                ReportNoteKind.partial => ChartNoteKind.partial,
+                ReportNoteKind.failed => ChartNoteKind.failed,
+              },
+            ),
+        ],
+        footer: compact ? null : v.footer,
+        compact: compact,
+        child: body,
+      ),
     );
-  }
-
-  String? _phoneSubtitle(ReportChartVariant v) {
-    final s = v.spec as TimeColumnsSpec;
-    // На телефоне столбцы шире 26 px — больше 12 не помещается.
-    return s.slots.length > 12 ? 'листайте влево — ранние дни · сом' : 'сом';
   }
 
   List<ChartLegendItem> _legend(ChartPalette p, ReportChartSpec spec) {
@@ -358,7 +873,9 @@ class ReportChartView extends StatelessWidget {
         if (spec.rows) return const <ChartLegendItem>[];
         return <ChartLegendItem>[
           for (final s in spec.segments)
-            ChartLegendItem(s.label, p.tone(s.tone)),
+            s.move
+                ? ChartLegendItem(s.label, p.muted, kind: ChartLegendKind.move)
+                : ChartLegendItem(s.label, p.tone(s.tone)),
         ];
       case RankedSpec():
         if (spec.parts.length < 2) return const <ChartLegendItem>[];
@@ -369,9 +886,18 @@ class ReportChartView extends StatelessWidget {
         ];
       case LevelRangeSpec():
         return <ChartLegendItem>[
-          ChartLegendItem(spec.rangeLabel, p.income),
+          // Отрезок — уровень «от начала к концу смены», а не столбец суммы:
+          // в легенде он полосой-диапазоном, как на графике. Раньше пункт был
+          // квадратом ряда, и правило «квадрат — от двух рядов» его прятало:
+          // точка «пересчитано» была подписана, а сам отрезок — нет.
+          ChartLegendItem(
+            spec.rangeLabel,
+            p.income,
+            kind: ChartLegendKind.rangeBar,
+          ),
+          // «Пересчитано» — одинокая точка без линии: в легенде точка.
           if (spec.slots.any((s) => s.dot != null))
-            ChartLegendItem(spec.dotLabel, p.ink, kind: ChartLegendKind.dot),
+            ChartLegendItem(spec.dotLabel, p.ink, kind: ChartLegendKind.point),
           if (spec.slots.any((s) => s.running))
             ChartLegendItem(
               'Смена ещё открыта',
@@ -402,39 +928,40 @@ class ReportChartView extends StatelessWidget {
               p.muted,
               kind: ChartLegendKind.dot,
             ),
+          // Пустое кольцо — смена закрыта без пересчёта: расхождение
+          // неизвестно, это не ноль. Раньше кольцо рисовалось, а в легенде
+          // его не было — оно читалось как «сошлось» без заливки.
+          if (spec.unknownLabel != null &&
+              spec.points.any(
+                (x) =>
+                    x.state == ReportPointState.unknown ||
+                    (x.state == ReportPointState.value && x.value == null),
+              ))
+            ChartLegendItem(
+              spec.unknownLabel!,
+              p.muted,
+              kind: ChartLegendKind.ring,
+            ),
         ];
       case WaterfallSpec():
-        // Легенда «моста» — по видам шагов первой панели (у всех панелей шаги
-        // одни и те же), перемещения — серой штриховкой, как на полосах.
-        final seen = <String>{};
-        final items = <ChartLegendItem>[];
-        var move = false, unknown = false;
-        for (final (_, list) in spec.panels) {
-          for (final s in list) {
-            if (s.value == null) unknown = true;
-            if (s.kind == ReportWaterfallKind.move) {
-              move = true;
-              continue;
-            }
-            if (s.tone == null || !seen.add(s.key)) continue;
-            items.add(ChartLegendItem(s.label, p.tone(s.tone!)));
-          }
-        }
-        return <ChartLegendItem>[
-          ...items,
-          if (move)
-            ChartLegendItem(
-              'Перемещения (изъятия, внесения)',
-              p.muted,
-              kind: ChartLegendKind.running,
-            ),
-          if (unknown)
-            ChartLegendItem(
-              'Не посчитано — не ноль',
-              p.unknownStripe,
-              kind: ChartLegendKind.unknown,
-            ),
-        ];
+        return waterfallLegend(spec, p);
+      case DivergingSpec():
+        final (rows, right, left, marker) = _diverging(p, spec);
+        return DivergingBars.legendItems(
+          rows: rows,
+          right: right,
+          left: left,
+          marker: marker,
+          palette: p,
+        );
+      case SmallMultiplesSpec():
+        return SmallMultiples.legendItems(
+          panels: _panels(spec),
+          color: p.tone(spec.tone),
+          running: _runningSlots(spec),
+          runningLabel: 'День ещё идёт',
+          palette: p,
+        );
       case HeatSpec():
       case StatusStripSpec():
         return const <ChartLegendItem>[];
@@ -454,7 +981,17 @@ class ReportChartView extends StatelessWidget {
     final anyUnknown = slots.any(
       (s) => s.above.contains(null) || s.below.contains(null),
     );
-    final anyRunning = slots.any((s) => s.running);
+    // «Ещё идёт» — только если в идущем столбце что-то нарисовано, и цветом
+    // того ряда, что там нарисован. Раньше пункт шёл всегда цветом первого
+    // ряда: при сегодняшнем нуле он висел без штриховки на графике, а при
+    // штриховке другого ряда (кассир Токтосунова) был не того цвета.
+    final runningTones = <ChartTone>{
+      for (final s in slots)
+        if (s.running)
+          for (var i = 0; i < s.above.length && i < above.length; i++)
+            if ((s.above[i] ?? 0) > 0 && !above[i].move) above[i].tone,
+    };
+    final anyRunning = runningTones.isNotEmpty;
     // В легенде — только ряды, которые нарисованы хоть где-то: ряд-заглушка
     // «цена не указана» (одни «—») или корзина без долга иначе висели бы
     // пустыми квадратами рядом со штриховкой, которая их и объясняет.
@@ -463,13 +1000,16 @@ class ReportChartView extends StatelessWidget {
       final v = i < list.length ? list[i] : null;
       return v != null && v > 0;
     });
+    // Ряд-перемещение (изъятия, внесения) — штриховкой «моста», как на
+    // самих столбцах; раньше — квадратом серого «Прочие».
+    ChartLegendItem item(ReportSeries s) => s.move
+        ? ChartLegendItem(s.label, p.muted, kind: ChartLegendKind.move)
+        : ChartLegendItem(s.label, p.tone(s.tone));
     final items = <ChartLegendItem>[
       for (var i = 0; i < above.length; i++)
-        if (drawn(i, false))
-          ChartLegendItem(above[i].label, p.tone(above[i].tone)),
+        if (drawn(i, false)) item(above[i]),
       for (var i = 0; i < below.length; i++)
-        if (drawn(i, true))
-          ChartLegendItem(below[i].label, p.tone(below[i].tone)),
+        if (drawn(i, true)) item(below[i]),
       if (marker != null && slots.any((s) => s.marker != null))
         ChartLegendItem(
           marker.label,
@@ -478,10 +1018,10 @@ class ReportChartView extends StatelessWidget {
         ),
       if (previous != null)
         ChartLegendItem(previous, p.previous, kind: ChartLegendKind.line),
-      if (anyRunning && above.isNotEmpty)
+      if (anyRunning)
         ChartLegendItem(
           running,
-          p.tone(above.first.tone),
+          runningTones.length == 1 ? p.tone(runningTones.single) : p.income,
           kind: ChartLegendKind.running,
         ),
       if (anyUnknown)
@@ -564,6 +1104,11 @@ class ReportChartView extends StatelessWidget {
           ],
           format: fmt,
           othersComparable: spec.othersComparable,
+          // Раздел ряда прочитан не весь — доли от неполной базы не
+          // печатаются (таблица в колонке «Доля» тоже пишет «—»).
+          sharesHidden: spec.sharesPartial,
+          // Перемещения (изъятия, внесения) — штриховкой «моста».
+          hatched: spec.move,
           onTap: (i) {
             final id = spec.items[i].rowId;
             if (id != null) onDrill(id);
@@ -572,7 +1117,7 @@ class ReportChartView extends StatelessWidget {
       case SegmentsSpec():
         final segments = <BarSegment>[
           for (final s in spec.segments)
-            BarSegment(s.label, s.value, p.tone(s.tone)),
+            BarSegment(s.label, s.value, p.tone(s.tone), move: s.move),
         ];
         final bar = SegmentedBar(
           tall: spec.tall,
@@ -684,6 +1229,10 @@ class ReportChartView extends StatelessWidget {
                     ReportWaterfallKind.inflow => WaterfallKind.inflow,
                     ReportWaterfallKind.outflow => WaterfallKind.outflow,
                     ReportWaterfallKind.move => WaterfallKind.move,
+                    // Корректировка — со знаком и своим тоном (cat4), не
+                    // перемещение. Раньше шла видом inflow: шаг верный, но
+                    // «+1 000» подписывалось «1 000», а таблица — «+1 000».
+                    ReportWaterfallKind.correction => WaterfallKind.signed,
                     ReportWaterfallKind.saldo => WaterfallKind.saldo,
                   },
                   color: s.tone == null ? null : p.tone(s.tone!),
@@ -762,17 +1311,76 @@ class ReportChartView extends StatelessWidget {
             );
           },
         );
+      case DivergingSpec():
+        final (rows, right, left, marker) = _diverging(p, spec);
+        final money = spec.valueType == ReportValueType.money;
+        return DivergingBars(
+          rows: rows,
+          right: right,
+          left: left,
+          marker: marker,
+          format: _fmt(spec.valueType),
+          axisFormat: money ? chartCompact : chartCount,
+          // Легенда — у карточки (иначе их две).
+          showLegend: false,
+          onTap: (i) {
+            final id = spec.rows[i].rowId;
+            if (id != null) onDrill(id);
+          },
+        );
+      case SmallMultiplesSpec():
+        final money = spec.valueType == ReportValueType.money;
+        return SmallMultiples(
+          panels: _panels(spec),
+          slotLabels: <String>[for (final s in spec.slots) s.axisLabel],
+          color: p.tone(spec.tone),
+          running: _runningSlots(spec),
+          topN: spec.topN,
+          format: _fmt(spec.valueType),
+          axisFormat: money ? chartCompact : chartCount,
+          unit: money ? 'сом' : '',
+          runningLabel: 'День ещё идёт',
+          // Легенда состояний — у карточки.
+          showLegend: false,
+        );
       case HeatSpec():
         return HeatGrid(
           rows: spec.rows,
           columns: spec.columns,
+          // Телефон: подписи строк уже, клетки — не уже 68 px (сокращённая
+          // сумма «215 тыс» помещается целиком; карта листается вбок). Раньше
+          // шли размеры широкого экрана — 130 px подписи съедали треть
+          // экрана, а клетки обрезали числа.
+          rowLabelWidth: compact ? 104 : 130,
+          minCellWidth: compact ? 68 : 56,
           format: spec.valueType == ReportValueType.money
               ? chartCompact
               : chartCount,
           cells: <List<HeatCell?>>[
-            for (final r in spec.cells)
+            for (var r = 0; r < spec.cells.length; r++)
               <HeatCell?>[
-                for (final c in r) c == null ? null : HeatCell(c.value),
+                for (var c = 0; c < spec.cells[r].length; c++)
+                  spec.cells[r][c] == null
+                      ? null
+                      : HeatCell(
+                          spec.cells[r][c]!.value,
+                          // Клетка из известной и неизвестной строк — нижняя
+                          // граница: «≥ 100», а не точное «100».
+                          text:
+                              spec.cells[r][c]!.partial &&
+                                  spec.cells[r][c]!.value != null
+                              ? '≥${(spec.valueType == ReportValueType.money ? chartCompact : chartCount)(spec.cells[r][c]!.value!)}'
+                              : null,
+                          tip: spec.cells[r][c]!.tip.isEmpty
+                              ? null
+                              : ChartTip(
+                                  '${spec.rows[r]} × ${spec.columns[c]}',
+                                  <ChartTipLine>[
+                                    for (final l in spec.cells[r][c]!.tip)
+                                      ChartTipLine(l.text, strong: l.strong),
+                                  ],
+                                ),
+                        ),
               ],
           ],
           onTap: (r, c) {
@@ -785,6 +1393,63 @@ class ReportChartView extends StatelessWidget {
 
   String Function(num) _fmt(ReportValueType t) =>
       t == ReportValueType.money ? (num v) => chartMoney(v) : chartCount;
+
+  /// Ряд столбцов: перемещение — штриховкой «моста», не сплошным серым.
+  static ColumnSeries _series(ChartPalette p, ReportSeries s) => ColumnSeries(
+    s.label,
+    s.move ? p.muted : p.tone(s.tone),
+    style: s.move ? ColumnSeriesStyle.move : ColumnSeriesStyle.solid,
+  );
+
+  /// Строки и ряды расходящихся полос — как их построила модель; цифры
+  /// строки (остаток наличных) — текстом.
+  static (
+    List<DivergingRow>,
+    List<DivergingSeries>,
+    List<DivergingSeries>,
+    DivergingSeries?,
+  )
+  _diverging(ChartPalette p, DivergingSpec spec) => (
+    <DivergingRow>[
+      for (final r in spec.rows)
+        DivergingRow(
+          label: r.label,
+          right: r.right,
+          left: r.left,
+          marker: r.marker,
+          figures: <DivergingFigure>[
+            for (final f in r.figures)
+              DivergingFigure(
+                f.label,
+                f.value,
+                signed: f.signed,
+                partial: f.partial,
+              ),
+          ],
+        ),
+    ],
+    <DivergingSeries>[
+      for (final s in spec.right) DivergingSeries(s.label, p.tone(s.tone)),
+    ],
+    <DivergingSeries>[
+      for (final s in spec.left) DivergingSeries(s.label, p.tone(s.tone)),
+    ],
+    spec.marker == null
+        ? null
+        : DivergingSeries(spec.marker!.label, p.tone(spec.marker!.tone)),
+  );
+
+  static List<SmallMultiplePanel> _panels(
+    SmallMultiplesSpec spec,
+  ) => <SmallMultiplePanel>[
+    for (final x in spec.panels)
+      SmallMultiplePanel(label: x.label, values: x.values, partial: x.partial),
+  ];
+
+  static Set<int> _runningSlots(SmallMultiplesSpec spec) => <int>{
+    for (var i = 0; i < spec.slots.length; i++)
+      if (spec.slots[i].running) i,
+  };
 
   Widget _columns(
     ChartPalette p,
@@ -800,14 +1465,18 @@ class ReportChartView extends StatelessWidget {
     // Доли 100 % — со знаком процента на оси и в подписях.
     String count(num v) =>
         type == ReportValueType.percent ? '${chartCount(v)} %' : chartCount(v);
+    // Столбец из ряда неполного раздела ([ReportSeries.partial]) — нижняя
+    // граница: подпись числа и подсказка — «не менее». Раньше корзины
+    // неполной дебиторки подписывались «44 тыс» как точные, а главная
+    // цифра рядом — «не менее 75 400».
+    bool partialSlot(ColumnSlotSpec s) => <bool>[
+      for (var i = 0; i < above.length && i < s.above.length; i++)
+        above[i].partial && s.above[i] != null && s.above[i]! > 0,
+    ].any((x) => x);
     return ColumnChart(
       markerColor: marker == null ? null : p.tone(marker.tone),
-      series: <ColumnSeries>[
-        for (final s in above) ColumnSeries(s.label, p.tone(s.tone)),
-      ],
-      below: <ColumnSeries>[
-        for (final s in below) ColumnSeries(s.label, p.tone(s.tone)),
-      ],
+      series: <ColumnSeries>[for (final s in above) _series(p, s)],
+      below: <ColumnSeries>[for (final s in below) _series(p, s)],
       columns: <ColumnDatum>[
         for (final s in slots)
           ColumnDatum(
@@ -817,6 +1486,8 @@ class ReportChartView extends StatelessWidget {
             previous: s.previous,
             running: s.running,
             marker: marker == null ? null : s.marker,
+            sublabel: s.sublabel,
+            partial: partialSlot(s),
           ),
       ],
       height: compact ? 196 : 290,
@@ -826,6 +1497,8 @@ class ReportChartView extends StatelessWidget {
       valueFormat: money ? chartCompact : count,
       tipOf: (i) => ChartTip(slots[i].title, <ChartTipLine>[
         for (final l in slots[i].tip) ChartTipLine(l.text, strong: l.strong),
+        if (partialSlot(slots[i]))
+          const ChartTipLine('не менее: данные прочитаны не все'),
       ]),
       onTap: (i) {
         final id = slots[i].rowId;

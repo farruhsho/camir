@@ -10,6 +10,7 @@ import '../../../core/charts/charts.dart';
 import '../../../core/export/xlsx_export.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../finance/presentation/finance_colors.dart';
+import '../../finance/presentation/finance_states.dart' show financeMoney;
 import '../../../core/utils/date_range.dart';
 import '../../../core/utils/error_messages.dart';
 import '../../../core/utils/formatters.dart';
@@ -25,10 +26,41 @@ import '../data/reports_repository.dart';
 import '../../service_costing/domain/service_material.dart';
 import '../domain/period_report.dart';
 
-String _som(num v) => formatMoney(v.toString());
+/// Сумма для экрана — до тыйына ([financeMoney]). Раньше здесь стоял
+/// `formatMoney(v.toString())`: формат печатает до трёх знаков после
+/// запятой, и средний чек выходил «2 896,196 сом». Выгрузка в Excel берёт
+/// значения расчёта как есть ([periodReportXlsxRows]).
+String _som(num v) => financeMoney(v);
 
 /// Сумма или прочерк: `null` — не посчитано, и это НЕ ноль.
-String _somOr(num? v) => v == null ? '—' : _som(v);
+String _somOr(num? v) => financeMoney(v);
+
+/// Сумма строки-остатка под рейтингом («Без исполнителя», «Возвраты без
+/// разбивки»): неизвестная — «—», а не «0 сом».
+///
+/// Раньше здесь стояло `_som(l.amount ?? 0)` и `(l.refunds ?? 0) > 0 ? … :
+/// _som(0)`: раздел денег не загрузился — остаток рейтинга печатал «0 сом»
+/// как факт, хотя строки над ним честно писали «—».
+String reportResidualValueText(
+  ReportLine l, {
+  required bool money,
+  bool refundsResidual = false,
+  double? share,
+}) {
+  if (refundsResidual) {
+    final r = l.refunds;
+    if (r == null) return '—';
+    return r > 0 ? '−${_som(r)}' : _som(0);
+  }
+  // Рейтинг-счётчик (приёмы, назначения): у строк денег нет вовсе — остаток
+  // считается штуками, как полосы над ним.
+  if (!money) return chartCount(l.count);
+  final a = l.amount;
+  if (a == null) return '—';
+  return share != null && l.key == kUnlinkedKey
+      ? '${_som(a)} · ${((1 - share) * 100).toStringAsFixed(0)} %'
+      : _som(a);
+}
 
 /// Экран «Отчёты» — сводка за произвольный период.
 ///
@@ -495,7 +527,8 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
             ? (ledger.isFailed(LedgerMetric.averageCheck)
                   ? 'не посчитано'
                   : 'продаж нет')
-            : _som(r.averageCheck!),
+            // Целым сомом: среднее точнее сома не читают.
+            : financeMoney(r.averageCheck, whole: true),
         known: r.averageCheck != null,
       ),
       if (debts > 0)
@@ -755,15 +788,12 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
             if (l.key == kUnallocatedRefundKey)
               RankedResidual(
                 l.label,
-                (l.refunds ?? 0) > 0 ? '−${_som(l.refunds!)}' : _som(0),
+                reportResidualValueText(l, money: money, refundsResidual: true),
               )
             else
               RankedResidual(
                 l.label,
-                share != null && l.key == kUnlinkedKey
-                    ? '${_som(l.amount ?? 0)} · '
-                          '${((1 - share) * 100).toStringAsFixed(0)} %'
-                    : _som(l.amount ?? 0),
+                reportResidualValueText(l, money: money, share: share),
                 note: money ? '${l.count} шт' : null,
               ),
         ],
@@ -1233,7 +1263,7 @@ class CoverageMeter extends StatelessWidget {
       container: true,
       label:
           'Охват нормами: ${chartPercent(frac * 100)} выручки; без норм — '
-          '${formatMoney(uncovered.toString())}, не посчитано',
+          '${_som(uncovered)}, не посчитано',
       child: ExcludeSemantics(
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1268,7 +1298,7 @@ class CoverageMeter extends StatelessWidget {
               compact: true,
               items: <ChartLegendItem>[
                 ChartLegendItem(
-                  'с нормами ${formatMoney(covered.toString())}',
+                  'с нормами ${_som(covered)}',
                   p.income,
                   kind: uncovered > 0
                       ? ChartLegendKind.swatch
@@ -1277,7 +1307,7 @@ class CoverageMeter extends StatelessWidget {
                 if (uncovered > 0)
                   ChartLegendItem(
                     'без норм — не посчитано: '
-                    '${formatMoney(uncovered.toString())}',
+                    '${_som(uncovered)}',
                     p.unknownStripe,
                     kind: ChartLegendKind.unknown,
                   ),

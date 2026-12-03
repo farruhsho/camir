@@ -137,6 +137,7 @@ class ReportFigure {
     this.type = ReportValueType.money,
     this.hint,
     this.signed = false,
+    this.partial = false,
   });
 
   final String label;
@@ -146,6 +147,14 @@ class ReportFigure {
   final ReportValueType type;
   final String? hint;
   final bool signed;
+
+  /// Счёт по неполным данным — «не менее». Плитка и чип печатают это у
+  /// самого числа.
+  ///
+  /// Раньше оговорка жила только в [hint] («не менее: данные прочитаны не
+  /// все»), а подсказка видна лишь при наведении: на телефоне и в чипе
+  /// хвоста ряда «Уникальных пациентов 6» выглядело точным числом.
+  final bool partial;
 }
 
 /// Строка отчёта.
@@ -275,6 +284,7 @@ class ReportData {
     this.unavailable,
     this.failedSections = const <String>[],
     this.emptyText = 'За период строк нет',
+    this.partialColumns = const <String>{},
   });
 
   /// Отчёт показать нельзя в принципе (модуль выключен, нет права) — текст.
@@ -286,7 +296,8 @@ class ReportData {
       summary = const <ReportFigure>[],
       unavailable = message,
       failedSections = const <String>[],
-      emptyText = '';
+      emptyText = '',
+      partialColumns = const <String>{};
 
   final List<ReportColumn> columns;
   final List<ReportRow> rows;
@@ -309,6 +320,16 @@ class ReportData {
 
   /// Что сказать о пустой таблице при ПОЛНЫХ данных.
   final String emptyText;
+
+  /// Колонки, чей раздел прочитан не весь: их итог и подытоги — «не менее»,
+  /// даже если у каждой показанной строки значение нашлось.
+  ///
+  /// ЗАЧЕМ. Итог помечался неполным только по «—» в строках. При усечённых
+  /// платежах «Итого» «Поступило» печаталось точным, если каждый день
+  /// случайно содержал платёж, а один день из одного возврата переключал
+  /// его в «не менее»; плитка над таблицей при этом всегда говорила «не
+  /// менее». Выгрузка уносила «точный» итог из неполных данных.
+  final Set<String> partialColumns;
 
   bool get isUnavailable => unavailable != null;
 
@@ -532,7 +553,7 @@ ReportTable buildReportTable(ReportData data, ReportViewState view) {
     });
     for (final label in order) {
       final rows = groups[label]!;
-      final t = totalsOf(rows, shown);
+      final t = totalsOf(rows, shown, partialColumns: data.partialColumns);
       lines.add(ReportLine.group(label, t));
       lines.addAll(rows.map(ReportLine.row));
       lines.add(ReportLine.subtotal(label, t));
@@ -541,7 +562,7 @@ ReportTable buildReportTable(ReportData data, ReportViewState view) {
   return ReportTable(
     columns: shown,
     lines: lines,
-    totals: totalsOf(found, shown),
+    totals: totalsOf(found, shown, partialColumns: data.partialColumns),
     sourceCount: data.rows.length,
     view: view,
     groupColumn: groupCol,
@@ -553,7 +574,14 @@ ReportTable buildReportTable(ReportData data, ReportViewState view) {
 /// Значение `null` в строке — «неизвестно», а не ноль: итог по такой
 /// колонке помечается частичным («не меньше»), а если неизвестны все — сам
 /// становится `null`.
-ReportTotals totalsOf(Iterable<ReportRow> rows, List<ReportColumn> cols) {
+///
+/// [partialColumns] — колонки неполного раздела ([ReportData.partialColumns]):
+/// их известный итог — «не менее», даже если «—» в строках нет.
+ReportTotals totalsOf(
+  Iterable<ReportRow> rows,
+  List<ReportColumn> cols, {
+  Set<String> partialColumns = const <String>{},
+}) {
   final sums = <String, num?>{};
   final partial = <String>{};
   var count = 0, voided = 0;
@@ -579,8 +607,11 @@ ReportTotals totalsOf(Iterable<ReportRow> rows, List<ReportColumn> cols) {
         unknown++;
       }
     }
-    if (unknown > 0) partial.add(c.key);
-    sums[c.key] = (known == 0 && unknown > 0) ? null : _round2(sum);
+    final value = (known == 0 && unknown > 0) ? null : _round2(sum);
+    if (unknown > 0 || (value != null && partialColumns.contains(c.key))) {
+      partial.add(c.key);
+    }
+    sums[c.key] = value;
   }
   return ReportTotals(
     values: sums,

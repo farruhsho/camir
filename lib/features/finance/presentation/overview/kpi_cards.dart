@@ -57,6 +57,14 @@ class KpiSpec {
   final String definition;
 
   String get label => kLedgerMetricLabels[metric]!;
+
+  /// Деньги показателя — целым сомом, а не до тыйына.
+  ///
+  /// Средний чек — частное: 1 065 800 ÷ 368 печаталось «2 896,196 сом», а
+  /// изменение — «+73,843 сом» (плитка «Обзора» и таблица «Этот период vs
+  /// прошлый»). Среднее точнее сома не читают; само значение расчёта не
+  /// округляется.
+  bool get wholeMoney => metric == LedgerMetric.averageCheck;
 }
 
 /// Карточки «Обзора» в порядке показа.
@@ -169,7 +177,7 @@ const Set<LedgerMetric> kMonotonicMetrics = <LedgerMetric>{
 /// Значение показателя для экрана.
 String kpiValueText(KpiSpec s, num? v) {
   if (v == null) return '—';
-  return s.money ? financeMoney(v) : formatInt(v.round());
+  return s.money ? financeMoney(v, whole: s.wholeMoney) : formatInt(v.round());
 }
 
 /// Дельта словами: «+1 200 сом (+12,5%) к прошлому», «без изменений»,
@@ -188,7 +196,7 @@ String kpiDeltaText(KpiSpec s, LedgerDelta d, {String versus = 'к прошло�
 
 /// Изменение со знаком: «+1 200 сом», «−3».
 String kpiSignedText(KpiSpec s, num v) =>
-    s.money ? financeMoneySigned(v) : _signedInt(v);
+    s.money ? financeMoneySigned(v, whole: s.wholeMoney) : _signedInt(v);
 
 String _signedInt(num v) {
   final n = v.round();
@@ -1138,11 +1146,15 @@ VoidCallback? kpiTap(
       final avg = t.averageCheck;
       final n = t.directSalesCount;
       if (avg == null || n == null) return null;
+      // Средний чек — целым сомом, как на плитке; деление чаще всего не
+      // целое, и тогда «≈», а не «=»: равенство с округлённым числом было
+      // бы неправдой.
+      final exact = sameMoney(avg, avg.round());
       return () => ops(
         opDirectSale,
         subtitle:
-            '$periodLabel · ${financeMoney(avg)} = '
-            '${financeMoney(t.accruedDirect)} ÷ $n',
+            '$periodLabel · ${financeMoney(t.accruedDirect)} ÷ $n '
+            '${exact ? '=' : '≈'} ${financeMoney(avg, whole: true)}',
       );
     case LedgerMetric.patients:
       return () => ops(

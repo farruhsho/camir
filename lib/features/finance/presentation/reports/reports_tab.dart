@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../../core/auth/module_access.dart';
 import '../../../../core/charts/charts.dart';
+import '../../../../core/theme/app_typography.dart';
 import '../finance_colors.dart';
 import '../../../../core/utils/period_presets.dart' show periodLabel;
 import '../../../auth/application/auth_controller.dart';
@@ -141,11 +142,15 @@ class _ReportList extends StatelessWidget {
                 info: view.load.info,
               ),
               const SizedBox(height: 4),
+              // Ось wght вместе с весом: Golos Text переменный, и без оси
+              // заголовок рисовался обычным начертанием с дорисованной
+              // жирностью (см. AppTypography).
               Text(
                 'Бухгалтерские отчёты',
                 style: TextStyle(
                   fontSize: 18,
                   fontWeight: FontWeight.w800,
+                  fontVariations: AppTypography.weight(FontWeight.w800),
                   color: context.fc.ink,
                 ),
               ),
@@ -165,6 +170,7 @@ class _ReportList extends StatelessWidget {
                       fontSize: 11.5,
                       letterSpacing: .6,
                       fontWeight: FontWeight.w800,
+                      fontVariations: AppTypography.weight(FontWeight.w800),
                       color: context.fc.sub,
                     ),
                   ),
@@ -316,14 +322,44 @@ ReportFigure? _baseFigureOf(
   };
 }
 
-/// Цвет группы отчётов — категориальные слоты общего набора в постоянном
-/// порядке групп: «Деньги» — бирюза, «Касса» — терракота, «Расчёты с
-/// пациентами» — синий, «Разрезы» — малиновый, «Журналы» — зелёный. Цвет
-/// здесь только узнаётся (значок карточки), смысла «хорошо/плохо» в нём нет.
-Color reportGroupColor(String group, ChartPalette p) {
-  final i = kReportGroups.indexOf(group);
-  return p.tone(categoricalTone(i < 0 ? 8 : i));
-}
+/// Цвет значка отчёта: по СМЫСЛУ, если отчёт о величине с закреплённым
+/// цветом, иначе — цвет его группы ([reportGroupColor]).
+///
+/// ЗАЧЕМ. Раньше цвет давала группа по порядку категориальных слотов, и
+/// «Касса» получала терракоту — цвет, закреплённый в графиках за
+/// «Расходами», — а сама карточка «Расходы» стояла бирюзовой (слот группы
+/// «Деньги»). Человек, привыкший к терракоте расходов на графиках, искал бы
+/// расходы в кассе. Теперь закреплённый цвет стоит только там, где он и
+/// значит то же самое, что на графиках этого отчёта:
+/// * «Доходы» — синий «Начислено» (цифра карточки — начислено);
+/// * «Расходы» — терракота;
+/// * «Движение денежных средств», «По способам оплаты» — бирюза
+///   «Поступило»;
+/// * «Возвраты» — серо-зелёный возвратов;
+/// * «Кассовый отчёт», «По каждой смене» — бирюза наличных (касса — это
+///   ящик наличных).
+Color reportAccent(ReportDefinition d, ChartPalette p) => switch (d.id) {
+  'income' => p.accrued,
+  'expenses' => p.expense,
+  'cashflow' || 'methods' => p.income,
+  'refunds' => p.refunds,
+  'cashbook' || 'shifts' => p.cash,
+  _ => reportGroupColor(d.group, p),
+};
+
+/// Цвет группы для отчётов без закреплённого смысла — только из слотов
+/// категориальной палитры, за которыми смысла нет: малиновый, зелёный,
+/// голубой (бирюза, терракота, синий, фиолетовый и коричневый — это
+/// «Поступило», «Расходы», «Начислено», «Результат/карта» и «Перевод»).
+/// «Деньги» и «Касса» целиком раскрашены по смыслу ([reportAccent]); новый
+/// отчёт в них без смысла получит нейтральный цвет, а не чужой. Цвет здесь
+/// только узнаётся (значок карточки), «хорошо/плохо» в нём нет.
+Color reportGroupColor(String group, ChartPalette p) => switch (group) {
+  kReportGroupDebts => p.tone(ChartTone.cat4),
+  kReportGroupSlices => p.tone(ChartTone.cat5),
+  kReportGroupJournals => p.tone(ChartTone.cat8),
+  _ => p.sub,
+};
 
 /// Значок отчёта — по тому, о чём он.
 IconData reportIcon(String id) => switch (id) {
@@ -371,7 +407,7 @@ class _ReportCard extends StatelessWidget {
                 ? reportMoney(x, currency: true, signed: f.signed)
                 : reportNumber(x));
     }
-    final accent = reportGroupColor(def.group, p);
+    final accent = reportAccent(def, p);
     // Тень — на внешней рамке под непрозрачной поверхностью: тень на самой
     // карточке без заливки просвечивала сквозь неё серым пятном.
     return Semantics(

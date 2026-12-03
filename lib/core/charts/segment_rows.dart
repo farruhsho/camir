@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import 'chart_card.dart' show chartMoveBackground;
+import 'chart_hatch.dart';
 import 'chart_palette.dart';
 import 'chart_text.dart';
 import 'segmented_bar.dart';
@@ -48,14 +50,20 @@ class SegmentRows extends StatelessWidget {
               children: [
                 Padding(
                   padding: const EdgeInsets.only(top: 4),
-                  child: Container(
-                    width: 10,
-                    height: 10,
-                    decoration: BoxDecoration(
-                      color: segments[i].color,
-                      borderRadius: BorderRadius.circular(3),
-                    ),
-                  ),
+                  // Перемещение — той же штриховкой, что на полосе.
+                  child: segments[i].move
+                      ? HatchSwatch(
+                          background: chartMoveBackground(p),
+                          stripe: p.muted,
+                        )
+                      : Container(
+                          width: 10,
+                          height: 10,
+                          decoration: BoxDecoration(
+                            color: segments[i].color,
+                            borderRadius: BorderRadius.circular(3),
+                          ),
+                        ),
                 ),
                 const SizedBox(width: 8),
                 Expanded(

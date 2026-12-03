@@ -1,5 +1,7 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
-import 'package:intl/intl.dart';
+import 'package:intl/intl.dart' show NumberFormat;
 
 import '../theme/app_typography.dart';
 
@@ -175,4 +177,98 @@ class ChartScale {
 
   /// Доля высоты от низа для значения [v].
   double frac(num v) => max == min ? 0 : (v - min) / (max - min);
+}
+
+/// Шкала столбчатого графика: не больше [maxTicks] делений.
+///
+/// [ChartScale.of] берёт шаг от ВЕРХНЕЙ части: при приходе 20 тыс и
+/// расходе 140 тыс шаг выходил 5 тыс и делений — 33; на телефоне «−100
+/// тыс», «−140 тыс» лезли друг на друга и в область рисования. Если делений
+/// больше [maxTicks], шаг берётся от всего размаха — ноль остаётся делением.
+///
+/// Раньше жила в `column_chart.dart`, и графики уровней импортировали её
+/// оттуда; это общая шкала, её место — рядом с [ChartScale].
+ChartScale columnScale(num lo, num hi, {int maxTicks = 8}) {
+  final base = ChartScale.of(lo, hi);
+  if (base.ticks.length <= maxTicks) return base;
+  final span = hi - lo;
+  var out = base;
+  for (var want = maxTicks - 1; want >= 2; want--) {
+    final step = chartNiceStep(span, ticks: want);
+    // Низ — до ближайшего деления или с запасом 10 % от данных, что ближе
+    // к нулю: при изъятии 127 тыс и шаге 100 тыс низ вставал на −200 тыс,
+    // и почти треть высоты пустовала.
+    //
+    // Но запас не должен оставлять низ БЕЗ деления: при −45 тыс и шаге
+    // 50 тыс низ вставал на −49,5 тыс, первое деление было 0, и треть
+    // графика под нулём на телефоне (отчёт «По клиникам» по дням) шла без
+    // линии и подписи. Поэтому низ встаёт на деление, когда оно ближе
+    // четверти шага от запаса, или когда иначе под нулём не было бы ни
+    // одного деления при минусе больше полшага.
+    final floorTick = (lo / step).floor() * step;
+    final soft = lo * 1.1;
+    final double bottom;
+    if (lo >= 0) {
+      bottom = 0;
+    } else if ((soft - floorTick) <= step * 0.25 ||
+        (-lo > step / 2 && soft > -step)) {
+      bottom = floorTick.toDouble();
+    } else {
+      bottom = math.max(floorTick, soft).toDouble();
+    }
+    var top = hi > 0 ? (hi / step).ceil() * step : 0.0;
+    if (top <= bottom) top = bottom + step;
+    out = ChartScale(bottom, top.toDouble(), step);
+    if (out.ticks.length <= maxTicks) return out;
+  }
+  return out;
+}
+
+/// Размер текста [text] стилем [style] так, как его нарисует `Text` в
+/// [context]: стиль слит с `DefaultTextStyle` (межстрочный интервал и
+/// разрядка темы), масштаб шрифта — из `MediaQuery`.
+///
+/// ЗАЧЕМ ОДНА ФУНКЦИЯ. Замер текста был переписан в пяти местах набора, и в
+/// двух из них (графики уровней, «Результат» на «Обзоре») — без слияния со
+/// стилем по умолчанию: рамки подписей выходили на треть ниже настоящих.
+Size chartTextSize(BuildContext context, String text, TextStyle style) {
+  final base = DefaultTextStyle.of(context);
+  final tp = TextPainter(
+    text: TextSpan(text: text, style: base.style.merge(style)),
+    textDirection: TextDirection.ltr,
+    textScaler: MediaQuery.textScalerOf(context),
+    textHeightBehavior: base.textHeightBehavior,
+    maxLines: 1,
+  )..layout();
+  final s = Size(tp.width.ceilToDouble() + 1, tp.height);
+  tp.dispose();
+  return s;
+}
+
+/// Ширина полосы подписей оси: самая широкая подпись деления [ticks]
+/// стилем [style] (уже слитым со стилем по умолчанию) + 8 px.
+///
+/// Одна на столбцы, уровни и леденцы. Раньше графики уровней и «Результат»
+/// на «Обзоре» брали постоянные 34/48 px: «−100 тыс» на телефоне не
+/// помещалась и заходила в область рисования.
+double axisGutterFor({
+  required List<num> ticks,
+  required TextStyle style,
+  required TextScaler scaler,
+  String Function(num v) axisFormat = chartCompact,
+  TextHeightBehavior? textHeightBehavior,
+}) {
+  var widest = 0.0;
+  for (final t in ticks) {
+    final tp = TextPainter(
+      text: TextSpan(text: axisFormat(t), style: style),
+      textDirection: TextDirection.ltr,
+      textScaler: scaler,
+      textHeightBehavior: textHeightBehavior,
+      maxLines: 1,
+    )..layout();
+    widest = math.max(widest, tp.width.ceilToDouble() + 1);
+    tp.dispose();
+  }
+  return (widest + 8).ceilToDouble();
 }

@@ -259,9 +259,14 @@ class _CompareRow extends StatelessWidget {
     final delta = Text(
       '$arrow$deltaText',
       textAlign: TextAlign.right,
-      style: numStyle.copyWith(
+      // Вес — через ChartText (вес + ось wght): `copyWith(fontWeight:)`
+      // оставлял ось 400 от numStyle, и «жирная» дельта рисовалась
+      // дорисованной жирностью поверх обычного начертания.
+      style: ChartText.body(
+        13,
         color: color,
-        fontWeight: tone == KpiTone.flat ? FontWeight.w500 : FontWeight.w700,
+        tabular: true,
+        weight: tone == KpiTone.flat ? FontWeight.w500 : FontWeight.w700,
       ),
     );
     // Полоса — только когда процент есть и данные полные: по неполным
@@ -315,7 +320,12 @@ class _CompareRow extends StatelessWidget {
                     Expanded(child: label),
                     Text(
                       cur,
-                      style: numStyle.copyWith(fontWeight: FontWeight.w700),
+                      style: ChartText.body(
+                        13,
+                        color: p.ink,
+                        tabular: true,
+                        weight: FontWeight.w700,
+                      ),
                     ),
                   ],
                 ),

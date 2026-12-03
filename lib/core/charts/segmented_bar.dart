@@ -2,16 +2,28 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
-import 'chart_hatch.dart';
+import 'chart_card.dart' show paintMoveHatch, paintUnknownHatch;
 import 'chart_palette.dart';
 import 'chart_text.dart';
 
 /// Часть целого.
 @immutable
 class BarSegment {
-  const BarSegment(this.label, this.value, this.color, {this.text});
+  const BarSegment(
+    this.label,
+    this.value,
+    this.color, {
+    this.text,
+    this.move = false,
+  });
 
   final String label;
+
+  /// Перемещение (изъятия, внесения): блок серой штриховкой «моста»
+  /// ([paintMoveHatch]), а не заливкой [color] — как шаг «моста» и ряд
+  /// столбцов. Раньше полоса реестра красила изъятия категориальным цветом,
+  /// который в соседних отчётах значил «Карта» и «Результат».
+  final bool move;
 
   /// `null` — неизвестно: части нет, её место не занимают соседние (ширины
   /// — от известной суммы), а под полосой это сказано словами.
@@ -127,7 +139,8 @@ class SegmentedBar extends StatelessWidget {
                               '${format(s.value!)}');
                 final style = ChartText.body(
                   12.5,
-                  color: p.onFill(s.color),
+                  // По штриховке перемещения — чернила: фон светлый.
+                  color: s.move ? p.ink : p.onFill(s.color),
                   weight: FontWeight.w700,
                   tabular: true,
                 );
@@ -135,26 +148,40 @@ class SegmentedBar extends StatelessWidget {
                 final short = chartPercent(s.value! / total * 100);
                 final fitsShort =
                     tall && !fits && !unknown && _width(short, style) + 14 <= w;
+                final label = fits || fitsShort
+                    ? Text(
+                        fits ? text : short,
+                        maxLines: 1,
+                        softWrap: false,
+                        overflow: TextOverflow.clip,
+                        style: style,
+                      )
+                    : null;
                 children.add(
-                  Container(
-                    width: w,
-                    height: h,
-                    alignment: Alignment.centerLeft,
-                    padding: EdgeInsets.only(left: fits ? 10 : 7),
-                    decoration: BoxDecoration(
-                      color: s.color,
-                      borderRadius: radius,
-                    ),
-                    child: fits || fitsShort
-                        ? Text(
-                            fits ? text : short,
-                            maxLines: 1,
-                            softWrap: false,
-                            overflow: TextOverflow.clip,
-                            style: style,
-                          )
-                        : null,
-                  ),
+                  s.move
+                      ? SizedBox(
+                          width: w,
+                          height: h,
+                          child: CustomPaint(
+                            painter: _MovePartPainter(p, radius),
+                            child: Container(
+                              alignment: Alignment.centerLeft,
+                              padding: EdgeInsets.only(left: fits ? 10 : 7),
+                              child: label,
+                            ),
+                          ),
+                        )
+                      : Container(
+                          width: w,
+                          height: h,
+                          alignment: Alignment.centerLeft,
+                          padding: EdgeInsets.only(left: fits ? 10 : 7),
+                          decoration: BoxDecoration(
+                            color: s.color,
+                            borderRadius: radius,
+                          ),
+                          child: label,
+                        ),
                 );
               }
               if (unknown) {
@@ -182,6 +209,22 @@ class SegmentedBar extends StatelessWidget {
   }
 }
 
+/// Часть-перемещение: серая штриховка «моста».
+class _MovePartPainter extends CustomPainter {
+  _MovePartPainter(this.p, this.radius);
+
+  final ChartPalette p;
+  final BorderRadius radius;
+
+  @override
+  void paint(Canvas canvas, Size size) =>
+      paintMoveHatch(canvas, radius.toRRect(Offset.zero & size), p);
+
+  @override
+  bool shouldRepaint(_MovePartPainter old) =>
+      old.p != p || old.radius != radius;
+}
+
 /// Неизвестная часть полосы: серая штриховка по фону с рамкой — как
 /// «не загрузилось» у столбцов.
 class _UnknownPartPainter extends CustomPainter {
@@ -191,14 +234,8 @@ class _UnknownPartPainter extends CustomPainter {
   final BorderRadius radius;
 
   @override
-  void paint(Canvas canvas, Size size) => paintHatch(
-    canvas,
-    radius.toRRect(Offset.zero & size),
-    background: p.unknownBg,
-    stripe: p.unknownStripe,
-    stripeWidth: 1.5,
-    border: p.unknownStripe,
-  );
+  void paint(Canvas canvas, Size size) =>
+      paintUnknownHatch(canvas, radius.toRRect(Offset.zero & size), p);
 
   @override
   bool shouldRepaint(_UnknownPartPainter old) =>

@@ -2,9 +2,12 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import '../../../../core/charts/chart_palette.dart';
+import '../../../../core/charts/chart_text.dart';
 import '../../../../core/theme/app_colors.dart';
 import '../../../../core/theme/app_typography.dart';
 import '../finance_colors.dart';
+import '../../domain/finance_ledger.dart' show kUnallocatedRefundKey;
 import '../../reports/report_engine.dart';
 
 /// Ширина области отчёта, с которой строки показываются таблицей, а не
@@ -65,10 +68,38 @@ class _ReportTableViewState extends State<ReportTableView> {
   Widget build(BuildContext context) {
     final t = widget.table;
     final cols = t.columns;
+    // Колонка не уже самого длинного слова своей шапки (+ поля ячейки 12
+    // px и стрелка сортировки 16 px): раньше ширина шла только от «единиц»
+    // колонки, и жирная шапка рвала слова — «Количеств/о», «Корректировк/и,
+    // сом», «Доля начисленног/о».
+    final headStyle = DefaultTextStyle.of(
+      context,
+    ).style.merge(_headerStyle(context));
+    final scaler = MediaQuery.textScalerOf(context);
+    double widestWord(String label) {
+      var w = 0.0;
+      for (final word in label.split(RegExp(r'\s+'))) {
+        if (word.isEmpty) continue;
+        final tp = TextPainter(
+          text: TextSpan(text: word, style: headStyle),
+          textDirection: TextDirection.ltr,
+          textScaler: scaler,
+          maxLines: 1,
+        )..layout();
+        w = math.max(w, tp.width.ceilToDouble());
+        tp.dispose();
+      }
+      return w;
+    }
+
     return LayoutBuilder(
       builder: (context, box) {
         final base = <double>[
-          for (final c in cols) math.max(72, c.effectiveWidth * _kUnitPx),
+          for (final c in cols)
+            math.max(
+              math.max(72.0, c.effectiveWidth * _kUnitPx),
+              widestWord(c.label) + 12 + 16 + 2,
+            ),
         ];
         final need = base.fold<double>(0, (s, w) => s + w) + 24;
         // Колонки растягиваются на всю ширину, если места больше, чем
@@ -173,6 +204,16 @@ class _HeaderRow extends StatelessWidget {
   }
 }
 
+/// Стиль шапки таблицы — им же меряется ширина колонки.
+TextStyle _headerStyle(BuildContext context) => TextStyle(
+  fontFamily: AppTypography.golos,
+  fontSize: 12,
+  fontWeight: FontWeight.w700,
+  fontVariations: const <FontVariation>[FontVariation.weight(700)],
+  color: context.fc.accentFg,
+  height: 1.2,
+);
+
 class _HeaderCell extends StatelessWidget {
   const _HeaderCell({
     required this.column,
@@ -194,14 +235,10 @@ class _HeaderCell extends StatelessWidget {
         column.label,
         textAlign: _textAlign(column),
         maxLines: 3,
-        style: TextStyle(
-          fontFamily: AppTypography.golos,
-          fontSize: 12,
-          fontWeight: FontWeight.w700,
-          fontVariations: const <FontVariation>[FontVariation.weight(700)],
-          color: context.fc.accentFg,
-          height: 1.2,
-        ),
+        // Ширина — по самой длинной строке, а не на всё место: у шапки в две
+        // строки стрелка сортировки стояла далеко слева, у соседней колонки.
+        textWidthBasis: TextWidthBasis.longestLine,
+        style: _headerStyle(context),
       ),
     );
     final arrow = Icon(
@@ -344,7 +381,7 @@ class _DataRow extends StatelessWidget {
                     Text(
                       reportCellText(r, columns[i]),
                       textAlign: _textAlign(columns[i]),
-                      style: _signedColor(r, columns[i], style),
+                      style: _signedColor(context, r, columns[i], style),
                     ),
                     if (i == _marksColumn(columns) && marks.isNotEmpty)
                       Padding(
@@ -354,7 +391,13 @@ class _DataRow extends StatelessWidget {
                           style: TextStyle(
                             fontSize: 11,
                             fontWeight: FontWeight.w600,
-                            color: r.voided ? AppColors.red : AppColors.amber,
+                            // Текстовые ступени «предупреждения» и «плохо»
+                            // палитры: раньше #E0962A (2,3:1 на светлом
+                            // жёлтом) — пометка «закрыта до появления
+                            // снимка» почти не читалась.
+                            color: r.voided
+                                ? ChartPalette.of(context).badText
+                                : ChartPalette.of(context).warnText,
                           ),
                         ),
                       ),
@@ -395,12 +438,24 @@ CrossAxisAlignment _cross(ReportColumn c) => switch (c.effectiveAlign) {
   ReportAlign.start => CrossAxisAlignment.start,
 };
 
-TextStyle _signedColor(ReportRow r, ReportColumn c, TextStyle base) {
+/// Число со знаком — цветом «хорошо/плохо» ДЛЯ ТЕКСТА палитры графиков
+/// (#17895D / #C2453F на светлом, #3CC48A / #F07A73 на тёмном).
+///
+/// Раньше — AppColors.green #1FA971 (3,0:1 на белом) и AppColors.red
+/// #E0564F (3,7:1): цвета значков, а не текста; «+49 410 сом» на карточке
+/// телефона читалось плохо.
+TextStyle _signedColor(
+  BuildContext context,
+  ReportRow r,
+  ReportColumn c,
+  TextStyle base,
+) {
   if (r.voided || !c.signed) return base;
   final v = r[c.key];
   if (v is! num || v == 0) return base;
+  final p = ChartPalette.of(context);
   return base.copyWith(
-    color: v < 0 ? AppColors.red : AppColors.green,
+    color: v < 0 ? p.badText : p.goodText,
     fontWeight: FontWeight.w700,
   );
 }
@@ -455,8 +510,10 @@ class _TotalsRow extends StatelessWidget {
                             ? formatReportTotal(totals, columns[i])
                             : ''),
                   textAlign: i == 0 ? TextAlign.start : _textAlign(columns[i]),
+                  // «не менее …» — текстовой ступенью предупреждения
+                  // (раньше #E0962A, 2,7:1 на белом).
                   style: i > 0 && totals.isPartial(columns[i].key)
-                      ? style.copyWith(color: AppColors.amber)
+                      ? style.copyWith(color: ChartPalette.of(context).warnText)
                       : style,
                 ),
               ),
@@ -470,6 +527,468 @@ class _TotalsRow extends StatelessWidget {
 // ─────────────────────────────────────────────────────────────────────────────
 // Телефон: карточки строк
 // ─────────────────────────────────────────────────────────────────────────────
+
+// ── Компактная карточка: что показать в две строки ───────────────────────
+//
+// ЗАЧЕМ. Раньше карточка строки на телефоне повторяла КАЖДУЮ колонку
+// («из них счетами в долг, сом — 0 сом», «из них оплата долгов, сом — 0
+// сом» …): под новым графиком страница «Доходов» превращалась в ленту на
+// десятки экранов, а нужная цифра дня терялась среди нулей. Макет телефона
+// (Phone.dc.html): строка 1 — подпись строки и ГЛАВНАЯ сумма отчёта, строка
+// 2 — две приглушённые цифры; всё остальное — по нажатию, на месте.
+// Что главное и какие две цифры — решено для каждого отчёта отдельно, ниже.
+
+/// Цифра второй строки компактной карточки (телефон).
+@immutable
+class ReportCardFigure {
+  const ReportCardFigure(
+    this.key, {
+    this.label = '',
+    this.negative = false,
+    this.hideZero = false,
+    this.plural,
+  });
+
+  /// Ключ колонки отчёта.
+  final String key;
+
+  /// Подпись перед числом, строчными: «поступило 27 900». Пусто — значение
+  /// без подписи (дата, вид операции, способ).
+  final String label;
+
+  /// Сумма уменьшает итог (возвраты, расходы): «возвраты −1 500».
+  final bool negative;
+
+  /// Известный ноль не показывать — место следующей цифре («возвраты 0»
+  /// уступает «5 платежей», как в макете). Неизвестное («—») показывается
+  /// ВСЕГДА: спрятать его как ноль значило бы выдать незнание за ноль.
+  final bool hideZero;
+
+  /// Счётное слово (один, два, пять): «1 платёж», «3 платежа», «5 платежей».
+  final (String, String, String)? plural;
+}
+
+/// Сводка карточки отчёта: главная сумма и цифры второй строки.
+@immutable
+class ReportCardSummary {
+  const ReportCardSummary({
+    required this.main,
+    this.figures = const <ReportCardFigure>[],
+    this.totalFigures,
+    this.negativeMain = const <String>{},
+    this.mainLabel,
+    this.mainOf,
+  });
+
+  /// Главная колонка для особой строки (вместо [main]); `null` — по [main].
+  /// «Возвраты без разбивки» — справа их возвраты («−1 800 сом»), а не «0
+  /// сом» начисленного, которого у такой строки не бывает по устройству.
+  final String? Function(ReportRow r)? mainOf;
+
+  /// Кандидаты главной суммы по порядку: берётся первая колонка, которая
+  /// есть в таблице и применима к строке (у разрезов разные колонки, а в
+  /// реестре у операции заполнена одна из трёх). Пусто — суммы нет (журнал).
+  final List<String> main;
+
+  /// Кандидаты второй строки по порядку; показываются первые две, которые
+  /// есть в таблице и применимы к строке.
+  final List<ReportCardFigure> figures;
+
+  /// Цифры под «Итого» закреплённой полосы; `null` — те же [figures] (из
+  /// них берутся только суммируемые колонки).
+  final List<ReportCardFigure>? totalFigures;
+
+  /// Главные суммы, которые уменьшают итог (расход в реестре): «−300 сом».
+  final Set<String> negativeMain;
+
+  /// Что стоит справа, словами, — для подсказки над карточками; `null` —
+  /// подпись главной колонки строчными без «, сом».
+  final String? mainLabel;
+}
+
+const (String, String, String) _kPayments = ('платёж', 'платежа', 'платежей');
+const (String, String, String) _kServices = ('услуга', 'услуги', 'услуг');
+const (String, String, String) _kOps = ('операция', 'операции', 'операций');
+
+/// Сводки карточек по id отчёта. Отчёт без записи — прежняя карточка со
+/// всеми колонками.
+const Map<String, ReportCardSummary> kReportCardSummaries =
+    <String, ReportCardSummary>{
+      // 1. Доходы — как в макете: справа чистые поступления дня, ниже
+      // «поступило» и возвраты (нулевые уступают место числу платежей).
+      // У разреза «По услугам» поступлений нет — начислено и число услуг.
+      'income': ReportCardSummary(
+        main: <String>['net'],
+        mainOf: _refundsResidualMain,
+        negativeMain: <String>{'refunds'},
+        figures: <ReportCardFigure>[
+          ReportCardFigure('received', label: 'поступило'),
+          ReportCardFigure(
+            'refunds',
+            label: 'возвраты',
+            negative: true,
+            hideZero: true,
+          ),
+          ReportCardFigure('checks', plural: _kPayments),
+          ReportCardFigure('accrued', label: 'начислено'),
+          ReportCardFigure('qty', plural: _kServices),
+        ],
+      ),
+      // 2. Расходы — сумма; ниже наличными / безналичными (у списка — дата и
+      // способ).
+      'expenses': ReportCardSummary(
+        main: <String>['amount'],
+        figures: <ReportCardFigure>[
+          ReportCardFigure('cash', label: 'наличными', hideZero: true),
+          ReportCardFigure('noncash', label: 'безналичными', hideZero: true),
+          ReportCardFigure('count', plural: _kOps),
+          ReportCardFigure('day'),
+          ReportCardFigure('method'),
+        ],
+      ),
+      // 3. Движение денег — сальдо со знаком; ниже что пришло и что ушло.
+      'cashflow': ReportCardSummary(
+        main: <String>['saldo'],
+        figures: <ReportCardFigure>[
+          ReportCardFigure('received', label: 'поступило'),
+          ReportCardFigure(
+            'expenses',
+            label: 'расходы',
+            negative: true,
+            hideZero: true,
+          ),
+          ReportCardFigure(
+            'refunds',
+            label: 'возвраты',
+            negative: true,
+            hideZero: true,
+          ),
+          ReportCardFigure(
+            'withdrawals',
+            label: 'изъятия',
+            negative: true,
+            hideZero: true,
+          ),
+          ReportCardFigure('deposits', label: 'внесения', hideZero: true),
+        ],
+      ),
+      // 4. Кассовый отчёт — по дням движение, по сменам остаток на конец
+      // (уровень строки, не сумма); ниже расхождение и статус смены.
+      'cashbook': ReportCardSummary(
+        main: <String>['saldo', 'closing'],
+        figures: <ReportCardFigure>[
+          ReportCardFigure('received', label: 'приход'),
+          ReportCardFigure(
+            'expenses',
+            label: 'расходы',
+            negative: true,
+            hideZero: true,
+          ),
+          ReportCardFigure(
+            'refunds',
+            label: 'возвраты',
+            negative: true,
+            hideZero: true,
+          ),
+          ReportCardFigure('difference', label: 'расхождение'),
+          ReportCardFigure('status'),
+        ],
+      ),
+      // 5. По каждой смене — поступило за смену; ниже расхождение при
+      // закрытии, расхождение пересчёта со снимком (если есть) и статус.
+      'shifts': ReportCardSummary(
+        main: <String>['received'],
+        figures: <ReportCardFigure>[
+          ReportCardFigure('difference', label: 'расхождение'),
+          ReportCardFigure('drift', label: 'пересчёт − снимок', hideZero: true),
+          ReportCardFigure('status'),
+        ],
+      ),
+      // 6. По способам — чистыми (есть у каждой строки, и у возвратов в
+      // разрезе «по видам»); ниже поступило и возвраты.
+      'methods': ReportCardSummary(
+        main: <String>['net'],
+        figures: <ReportCardFigure>[
+          ReportCardFigure('kind'),
+          ReportCardFigure('received', label: 'поступило'),
+          ReportCardFigure(
+            'refunds',
+            label: 'возвраты',
+            negative: true,
+            hideZero: true,
+          ),
+          ReportCardFigure('checks', plural: _kPayments),
+          // «доля 0 %» у «Возвратов без разбивки» (начислений нет по
+          // устройству) ничего не говорит — точный ноль не показывается.
+          ReportCardFigure('share', label: 'доля', hideZero: true),
+        ],
+      ),
+      // 7. Возвраты — сумма возврата; ниже день и вид (полный, частичный).
+      'refunds': ReportCardSummary(
+        main: <String>['amount'],
+        figures: <ReportCardFigure>[
+          ReportCardFigure('day'),
+          ReportCardFigure('kind'),
+          ReportCardFigure('method'),
+        ],
+      ),
+      // 8. Дебиторка — остаток долга; ниже дата и возраст долга.
+      'receivables': ReportCardSummary(
+        main: <String>['due'],
+        figures: <ReportCardFigure>[
+          ReportCardFigure('day'),
+          ReportCardFigure('age'),
+          ReportCardFigure('kind'),
+        ],
+        totalFigures: <ReportCardFigure>[
+          ReportCardFigure('accrued', label: 'начислено'),
+          ReportCardFigure('paid', label: 'оплачено'),
+        ],
+      ),
+      // 9–10. Врачи и услуги — начислено; ниже вторая сторона пары
+      // (в разрезе «врач × услуга»), число услуг и возвраты.
+      'performers': ReportCardSummary(
+        main: <String>['accrued'],
+        mainOf: _refundsResidualMain,
+        negativeMain: <String>{'refunds'},
+        figures: <ReportCardFigure>[
+          ReportCardFigure('cross'),
+          ReportCardFigure('qty', plural: _kServices, hideZero: true),
+          ReportCardFigure(
+            'refunds',
+            label: 'возвраты',
+            negative: true,
+            hideZero: true,
+          ),
+          // «доля 0 %» у «Возвратов без разбивки» (начислений нет по
+          // устройству) ничего не говорит — точный ноль не показывается.
+          ReportCardFigure('share', label: 'доля', hideZero: true),
+        ],
+      ),
+      'services': ReportCardSummary(
+        main: <String>['accrued'],
+        mainOf: _refundsResidualMain,
+        negativeMain: <String>{'refunds'},
+        figures: <ReportCardFigure>[
+          ReportCardFigure('cross'),
+          ReportCardFigure('qty', plural: _kServices, hideZero: true),
+          ReportCardFigure(
+            'refunds',
+            label: 'возвраты',
+            negative: true,
+            hideZero: true,
+          ),
+          // «доля 0 %» у «Возвратов без разбивки» (начислений нет по
+          // устройству) ничего не говорит — точный ноль не показывается.
+          ReportCardFigure('share', label: 'доля', hideZero: true),
+        ],
+      ),
+      // 11. Клиники — поступило; ниже способ или день пары, результат и
+      // расходы.
+      'clinics': ReportCardSummary(
+        main: <String>['received'],
+        figures: <ReportCardFigure>[
+          ReportCardFigure('method'),
+          ReportCardFigure('day'),
+          ReportCardFigure('result', label: 'результат'),
+          ReportCardFigure(
+            'expenses',
+            label: 'расходы',
+            negative: true,
+            hideZero: true,
+          ),
+          ReportCardFigure(
+            'refunds',
+            label: 'возвраты',
+            negative: true,
+            hideZero: true,
+          ),
+        ],
+      ),
+      // 12. Кассиры — поступило; ниже смена или день пары, наличными и
+      // безналичными (как части полосы на графике).
+      'cashiers': ReportCardSummary(
+        main: <String>['received'],
+        figures: <ReportCardFigure>[
+          ReportCardFigure('shift'),
+          ReportCardFigure('day'),
+          ReportCardFigure('cash', label: 'наличными', hideZero: true),
+          ReportCardFigure('noncash', label: 'безналичными', hideZero: true),
+          ReportCardFigure('checks', plural: _kPayments),
+        ],
+      ),
+      // 13. Реестр — у операции заполнена одна из трёх денежных колонок:
+      // приход, расход (со знаком минус) или счёт в долг; ниже вид и время.
+      'registry': ReportCardSummary(
+        main: <String>['amount', 'inflow', 'outflow', 'debt'],
+        negativeMain: <String>{'outflow'},
+        mainLabel: 'сумма операции',
+        figures: <ReportCardFigure>[
+          ReportCardFigure('type'),
+          ReportCardFigure('when'),
+        ],
+        totalFigures: <ReportCardFigure>[
+          ReportCardFigure('outflow', label: 'расход', negative: true),
+          ReportCardFigure('debt', label: 'в долг', hideZero: true),
+        ],
+      ),
+      // 14. Аудит — сумм нет: описание, ниже время и сотрудник.
+      'audit': ReportCardSummary(
+        main: <String>[],
+        figures: <ReportCardFigure>[
+          ReportCardFigure('when'),
+          ReportCardFigure('who'),
+        ],
+      ),
+    };
+
+/// Сводка карточки отчёта [id]; `null` — карточка прежняя, со всеми
+/// колонками.
+ReportCardSummary? reportCardSummaryFor(String id) => kReportCardSummaries[id];
+
+ReportColumn? _columnOf(List<ReportColumn> cols, String key) {
+  for (final c in cols) {
+    if (c.key == key) return c;
+  }
+  return null;
+}
+
+/// Главная колонка карточки строки [r]: первый кандидат сводки, который есть
+/// в таблице и применим к строке; `null` — суммы справа нет.
+ReportColumn? reportCardMainColumn(
+  ReportRow r,
+  List<ReportColumn> cols,
+  ReportCardSummary s,
+) {
+  final special = s.mainOf?.call(r);
+  if (special != null) {
+    final c = _columnOf(cols, special);
+    if (c != null && r.applies(special)) return c;
+  }
+  for (final k in s.main) {
+    final c = _columnOf(cols, k);
+    if (c != null && !c.primary && r.applies(k)) return c;
+  }
+  return null;
+}
+
+/// Строка «Возвраты без разбивки» (и её пары в разрезе «× услуга»): справа
+/// — её возвраты.
+String? _refundsResidualMain(ReportRow r) =>
+    r.id == kUnallocatedRefundKey || r.id.startsWith('$kUnallocatedRefundKey|')
+    ? 'refunds'
+    : null;
+
+/// Главная колонка итога: первый суммируемый кандидат сводки в таблице.
+ReportColumn? reportCardTotalColumn(
+  List<ReportColumn> cols,
+  ReportCardSummary s,
+) {
+  for (final k in s.main) {
+    final c = _columnOf(cols, k);
+    if (c != null && c.summable) return c;
+  }
+  return null;
+}
+
+/// Подпись главной суммы словами: «чистые поступления».
+String reportCardMainLabel(ReportColumn c) {
+  var t = c.label;
+  if (t.endsWith(', сом')) t = t.substring(0, t.length - ', сом'.length);
+  return t.isEmpty ? t : t[0].toLowerCase() + t.substring(1);
+}
+
+/// Главная сумма текстом: «27 900 сом», расход — «−300 сом», неизвестно —
+/// «—» (не ноль).
+String reportCardMainText(ReportRow r, ReportColumn c, ReportCardSummary s) {
+  final v = r[c.key];
+  if (v is num && v > 0 && s.negativeMain.contains(c.key)) {
+    return '−${reportMoney(v, currency: c.type == ReportValueType.money)}';
+  }
+  return reportCellText(r, c, currency: true);
+}
+
+String _pluralWord(num n, (String, String, String) forms) {
+  final (one, few, many) = forms;
+  if (n != n.roundToDouble()) return many;
+  final i = n.round().abs();
+  final m10 = i % 10, m100 = i % 100;
+  if (m10 == 1 && m100 != 11) return one;
+  if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return few;
+  return many;
+}
+
+/// Цифра текстом. [v] `null` — «поступило —»: значения нет, и это не ноль.
+String _figureText(
+  ReportCardFigure f,
+  ReportColumn c,
+  Object? v, {
+  bool partial = false,
+}) {
+  final pre = partial && v != null ? 'не менее ' : '';
+  final plural = f.plural;
+  if (plural != null) {
+    if (v is! num) return '${plural.$3} —';
+    return '$pre${reportNumber(v)} ${_pluralWord(v, plural)}';
+  }
+  final String text;
+  if (v == null) {
+    text = '—';
+  } else if (v is num && c.type == ReportValueType.money) {
+    text = f.negative && v > 0
+        ? '−${reportMoney(v)}'
+        : reportMoney(v, signed: c.signed);
+  } else {
+    text = formatReportValue(v, c);
+  }
+  return f.label.isEmpty ? '$pre$text' : '${f.label} $pre$text';
+}
+
+/// Вторая строка карточки строки [r]: не больше двух цифр сводки, которые
+/// есть в таблице и применимы к строке. Известный ноль с [hideZero]
+/// уступает место следующей; неизвестное — «—» всегда.
+List<String> reportCardFigureTexts(
+  ReportRow r,
+  List<ReportColumn> cols,
+  ReportCardSummary s,
+) {
+  final main = reportCardMainColumn(r, cols, s);
+  final title = cols.isEmpty ? '' : reportCellText(r, _primary(cols));
+  final out = <String>[];
+  for (final f in s.figures) {
+    if (out.length == 2) break;
+    final c = _columnOf(cols, f.key);
+    if (c == null || c.primary || c == main || !r.applies(f.key)) continue;
+    final v = r[f.key];
+    if (f.hideZero && v is num && v == 0) continue;
+    if (v is String && v.trim().isEmpty) continue;
+    final text = _figureText(f, c, v);
+    // Повтор заголовка («Возвраты без разбивки» и в паре) — не цифра.
+    if (text == title) continue;
+    out.add(text);
+  }
+  return out;
+}
+
+/// Цифры под «Итого» закреплённой полосы: суммируемые колонки сводки, не
+/// больше двух; частичный итог — «не менее», неизвестный — «—».
+List<String> reportCardTotalFigureTexts(
+  ReportTotals t,
+  List<ReportColumn> cols,
+  ReportCardSummary s,
+) {
+  final main = reportCardTotalColumn(cols, s);
+  final out = <String>[];
+  for (final f in s.totalFigures ?? s.figures) {
+    if (out.length == 2) break;
+    final c = _columnOf(cols, f.key);
+    if (c == null || !c.summable || c == main) continue;
+    final v = t[f.key];
+    if (f.hideZero && v == 0 && !t.isPartial(f.key)) continue;
+    out.add(_figureText(f, c, v, partial: t.isPartial(f.key)));
+  }
+  return out;
+}
 
 /// Главная сумма карточки — первая суммируемая денежная колонка.
 ReportColumn? reportLeadColumn(List<ReportColumn> cols) {
@@ -489,22 +1008,62 @@ ReportColumn _primary(List<ReportColumn> cols) {
   return cols.first;
 }
 
-/// Карточка строки отчёта (телефон): заголовок — главная колонка, справа —
-/// главная сумма, ниже — остальные колонки «подпись: значение».
+/// Карточка строки отчёта (телефон).
+///
+/// Без [summary] — прежняя: заголовок — главная колонка, справа — первая
+/// денежная сумма, ниже — все остальные колонки «подпись: значение»;
+/// нажатие — расшифровка.
+///
+/// С [summary] — компактная (макет Phone.dc.html): строка 1 — подпись строки
+/// и главная сумма отчёта (Manrope), строка 2 — не больше двух приглушённых
+/// цифр. Нажатие раскрывает карточку на месте до всех колонок (прежнее
+/// содержимое), и уже из раскрытой — «Операции строки» (расшифровка).
+/// Раньше нажатие сразу открывало расшифровку; теперь до неё на один шаг
+/// больше, зато список дней на телефоне снова читается.
 class ReportRowCard extends StatelessWidget {
   const ReportRowCard({
     super.key,
     required this.row,
     required this.columns,
     required this.onTap,
+    this.summary,
+    this.expanded = false,
+    this.onToggle,
+    this.todayIso,
   });
 
   final ReportRow row;
   final List<ReportColumn> columns;
+
+  /// Сегодня (ISO): карточка этого дня подписана «03.12.2026 · сегодня».
+  final String? todayIso;
+
+  /// Подпись карточки: у дня-сегодня — «· сегодня», как в макете телефона.
+  String _title(ReportColumn primary) {
+    final t = reportCellText(row, primary);
+    final today = todayIso;
+    if (today != null &&
+        primary.type == ReportValueType.date &&
+        row[primary.key] == today) {
+      return '$t · сегодня';
+    }
+    return t;
+  }
+
+  /// Расшифровка строки (операции или подробности).
   final void Function(ReportRow) onTap;
+
+  /// Сводка компактной карточки; `null` — прежняя карточка.
+  final ReportCardSummary? summary;
+
+  /// Компактная карточка раскрыта до всех колонок.
+  final bool expanded;
+  final VoidCallback? onToggle;
 
   @override
   Widget build(BuildContext context) {
+    final s = summary;
+    if (s != null) return _compact(context, s);
     final r = row;
     final primary = _primary(columns);
     final lead = reportLeadColumn(columns);
@@ -515,13 +1074,6 @@ class ReportRowCard extends StatelessWidget {
     final rest = <ReportColumn>[
       for (final c in columns)
         if (c != primary && (c != lead || !leadApplies) && r.applies(c.key)) c,
-    ];
-    final marks = <String>[
-      if (r.voided)
-        'погашено — не в итогах'
-            '${(r.voidReason ?? '').isEmpty ? '' : ': ${r.voidReason}'}',
-      for (final m in r.marks)
-        if (!m.startsWith('погашено')) m,
     ];
     final tappable = r.drill != null || r.details != null;
     final card = Container(
@@ -579,68 +1131,8 @@ class ReportRowCard extends StatelessWidget {
               style: TextStyle(fontSize: 11, color: context.fc.muted),
             ),
           if (rest.isNotEmpty) const SizedBox(height: 6),
-          for (final c in rest)
-            Padding(
-              padding: const EdgeInsets.only(top: 2),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Expanded(
-                    flex: 5,
-                    child: Text(
-                      c.label,
-                      style: TextStyle(fontSize: 12.5, color: context.fc.sub),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    flex: 6,
-                    child: Text(
-                      reportCellText(r, c, currency: true),
-                      textAlign: c.isNumeric ? TextAlign.end : TextAlign.start,
-                      style: _signedColor(
-                        r,
-                        c,
-                        _cellStyleOf(context).copyWith(
-                          fontSize: 12.5,
-                          color: r.voided ? context.fc.muted : context.fc.ink,
-                          decoration: strike,
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          if (marks.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.only(top: 6),
-              child: Wrap(
-                spacing: 6,
-                runSpacing: 4,
-                children: [
-                  for (final m in marks)
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 7,
-                        vertical: 2,
-                      ),
-                      decoration: BoxDecoration(
-                        color: r.voided ? context.fc.redBg : context.fc.amberBg,
-                        borderRadius: BorderRadius.circular(AppColors.rPill),
-                      ),
-                      child: Text(
-                        m,
-                        style: TextStyle(
-                          fontSize: 11,
-                          fontWeight: FontWeight.w700,
-                          color: r.voided ? AppColors.red : AppColors.amber,
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-            ),
+          ..._columnLines(context, rest),
+          ..._marks(context),
         ],
       ),
     );
@@ -654,6 +1146,247 @@ class ReportRowCard extends StatelessWidget {
           borderRadius: BorderRadius.circular(AppColors.rField),
           onTap: () => onTap(r),
           child: card,
+        ),
+      ),
+    );
+  }
+
+  /// Колонки строкой «подпись — значение» (прежнее содержимое карточки).
+  List<Widget> _columnLines(BuildContext context, List<ReportColumn> cols) {
+    final r = row;
+    final strike = r.voided ? TextDecoration.lineThrough : null;
+    return <Widget>[
+      for (final c in cols)
+        Padding(
+          padding: const EdgeInsets.only(top: 2),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                flex: 5,
+                child: Text(
+                  // Число уже несёт «сом» — в подписи он лишний: раньше
+                  // «Начислено, сом … 59 500 сом», и подпись переносилась.
+                  c.type == ReportValueType.money && c.label.endsWith(', сом')
+                      ? c.label.substring(0, c.label.length - ', сом'.length)
+                      : c.label,
+                  style: TextStyle(fontSize: 12.5, color: context.fc.sub),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                flex: 6,
+                child: Text(
+                  reportCellText(r, c, currency: true),
+                  textAlign: c.isNumeric ? TextAlign.end : TextAlign.start,
+                  style: _signedColor(
+                    context,
+                    r,
+                    c,
+                    _cellStyleOf(context).copyWith(
+                      fontSize: 12.5,
+                      color: r.voided ? context.fc.muted : context.fc.ink,
+                      decoration: strike,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+    ];
+  }
+
+  /// Пометки строки (погашено, данные неполные) — и в свёрнутой карточке:
+  /// погашенное должно быть видно сразу, а не после раскрытия.
+  List<Widget> _marks(BuildContext context) {
+    final r = row;
+    final marks = <String>[
+      if (r.voided)
+        'погашено — не в итогах'
+            '${(r.voidReason ?? '').isEmpty ? '' : ': ${r.voidReason}'}',
+      for (final m in r.marks)
+        if (!m.startsWith('погашено')) m,
+    ];
+    if (marks.isEmpty) return const <Widget>[];
+    return <Widget>[
+      Padding(
+        padding: const EdgeInsets.only(top: 6),
+        child: Wrap(
+          spacing: 6,
+          runSpacing: 4,
+          children: [
+            for (final m in marks)
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                decoration: BoxDecoration(
+                  color: r.voided ? context.fc.redBg : context.fc.amberBg,
+                  borderRadius: BorderRadius.circular(AppColors.rPill),
+                ),
+                child: Text(
+                  m,
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    // См. строку таблицы: текстовые ступени палитры, не
+                    // цвет значка (#E0962A на #FFF4E2 — 2,3:1).
+                    color: r.voided
+                        ? ChartPalette.of(context).badText
+                        : ChartPalette.of(context).warnText,
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    ];
+  }
+
+  Widget _compact(BuildContext context, ReportCardSummary s) {
+    final r = row;
+    final primary = _primary(columns);
+    final main = reportCardMainColumn(r, columns, s);
+    final figures = reportCardFigureTexts(r, columns, s);
+    final strike = r.voided ? TextDecoration.lineThrough : null;
+    final ink = r.voided ? context.fc.muted : context.fc.ink;
+    final tappable = r.drill != null || r.details != null;
+    final subStyle = ChartText.body(12, color: context.fc.sub, tabular: true);
+    final head = Padding(
+      padding: const EdgeInsets.fromLTRB(14, 12, 10, 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: Text(
+                  _title(primary),
+                  maxLines: expanded ? null : 2,
+                  overflow: expanded ? null : TextOverflow.ellipsis,
+                  style: ChartText.body(
+                    14,
+                    color: ink,
+                    weight: FontWeight.w700,
+                    tabular: true,
+                  ).copyWith(decoration: strike),
+                ),
+              ),
+              if (main != null) ...[
+                const SizedBox(width: 10),
+                Text(
+                  reportCardMainText(r, main, s),
+                  style: _signedColor(
+                    context,
+                    r,
+                    main,
+                    ChartText.number(15, color: ink),
+                  ).copyWith(decoration: strike),
+                ),
+              ],
+              const SizedBox(width: 2),
+              Icon(
+                expanded ? Icons.expand_less : Icons.expand_more,
+                size: 20,
+                color: context.fc.muted,
+              ),
+            ],
+          ),
+          if (figures.isNotEmpty) ...[
+            const SizedBox(height: 4),
+            Padding(
+              padding: const EdgeInsets.only(right: 22),
+              // Как в макете: первая цифра слева, вторая — у правого края,
+              // под главной суммой.
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Flexible(
+                    child: Text(
+                      figures.first,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: subStyle,
+                    ),
+                  ),
+                  if (figures.length > 1) ...[
+                    const SizedBox(width: 10),
+                    Flexible(
+                      child: Text(
+                        figures[1],
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        textAlign: TextAlign.end,
+                        style: subStyle,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ],
+          ..._marks(context),
+        ],
+      ),
+    );
+    final toggle = Semantics(
+      button: true,
+      label: r.voided ? 'Погашенная строка' : null,
+      hint: expanded ? 'Свернуть' : 'Показать все колонки',
+      child: InkWell(
+        borderRadius: BorderRadius.circular(AppColors.rField),
+        onTap: onToggle,
+        child: head,
+      ),
+    );
+    final rest = <ReportColumn>[
+      for (final c in columns)
+        if (c != primary && r.applies(c.key)) c,
+    ];
+    return Container(
+      clipBehavior: Clip.antiAlias,
+      decoration: BoxDecoration(
+        color: context.fc.surface,
+        borderRadius: BorderRadius.circular(AppColors.rField),
+        border: Border.all(
+          color: expanded ? context.fc.accent : context.fc.line,
+        ),
+      ),
+      child: Material(
+        color: Colors.transparent,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            toggle,
+            if (expanded) ...[
+              Divider(height: 1, color: context.fc.line2),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(14, 6, 14, 4),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: _columnLines(context, rest),
+                ),
+              ),
+              if (tappable)
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(8, 0, 8, 6),
+                    child: TextButton.icon(
+                      onPressed: () => onTap(r),
+                      icon: const Icon(Icons.chevron_right, size: 18),
+                      iconAlignment: IconAlignment.end,
+                      label: Text(
+                        r.drill != null ? 'Операции строки' : 'Подробнее',
+                      ),
+                    ),
+                  ),
+                )
+              else
+                const SizedBox(height: 8),
+            ],
+          ],
         ),
       ),
     );
@@ -716,7 +1449,7 @@ class ReportTotalsCard extends StatelessWidget {
                       fontWeight: FontWeight.w800,
                       fontSize: 13,
                       color: totals.isPartial(c.key)
-                          ? AppColors.amber
+                          ? ChartPalette.of(context).warnText
                           : context.fc.ink,
                     ),
                   ),
@@ -730,17 +1463,22 @@ class ReportTotalsCard extends StatelessWidget {
 }
 
 /// Телефон: строки карточками, группы — заголовками с подытогом.
-class ReportCardsView extends StatelessWidget {
+class ReportCardsView extends StatefulWidget {
   const ReportCardsView({
     super.key,
     required this.table,
     required this.onRowTap,
     this.header,
     this.empty,
+    this.summary,
+    this.todayIso,
   });
 
   final ReportTable table;
   final void Function(ReportRow) onRowTap;
+
+  /// Сегодня (ISO) — карточка этого дня подписана «· сегодня».
+  final String? todayIso;
 
   /// Шапка отчёта (фильтры, поиск, итоги) — прокручивается вместе со
   /// строками: на телефоне закреплённая шапка съела бы весь экран.
@@ -749,10 +1487,54 @@ class ReportCardsView extends StatelessWidget {
   /// Что показать вместо строк, когда их нет (с честной причиной).
   final Widget? empty;
 
+  /// Сводка компактных карточек ([reportCardSummaryFor]); `null` — прежние
+  /// карточки со всеми колонками.
+  final ReportCardSummary? summary;
+
+  @override
+  State<ReportCardsView> createState() => _ReportCardsViewState();
+}
+
+class _ReportCardsViewState extends State<ReportCardsView> {
+  // Раскрытые карточки — здесь, а не в самой карточке: список ленивый, и
+  // карточка, ушедшая за край экрана, иначе сворачивалась бы сама.
+  final Set<String> _open = <String>{};
+
+  /// Подсказка над карточками: что за сумма справа и что даёт нажатие.
+  String? _hint(ReportTable t, ReportCardSummary s) {
+    String? what = s.mainLabel;
+    if (what == null) {
+      for (final k in s.main) {
+        final c = _columnOf(t.columns, k);
+        if (c == null) continue;
+        what = reportCardMainLabel(c);
+        if (c.type == ReportValueType.money) what = '$what, сом';
+        break;
+      }
+    }
+    return what == null
+        ? 'нажмите строку — все колонки'
+        : 'справа — $what · нажмите строку — все колонки';
+  }
+
   @override
   Widget build(BuildContext context) {
-    final t = table;
-    final lines = empty == null ? t.lines : const <ReportLine>[];
+    final t = widget.table;
+    final s = widget.summary;
+    final header = widget.header;
+    final empty = widget.empty;
+    // Отчёт по дням без выбранной сортировки и группировки — от свежих
+    // дней к старым, как в макете телефона: раньше сверху стоял первый день
+    // периода, а сегодняшний — в самом низу ленты.
+    final primary = t.columns.where((c) => c.primary).firstOrNull;
+    final newestFirst =
+        t.view.sortKey == null &&
+        t.groupColumn == null &&
+        primary?.type == ReportValueType.date;
+    final lines = empty != null
+        ? const <ReportLine>[]
+        : (newestFirst ? t.lines.reversed.toList() : t.lines);
+    final hint = s == null || lines.isEmpty ? null : _hint(t, s);
     // Шапка и сообщение «ничего не найдено» — ОДНИМ элементом списка, шапка
     // всегда первым ребёнком колонки (поле поиска не теряет фокус). Раньше
     // сообщение было отдельным элементом: под высокой шапкой с плитками и
@@ -765,10 +1547,21 @@ class ReportCardsView extends StatelessWidget {
         if (header != null && index == 0) {
           return Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [header!, ?empty],
+            children: [
+              header,
+              ?empty,
+              if (hint != null)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(2, 0, 2, 8),
+                  child: Text(
+                    hint,
+                    style: ChartText.body(12, color: context.fc.sub),
+                  ),
+                ),
+            ],
           );
         }
-        if (empty != null && index == lead - 1) return empty!;
+        if (empty != null && index == lead - 1) return empty;
         final line = lines[index - lead];
         switch (line.kind) {
           case ReportLineKind.group:
@@ -796,12 +1589,20 @@ class ReportCardsView extends StatelessWidget {
                   : const SizedBox.shrink(),
             );
           case ReportLineKind.row:
+            final row = line.row!;
+            final open = _open.contains(row.id);
             return Padding(
               padding: const EdgeInsets.only(bottom: 8),
               child: ReportRowCard(
-                row: line.row!,
+                row: row,
                 columns: t.columns,
-                onTap: onRowTap,
+                onTap: widget.onRowTap,
+                summary: s,
+                todayIso: widget.todayIso,
+                expanded: open,
+                onToggle: () => setState(() {
+                  if (!_open.remove(row.id)) _open.add(row.id);
+                }),
               ),
             );
         }

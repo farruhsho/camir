@@ -77,8 +77,13 @@ String _fmt(num v, ReportValueType type) => type == ReportValueType.money
 /// ЗАЧЕМ ТАК, А НЕ «null, если хоть одно неизвестно». Итог таблицы
 /// складывает известное и помечает «не менее»; точка графика, обнулённая
 /// из-за одной неизвестной строки, выбросила бы известную часть, и сумма
-/// графика разошлась бы с «Итого». Неизвестность в этих отчётах приходит
-/// разделом целиком (графа «—» у всех строк), и это сказано пометкой.
+/// графика разошлась бы с «Итого».
+///
+/// Раньше здесь было сказано, что неизвестность приходит разделом целиком.
+/// Это больше не так: при усечённом разделе строка без найденных операций
+/// — «—», а её соседи известны (правило `_foundOr` определений). Сумма с
+/// такой строкой — нижняя граница: вызывающий обязан это сказать (клетка
+/// «Прочие» — [HeatValue.partial], стопка — «Всего не менее …»).
 num? _sum(Iterable<num?> values) {
   num s = 0;
   var known = 0, unknown = 0;
@@ -173,7 +178,20 @@ ReportChartProblem? _problemOf(
     // Строк нет, потому что раздел не загрузился, — это не «операций не
     // было»: пустая таблица при сбое читалась бы как спокойный период.
     if (!sectionsFailed(input.completeness, sections)) {
-      return ReportChartProblem(kind: ReportProblemKind.empty, title: empty);
+      // Строки спрятал отбор (кассир, вид, способ, услуга) — это не «за
+      // период операций нет». Раньше отбор «Кассир: k3» + «Возвраты» в
+      // отчёте «По клиникам» давал «За период операций нет», хотя возврат
+      // у другого кассира был. Разрез («view») — не отбор. Так же уже
+      // говорит `_emptyProblem` денежных отчётов.
+      final filtered = input.filters.entries.any(
+        (e) => e.key != 'view' && e.value != null,
+      );
+      return ReportChartProblem(
+        kind: ReportProblemKind.empty,
+        title: filtered
+            ? 'С выбранным отбором строк нет — графику нечего показать'
+            : empty,
+      );
     }
   } else if (!values.every((v) => v == null)) {
     return null;
@@ -305,7 +323,13 @@ CalendarSlot _extraDay(String iso) {
       running: false,
     );
   }
-  final cal = reportCalendar(DateRange(d, d), d, ReportTimeUnit.day);
+  // «Сегодня» — следующий день: день вне календаря периода (позже
+  // сегодня) не идёт и не должен подписываться «сегодня».
+  final cal = reportCalendar(
+    DateRange(d, d),
+    DateTime(d.year, d.month, d.day + 1),
+    ReportTimeUnit.day,
+  );
   return CalendarSlot(
     key: iso,
     axisLabel: cal.isEmpty ? iso : cal.first.axisLabel,
@@ -386,8 +410,10 @@ List<ColumnSlotSpec> _stackedCalendar({
             if (above.every((v) => v == null))
               const ReportTipLine('Не прочитано — это не ноль', strong: true)
             else ...[
+              // Часть стопки неизвестна (кассир без найденных операций при
+              // усечённом разделе) — «Всего» — нижняя граница.
               ReportTipLine(
-                'Всего ${total == null ? '—' : _fmt(total, type)}',
+                'Всего ${total == null ? '—' : '${above.contains(null) ? 'не менее ' : ''}${_fmt(total, type)}'}',
                 strong: true,
               ),
               for (var i = 0; i < keys.length; i++)
@@ -407,6 +433,15 @@ List<ColumnSlotSpec> _stackedCalendar({
 // ─────────────────────────────────────────────────────────────────────────────
 // 9–10. По врачам и по услугам
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// Разделы начислений в строках отчётов 9–10 — по отбору «Начисления»:
+/// при «Прямых продажах» счетов в строках нет, при «Счетах в долг» — продаж.
+Set<String> _accrualSections(ReportVisualInput input) =>
+    switch (input.filters['accrual']) {
+      'sale' => _pay,
+      'invoice' => const <String>{kSecInvoices},
+      _ => _payInv,
+    };
 
 /// Строка-остаток разреза: «Без исполнителя» / «Не разложено по прайсу».
 /// Ключ ledger — пустая строка, а id строки отчёта — `~unlinked`.
@@ -451,6 +486,23 @@ ReportVisual? _sliceVisual(ReportVisualInput input, {required bool byService}) {
     for (final r in rows)
       if (_unallocated(cross ? _pairOf(r.id).$1 : r.id)) cellNum(r, 'refunds'),
   ]);
+  // У скольких врачей (услуг) были возвраты — как в макете «Возвраты 8 300 ·
+  // по 3 врачам»: одна сумма не говорит, разовый это случай или массовый.
+  // Остатки («без исполнителя», «без разбивки») — не врачи и не услуги.
+  final withRefunds = <String>{
+    for (final r in rows)
+      if (!_residualKey(cross ? _pairOf(r.id).$1 : r.id) &&
+          (cellNum(r, 'refunds') ?? 0) > 0)
+        cross ? _pairOf(r.id).$1 : r.id,
+  }.length;
+  final refundsSub = <String>[
+    if (withRefunds > 0)
+      byService
+          ? 'по $withRefunds ${_plural(withRefunds, 'услуге', 'услугам', 'услугам')}'
+          : 'по $withRefunds ${_plural(withRefunds, 'врачу', 'врачам', 'врачам')}',
+    if (unallocated != null && unallocated > 0)
+      'в т. ч. без разбивки ${reportMoney(unallocated)}',
+  ];
 
   final _SliceChart chart = cross
       ? _sliceCross(input, rows, byService: byService)
@@ -483,9 +535,7 @@ ReportVisual? _sliceVisual(ReportVisualInput input, {required bool byService}) {
         _ref,
         sub:
             found ??
-            (unallocated != null && unallocated > 0
-                ? 'в т. ч. без разбивки ${reportMoney(unallocated)}'
-                : 'по дню возврата'),
+            (refundsSub.isEmpty ? 'по дню возврата' : refundsSub.join(' · ')),
       ),
       _tile(
         input,
@@ -577,8 +627,11 @@ _SliceChart _sliceRank(
   final byAccrued = entries('accrued');
   final byQty = entries('qty');
   final restWord = byService
-      ? 'строки без услуги из прайса и разница «сумма чека ≠ сумма строк»'
-      : 'строки чеков без врача и разница «сумма чека ≠ сумма строк»';
+      // Словами, а не знаком «≠»: его нет в шрифте Golos Text, и на экране
+      // он рисовался пустым квадратом.
+      ? 'строки без услуги из прайса и разница «сумма чека не равна сумме '
+            'строк»'
+      : 'строки чеков без врача и разница «сумма чека не равна сумме строк»';
   RankedResidualSpec residualOf(ReportRow r, String col) => _unallocated(r.id)
       ? RankedResidualSpec(
           label: cellText(r, 'name'),
@@ -596,7 +649,7 @@ _SliceChart _sliceRank(
           note: restWord,
           rowId: r.id,
         );
-  final accruedResidual = <RankedResidualSpec>[
+  final rawResidual = <RankedResidualSpec>[
     for (final r in rest) residualOf(r, 'accrued'),
   ];
 
@@ -604,9 +657,19 @@ _SliceChart _sliceRank(
   // остатком, входящим в итог, то есть «Итого» таблицы.
   final base = chartSumOf(<num?>[
     for (final e in byAccrued) e.value,
-    for (final r in accruedResidual)
+    for (final r in rawResidual)
       if (r.inTotal) r.value,
   ]).value;
+  // Продажи или счета (в отборе начислений) прочитаны не все — база
+  // нижняя граница: долей нет ни у полос, ни у остатка. Раньше полосы
+  // печатали «6 500 · 71 %», а колонка «Доля» таблицы — «—».
+  final sharesPartial = sectionsPartial(c, _accrualSections(input));
+  // Остаток («Не разложено по прайсу», «Без исполнителя») — с долей
+  // начисленного, как просит бриф «По услугам».
+  final accruedResidual = withResidualShares(
+    rawResidual,
+    (part) => sharesPartial ? null : _pct(part, base),
+  );
 
   // Группы ABC — из колонки отчёта, а не пересчётом.
   final abcOf = <String, ReportText>{
@@ -654,7 +717,9 @@ _SliceChart _sliceRank(
   final accrued = ReportChartVariant(
     label: 'Сумма',
     title: byService ? 'Начислено по услугам' : 'Рейтинг врачей',
-    subtitle: 'начислено, сом · доля от всего · нажмите строку — операции',
+    subtitle: sharesPartial
+        ? 'начислено, сом · нажмите строку — операции'
+        : 'начислено, сом · доля от всего · нажмите строку — операции',
     spec: RankedSpec(
       seriesKey: 'accrued',
       seriesLabel: 'Начислено',
@@ -663,6 +728,7 @@ _SliceChart _sliceRank(
       dividers: dividers,
       residual: accruedResidual,
       topN: byService ? 10 : 8,
+      sharesPartial: sharesPartial,
     ),
     problem: main.isEmpty && rest.isEmpty
         ? _problemOf(
@@ -682,11 +748,13 @@ _SliceChart _sliceRank(
                 )
               : null),
     notes: notes,
-    footer:
-        'Группа ABC — вклад ${byService ? 'услуги' : 'исполнителя'} '
-        'нарастающим итогом: A — первые 80 %, B — следующие 15 %, C — '
-        'остальное; остатки в группы не входят. Доли — от всего '
-        'начисленного.',
+    // Неполные данные — групп ABC и долей нет: и пояснение к ним не нужно.
+    footer: sharesPartial
+        ? null
+        : 'Группа ABC — вклад ${byService ? 'услуги' : 'исполнителя'} '
+              'нарастающим итогом: A — первые 80 %, B — следующие 15 %, C — '
+              'остальное; остатки в группы не входят. Доли — от всего '
+              'начисленного.',
   );
 
   // Количество при сбое продаж или счетов — неизвестно, как и начисленное:
@@ -696,11 +764,14 @@ _SliceChart _sliceRank(
   final qty = ReportChartVariant(
     label: 'Кол-во',
     title: byService ? 'Оказано услуг' : 'Услуг по врачам',
-    subtitle: 'штук · доля от всех услуг · нажмите строку — операции',
+    subtitle: sharesPartial
+        ? 'штук · нажмите строку — операции'
+        : 'штук · доля от всех услуг · нажмите строку — операции',
     spec: RankedSpec(
       seriesKey: 'qty',
       seriesLabel: 'Услуг',
       tone: ChartTone.accrued,
+      sharesPartial: sharesPartial,
       items: byQty,
       residual: <RankedResidualSpec>[
         for (final r in rest)
@@ -814,6 +885,11 @@ _SliceChart _sliceCross(
 
   HeatSpec heat(String col, ReportValueType type) => HeatSpec(
     seriesKey: col,
+    // Начисления прочитаны не все — сумма карты «не менее», как «Итого».
+    sectionPartial: sectionsPartial(
+      input.completeness,
+      _accrualSections(input),
+    ),
     rows: <String>[for (final g in rowGroups) g.$1],
     columns: <String>[for (final g in colGroups) g.$1],
     valueType: type,
@@ -828,9 +904,45 @@ _SliceChart _sliceCross(
                     if (byPair[(m, o)] != null) byPair[(m, o)]!,
               ];
               if (hit.isEmpty) return null;
+              // Подсказка — из ячеек строк клетки: начислено и количество —
+              // суммой, как подытог таблицы; средняя цена — только у клетки
+              // из одной пары и только из её колонки «Средняя цена» (у
+              // группы «Прочие» её пришлось бы считать формулой графика).
+              final acc = _sum(<num?>[
+                for (final r in hit) cellNum(r, 'accrued'),
+              ]);
+              final qty = _sum(<num?>[for (final r in hit) cellNum(r, 'qty')]);
+              final one = hit.length == 1 ? hit.first : null;
+              final value = _sum(<num?>[for (final r in hit) cellNum(r, col)]);
+              // Клетка «Прочие» из известной и неизвестной пары — нижняя
+              // граница. Раньше она складывала известное и стояла точным
+              // числом («Прочие (2)» = 100 при «Итого» «не менее 7 100»).
+              bool mixed(String k) =>
+                  hit.any((r) => cellNum(r, k) == null) &&
+                  hit.any((r) => cellNum(r, k) != null);
+              final accLow = mixed('accrued') ? 'не менее ' : '';
+              final qtyLow = mixed('qty') ? 'не менее ' : '';
               return HeatValue(
-                _sum(<num?>[for (final r in hit) cellNum(r, col)]),
-                rowId: hit.length == 1 ? hit.first.id : null,
+                value,
+                rowId: one?.id,
+                partial:
+                    value != null && hit.any((r) => cellNum(r, col) == null),
+                tip: <ReportTipLine>[
+                  ReportTipLine(
+                    'начислено $accLow${tipMoney(acc)}',
+                    strong: col == 'accrued',
+                  ),
+                  ReportTipLine(
+                    'услуг ${qty == null ? '—' : '$qtyLow${reportNumber(qty)}'}',
+                    strong: col == 'qty',
+                  ),
+                  if (one != null && one.applies('avg'))
+                    ReportTipLine(
+                      'средняя цена ${tipMoney(cellNum(one, 'avg'))}',
+                    ),
+                  if (one == null)
+                    ReportTipLine('строк таблицы: ${hit.length}'),
+                ],
               );
             }(),
         ],
@@ -1005,10 +1117,22 @@ ReportVisual? clinicsVisual(ReportVisualInput input) {
             : (single ? null : 'клиник: ${clinics.length}')),
   );
 
+  // Рейтинг — только когда в ПОКАЗАННЫХ строках две клиники и больше.
+  // Раньше «одна клиника» считалась по всем строкам отчёта: поиск,
+  // оставивший одну клинику, рисовал рейтинг из одной полосы. Строк нет
+  // вовсе — рейтинг остаётся: вместо него скажут «по запросу строк нет»
+  // или «не посчитано».
+  final named = <String>{
+    for (final r in rows)
+      if (!_noClinic(_clinicOf(r))) _clinicOf(r),
+  }.length;
   final charts = switch (view) {
     'method' => _clinicMethods(input, rows, present, single: single),
     'day' => _clinicDays(input, rows, present, single: single),
-    _ => single ? <ReportChart>[] : _clinicRank(input, rows, present),
+    _ =>
+      single || (rows.isNotEmpty && named < 2)
+          ? <ReportChart>[]
+          : _clinicRank(input, rows, present),
   };
   return ReportVisual(
     hero: hero,
@@ -1028,114 +1152,200 @@ List<ReportChartNote> _clinicNotes(ReportVisualInput input) =>
       ?_searchNote(input, 'строки'),
     ];
 
-/// Несколько клиник, разрез «По клиникам»: рейтинг по выбранной графе.
-/// Возвраты, расходы, результат и остаток — приглушённым текстом строки:
-/// результат может быть отрицательным, а остаток — уровень «на сейчас», и
-/// полосой рядом с оборотами он читался бы как ещё один оборот.
+/// Несколько клиник, разрез «По клиникам»: расходящиеся полосы на одной
+/// оси сом — поступило вправо, возвраты и расходы влево стопкой, точка —
+/// результат из своей колонки, остаток наличных — текстом у строки (уровень
+/// «на сейчас», полосой его не рисуют и не складывают). «Начислено» — своим
+/// вариантом-рейтингом: это не деньги кассы.
+///
+/// Раньше здесь были три рейтинга (по одной графе), а возвраты, расходы и
+/// результат — приглушённым текстом: клиника, которая много принесла, но
+/// много и потратила, выглядела лидером, пока не переключишь вариант. Бриф
+/// отчёта 11: полосы вправо и влево от нуля на одной оси, результат —
+/// точкой, остаток — текстом с пометкой, что остатки не складываются.
 List<ReportChart> _clinicRank(
   ReportVisualInput input,
   List<ReportRow> rows,
   List<_Measure> present,
 ) {
   final hasCash = input.data.column('cash') != null;
-  final shown = <_Measure>[
-    for (final m in present)
-      if (m.key == 'received' || m.key == 'accrued' || m.key == 'expenses') m,
-  ];
-  final measures = shown.isEmpty
-      ? <_Measure>[
-          for (final m in present)
-            if (m.key != 'result') m,
-        ].take(1).toList()
-      : shown;
-  if (measures.isEmpty) return const <ReportChart>[];
-
-  String? noteOf(ReportRow r, _Measure m) {
-    final parts = <String>[];
-    void add(String key, String word, {bool minus = false, bool sign = false}) {
-      if (key == m.key || !r.applies(key)) return;
-      final v = cellNum(r, key);
-      parts.add(
-        '$word ${v == null ? '—' : (minus && v > 0 ? '−${reportMoney(v)}' : reportMoney(v, signed: sign))}',
-      );
+  _Measure? find(String key) {
+    for (final m in present) {
+      if (m.key == key) return m;
     }
-
-    if (m.key != 'received') add('received', 'поступило');
-    add('refunds', 'возвраты', minus: true);
-    add('expenses', 'расходы', minus: true);
-    add('result', 'результат', sign: true);
-    if (hasCash && m.key == 'received') {
-      final cash = r['cash'];
-      parts.add(
-        'остаток наличных '
-        '${cash is num ? reportMoney(cash) : (input.ctx.cashOnHandApplies ? '—' : 'только для периода по сегодня')}',
-      );
-    }
-    return parts.isEmpty ? null : parts.join(' · ');
+    return null;
   }
 
+  final received = find('received');
+  final out = <_Measure>[?find('refunds'), ?find('expenses')];
+  final result = find('result');
+  final accrued = find('accrued');
   final notes = <ReportChartNote>[
     ..._clinicNotes(input),
     if (hasCash)
-      const ReportChartNote(
-        'Остаток наличных — у каждой клиники свой, в одно число не '
-        'складывается.',
+      ReportChartNote(
+        input.ctx.cashOnHandApplies
+            ? 'Остаток наличных — у каждой клиники свой, «на сейчас»: в одно '
+                  'число не складывается и полосой не рисуется.'
+            : 'Остаток наличных — только для периода по сегодня: у '
+                  'прошедшего периода его нет.',
         kind: ReportNoteKind.info,
       ),
   ];
-  return <ReportChart>[
-    ReportChart(
-      id: 'clinics-rank',
-      variants: <ReportChartVariant>[
-        for (final m in measures)
-          () {
-            final items = _ranked(<RankedEntry>[
-              for (final r in rows)
-                if (!_noClinic(_clinicOf(r)))
-                  RankedEntry(
-                    label: cellText(r, 'name'),
-                    value: cellNum(r, m.key),
-                    rowId: r.id,
-                    note: noteOf(r, m),
-                  ),
-            ]);
-            return ReportChartVariant(
-              label: m.label,
-              title: '${m.label} по клиникам',
-              subtitle: 'сом · доля от всех клиник · нажмите строку — операции',
-              spec: RankedSpec(
-                seriesKey: m.key,
-                seriesLabel: m.label,
-                tone: m.tone,
-                items: items,
-                residual: <RankedResidualSpec>[
-                  for (final r in rows)
-                    if (_noClinic(_clinicOf(r)))
-                      RankedResidualSpec(
-                        label: cellText(r, 'name'),
-                        value: cellNum(r, m.key),
-                        note: 'операции без клиники',
-                        rowId: r.id,
-                      ),
-                ],
-              ),
-              problem: _problemOf(
-                input,
-                <num?>[for (final r in rows) cellNum(r, m.key)],
-                m.sections,
-                what: m.label,
-                empty: 'За период операций нет',
-              ),
-              notes: notes,
-            );
-          }(),
+
+  // Порядок строк — по убыванию поступлений; «Клиника не указана» — в
+  // конце: её деньги входят в «Итого», и без неё сумма полос разошлась бы
+  // с таблицей.
+  int byReceived(ReportRow a, ReportRow b) {
+    if (_noClinic(_clinicOf(a)) != _noClinic(_clinicOf(b))) {
+      return _noClinic(_clinicOf(a)) ? 1 : -1;
+    }
+    return compareReportValues(
+      received == null ? null : cellNum(a, 'received'),
+      received == null ? null : cellNum(b, 'received'),
+      ascending: false,
+    );
+  }
+
+  final sorted = List<ReportRow>.of(rows)..sort(byReceived);
+  final variants = <ReportChartVariant>[];
+  if (received != null && out.isNotEmpty) {
+    final spec = DivergingSpec(
+      rows: <DivergingRowSpec>[
+        for (final r in sorted)
+          DivergingRowSpec(
+            label: cellText(r, 'name'),
+            rowId: r.id,
+            right: <num?>[cellNum(r, 'received')],
+            left: <num?>[for (final m in out) cellNum(r, m.key)],
+            marker: result == null ? null : cellNum(r, 'result'),
+            figures: <DivergingFigureSpec>[
+              if (hasCash && input.ctx.cashOnHandApplies)
+                DivergingFigureSpec(
+                  'Остаток наличных',
+                  r['cash'] is num ? r['cash']! as num : null,
+                ),
+            ],
+          ),
       ],
-    ),
+      // Раздел графы прочитан не весь — сумма полос «не менее», как
+      // «Итого» таблицы.
+      right: <ReportSeries>[
+        ReportSeries(
+          'received',
+          'Поступило',
+          ChartTone.income,
+          partial: sectionsPartial(input.completeness, received.sections),
+        ),
+      ],
+      left: <ReportSeries>[
+        for (final m in out)
+          ReportSeries(
+            m.key,
+            m.label,
+            m.tone,
+            partial: sectionsPartial(input.completeness, m.sections),
+          ),
+      ],
+      marker: result == null
+          ? null
+          : const ReportSeries('result', 'Результат', ChartTone.result),
+    );
+    variants.add(
+      ReportChartVariant(
+        label: 'Деньги',
+        title: 'Поступило и ушло по клиникам',
+        subtitle:
+            'сом · поступило вправо, '
+            '${out.map((m) => m.label.toLowerCase()).join(' и ')} влево'
+            '${result == null ? '' : ', точка — результат'} · нажмите строку '
+            '— операции',
+        spec: spec,
+        problem: _problemOf(
+          input,
+          <num?>[
+            for (final r in rows) ...<num?>[
+              cellNum(r, 'received'),
+              for (final m in out) cellNum(r, m.key),
+            ],
+          ],
+          <String>{...received.sections, for (final m in out) ...m.sections},
+          what: 'Движение денег',
+          empty: 'За период операций нет',
+        ),
+        notes: notes,
+        footer:
+            'Одна ось у всех клиник: длины можно сравнивать.'
+            '${result == null ? '' : ' Результат — точка из своей колонки '
+                      'отчёта (поступило − возвраты − расходы), не разность '
+                      'полос.'}',
+      ),
+    );
+  }
+  // Начислено (и случай, когда отбор вида оставил одну сторону денег) —
+  // рейтингом по графе: одна сторона полосами расходиться не может.
+  final ranked = <_Measure>[
+    if (variants.isEmpty) ...<_Measure>[?received, ...out],
+    ?accrued,
   ];
+  for (final m in ranked) {
+    final items = _ranked(<RankedEntry>[
+      for (final r in rows)
+        if (!_noClinic(_clinicOf(r)))
+          RankedEntry(
+            label: cellText(r, 'name'),
+            value: cellNum(r, m.key),
+            rowId: r.id,
+          ),
+    ]);
+    variants.add(
+      ReportChartVariant(
+        label: m.label,
+        title: '${m.label} по клиникам',
+        subtitle: sectionsPartial(input.completeness, m.sections)
+            ? 'сом · нажмите строку — операции'
+            : 'сом · доля от всех клиник · нажмите строку — операции',
+        spec: RankedSpec(
+          seriesKey: m.key,
+          seriesLabel: m.label,
+          tone: m.tone,
+          items: items,
+          // Раздел графы прочитан не весь — доли от неполной суммы нет.
+          sharesPartial: sectionsPartial(input.completeness, m.sections),
+          residual: <RankedResidualSpec>[
+            for (final r in rows)
+              if (_noClinic(_clinicOf(r)))
+                RankedResidualSpec(
+                  label: cellText(r, 'name'),
+                  value: cellNum(r, m.key),
+                  note: 'операции без клиники',
+                  rowId: r.id,
+                ),
+          ],
+        ),
+        problem: _problemOf(
+          input,
+          <num?>[for (final r in rows) cellNum(r, m.key)],
+          m.sections,
+          what: m.label,
+          empty: 'За период операций нет',
+        ),
+        notes: _clinicNotes(input),
+      ),
+    );
+  }
+  if (variants.isEmpty) return const <ReportChart>[];
+  return <ReportChart>[ReportChart(id: 'clinics-rank', variants: variants)];
 }
 
 /// Разрез «Клиника × способ»: у одной клиники — полоса «целое из частей»
-/// по способам, у нескольких — тепловая карта клиника × способ.
+/// по способам, у нескольких — полоса на клинику из способов (наличные,
+/// карта, перевод — в постоянном порядке и своими цветами) на одной оси.
+///
+/// Раньше у нескольких клиник была тепловая карта клиника × способ: цвет
+/// клетки давал порядок величин, но сумму клиники и доли способов в ней
+/// приходилось складывать в уме. Бриф отчёта 11: «stacked horizontal bar
+/// per clinic, segments = methods in fixed order».
 List<ReportChart> _clinicMethods(
   ReportVisualInput input,
   List<ReportRow> rows,
@@ -1221,7 +1431,7 @@ List<ReportChart> _clinicMethods(
       ),
     ];
   }
-  // Несколько клиник: строки — клиники по убыванию графы, колонки —
+  // Несколько клиник: строки — клиники по убыванию графы, части —
   // способы в порядке кассы.
   final clinicLabel = <String, String>{};
   final methodLabels = <String, String>{};
@@ -1259,29 +1469,36 @@ List<ReportChart> _clinicMethods(
                 if (_noClinic(a) != _noClinic(b)) return _noClinic(a) ? 1 : -1;
                 return totals[b]!.compareTo(totals[a]!);
               });
+            // Пара «клиника × способ» без строки — ноль только при полном
+            // разделе графы, иначе неизвестно (штриховка, не ноль).
+            final zero = sectionsComplete(input.completeness, m.sections);
             return ReportChartVariant(
               label: m.label,
               title: '${m.label}: клиника × способ',
               subtitle:
-                  'сом · темнее — больше · пусто — операций не было · '
-                  'нажмите клетку — операции',
-              spec: HeatSpec(
-                seriesKey: m.key,
-                rows: <String>[for (final k in clinics) clinicLabel[k]!],
-                columns: <String>[
-                  for (final k in methodOrder) methodLabels[k]!,
-                ],
-                cells: <List<HeatValue?>>[
+                  'сом · части полосы — способы в постоянном порядке, одна '
+                  'ось у всех клиник',
+              spec: DivergingSpec(
+                rows: <DivergingRowSpec>[
                   for (final cl in clinics)
-                    <HeatValue?>[
-                      for (final me in methodOrder)
-                        byCell[(cl, me)] == null
-                            ? null
-                            : HeatValue(
-                                cellNum(byCell[(cl, me)]!, m.key),
-                                rowId: byCell[(cl, me)]!.id,
-                              ),
-                    ],
+                    DivergingRowSpec(
+                      label: clinicLabel[cl]!,
+                      right: <num?>[
+                        for (final me in methodOrder)
+                          byCell[(cl, me)] == null
+                              ? (zero ? 0 : null)
+                              : cellNum(byCell[(cl, me)]!, m.key),
+                      ],
+                    ),
+                ],
+                right: <ReportSeries>[
+                  for (final me in methodOrder)
+                    ReportSeries(
+                      me,
+                      methodLabels[me]!,
+                      methodTone(me),
+                      partial: sectionsPartial(input.completeness, m.sections),
+                    ),
                 ],
               ),
               problem: _problemOf(
@@ -1301,8 +1518,8 @@ List<ReportChart> _clinicMethods(
 }
 
 /// Разрез «Клиника × день»: у одной клиники — поступления над нулём,
-/// возвраты и расходы под нулём; у нескольких — поступления стопкой по
-/// клиникам (пять своим цветом, остальные — «Прочие»).
+/// возвраты и расходы под нулём; у нескольких — малые графики, по одному на
+/// клинику на общей шкале (пять своими графиками, остальные — «Прочие»).
 List<ReportChart> _clinicDays(
   ReportVisualInput input,
   List<ReportRow> rows,
@@ -1398,8 +1615,10 @@ List<ReportChart> _clinicDays(
             subtitle: 'сом · нажмите столбец — операции дня',
             spec: TimeColumnsSpec(
               unit: ReportTimeUnit.day,
-              above: <ReportSeries>[def(measure).series],
-              below: <ReportSeries>[for (final m in below) def(m).series],
+              above: <ReportSeries>[def(measure).seriesFor(input.completeness)],
+              below: <ReportSeries>[
+                for (final m in below) def(m).seriesFor(input.completeness),
+              ],
               slots: slots,
             ),
             problem: _timeProblem(input, slots, measure),
@@ -1415,6 +1634,15 @@ List<ReportChart> _clinicDays(
     ];
   }
 
+  // Несколько клиник: малые графики — по мини-графику на клинику, шкала у
+  // всех одна (и сказано словами). Значения — те же, что у прежней стопки:
+  // календарь и правила «ноль или неизвестно» из [_stackedCalendar], где у
+  // КАЖДОЙ клиники свой ряд (свёртку в «Прочие» делает представление).
+  //
+  // Раньше здесь была одна стопка по клиникам: динамику второй и третьей
+  // клиники приходилось читать по ломаной середине столбца, а маленькая
+  // клиника терялась верхним слоем. Бриф отчёта 11: small multiples, общая
+  // ось, первые пять и «Прочие».
   final totals = <String, num>{};
   final labels = <String, String>{};
   for (final r in rows) {
@@ -1426,6 +1654,7 @@ List<ReportChart> _clinicDays(
     totals: totals,
     labels: labels,
     unspecified: _noClinic,
+    top: totals.length,
   );
   final slots = _stackedCalendar(
     input: input,
@@ -1437,24 +1666,66 @@ List<ReportChart> _clinicDays(
     zeroWhenEmpty: sectionsComplete(c, measure.sections),
     type: ReportValueType.money,
   );
+  // Раздел графы прочитан не весь — известные дни панелей — нижние
+  // границы («не менее» в итоге панели и в сумме графика, как «Итого»).
+  final lowerBound = sectionsPartial(c, measure.sections);
+  final panels = <SmallPanelSpec>[
+    for (var i = 0; i < stack.series.length; i++)
+      SmallPanelSpec(
+        key: stack.series[i].key,
+        label: stack.series[i].label,
+        values: <num?>[for (final s in slots) s.above[i]],
+        partial: <int>{
+          if (lowerBound)
+            for (var j = 0; j < slots.length; j++)
+              if (slots[j].above[i] != null && slots[j].above[i]! > 0) j,
+        },
+      ),
+  ];
+  // По убыванию итога; «Клиника не указана» — последней (это не филиал).
+  num total(SmallPanelSpec p) => p.values.fold<num>(0, (a, v) => a + (v ?? 0));
+  final order = <SmallPanelSpec, int>{
+    for (var i = 0; i < panels.length; i++) panels[i]: i,
+  };
+  panels.sort((a, b) {
+    final x = (a.key == 'other' ? 1 : 0).compareTo(b.key == 'other' ? 1 : 0);
+    if (x != 0) return x;
+    final y = total(b).compareTo(total(a));
+    return y != 0 ? y : order[a]!.compareTo(order[b]!);
+  });
+  const topN = 5;
   return <ReportChart>[
     ReportChart(
       id: 'clinics-days',
       variants: <ReportChartVariant>[
         ReportChartVariant(
           label: measure.label,
-          title: '${measure.label} по дням и клиникам',
-          subtitle: 'сом · части столбца — клиники',
-          spec: TimeColumnsSpec(
-            unit: ReportTimeUnit.day,
-            above: stack.series,
-            slots: slots,
+          title: '${measure.label} по дням: каждая клиника',
+          subtitle: 'сом · график на клинику, шкала у всех одна',
+          spec: SmallMultiplesSpec(
+            seriesKey: measure.key,
+            tone: measure.tone,
+            slots: <CalendarSlot>[
+              for (final s in slots)
+                CalendarSlot(
+                  key: s.key,
+                  axisLabel: s.axisLabel,
+                  title: s.title,
+                  running: s.running,
+                ),
+            ],
+            panels: panels,
+            topN: topN,
           ),
           problem: _timeProblem(input, slots, measure),
           notes: notes,
+          // «Прочие» — только когда свёртка есть (хвост из одной панели не
+          // сворачивается): иначе подпись обещала бы то, чего нет на графике.
           footer:
-              '${_stackFooter(stack, 'клиникой')}День без операций — ноль; '
-              'день, который не загрузился, — штриховка и «—».',
+              '${panels.length > topN + 1 ? 'Первые пять клиник по сумме — своими '
+                        'графиками, остальные сложены в «Прочие». ' : ''}'
+              'День без операций — ноль; день, который не загрузился, — '
+              'штриховка, итог панели — «не менее».',
         ),
       ],
     ),
@@ -1501,17 +1772,25 @@ ReportChartProblem? _timeProblem(
 // 12. По кассирам
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Цвета изъятий и внесений — те же слоты, что у этих видов в полосе
-/// реестра (`_typeTone`). Раньше изъятия здесь были цвета «Сальдо» моста
-/// движения денег: одна сущность — два цвета в соседних отчётах, и цвет с
-/// чужим смыслом.
+/// Изъятия и внесения — перемещение, а не доход и не расход: в рейтинге
+/// они серой штриховкой «моста» ([_moveMeasure]), как в отчётах 3–4 и в
+/// полосе реестра. Тон у них — серый «Прочие»: заливкой он не рисуется.
+///
+/// Раньше изъятия были цвета «Сальдо» моста, потом — фиолетовыми (cat6),
+/// а cat6 — это «Карта» в отчёте 6 и «Результат» на «Обзоре» и в отчёте
+/// 11: одна сущность — два вида в соседних отчётах, один цвет — два смысла.
 const List<_Measure> _cashierMeasures = <_Measure>[
   _Measure('received', 'Поступило', ChartTone.income, _pay),
   _Measure('refunds', 'Возвраты', ChartTone.refunds, _ref),
   _Measure('expenses', 'Расходы', ChartTone.expense, _exp),
-  _Measure('withdrawals', 'Изъятия', ChartTone.cat4, <String>{kSecWithdrawals}),
-  _Measure('deposits', 'Внесения', ChartTone.cat5, <String>{kSecAdjustments}),
+  _Measure('withdrawals', 'Изъятия', ChartTone.other, <String>{
+    kSecWithdrawals,
+  }),
+  _Measure('deposits', 'Внесения', ChartTone.other, <String>{kSecAdjustments}),
 ];
+
+/// Графа-перемещение (изъятия, внесения) — штриховкой «моста».
+bool _moveMeasure(_Measure m) => m.key == 'withdrawals' || m.key == 'deposits';
 
 /// Сотрудник строки: в разрезах «× смена» и «× день» id —
 /// `сотрудник|ячейка` (у владельца — `клиника|сотрудник|ячейка`).
@@ -1563,11 +1842,17 @@ ReportVisual? cashiersVisual(ReportVisualInput input) {
       _tile(input, m.key, m.label, m.sections, sub: found),
   ];
 
+  // Рейтинг — только когда в ПОКАЗАННЫХ строках два названных сотрудника
+  // и больше. Раньше «один кассир» считался по всем строкам вместе с
+  // «Автор не указан»: кассир и операции без автора давали «двоих», и
+  // рисовалась полоса во всю ширину; поиск по имени — тоже. Строк нет
+  // вовсе — рейтинг остаётся: вместо него скажут «по запросу строк нет».
+  final named = rows.where((r) => !_noPerson(r.id)).length;
   final charts = switch (view) {
     'shift' => _cashierShifts(input, rows, measure),
     'day' => _cashierDays(input, rows, measure),
     _ =>
-      people.length <= 1
+      people.length <= 1 || (rows.isNotEmpty && named < 2)
           ? const <ReportChart>[]
           : _cashierRank(input, rows, measure),
   };
@@ -1655,12 +1940,17 @@ List<ReportChart> _cashierRank(
         ReportChartVariant(
           label: m.label,
           title: '${m.label} по кассирам',
-          subtitle: 'сом · доля от всех · нажмите строку — операции',
+          subtitle: sectionsPartial(input.completeness, m.sections)
+              ? 'сом · нажмите строку — операции'
+              : 'сом · доля от всех · нажмите строку — операции',
           spec: RankedSpec(
             seriesKey: m.key,
             seriesLabel: m.label,
             tone: m.tone,
             items: items,
+            // Раздел графы прочитан не весь — доли от неполной суммы нет.
+            sharesPartial: sectionsPartial(input.completeness, m.sections),
+            move: _moveMeasure(m),
             parts: split
                 ? <ReportSeries>[
                     ReportSeries('cash', 'Наличными', m.tone),
@@ -1806,7 +2096,11 @@ List<ReportChart> _cashierShifts(
               'сом · столбец — смена с операциями, части — кассиры'
               '${slots.length > 20 ? ' · ранние смены — левее, листайте' : ''}',
           spec: BucketColumnsSpec(
-            above: stack.series,
+            // Раздел графы прочитан не весь — столбцы «не менее».
+            above: <ReportSeries>[
+              for (final x in stack.series)
+                x.withPartial(sectionsPartial(input.completeness, m.sections)),
+            ],
             slots: slots,
             labelAll: false,
           ),
@@ -1861,7 +2155,11 @@ List<ReportChart> _cashierDays(
           subtitle: 'сом · части столбца — кассиры',
           spec: TimeColumnsSpec(
             unit: ReportTimeUnit.day,
-            above: stack.series,
+            // Раздел графы прочитан не весь — столбцы «не менее».
+            above: <ReportSeries>[
+              for (final x in stack.series)
+                x.withPartial(sectionsPartial(input.completeness, m.sections)),
+            ],
             slots: slots,
           ),
           problem: _timeProblem(input, slots, m),
@@ -1928,25 +2226,32 @@ Set<String> _sectionsOfType(LedgerOpType t) => switch (t) {
   LedgerOpType.correctionOut => const <String>{kSecAdjustments},
 };
 
-/// Смысловой цвет вида операции: деньги пришли — бирюза, начисление —
-/// синий, возврат — нейтральный, расход — терракота. Изъятия, внесения и
-/// корректировки — категориальные слоты, не занятые смысловыми цветами.
+/// Смысловой цвет вида операции — тот же, что у этого вида в отчётах 3–4:
+/// деньги пришли — бирюза, начисление — синий, возврат — нейтральный,
+/// расход — терракота, корректировки ОБОИХ знаков — пурпурный (cat4,
+/// «Корректировки» «моста» и «По дням»). Изъятия и внесения — перемещение:
+/// серой штриховкой ([_typeMove]), их тон заливкой не рисуется.
 ///
-/// Раньше обе корректировки были серыми «Прочие»: «Корректировка +» и
-/// «Корректировка −» стояли в полосе двумя одинаковыми частями подряд, с
-/// одинаковыми квадратами в легенде и того же цвета, что свёрнутый хвост.
+/// Раньше: обе корректировки были серыми «Прочие» (того же цвета, что
+/// свёрнутый хвост); потом изъятия стали фиолетовыми (cat6 — «Карта» и
+/// «Результат» в соседних отчётах), а «Корректировка −» — коричневой (cat7 —
+/// «Перевод»). Один цвет значил два смысла, а изъятие в реестре выглядело
+/// не так, как в отчётах 3–4. Две части одного смысла (корректировки «+» и
+/// «−», изъятия и внесения) различаются подписью строки под полосой.
 ChartTone _typeTone(LedgerOpType? t) => switch (t) {
   LedgerOpType.sale => ChartTone.income,
   LedgerOpType.debtPayment => ChartTone.debtPayments,
   LedgerOpType.invoice => ChartTone.accrued,
   LedgerOpType.refund => ChartTone.refunds,
   LedgerOpType.expense => ChartTone.expense,
-  LedgerOpType.withdrawal => ChartTone.cat4,
-  LedgerOpType.deposit => ChartTone.cat5,
-  LedgerOpType.correctionIn => ChartTone.cat6,
-  LedgerOpType.correctionOut => ChartTone.cat7,
+  LedgerOpType.withdrawal || LedgerOpType.deposit => ChartTone.other,
+  LedgerOpType.correctionIn || LedgerOpType.correctionOut => ChartTone.cat4,
   null => ChartTone.other,
 };
+
+/// Вид — перемещение: штриховка «моста», а не заливка.
+bool _typeMove(LedgerOpType? t) =>
+    t == LedgerOpType.withdrawal || t == LedgerOpType.deposit;
 
 /// Отчёт «Финансовые операции (реестр)»: журнал — большого графика нет.
 /// Полоса цифр из итогов таблицы, «погашено» отдельной плиткой (в итоги не
@@ -2040,8 +2345,10 @@ ReportVisual? registryVisual(ReportVisualInput input) {
       ),
     count,
     if (voided.isNotEmpty)
+      // Вне итогов — приглушённым чипом (бриф реестра), где он есть.
       ReportFigureSpec(
         label: 'Погашено',
+        muted: true,
         value: voidedSum == null ? null : chartSumOf(<num?>[voidedSum]).value,
         sub:
             '${voided.length} '
@@ -2073,6 +2380,7 @@ ReportVisual? registryVisual(ReportVisualInput input) {
             '$k — ${reportNumber(byLabel[k]!)}',
             byLabel[k],
             _typeTone(typeOf[k]),
+            move: _typeMove(typeOf[k]),
           ),
         if (tail.isNotEmpty)
           SegmentSpec(
@@ -2323,12 +2631,14 @@ ReportVisual? auditVisual(ReportVisualInput input) {
           ReportChartVariant(
             label: 'Сотрудники',
             title: 'Записи по сотрудникам',
-            subtitle: 'записей · доля от всех',
+            subtitle: truncated ? 'записей' : 'записей · доля от всех',
             spec: RankedSpec(
               seriesKey: 'entries',
               seriesLabel: 'Записей',
               tone: ChartTone.cat1,
               valueType: ReportValueType.number,
+              // Журнал прочитан не весь — доли от неполного счёта нет.
+              sharesPartial: truncated,
               items: _ranked(<RankedEntry>[
                 for (final k in named) RankedEntry(label: k, value: who[k]),
               ]),

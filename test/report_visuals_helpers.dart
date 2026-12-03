@@ -21,6 +21,8 @@ ReportVisualInput visualInputFor(
   String query = '',
   ReportContext? previous,
   ReportPreviousState? previousState,
+  // Как `PeriodSelection.previousLabel`: «название (даты)».
+  String previousLabel = 'прошлый период',
 }) {
   final values = effectiveFilterValues(def.filtersOf(ctx), filters);
   final data = def.build(ctx, values);
@@ -36,7 +38,7 @@ ReportVisualInput visualInputFor(
       table: buildReportTable(pd, ReportViewState(filters: filters)),
       range: previous.range,
       completeness: previous.completeness,
-      label: 'прошлый период',
+      label: previousLabel,
       versus: 'к прошлому',
     );
   }

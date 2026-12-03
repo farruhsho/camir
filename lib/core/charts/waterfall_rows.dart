@@ -2,7 +2,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
-import 'chart_hatch.dart';
+import 'chart_card.dart' show paintMoveHatch, paintUnknownHatch;
 import 'chart_palette.dart';
 import 'chart_text.dart';
 
@@ -14,9 +14,19 @@ enum WaterfallKind {
   /// Ушло (возвраты, расходы): шаг влево.
   outflow,
 
-  /// Перемещение (изъятия, внесения, корректировки): со знаком, серой
-  /// штриховкой — не доход и не расход.
+  /// Перемещение (изъятия, внесения): со знаком, серой штриховкой — не
+  /// доход и не расход.
   move,
+
+  /// Изменение со знаком СПЛОШНОЙ полосой своего цвета (корректировка
+  /// остатка «найдена купюра +50»): «+» — шаг вправо, «−» — влево, сумма
+  /// подписана со знаком, как в таблице.
+  ///
+  /// ЗАЧЕМ. Корректировка — не перемещение (деньги в кассе действительно
+  /// изменились), поэтому серая штриховка ей не годится. Отчёт рисовал её
+  /// видом [inflow] — шаг шёл верно, но «+1 000» подписывалось «1 000», а
+  /// таблица под графиком писала «+1 000».
+  signed,
 
   /// Итог (сальдо): от нуля до своего значения.
   saldo,
@@ -61,6 +71,7 @@ class WaterfallStep {
       case WaterfallKind.outflow:
         acc -= v;
       case WaterfallKind.move:
+      case WaterfallKind.signed:
         acc += v;
       case WaterfallKind.saldo:
         lo = math.min(lo, v);
@@ -126,6 +137,7 @@ class WaterfallRows extends StatelessWidget {
             to = frac(acc).toDouble();
             text = v == 0 ? format(0) : '−${format(v)}';
           case WaterfallKind.move:
+          case WaterfallKind.signed:
             from = frac(acc).toDouble();
             acc += v;
             to = frac(acc).toDouble();
@@ -145,7 +157,7 @@ class WaterfallRows extends StatelessWidget {
           switch (s.kind) {
             WaterfallKind.inflow => p.income,
             WaterfallKind.outflow => p.expense,
-            WaterfallKind.move => p.muted,
+            WaterfallKind.move || WaterfallKind.signed => p.muted,
             WaterfallKind.saldo => p.saldo,
           };
       rows.add(_row(p, s, text, from, to, color, unknown: from == null));
@@ -252,16 +264,13 @@ class _StepPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     final p = palette;
     if (from == null || to == null) {
-      paintHatch(
+      paintUnknownHatch(
         canvas,
         RRect.fromRectAndRadius(
           Rect.fromLTWH(0, 2, math.min(28, size.width), size.height - 4),
           const Radius.circular(3),
         ),
-        background: p.unknownBg,
-        stripe: p.unknownStripe,
-        stripeWidth: 1.5,
-        border: p.unknownStripe,
+        p,
       );
       return;
     }
@@ -273,12 +282,10 @@ class _StepPainter extends CustomPainter {
       const Radius.circular(4),
     );
     if (move) {
-      paintHatch(
-        canvas,
-        rrect,
-        background: p.dark ? p.track : const Color(0xFFE4EAE7),
-        stripe: color,
-      );
+      // Та же штриховка, что у ряда-перемещения на столбцах и в легенде
+      // (`paintMoveHatch`): раньше здесь была своя копия с тем же фоном, и
+      // правка одной молча расходилась бы с другой.
+      paintMoveHatch(canvas, rrect, p, stripe: color);
     } else {
       canvas.drawRRect(rrect, Paint()..color = color);
     }

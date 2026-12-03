@@ -78,6 +78,7 @@ class _SlotFrame extends StatefulWidget {
     this.valueLabels = const <SlotLabel>[],
     this.tipOf,
     this.onTap,
+    this.focus,
   });
 
   final List<String> labels;
@@ -91,6 +92,10 @@ class _SlotFrame extends StatefulWidget {
   final ChartTip? Function(int index)? tipOf;
   final void Function(int index)? onTap;
 
+  /// Слот, который должен быть виден при открытии прокручиваемого графика;
+  /// `null` — открыть на последних слотах (самое свежее).
+  final int? focus;
+
   static const double topPad = 22;
   static const double axisBand = 24;
 
@@ -101,9 +106,47 @@ class _SlotFrame extends StatefulWidget {
 class _SlotFrameState extends State<_SlotFrame> {
   int? _hover;
 
+  // Прокрутка вбок — всегда со своим контроллером: по его сдвигу прячутся
+  // подписи оси, которые край окна резал бы пополам, а при заданном
+  // [_SlotFrame.focus] он же задаёт начальный сдвиг. Ключ меняется вместе с
+  // данными и шириной: новый Scrollable берёт новый начальный сдвиг (старое
+  // положение иначе перешло бы в новое).
+  ScrollController? _scroll;
+  String? _scrollKey;
+
+  ScrollController _controllerFor(String key, double offset) {
+    if (_scroll == null || _scrollKey != key) {
+      final old = _scroll;
+      // Старый контроллер ещё прикреплён к уходящему Scrollable — снять его
+      // можно только после кадра.
+      if (old != null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) => old.dispose());
+      }
+      _scroll = ScrollController(initialScrollOffset: offset);
+      _scrollKey = key;
+    }
+    return _scroll!;
+  }
+
+  @override
+  void dispose() {
+    _scroll?.dispose();
+    super.dispose();
+  }
+
+  /// Сдвиг прокрутки (от правого края: она развёрнута), при котором слот
+  /// [i] виден с запасом слева на подпись; 0 — если он виден и так.
+  double _offsetFor(int i, SlotGeometry geo, double viewW) {
+    final maxOffset = math.max(0.0, geo.width - viewW);
+    final margin = math.max(geo.slot, 48.0);
+    return (geo.width - viewW - geo.x(i) + margin).clamp(0.0, maxOffset);
+  }
+
   @override
   Widget build(BuildContext context) {
     final p = ChartPalette.of(context);
+    final base = DefaultTextStyle.of(context);
+    final scaler = MediaQuery.textScalerOf(context);
     return Semantics(
       container: true,
       label: widget.semanticLabel,
@@ -111,7 +154,20 @@ class _SlotFrameState extends State<_SlotFrame> {
         child: LayoutBuilder(
           builder: (context, c) {
             final narrow = c.maxWidth < 520;
-            final axisW = narrow ? 34.0 : 48.0;
+            // Подписи оси — стилем, слитым с DefaultTextStyle (им же
+            // рисуются), ширина полосы — по самой широкой подписи. Раньше
+            // постоянные 34/48 px: «−100 тыс» на телефоне не помещалась.
+            final tickStyle = base.style.merge(
+              ChartText.body(narrow ? 10 : 11, color: p.sub, tabular: true),
+            );
+            final axisW = axisGutterFor(
+              ticks: widget.scale.ticks,
+              style: tickStyle,
+              scaler: scaler,
+              axisFormat: widget.axisFormat,
+              textHeightBehavior: base.textHeightBehavior,
+            );
+            final tickH = chartTextSize(context, '0', tickStyle).height;
             final viewW = math.max(0.0, c.maxWidth - axisW);
             final n = widget.labels.length;
             final scroll = n * widget.minSlot > viewW;
@@ -136,40 +192,55 @@ class _SlotFrameState extends State<_SlotFrame> {
                     Positioned(
                       right: 6,
                       left: 0,
-                      top: _SlotFrame.topPad + geo.y(t) - 7,
+                      top: _SlotFrame.topPad + geo.y(t) - tickH / 2,
                       child: Text(
                         widget.axisFormat(t),
                         textAlign: TextAlign.right,
                         maxLines: 1,
                         softWrap: false,
                         overflow: TextOverflow.visible,
-                        style: ChartText.body(
-                          narrow ? 10 : 11,
-                          color: p.sub,
-                          tabular: true,
-                        ),
+                        style: tickStyle,
                       ),
                     ),
                 ],
               ),
             );
+            ScrollController? controller;
+            if (scroll) {
+              final f = widget.focus?.clamp(0, n - 1);
+              final key = '$n|$f|${viewW.round()}';
+              controller = _controllerFor(
+                key,
+                f == null ? 0 : _offsetFor(f, geo, viewW),
+              );
+            }
             final plot = SizedBox(
               width: contentW,
               height: widget.height,
-              child: _plot(context, p, geo, narrow),
+              child: _plot(
+                context,
+                p,
+                geo,
+                narrow,
+                tickStyle,
+                controller: controller,
+                window: scroll ? viewW : null,
+              ),
             );
             return Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 axis,
                 Expanded(
-                  child: scroll
-                      ? SingleChildScrollView(
+                  child: !scroll
+                      ? plot
+                      : SingleChildScrollView(
+                          key: ValueKey<String>(_scrollKey!),
+                          controller: controller,
                           scrollDirection: Axis.horizontal,
                           reverse: true,
                           child: plot,
-                        )
-                      : plot,
+                        ),
                 ),
               ],
             );
@@ -184,18 +255,21 @@ class _SlotFrameState extends State<_SlotFrame> {
     ChartPalette p,
     SlotGeometry geo,
     bool narrow,
-  ) {
+    TextStyle labelStyle, {
+    ScrollController? controller,
+    double? window,
+  }) {
     final n = widget.labels.length;
     const top = _SlotFrame.topPad;
-    final labelStyle = ChartText.body(
-      narrow ? 10 : 11,
-      color: p.sub,
-      tabular: true,
-    );
-    final longest = widget.labels.fold<int>(0, (m, l) => math.max(m, l.length));
-    final labelW = longest * (narrow ? 5.6 : 6.2) + 10;
+    // Ширина подписи оси X — замером (раньше — «символов × 5,6 px»).
+    var widest = 0.0;
+    for (final l in widget.labels) {
+      widest = math.max(widest, chartTextSize(context, l, labelStyle).width);
+    }
+    final labelW = widest + 10;
     final every = math.max(1, (labelW / math.max(geo.slot, 1)).ceil());
-    final xLabels = <Widget>[
+    // (подпись, левый и правый край её текста в координатах области).
+    final xLabels = <(Widget, double, double)>[
       for (var i = 0; i < n; i++)
         if ((n - 1 - i) % every == 0)
           () {
@@ -203,41 +277,76 @@ class _SlotFrameState extends State<_SlotFrame> {
             final left = (geo.x(i) - w / 2)
                 .clamp(0.0, math.max(0.0, geo.width - w))
                 .toDouble();
-            return Positioned(
-              left: left,
-              width: w,
-              top: top + geo.plotHeight + 6,
-              child: Text(
-                widget.labels[i],
-                textAlign: TextAlign.center,
-                maxLines: 1,
-                softWrap: false,
-                overflow: TextOverflow.clip,
-                style: labelStyle,
+            final tw = math.min(
+              w,
+              chartTextSize(context, widget.labels[i], labelStyle).width,
+            );
+            final inkL = left + (w - tw) / 2;
+            return (
+              Positioned(
+                left: left,
+                width: w,
+                top: top + geo.plotHeight + 6,
+                child: Text(
+                  widget.labels[i],
+                  textAlign: TextAlign.center,
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.clip,
+                  style: labelStyle,
+                ),
               ),
+              inkL,
+              inkL + tw,
             );
           }(),
     ];
-    final valueStyle = ChartText.body(
-      narrow ? 10.5 : 11,
-      color: p.ink,
-      weight: FontWeight.w700,
-      tabular: true,
+    // Подпись, которую край окна прокрутки резал бы пополам, не
+    // показывается (как у столбцов): раньше леденцы открывались на
+    // последних сменах, и первая видимая дата читалась обрубком «11».
+    final ctrl = controller;
+    final Widget axisLabels = (window == null || ctrl == null)
+        ? Stack(
+            clipBehavior: Clip.none,
+            children: [for (final l in xLabels) l.$1],
+          )
+        : AnimatedBuilder(
+            animation: ctrl,
+            builder: (context, _) {
+              final off = ctrl.hasClients
+                  ? ctrl.offset
+                  : ctrl.initialScrollOffset;
+              final visR = geo.width - off;
+              final visL = visR - window;
+              bool cut(double a, double b, double edge) =>
+                  a < edge - 0.5 && b > edge + 0.5;
+              return Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  for (final l in xLabels)
+                    if (!cut(l.$2, l.$3, visL) && !cut(l.$2, l.$3, visR)) l.$1,
+                ],
+              );
+            },
+          );
+    // Подписи чисел — тем же слитым стилем, которым рисуются: раньше замер
+    // шёл без DefaultTextStyle, и рамка выходила ниже настоящей подписи.
+    final valueStyle = DefaultTextStyle.of(context).style.merge(
+      ChartText.body(
+        narrow ? 10.5 : 11,
+        color: p.ink,
+        weight: FontWeight.w700,
+        tabular: true,
+      ),
     );
     final zeroY = geo.y(0);
     final placed = <Rect>[];
     final values = <Widget>[];
     for (final l in widget.valueLabels) {
-      final tp = TextPainter(
-        text: TextSpan(text: l.text, style: valueStyle),
-        textDirection: TextDirection.ltr,
-        textScaler: MediaQuery.textScalerOf(context),
-        maxLines: 1,
-      )..layout();
+      final size = chartTextSize(context, l.text, valueStyle);
       final iconW = l.icon == null ? 0.0 : 14.0;
-      final w = tp.width.ceilToDouble() + 1 + iconW;
-      final h = tp.height;
-      tp.dispose();
+      final w = size.width + iconW;
+      final h = size.height;
       final y = geo.y(l.value);
       final above = y <= zeroY;
       final left = (geo.x(l.index) - w / 2)
@@ -293,7 +402,7 @@ class _SlotFrameState extends State<_SlotFrame> {
           ),
         ),
         ...values,
-        ...xLabels,
+        Positioned.fill(child: axisLabels),
         Positioned.fill(
           child: MouseRegion(
             cursor: widget.onTap != null
@@ -527,24 +636,27 @@ class _LevelPainter extends CustomPainter {
       final to = d.to;
       if (to == null) {
         // Конец не посчитан: штриховка над началом и «—» — не ноль.
-        paintHatch(
+        paintUnknownHatch(
           canvas,
           RRect.fromRectAndRadius(
             Rect.fromLTWH(x - bar / 2, yFrom - 14, bar, 14),
             const Radius.circular(3),
           ),
-          background: p.unknownBg,
-          stripe: p.unknownStripe,
-          stripeWidth: 1.5,
-          border: p.unknownStripe,
+          p,
         );
       } else {
         final yTo = geo.y(to);
         var a = math.min(yFrom, yTo);
         var b = math.max(yFrom, yTo);
-        if (b - a < 2) {
-          a -= 1;
-          b += 1;
+        // Открытая смена — не тоньше 10 px: штриховку «Смена ещё открыта»
+        // на волоске в 2 px было не разглядеть (смена с остатком «как на
+        // начало» выглядела закрытой без движения). Закрытая — не тоньше
+        // 2 px, как раньше.
+        final minH = d.running ? 10.0 : 2.0;
+        if (b - a < minH) {
+          final c = (a + b) / 2;
+          a = c - minH / 2;
+          b = c + minH / 2;
         }
         final rrect = RRect.fromRectAndRadius(
           Rect.fromLTRB(x - bar / 2, a, x + bar / 2, b),
@@ -653,6 +765,10 @@ class LollipopChart extends StatelessWidget {
 
   /// Шкала с запасом 30 % за крайней точкой: под самой большой недостачей
   /// помещается её подпись, а не наезжает на даты оси.
+  ///
+  /// Делений — не больше шести ([columnScale], как у столбцов): при
+  /// недостаче −200 и излишке +150 шаг брался от одной стороны, и на 160 px
+  /// высоты вставало 11 делений — на телефоне «−250» и «−300» наезжали.
   static ChartScale scaleOf(List<LollipopDatum> data) {
     num lo = 0, hi = 0;
     for (final d in data) {
@@ -661,7 +777,16 @@ class LollipopChart extends StatelessWidget {
       lo = math.min(lo, v);
       hi = math.max(hi, v);
     }
-    return ChartScale.of(lo * 1.3, hi * 1.3);
+    return columnScale(lo * 1.3, hi * 1.3, maxTicks: 6);
+  }
+
+  /// Последняя тревожная точка (с известным значением); `null` — тревог нет.
+  static int? lastAlert(List<LollipopDatum> data) {
+    for (var i = data.length - 1; i >= 0; i--) {
+      final d = data[i];
+      if (d.alert && d.kind == LollipopKind.value && d.value != null) return i;
+    }
+    return null;
   }
 
   /// Подписываемые точки: все тревожные, если их не больше 12; иначе 5
@@ -696,6 +821,10 @@ class LollipopChart extends StatelessWidget {
       axisFormat: axisFormat,
       tipOf: tipOf,
       onTap: onTap,
+      // Открыть на последней тревожной смене. Раньше график открывался на
+      // последних сменах, и единственная смена с недостачей могла остаться
+      // за левым краем — а легенда обещала красную точку.
+      focus: lastAlert(data),
       valueLabels: <SlotLabel>[
         for (final i in labelled(data))
           SlotLabel(

@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 
 import 'chart_tone.dart';
@@ -28,12 +30,22 @@ class ChartHex {
   /// `#0F9D8F` (≈45 % к белому). В утверждённом списке отдельной строкой её
   /// нет: «счета в долг» — часть начисленного, как «оплата долгов» — часть
   /// поступившего.
+  ///
+  /// Проверено validate_palette.js: к «Начислено» ΔE 19,8 при обычном
+  /// зрении и 18,7 при дальтонизме, как ступень одного тона — проходит
+  /// (контраст к белому 2,08:1 ≥ 2). К линии прошлого периода `#A9B7B2` —
+  /// 6,8: НЕ проходит, но так же не проходит утверждённая пара `#7CCBBF` /
+  /// `#A9B7B2` (6,7), а голубой ступени, различимой и с «Начислено», и с
+  /// этой линией, нет (перебор по OKLCH). Решать — цветом линии прошлого
+  /// периода, он утверждён владельцем.
   static const Color accruedInvoices = Color(0xFF95B7DF);
   static const Color expense = Color(0xFFC8693B);
   static const Color result = Color(0xFF7B68C8);
 
   /// Сальдо в «мосте» — тёмная бирюза из утверждённого макета
-  /// `Cashflow.dc.html`.
+  /// `Cashflow.dc.html`. Проверено: к «Поступило» ΔE 24,4, к «Расходам»
+  /// 30,2, к «Перемещениям» 29,6, к «Возвратам» 20,6 (дальтонизм — не
+  /// меньше 13,9), контраст к белому 9,4:1.
   static const Color saldo = Color(0xFF0B4F47);
   static const Color transfer = Color(0xFFB07A2A);
   static const Color refunds = Color(0xFF6F817C);
@@ -45,6 +57,11 @@ class ChartHex {
 
   /// «Не загрузилось»: серая штриховка по белому с рамкой 1 px.
   static const Color unknownStripe = Color(0xFF8C9C97);
+
+  /// Фон штриховки «перемещение» (изъятия, внесения) — шаг «моста», ряд
+  /// столбцов и пункт легенды. Раньше `Color(0xFFE4EAE7)` стоял прямо в
+  /// `chartMoveBackground` — вне палитры, и тёмная тема его не знала.
+  static const Color moveBg = Color(0xFFE4EAE7);
 
   static const List<Color> categorical = <Color>[
     Color(0xFF0F9D8F),
@@ -93,6 +110,10 @@ class ChartHex {
 
 /// Тёмная тема: свои ступени тех же рядов, проверенные на тёмной карточке
 /// `#14201E`, а не автоматический переворот светлых.
+///
+/// Пары, которые встречаются на одном графике (части стопки, стороны нуля,
+/// точка и линия поверх столбцов), проверены validate_palette.js и
+/// сторожатся тестом `test/rv_kit_extra_test.dart` тем же расчётом.
 class ChartHexDark {
   const ChartHexDark._();
 
@@ -120,17 +141,47 @@ class ChartHexDark {
   static const Color expense = Color(0xFFD9824F);
   static const Color result = Color(0xFF9D8CE0);
   static const Color transfer = Color(0xFFC9923C);
-  static const Color saldo = Color(0xFF9FC4BC);
-  static const Color refunds = Color(0xFF8A9C97);
+
+  /// Сальдо (точка поверх столбцов прихода и расхода, конец «моста»).
+  /// Было `#9FC4BC`: к «Поступило» `#13B3A1` ΔE 12,9 при обычном зрении
+  /// (порог 15) и 7,5 при дейтанопии — точка сальдо на бирюзовом столбце
+  /// почти пропадала. Стало на ступень светлее и нейтральнее: к «Поступило»
+  /// 16,1 / 9,2, к «Расходам» 18,8 / 15,5, к «Возвратам» 22,9, контраст к
+  /// карточке 9,5:1.
+  static const Color saldo = Color(0xFFB5C7C3);
+
+  /// Возвраты (вниз от нуля, вплотную к «Поступило» через линию нуля и в
+  /// одной стопке с «Расходами» слева). Было `#8A9C97` той же светлоты, что
+  /// бирюза: к «Поступило» ΔE 10,0 при обычном зрении и 1,6 при дейтанопии
+  /// (один цвет), к «Начислено» 11,1, к «Расходам» 14,1. Стало темнее: к
+  /// «Поступило» 15,2 / 10,1, к «Начислено» 15,5 / 14,8, к «Расходам»
+  /// 16,9 / 10,0, контраст к карточке 4,0:1.
+  static const Color refunds = Color(0xFF767E7C);
+
+  /// Прошлый период — тонкая линия поверх столбцов. Проверен и оставлен:
+  /// к «Поступило» 19,4 / 16,7, к «Начислено» 20,4 / 19,7, к светлым
+  /// ступеням ниже — больше 30.
   static const Color previous = Color(0xFF5A6E69);
   static const Color other = Color(0xFF4F625D);
 
-  /// На тёмной карточке «светлая ступень» — та, что ближе к фону: она
-  /// так же отступает на второй план, как светлая на белом.
-  static Color get debtPayments => Color.lerp(income, surface, 0.42)!;
-  static Color get accruedInvoices => Color.lerp(accrued, surface, 0.42)!;
+  /// Светлая ступень «Поступило» (оплата долгов) и «Начислено» (счета в
+  /// долг) — СВЕТЛЕЕ основного цвета, как на белой карточке.
+  ///
+  /// Было: та же ступень к ФОНУ (`lerp(…, surface, 0.42)` = `#13756A` и
+  /// `#406B8F`). Она совпадала с линией прошлого периода `#5A6E69`, которая
+  /// идёт поверх тех же столбцов: ΔE 6,2 и 6,9 при обычном зрении (порог 15),
+  /// 0,8 при дейтанопии — линия исчезала на верхней части столбца. Тёмную
+  /// ступень развести с линией нельзя (перебор по OKLCH: подходящих нет,
+  /// кроме линии почти белого цвета). Светлая ступень проходит всё: к
+  /// основному 16,1 / 13,3 и 16,0 / 14,6, к прошлому периоду больше 30,
+  /// контраст к карточке выше 10:1 — и стопка выглядит как на белом:
+  /// сверху светлее.
+  static const Color debtPayments = Color(0xFF9BD9CE);
+  static const Color accruedInvoices = Color(0xFFAED0F2);
 
   /// Возраст долга на тёмном: старше — ярче (заметнее на тёмном фоне).
+  /// Проверено как порядковая шкала: светлота растёт с шагом ≥ 0,06, один
+  /// тон, ближняя к фону ступень — 2,77:1 (порог 2).
   static const List<Color> ordinal = <Color>[
     Color(0xFF1F6E64),
     Color(0xFF1A998B),
@@ -138,10 +189,16 @@ class ChartHexDark {
     Color(0xFF7ED8CC),
   ];
 
+  /// Тепловая шкала на тёмном: меньше — ближе к фону (у последовательной
+  /// шкалы «почти ноль» и должен уходить в фон; число в клетке есть всегда).
+  ///
+  /// Третья ступень была `#1F7D71`: светлый текст на ней — 4,3:1, меньше
+  /// 4,5:1 для мелкого текста. Стала на ступень темнее (`#16776C`, 4,7:1);
+  /// шаги светлоты по-прежнему ≥ 0,06.
   static const List<Color> heat = <Color>[
     Color(0xFF1B3B36),
     Color(0xFF1E5A52),
-    Color(0xFF1F7D71),
+    Color(0xFF16776C),
     Color(0xFF2FA494),
     Color(0xFF7ED8CC),
   ];
@@ -329,6 +386,10 @@ class ChartPalette {
   /// Дорожка под полосой рейтинга.
   final Color track;
 
+  /// Фон штриховки «перемещение»: [ChartHex.moveBg] в светлой теме,
+  /// дорожка — в тёмной.
+  Color get moveBg => dark ? track : ChartHex.moveBg;
+
   // Ряды по смыслу.
   final Color income;
   final Color debtPayments;
@@ -429,16 +490,44 @@ class ChartPalette {
     return heat[i];
   }
 
-  /// Текст поверх ступени тепловой шкалы [index]: на первых четырёх —
-  /// [heatTextLight], на последней, самой контрастной к фону, — [heatTextDark]
-  /// (белый в светлой теме, почти чёрный в тёмной).
-  Color heatText(int index) =>
-      index >= heat.length - 1 ? heatTextDark : heatTextLight;
+  /// Текст поверх ступени тепловой шкалы [index] — тот из двух
+  /// ([heatTextLight], [heatTextDark]), что контрастнее к этой ступени.
+  ///
+  /// Раньше правило было «последняя ступень — [heatTextDark], остальные —
+  /// [heatTextLight]». На белом это совпадает с выбором по контрасту (белый
+  /// текст только на `#0B6F64`), а на тёмном светлый текст стоял на
+  /// `#2FA494` с контрастом 2,7:1 — число в клетке не читалось.
+  Color heatText(int index) {
+    final bg = heat[index.clamp(0, heat.length - 1)];
+    return _contrast(heatTextLight, bg) >= _contrast(heatTextDark, bg)
+        ? heatTextLight
+        : heatTextDark;
+  }
 
-  /// Белый или почти чёрный текст внутри заливки [fill] — по её яркости.
-  Color onFill(Color fill) => fill.computeLuminance() > 0.42
-      ? (dark ? const Color(0xFF0B1413) : ChartHex.ink)
-      : const Color(0xFFFFFFFF);
+  static double _contrast(Color a, Color b) {
+    final la = a.computeLuminance(), lb = b.computeLuminance();
+    return (math.max(la, lb) + 0.05) / (math.min(la, lb) + 0.05);
+  }
+
+  /// Текст внутри заливки [fill].
+  ///
+  /// Тёмная тема — тот из белого и почти чёрного, что контрастнее к
+  /// заливке (как [heatText]). Раньше порог был по яркости (> 0,42 — тёмный
+  /// текст), и белые «50 %», «34 %» на светлых тёмных заливках способов
+  /// оплаты (#13B3A1, #9D8CE0, #C9923C) шли с контрастом 2,6–2,9:1.
+  ///
+  /// Светлая тема — как в утверждённых макетах (Methods, Overview): белый на
+  /// #0F9D8F/#7B68C8/#B07A2A, тёмный — только на очень светлых заливках.
+  Color onFill(Color fill) {
+    if (dark) {
+      const ink = Color(0xFF0B1413);
+      const white = Color(0xFFFFFFFF);
+      return _contrast(white, fill) >= _contrast(ink, fill) ? white : ink;
+    }
+    return fill.computeLuminance() > 0.42
+        ? ChartHex.ink
+        : const Color(0xFFFFFFFF);
+  }
 
   /// Карточка графика: белая (тёмная) поверхность, радиус 18, рамка и
   /// мягкая тень.

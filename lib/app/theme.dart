@@ -74,9 +74,22 @@ class KozTheme {
     final line = dark ? AppColors.darkLine : AppColors.line;
     final ink = dark ? AppColors.darkInk : AppColors.ink;
     final sub = dark ? AppColors.darkSub : AppColors.sub;
-    // Teal chip pair: subtle teal on dark, brand tint on light.
-    final chipBg = dark ? AppColors.darkCard2 : AppColors.tealBg;
-    final chipFg = dark ? AppColors.mintLight : AppColors.tealDark;
+    // Чипы — по утверждённому макету (.chip / .chip.on): невыбранный — белый
+    // (в тёмной — поверхность) с тонкой рамкой и основным текстом; выбранный
+    // — бирюзовая подложка #E8F6F3, рамка #0F9D8F, текст #0B7468 (5,1 : 1).
+    //
+    // Раньше выбранный чип заливался самой бирюзой #0F9D8F, а текст
+    // оставался тёмно-бирюзовым #0B7468 — 1,7 : 1, «30 дней» и «Сравнивать с
+    // прошлым периодом» на полосе периода почти не читались. Белый текст на
+    // #0F9D8F тоже не годится: 3,4 : 1 при нужных 4,5. В тёмной теме —
+    // те же ступени, что у «выбранного» в наборе графиков (ChartPalette
+    // chipOn*): подложка darkCard2, рамка tealLight, текст mintLight (7,9 : 1).
+    final chipBg = dark ? AppColors.darkCard : AppColors.card;
+    final chipFg = ink;
+    final chipOnBg = dark ? AppColors.darkCard2 : AppColors.tealBg;
+    final chipOnFg = dark ? AppColors.mintLight : AppColors.tealDark;
+    final chipOnLine = dark ? AppColors.tealLight : AppColors.accent;
+    final chipDisabledFg = dark ? AppColors.darkMuted : AppColors.muted;
 
     return ThemeData(
       useMaterial3: true,
@@ -96,10 +109,14 @@ class KozTheme {
         centerTitle: false,
         elevation: 0,
         scrolledUnderElevation: 0,
+        // Ось wght — вместе с весом: Manrope переменный, и без оси заголовок
+        // раздела («Финансы и аналитика») рисовался тонким (см.
+        // AppTypography).
         titleTextStyle: TextStyle(
           fontFamily: 'Manrope',
           color: ink,
           fontWeight: FontWeight.w800,
+          fontVariations: AppTypography.weight(FontWeight.w800),
           fontSize: 19,
         ),
       ),
@@ -133,10 +150,23 @@ class KozTheme {
       ),
       chipTheme: ChipThemeData(
         shape: const StadiumBorder(),
-        side: BorderSide.none,
+        side: WidgetStateBorderSide.resolveWith(
+          (states) => BorderSide(
+            color: states.contains(WidgetState.selected) ? chipOnLine : line,
+          ),
+        ),
         backgroundColor: chipBg,
-        selectedColor: AppColors.accent,
-        labelStyle: TextStyle(color: chipFg, fontWeight: FontWeight.w600),
+        selectedColor: chipOnBg,
+        checkmarkColor: chipOnFg,
+        labelStyle: TextStyle(
+          color: WidgetStateColor.resolveWith(
+            (states) => states.contains(WidgetState.disabled)
+                ? chipDisabledFg
+                : (states.contains(WidgetState.selected) ? chipOnFg : chipFg),
+          ),
+          fontWeight: FontWeight.w600,
+          fontVariations: AppTypography.weight(FontWeight.w600),
+        ),
       ),
       filledButtonTheme: FilledButtonThemeData(
         style: FilledButton.styleFrom(
@@ -147,7 +177,11 @@ class KozTheme {
           minimumSize: const Size(0, 48),
           backgroundColor: AppColors.accent,
           foregroundColor: Colors.white,
-          textStyle: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
+          textStyle: TextStyle(
+            fontWeight: FontWeight.w700,
+            fontVariations: AppTypography.weight(FontWeight.w700),
+            fontSize: 14,
+          ),
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(AppColors.rField),
           ),

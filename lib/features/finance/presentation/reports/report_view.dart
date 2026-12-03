@@ -313,10 +313,11 @@ class _ReportViewState extends ConsumerState<ReportView> {
                   summary: data.summary,
                   compact: compact,
                 ),
-              for (final ch in vis.charts) ...[
+              if (vis.charts.isNotEmpty) ...[
                 SizedBox(height: compact ? 12 : 18),
-                ReportChartView(
-                  chart: ch,
+                // Два графика не по времени на широком экране — рядом.
+                ReportChartsArea(
+                  charts: vis.charts,
                   prefs: _visualPrefs,
                   onPrefs: _setVisual,
                   compact: compact,
@@ -459,6 +460,9 @@ class _ReportViewState extends ConsumerState<ReportView> {
         // Один и тот же список и при строках, и при пустом результате:
         // иначе поиск, не нашедший ничего, перестраивал бы дерево, и поле
         // поиска теряло бы фокус посреди набора.
+        // Компактные карточки — у отчётов с наглядной частью: под графиком
+        // прежние карточки со всеми колонками делали страницу лентой.
+        final cardSummary = entry == null ? null : reportCardSummaryFor(def.id);
         return Column(
           children: [
             Expanded(
@@ -466,13 +470,17 @@ class _ReportViewState extends ConsumerState<ReportView> {
                 table: table,
                 onRowTap: _openRow,
                 empty: empty,
+                summary: cardSummary,
+                // Карточка сегодняшнего дня — «· сегодня», как в макете.
+                todayIso: ctx.todayIso,
                 header: Padding(
                   padding: const EdgeInsets.only(top: 12, bottom: 10),
                   child: top,
                 ),
               ),
             ),
-            if (empty == null && table.hasSummable) _PinnedTotals(table: table),
+            if (empty == null && table.hasSummable)
+              _PinnedTotals(table: table, summary: cardSummary),
           ],
         );
       },
@@ -1206,17 +1214,21 @@ class _FigureChip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final v = figure.value;
+    // Счёт по неполным данным — «не менее» у самого числа, а не только в
+    // подсказке.
+    final low = v != null && figure.partial ? 'не менее ' : '';
     final text = v == null
         ? 'не посчитано'
-        : switch (figure.type) {
-            ReportValueType.money => reportMoney(
-              v,
-              currency: true,
-              signed: figure.signed,
-            ),
-            ReportValueType.percent => '${reportNumber(v)} %',
-            _ => reportNumber(v),
-          };
+        : low +
+              switch (figure.type) {
+                ReportValueType.money => reportMoney(
+                  v,
+                  currency: true,
+                  signed: figure.signed,
+                ),
+                ReportValueType.percent => '${reportNumber(v)} %',
+                _ => reportNumber(v),
+              };
     return Tooltip(
       message: figure.hint ?? '',
       child: Container(
@@ -1399,89 +1411,191 @@ class _EmptyReport extends StatelessWidget {
 }
 
 /// Телефон: итог отчёта закреплён внизу — прокрутка длинного списка его не
-/// прячет.
+/// прячет. Нажатие — все итоги листом.
+///
+/// Со сводкой карточек ([summary]) — как в макете: слева «Итого (N)» и две
+/// цифры, справа крупно главная сумма отчёта (та же, что справа в
+/// карточках). Раньше здесь подряд шли первые три суммируемые колонки —
+/// у «Доходов» это «Начислено» и «из них счетами в долг», а чистых
+/// поступлений, ради которых отчёт открывают, в полосе не было вовсе.
 class _PinnedTotals extends StatelessWidget {
-  const _PinnedTotals({required this.table});
+  const _PinnedTotals({required this.table, this.summary});
 
   final ReportTable table;
+  final ReportCardSummary? summary;
+
+  void _sheet(BuildContext context) => showModalBottomSheet<void>(
+    context: context,
+    showDragHandle: true,
+    builder: (ctx) => SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+        child: ReportTotalsCard(
+          label: 'Итого (строк: ${table.totals.count})',
+          totals: table.totals,
+          columns: table.columns,
+          grand: true,
+        ),
+      ),
+    ),
+  );
 
   @override
   Widget build(BuildContext context) {
-    final sums = table.columns.where((c) => c.summable).toList();
+    final s = summary;
+    final main = s == null ? null : reportCardTotalColumn(table.columns, s);
     return Material(
+      key: const ValueKey<String>('report-pinned-totals'),
       elevation: 6,
       color: context.fc.accentBg,
       child: SafeArea(
         top: false,
         child: InkWell(
-          onTap: () => showModalBottomSheet<void>(
-            context: context,
-            showDragHandle: true,
-            builder: (ctx) => SafeArea(
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-                child: ReportTotalsCard(
-                  label: 'Итого (строк: ${table.totals.count})',
-                  totals: table.totals,
-                  columns: table.columns,
-                  grand: true,
-                ),
-              ),
-            ),
-          ),
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
-            child: Row(
+          onTap: () => _sheet(context),
+          child: s != null && main != null
+              ? _summary(context, s, main)
+              : _columns(context),
+        ),
+      ),
+    );
+  }
+
+  Widget _summary(
+    BuildContext context,
+    ReportCardSummary s,
+    ReportColumn main,
+  ) {
+    final t = table.totals;
+    final figures = reportCardTotalFigureTexts(t, table.columns, s);
+    final partial = t.isPartial(main.key);
+    return Container(
+      decoration: BoxDecoration(
+        border: Border(top: BorderSide(color: context.fc.accentFg, width: 1.5)),
+      ),
+      padding: const EdgeInsets.fromLTRB(16, 10, 8, 12),
+      child: Row(
+        children: [
+          Expanded(
+            flex: 5,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
               children: [
-                Expanded(
-                  child: SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    child: Row(
-                      children: [
-                        Text(
-                          'Итого (${table.totals.count})',
-                          style: TextStyle(
-                            fontWeight: FontWeight.w800,
-                            color: context.fc.accentFg,
-                          ),
-                        ),
-                        for (final c in sums.take(3)) ...[
-                          const SizedBox(width: 14),
-                          Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                c.label,
-                                style: TextStyle(
-                                  fontSize: 10.5,
-                                  color: context.fc.sub,
-                                ),
-                              ),
-                              Text(
-                                formatReportTotal(table.totals, c),
-                                style: TextStyle(
-                                  fontWeight: FontWeight.w800,
-                                  fontSize: 13,
-                                  color: table.totals.isPartial(c.key)
-                                      ? AppColors.amber
-                                      : context.fc.ink,
-                                  fontFeatures: const [
-                                    FontFeature.tabularFigures(),
-                                  ],
-                                ),
-                              ),
-                            ],
-                          ),
-                        ],
-                      ],
-                    ),
+                Text(
+                  'Итого (${t.count})',
+                  style: ChartText.body(
+                    12.5,
+                    color: context.fc.accentFg,
+                    weight: FontWeight.w700,
                   ),
                 ),
-                Icon(Icons.expand_less, color: context.fc.sub),
+                if (figures.isNotEmpty)
+                  Text(
+                    figures.join(' · '),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: ChartText.body(
+                      11.5,
+                      color: context.fc.sub,
+                      tabular: true,
+                    ),
+                  ),
               ],
             ),
           ),
-        ),
+          const SizedBox(width: 10),
+          // Правая часть — не шире своей доли: длинная подпись («начислено
+          // за вычетом возвратов») иначе выдавливала полосу за край экрана.
+          Flexible(
+            flex: 6,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                // «не менее» — вместе с цифрой: частичный итог без оговорки
+                // читался бы как полный.
+                FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: Alignment.centerRight,
+                  child: Text(
+                    formatReportTotal(t, main, currency: true),
+                    maxLines: 1,
+                    softWrap: false,
+                    style: ChartText.number(
+                      partial ? 16 : 20,
+                      color: partial ? AppColors.amber : context.fc.accentFg,
+                      tabular: false,
+                    ),
+                  ),
+                ),
+                Text(
+                  reportCardMainLabel(main),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.end,
+                  style: ChartText.body(10.5, color: context.fc.sub),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 4),
+          Icon(Icons.expand_less, color: context.fc.sub),
+        ],
+      ),
+    );
+  }
+
+  /// Прежняя полоса: первые три суммируемые колонки подряд.
+  Widget _columns(BuildContext context) {
+    final sums = table.columns.where((c) => c.summable).toList();
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
+      child: Row(
+        children: [
+          Expanded(
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  Text(
+                    'Итого (${table.totals.count})',
+                    style: TextStyle(
+                      fontWeight: FontWeight.w800,
+                      color: context.fc.accentFg,
+                    ),
+                  ),
+                  for (final c in sums.take(3)) ...[
+                    const SizedBox(width: 14),
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          c.label,
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            color: context.fc.sub,
+                          ),
+                        ),
+                        Text(
+                          formatReportTotal(table.totals, c),
+                          style: TextStyle(
+                            fontWeight: FontWeight.w800,
+                            fontSize: 13,
+                            color: table.totals.isPartial(c.key)
+                                ? AppColors.amber
+                                : context.fc.ink,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          Icon(Icons.expand_less, color: context.fc.sub),
+        ],
       ),
     );
   }

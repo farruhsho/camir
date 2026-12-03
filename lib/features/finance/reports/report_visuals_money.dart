@@ -16,7 +16,7 @@ import '../domain/finance_ledger.dart'
         kUnallocatedRefundKey,
         kUnlinkedKey;
 import 'report_definitions.dart'
-    show kFlowPartialMark, kShiftRecomputeUnknownMark;
+    show kFlowPartialMark, kReceivablePatientKey, kShiftRecomputeUnknownMark;
 import 'report_engine.dart';
 import 'report_visuals.dart';
 
@@ -77,11 +77,19 @@ ReportFigureSpec? _averageCheck(ReportVisualInput input) {
   final prev = input.previous == null
       ? null
       : find(input.previous!.data.summary);
+  final payPartial = sectionsPartial(input.completeness, _pay);
   return ReportFigureSpec(
     label: 'Средний чек',
     value: f.value,
-    partial: f.value != null && sectionsPartial(input.completeness, _pay),
-    sub: 'прямые продажи без оплат долга',
+    // Среднее «не менее» не бывает: по части платежей оно может сдвинуться
+    // в любую сторону. Раньше здесь стояло partial — и плитка писала «не
+    // менее 2 896», неправду о нижней границе. Теперь — само число и
+    // словами, что оно по неполным данным (подсказка определения).
+    sub: payPartial && f.hint != null
+        ? f.hint!
+        : 'прямые продажи без оплат долга',
+    // Целым сомом, как на «Обзоре»: «2 896,2» у среднего — ложная точность.
+    whole: true,
     scope: 'вся клиника, без отбора',
     hint: f.hint,
     delta: reportDelta(
@@ -171,9 +179,14 @@ ReportVisual _incomeTime(ReportVisualInput input, ReportTimeUnit unit) {
   );
 
   final prevWanted = unit == ReportTimeUnit.day;
+  // Подпись линии — название прошлого периода («Предыдущие 30 дней»), как
+  // в макете; раньше здесь стояло постоянное «Прошлый период».
   final prevLabel = input.previous == null || !prevWanted || input.searching
       ? null
-      : 'Прошлый период';
+      : previousLegendLabel(input.previous!);
+  final prevName = input.previous == null
+      ? 'прошлый период'
+      : previousPeriodName(input.previous!);
 
   List<ReportTipLine> receivedTip(ReportRow? row, CalendarSlot s, num? p) {
     if (row == null) {
@@ -184,7 +197,7 @@ ReportVisual _incomeTime(ReportVisualInput input, ReportTimeUnit unit) {
               : 'Не загрузилось — это не ноль',
           strong: true,
         ),
-        if (p != null) ReportTipLine('прошлый период: ${tipMoney(p)}'),
+        if (p != null) ReportTipLine('$prevName: ${tipMoney(p)}'),
       ];
     }
     final rec = cellNum(row, 'received');
@@ -203,7 +216,7 @@ ReportVisual _incomeTime(ReportVisualInput input, ReportTimeUnit unit) {
       ),
       ReportTipLine('платежей: ${cellText(row, 'checks')}'),
       if (s.running) const ReportTipLine('ещё идёт — цифра вырастет'),
-      if (p != null) ReportTipLine('прошлый период: ${tipMoney(p)}$pct'),
+      if (p != null) ReportTipLine('$prevName: ${tipMoney(p)}$pct'),
     ];
   }
 
@@ -216,7 +229,7 @@ ReportVisual _incomeTime(ReportVisualInput input, ReportTimeUnit unit) {
               : 'Не загрузилось — это не ноль',
           strong: true,
         ),
-        if (p != null) ReportTipLine('прошлый период: ${tipMoney(p)}'),
+        if (p != null) ReportTipLine('$prevName: ${tipMoney(p)}'),
       ];
     }
     final acc = cellNum(row, 'accrued');
@@ -227,7 +240,7 @@ ReportVisual _incomeTime(ReportVisualInput input, ReportTimeUnit unit) {
         'продажи ${tipMoney(minus(acc, inv))} · в долг ${tipMoney(inv)}',
       ),
       if (s.running) const ReportTipLine('ещё идёт — цифра вырастет'),
-      if (p != null) ReportTipLine('прошлый период: ${tipMoney(p)}'),
+      if (p != null) ReportTipLine('$prevName: ${tipMoney(p)}'),
     ];
   }
 
@@ -292,8 +305,11 @@ ReportVisual _incomeTime(ReportVisualInput input, ReportTimeUnit unit) {
         subtitle: subtitle,
         spec: TimeColumnsSpec(
           unit: unit,
-          above: <ReportSeries>[direct.series, debt.series],
-          below: <ReportSeries>[refunds.series],
+          above: <ReportSeries>[
+            direct.seriesFor(input.completeness),
+            debt.seriesFor(input.completeness),
+          ],
+          below: <ReportSeries>[refunds.seriesFor(input.completeness)],
           slots: receivedSlots,
           previousLabel: prevLabel,
         ),
@@ -315,7 +331,10 @@ ReportVisual _incomeTime(ReportVisualInput input, ReportTimeUnit unit) {
         subtitle: subtitle,
         spec: TimeColumnsSpec(
           unit: unit,
-          above: <ReportSeries>[sales.series, invoiced.series],
+          above: <ReportSeries>[
+            sales.seriesFor(input.completeness),
+            invoiced.seriesFor(input.completeness),
+          ],
           slots: accruedSlots,
           previousLabel: prevLabel,
         ),
@@ -340,6 +359,7 @@ ReportVisual _incomeTime(ReportVisualInput input, ReportTimeUnit unit) {
   final invTotal = total('invoiced', _inv);
   final hero = ReportFigureSpec(
     label: 'Чистые поступления',
+    period: reportPeriodShort(input.ctx.range),
     value: total('net', _payRef),
     partial: partial('net', _payRef),
     sub: found ?? 'поступило минус возвраты',
@@ -450,7 +470,7 @@ ReportVisual _incomeServices(ReportVisualInput input) {
           note: 'строки без услуги из прайса',
           rowId: r.id,
         );
-  final accruedResidual = <RankedResidualSpec>[
+  final rawResidual = <RankedResidualSpec>[
     for (final r in rest) residualOf(r, 'accrued'),
   ];
 
@@ -460,12 +480,17 @@ ReportVisual _incomeServices(ReportVisualInput input) {
   // начисленного», когда при крупном остатке давала меньше трети.
   final base = chartSumOf(<num?>[
     for (final e in byAccrued) e.value,
-    for (final r in accruedResidual)
+    for (final r in rawResidual)
       if (r.inTotal) r.value,
   ]).value;
-  String? pctOf(num part) => base > 0
+  // Продажи или счета прочитаны не все — база долей нижняя граница: доли
+  // не печатаются ни у полос, ни у остатка «· N % начисленного». Раньше
+  // полосы печатали «5 000 · 54 %», а колонка «Доля» таблицы — «—».
+  final sharesPartial = sectionsPartial(c, _payInv);
+  String? pctOf(num part) => !sharesPartial && base > 0
       ? '${reportNumber(double.parse((part / base * 100).toStringAsFixed(0)))} %'
       : null;
+  final accruedResidual = withResidualShares(rawResidual, pctOf);
 
   // Группы ABC — из колонки отчёта, а не пересчётом: разделитель перед
   // первой строкой каждой группы.
@@ -554,7 +579,9 @@ ReportVisual _incomeServices(ReportVisualInput input) {
       ReportChartVariant(
         label: 'По сумме',
         title: 'Начислено по услугам',
-        subtitle: 'сом · доля от начисленного · нажмите строку — операции',
+        subtitle: sharesPartial
+            ? 'сом · нажмите строку — операции'
+            : 'сом · доля от начисленного · нажмите строку — операции',
         spec: RankedSpec(
           seriesKey: 'accrued',
           seriesLabel: 'Начислено',
@@ -563,22 +590,27 @@ ReportVisual _incomeServices(ReportVisualInput input) {
           dividers: dividers,
           residual: accruedResidual,
           topN: 10,
+          sharesPartial: sharesPartial,
         ),
         problem: problemOf(byAccrued),
         notes: notes,
-        footer:
-            'Группа ABC — вклад услуги нарастающим итогом среди услуг прайса: '
-            'A — первые 80 %, B — следующие 15 %, C — остальное; «не '
-            'разложено» в группы не входит. Доли — от всего начисленного.',
+        // Неполные данные — групп ABC и долей нет: пояснение не нужно.
+        footer: sharesPartial
+            ? null
+            : 'Группа ABC — вклад услуги нарастающим итогом среди услуг '
+                  'прайса: A — первые 80 %, B — следующие 15 %, C — '
+                  'остальное; «не разложено» в группы не входит. Доли — от '
+                  'всего начисленного.',
       ),
       ReportChartVariant(
         label: 'По количеству',
         title: 'Оказано услуг',
-        subtitle: 'штук · доля от всех услуг',
+        subtitle: sharesPartial ? 'штук' : 'штук · доля от всех услуг',
         spec: RankedSpec(
           seriesKey: 'qty',
           seriesLabel: 'Количество',
           tone: ChartTone.accrued,
+          sharesPartial: sharesPartial,
           items: byQty,
           residual: <RankedResidualSpec>[
             for (final r in rest)
@@ -598,6 +630,7 @@ ReportVisual _incomeServices(ReportVisualInput input) {
   return ReportVisual(
     hero: ReportFigureSpec(
       label: 'Начислено по услугам',
+      period: reportPeriodShort(input.ctx.range),
       value: totalValue(t, 'accrued', c, _payInv),
       partial: totalPartial(t, 'accrued', c, _payInv),
       sub:
@@ -900,23 +933,50 @@ ReportVisual? expensesVisual(ReportVisualInput input) {
   final method = input.filters['method'];
 
   ReportChartNote? voidedNote;
+  // Сторнированное — плиткой рядом с итогом, из которого оно исключено
+  // (бриф: «Сторнировано: X сом — не в итогах»). Раньше оно было только
+  // пометкой на карточке графика: в списке, при свёрнутом графике и на
+  // телефоне его рядом с итогом не было.
+  ReportFigureSpec? voidedTile;
   if (list) {
     final voided = t.rows.where((r) => r.voided).toList();
     if (voided.isNotEmpty) {
+      final sum = _cellSum(voided, 'amount');
+      final vPartial = sum.partial || sectionsPartial(c, _exp);
+      voidedTile = ReportFigureSpec(
+        label: 'Сторнировано',
+        value: sum.orNull,
+        partial: vPartial,
+        muted: true,
+        sub:
+            '${_plural(voided.length, 'операция', 'операции', 'операций')} '
+            '— не в итогах',
+      );
       voidedNote = ReportChartNote(
         'Сторнировано: '
         '${_plural(voided.length, 'операция', 'операции', 'операций')} на '
-        '${reportMoney(_cellSum(voided, 'amount').value)} сом — не в итогах '
-        'и не на графике: деньги по ним не тратились.',
+        '${vPartial ? 'не менее ' : ''}${reportMoney(sum.value)} сом — не в '
+        'итогах и не на графике: деньги по ним не тратились.',
         kind: ReportNoteKind.info,
       );
     }
   } else {
     final v = t.totals['voided'];
+    // Расходы прочитаны не все — сторнированное тоже «не менее»: у статей,
+    // где сторно не нашлось среди прочитанного, ячейка «—». Раньше плитка и
+    // пометка показывали сумму прочитанного как точную.
+    final vPartial = t.totals.isPartial('voided') || sectionsPartial(c, _exp);
     if (v != null && v > 0) {
+      voidedTile = ReportFigureSpec(
+        label: 'Сторнировано',
+        value: v,
+        partial: vPartial,
+        muted: true,
+        sub: 'не в итогах — деньги не тратились',
+      );
       voidedNote = ReportChartNote(
-        'Сторнировано ${reportMoney(v)} сом — не в итогах и не на графике: '
-        'деньги по этим расходам не тратились.',
+        'Сторнировано ${vPartial ? 'не менее ' : ''}${reportMoney(v)} сом — '
+        'не в итогах и не на графике: деньги по этим расходам не тратились.',
         kind: ReportNoteKind.info,
       );
     }
@@ -958,7 +1018,7 @@ ReportVisual? expensesVisual(ReportVisualInput input) {
       delta: _deltaOf(input, 'amount', _exp, upIsGood: false),
     ),
     stats: list
-        ? <ReportFigureSpec>[count]
+        ? <ReportFigureSpec>[count, ?voidedTile]
         : <ReportFigureSpec>[
             ReportFigureSpec(
               label: 'Наличными',
@@ -973,6 +1033,7 @@ ReportVisual? expensesVisual(ReportVisualInput input) {
               sub: found ?? 'картой и переводом',
             ),
             count,
+            ?voidedTile,
           ],
     charts: charts,
   );
@@ -1043,11 +1104,15 @@ ReportChart? _expenseRanked(
         title: 'Расходы по статьям',
         subtitle: list
             ? 'сом · статьи показанных операций'
-            : 'сом · доля от всех расходов · нажмите строку — операции',
+            : (sectionsPartial(c, const <String>{kSecExpenses})
+                  ? 'сом · нажмите строку — операции'
+                  : 'сом · доля от всех расходов · нажмите строку — операции'),
         spec: RankedSpec(
           seriesKey: 'amount',
           seriesLabel: 'Расходы',
           tone: ChartTone.expense,
+          // Расходы прочитаны не все — доли от неполной суммы не печатать.
+          sharesPartial: sectionsPartial(c, const <String>{kSecExpenses}),
           items: items,
           parts: list
               ? const <ReportSeries>[]
@@ -1078,9 +1143,13 @@ ReportChart _expenseDays(ReportVisualInput input, List<ReportChartNote> extra) {
     valueOf: (r) => cellNum(r, 'amount'),
     sections: _exp,
   );
+  // Подпись линии — название прошлого периода, как у «Доходов».
   final prevLabel = input.previous == null || input.searching
       ? null
-      : 'Прошлый период';
+      : previousLegendLabel(input.previous!);
+  final prevName = input.previous == null
+      ? 'прошлый период'
+      : previousPeriodName(input.previous!);
   final slots = timeSlotsFromRows(
     input: input,
     unit: ReportTimeUnit.day,
@@ -1091,7 +1160,7 @@ ReportChart _expenseDays(ReportVisualInput input, List<ReportChartNote> extra) {
       if (row == null) {
         return <ReportTipLine>[
           _noRowsTip(c, _exp, s, what: 'Расходов'),
-          if (p != null) ReportTipLine('прошлый период: ${tipMoney(p)}'),
+          if (p != null) ReportTipLine('$prevName: ${tipMoney(p)}'),
         ];
       }
       return <ReportTipLine>[
@@ -1105,7 +1174,7 @@ ReportChart _expenseDays(ReportVisualInput input, List<ReportChartNote> extra) {
         ),
         ReportTipLine('операций: ${cellText(row, 'count')}'),
         if (s.running) const ReportTipLine('день ещё идёт'),
-        if (p != null) ReportTipLine('прошлый период: ${tipMoney(p)}'),
+        if (p != null) ReportTipLine('$prevName: ${tipMoney(p)}'),
       ];
     },
   );
@@ -1124,7 +1193,7 @@ ReportChart _expenseDays(ReportVisualInput input, List<ReportChartNote> extra) {
         subtitle: 'сом · нажмите столбец — операции этого дня',
         spec: TimeColumnsSpec(
           unit: ReportTimeUnit.day,
-          above: <ReportSeries>[amount.series],
+          above: <ReportSeries>[amount.seriesFor(input.completeness)],
           slots: slots,
           previousLabel: prevLabel,
         ),
@@ -1152,6 +1221,17 @@ ReportChart _expenseDays(ReportVisualInput input, List<ReportChartNote> extra) {
 // 3. Движение денежных средств и 4. Кассовый отчёт — общее
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Цвет корректировок остатка — один в «мосте» и на графике «По дням»: это
+/// не перемещение (серая штриховка), а настоящее изменение денег в кассе.
+const ChartTone _corrTone = ChartTone.cat4;
+
+/// Пояснение под графиком движения: что из шагов — перемещение, а что нет.
+/// Раньше подпись звала перемещением и корректировки («найдена купюра +50»),
+/// хотя деньги в кассе от неё действительно меняются.
+const String _corrFooter =
+    'корректировки — не перемещение: остаток в кассе действительно '
+    'изменился («найдена купюра +50»), «+» вверх, «−» вниз';
+
 const Set<String> _wd = <String>{kSecWithdrawals};
 const Set<String> _adj = <String>{kSecAdjustments};
 const Set<String> _flow = <String>{
@@ -1172,8 +1252,10 @@ ReportChartNote? _flowPartialNote(ReportVisualInput input) =>
     : null;
 
 /// Приход вверх и расход вниз от нуля по дням, точка — сальдо (движение)
-/// дня из СВОЕЙ колонки на той же шкале. Внесения и изъятия — серым
-/// («перемещение, не доход и не расход»), корректировки — по знаку.
+/// дня из СВОЕЙ колонки на той же шкале. Внесения и изъятия — серой
+/// штриховкой «моста» ([ReportSeries.move]: «перемещение, не доход и не
+/// расход»), корректировки — по знаку своим цветом [_corrTone], тем же, что
+/// в «мосте».
 ReportChart _flowDays(ReportVisualInput input, {required bool cashOnly}) {
   final c = input.completeness;
   final rows = input.liveRows.toList();
@@ -1184,10 +1266,15 @@ ReportChart _flowDays(ReportVisualInput input, {required bool cashOnly}) {
   });
   num? up(num? v) => v == null ? null : (v > 0 ? v : 0);
   num? down(num? v) => v == null ? null : (v < 0 ? -v : 0);
-  const move = 'Изъятия и внесения';
   final withW = has('withdrawals');
   final withD = has('deposits');
   final withC = has('corrections');
+  // Подпись — как пункт легенды «моста» того же отчёта и только о том, что
+  // есть в показанных строках. Раньше здесь стояло постоянное «Изъятия и
+  // внесения» сплошным серым «Прочие»: при одних изъятиях легенда обещала
+  // внесения, а «мост» рядом называл то же самое «Перемещения».
+  final move =
+      'Перемещения (${<String>[if (withW) 'изъятия', if (withD) 'внесения'].join(', ')})';
   final above = <TimeSeriesDef>[
     TimeSeriesDef(
       series: ReportSeries(
@@ -1200,13 +1287,13 @@ ReportChart _flowDays(ReportVisualInput input, {required bool cashOnly}) {
     ),
     if (withD)
       TimeSeriesDef(
-        series: const ReportSeries('deposits', move, ChartTone.other),
+        series: ReportSeries('deposits', move, ChartTone.other, move: true),
         valueOf: (r) => cellNum(r, 'deposits'),
         sections: _adj,
       ),
     if (withC)
       TimeSeriesDef(
-        series: const ReportSeries('corrUp', 'Корректировки', ChartTone.cat4),
+        series: const ReportSeries('corrUp', 'Корректировки', _corrTone),
         valueOf: (r) => up(cellNum(r, 'corrections')),
         sections: _adj,
       ),
@@ -1224,13 +1311,13 @@ ReportChart _flowDays(ReportVisualInput input, {required bool cashOnly}) {
     ),
     if (withW)
       TimeSeriesDef(
-        series: const ReportSeries('withdrawals', move, ChartTone.other),
+        series: ReportSeries('withdrawals', move, ChartTone.other, move: true),
         valueOf: (r) => cellNum(r, 'withdrawals'),
         sections: _wd,
       ),
     if (withC)
       TimeSeriesDef(
-        series: const ReportSeries('corrDown', 'Корректировки', ChartTone.cat4),
+        series: const ReportSeries('corrDown', 'Корректировки', _corrTone),
         valueOf: (r) => down(cellNum(r, 'corrections')),
         sections: _adj,
       ),
@@ -1301,8 +1388,12 @@ ReportChart _flowDays(ReportVisualInput input, {required bool cashOnly}) {
             '${saldoWord.toLowerCase()} дня · нажмите столбец — операции',
         spec: TimeColumnsSpec(
           unit: ReportTimeUnit.day,
-          above: <ReportSeries>[for (final d in above) d.series],
-          below: <ReportSeries>[for (final d in below) d.series],
+          above: <ReportSeries>[
+            for (final d in above) d.seriesFor(input.completeness),
+          ],
+          below: <ReportSeries>[
+            for (final d in below) d.seriesFor(input.completeness),
+          ],
           slots: slots,
           marker: ReportSeries('saldo', '$saldoWord дня', ChartTone.saldo),
         ),
@@ -1325,11 +1416,12 @@ ReportChart _flowDays(ReportVisualInput input, {required bool cashOnly}) {
         ],
         footer: cashOnly
             ? 'Только наличные. Изъятия и внесения — перемещение между '
-                  'ящиком и сейфом, не доход и не расход. Остаток на начало и '
+                  'ящиком и сейфом, не доход и не расход'
+                  '${withC ? '; $_corrFooter' : ''}. Остаток на начало и '
                   'конец дня не хранится — он есть у смен.'
-            : 'Изъятия и внесения — перемещение денег, не доход и не расход. '
-                  'Сальдо — из своей колонки отчёта; поправки закрытых смен в '
-                  'него не входят.',
+            : 'Изъятия и внесения — перемещение денег, не доход и не расход'
+                  '${withC ? '; $_corrFooter' : ''}. Сальдо — из своей '
+                  'колонки отчёта; поправки закрытых смен в него не входят.',
       ),
     ],
   );
@@ -1451,12 +1543,15 @@ ReportChart _cashflowBridges(ReportVisualInput input) {
               cellNum(r, 'deposits'),
               ReportWaterfallKind.move,
             ),
+          // Корректировка — не перемещение: свой вид со знаком и тот же цвет,
+          // что на графике «По дням» (раньше — серая штриховка перемещения).
           if (withC)
             WaterfallStepSpec(
               'corrections',
               'Корректировки',
               cellNum(r, 'corrections'),
-              ReportWaterfallKind.move,
+              ReportWaterfallKind.correction,
+              tone: _corrTone,
             ),
           // Сальдо — из своей колонки, а не накоплением шагов.
           WaterfallStepSpec(
@@ -1514,8 +1609,11 @@ ReportChart _cashflowBridges(ReportVisualInput input) {
         ],
         footer:
             'Изъятия и внесения — перемещение денег между ящиком и сейфом '
-            'или банком, не доход и не расход (серая штриховка). Сальдо — из '
-            'колонки отчёта.',
+            'или банком, не доход и не расход (серая штриховка).'
+            '${withC ? ' Корректировки — не перемещение: остаток в кассе '
+                      'действительно изменился («найдена купюра +50»), шаг '
+                      'со знаком своим цветом.' : ''}'
+            ' Сальдо — из колонки отчёта.',
       ),
     ],
   );
@@ -1577,7 +1675,11 @@ ReportChart _cashflowMethodDays(ReportVisualInput input) {
         subtitle: 'сом · слои — способы в постоянном порядке',
         spec: TimeColumnsSpec(
           unit: ReportTimeUnit.day,
-          above: <ReportSeries>[for (final s in series) s.series],
+          // Платежи прочитаны не все — столбцы «не менее».
+          above: <ReportSeries>[
+            for (final s in series)
+              s.series.withPartial(sectionsPartial(c, _pay)),
+          ],
           slots: slots,
         ),
         problem: problem,
@@ -2166,11 +2268,17 @@ ReportVisual? methodsVisual(ReportVisualInput input) {
               ? null
               : double.parse(share.toStringAsFixed(share >= 10 ? 0 : 1)),
           type: ReportValueType.percent,
+          // Доля по неполным платежам не посчитана (определение даёт
+          // «—»): по части платежей она может сдвинуться в любую сторону.
+          // Раньше рядом с «—» стояло только «· по неполным данным», и
+          // прочерк читался как «наличных не было».
           sub: cash == null
               ? null
-              : '${tipMoney(cellNum(cash, 'received'))}'
-                    '${input.searching ? ' · доля от всего периода' : ''}'
-                    '${payPartial ? ' · по неполным данным' : ''}',
+              : (share == null && payPartial
+                    ? 'не посчитано: платежи прочитаны не все'
+                    : '${tipMoney(cellNum(cash, 'received'))}'
+                          '${input.searching ? ' · доля от всего периода' : ''}'
+                          '${payPartial ? ' · по неполным данным' : ''}'),
         ),
       )
       ..add(
@@ -2317,11 +2425,16 @@ ReportChart? _methodBar(ReportVisualInput input) {
   );
 }
 
-/// Способ × вид операции: строка на способ, полоса «оплаты | оплаты
-/// долгов» (тон и его светлая ступень), возвраты и «чистыми» — числом под
-/// полосой. Раньше здесь были столбцы «оплаты вверх, возвраты вниз»: при
-/// возвратах в сотую долю поступлений нижняя часть была не видна вовсе, а
-/// три столбца на всю ширину карточки ничего не сравнивали.
+/// Способ × вид операции. Без отбора вида — расходящиеся полосы на одной
+/// оси: оплаты и оплаты долгов вправо (тон и его светлая ступень), возвраты
+/// влево, «чистыми» — текстом у строки; способы — в постоянном порядке
+/// кассы. С отбором вида — рейтинг способов по этому виду.
+///
+/// Раньше без отбора здесь был рейтинг «оплаты | оплаты долгов» с
+/// возвратами числом под полосой, а ещё раньше — столбцы «оплаты вверх,
+/// возвраты вниз»: при возвратах в сотую долю поступлений их не было видно
+/// ни там, ни там. Бриф отчёта 6: «Оплаты» + «Оплаты долгов» вправо,
+/// «Возвраты» влево от нуля, одна ось.
 ReportChart? _methodTypes(ReportVisualInput input) {
   final c = input.completeness;
   final type = input.filters['type'];
@@ -2332,6 +2445,8 @@ ReportChart? _methodTypes(ReportVisualInput input) {
   for (final r in input.liveRows) {
     (byMethod[methodOf(r)] ??= <ReportRow>[]).add(r);
   }
+  final methods = byMethod.keys.toList()
+    ..sort((a, b) => _methodIndex(a).compareTo(_methodIndex(b)));
   // Пары «способ × вид» без строки — ноль только при полном разделе.
   num? cell(String m, String kind, String col, Set<String> sections) {
     for (final r in byMethod[m]!) {
@@ -2340,33 +2455,104 @@ ReportChart? _methodTypes(ReportVisualInput input) {
     return sectionsComplete(c, sections) ? 0 : null;
   }
 
-  final items = <RankedEntry>[
-    for (final m in byMethod.keys)
-      () {
-        final rows = byMethod[m]!;
-        final value = _wholeOrNull(
-          _cellSum(rows, refundsOnly ? 'refunds' : 'received'),
-        );
-        final ref = both ? cell(m, 'refund', 'refunds', _ref) : null;
-        final net = both ? _wholeOrNull(_cellSum(rows, 'net')) : null;
-        return RankedEntry(
+  final notes = <ReportChartNote>[
+    ..._plainNotes(c, const <String, String>{
+      kSecPayments: 'оплаты',
+      kSecRefunds: 'возвраты',
+    }, failedEffect: 'показаны «—» штриховкой'),
+    ?_searchNote(input, 'строки'),
+  ];
+  if (both) {
+    final rows = <DivergingRowSpec>[
+      for (final m in methods)
+        DivergingRowSpec(
           label: _methodName(m),
-          value: value,
-          tone: methodTone(m) == ChartTone.unknownMethod
-              ? ChartTone.unknownMethod
-              : null,
-          parts: both
-              ? <num?>[
-                  cell(m, 'sale', 'received', _pay),
-                  cell(m, 'debtPayment', 'received', _pay),
-                ]
-              : const <num?>[],
-          note: both
-              ? 'возвраты ${ref == null ? '—' : (ref == 0 ? '0' : '−${reportMoney(ref)}')}'
-                    ' · чистыми ${net == null ? '—' : reportMoney(net, signed: true)}'
-              : null,
-        );
-      }(),
+          right: <num?>[
+            cell(m, 'sale', 'received', _pay),
+            cell(m, 'debtPayment', 'received', _pay),
+          ],
+          left: <num?>[cell(m, 'refund', 'refunds', _ref)],
+          figures: <DivergingFigureSpec>[
+            // «Чистыми» — сумма СВОЕЙ колонки строк способа, не разность
+            // полос: график своей денежной формулы не добавляет.
+            DivergingFigureSpec(
+              'чистыми',
+              _wholeOrNull(_cellSum(byMethod[m]!, 'net')),
+              signed: true,
+            ),
+          ],
+        ),
+    ];
+    ReportChartProblem? problem;
+    if (rows.isEmpty) {
+      problem = _emptyProblem(
+        input,
+        'За период поступлений и возвратов нет',
+        filtered: _filteredBy(input, const <String>['staff']),
+      );
+    } else if (rows.every(
+      (r) => r.right.every((v) => v == null) && r.left.every((v) => v == null),
+    )) {
+      problem = _failedProblem(c, _payRef, 'Поступления не посчитаны');
+    } else if (rows.length < 2) {
+      return null;
+    }
+    return ReportChart(
+      id: 'methods-type',
+      variants: <ReportChartVariant>[
+        ReportChartVariant(
+          label: 'По видам',
+          title: 'Способы по видам операций',
+          subtitle:
+              'сом · оплаты и оплаты долгов вправо, возвраты влево · порядок '
+              'способов всегда один',
+          spec: DivergingSpec(
+            rows: rows,
+            // Раздел прочитан не весь — сумма полос «не менее», как «Итого».
+            right: <ReportSeries>[
+              ReportSeries(
+                'sale',
+                'Оплаты',
+                ChartTone.income,
+                partial: sectionsPartial(c, _pay),
+              ),
+              ReportSeries(
+                'debt',
+                'Оплаты долгов',
+                ChartTone.debtPayments,
+                partial: sectionsPartial(c, _pay),
+              ),
+            ],
+            left: <ReportSeries>[
+              ReportSeries(
+                'refunds',
+                'Возвраты',
+                ChartTone.refunds,
+                partial: sectionsPartial(c, _ref),
+              ),
+            ],
+          ),
+          problem: problem,
+          notes: notes,
+          footer:
+              'Одна ось у всех способов: длины можно сравнивать. «Чистыми» — '
+              'из колонки отчёта; смешанная оплата разложена по способам.',
+        ),
+      ],
+    );
+  }
+
+  final items = <RankedEntry>[
+    for (final m in methods)
+      RankedEntry(
+        label: _methodName(m),
+        value: _wholeOrNull(
+          _cellSum(byMethod[m]!, refundsOnly ? 'refunds' : 'received'),
+        ),
+        tone: methodTone(m) == ChartTone.unknownMethod
+            ? ChartTone.unknownMethod
+            : null,
+      ),
   ];
   ReportChartProblem? problem;
   if (items.isEmpty) {
@@ -2387,30 +2573,22 @@ ReportChart? _methodTypes(ReportVisualInput input) {
         label: 'По видам',
         title: refundsOnly
             ? 'Возвраты по способам'
-            : 'Способы по видам операций',
-        subtitle: refundsOnly
-            ? 'сом · доля от всех возвратов'
-            : 'сом · оплаты и оплаты долгов, под полосой — возвраты',
+            : 'Способы: ${type == 'debt' ? 'оплаты долгов' : 'оплаты'}',
+        subtitle: sectionsPartial(c, refundsOnly ? _ref : _pay)
+            ? 'сом'
+            : (refundsOnly
+                  ? 'сом · доля от всех возвратов'
+                  : 'сом · доля от всех поступлений'),
         spec: RankedSpec(
           seriesKey: refundsOnly ? 'refunds' : 'received',
           seriesLabel: refundsOnly ? 'Возвраты' : 'Поступило',
           tone: refundsOnly ? ChartTone.refunds : ChartTone.income,
           items: _desc(items),
-          parts: both
-              ? const <ReportSeries>[
-                  ReportSeries('sale', 'Оплаты', ChartTone.income),
-                  ReportSeries('debt', 'Оплаты долгов', ChartTone.income),
-                ]
-              : const <ReportSeries>[],
+          // Раздел прочитан не весь — доли от неполной суммы не печатать.
+          sharesPartial: sectionsPartial(c, refundsOnly ? _ref : _pay),
         ),
         problem: problem,
-        notes: <ReportChartNote>[
-          ..._plainNotes(c, const <String, String>{
-            kSecPayments: 'оплаты',
-            kSecRefunds: 'возвраты',
-          }, failedEffect: 'показаны «—»'),
-          ?_searchNote(input, 'строки'),
-        ],
+        notes: notes,
       ),
     ],
   );
@@ -2517,7 +2695,11 @@ ReportChart _methodDays(ReportVisualInput input) {
         subtitle: 'сом · слои — способы в постоянном порядке',
         spec: TimeColumnsSpec(
           unit: ReportTimeUnit.day,
-          above: <ReportSeries>[for (final s in series) s.series],
+          // Платежи прочитаны не все — столбцы «не менее».
+          above: <ReportSeries>[
+            for (final s in series)
+              s.series.withPartial(sectionsPartial(c, _pay)),
+          ],
           slots: slots,
         ),
         problem: problem,
@@ -2602,7 +2784,11 @@ ReportVisual? refundsVisual(ReportVisualInput input) {
     if (kinds != null) variants.add(kinds);
     final days = _refundDayVariant(input);
     if (days != null) variants.add(days);
-    final staff = _refundStaffVariant(rows, notes);
+    final staff = _refundStaffVariant(
+      rows,
+      notes,
+      sharesPartial: sectionsPartial(input.completeness, _ref),
+    );
     if (staff != null) variants.add(staff);
   }
   return ReportVisual(
@@ -2720,8 +2906,14 @@ ReportChartVariant? _refundDayVariant(ReportVisualInput input) {
     subtitle: 'сом · по дню возврата, а не платежа',
     spec: TimeColumnsSpec(
       unit: ReportTimeUnit.day,
-      above: const <ReportSeries>[
-        ReportSeries('amount', 'Возвраты', ChartTone.refunds),
+      // Возвраты прочитаны не все — столбцы «не менее».
+      above: <ReportSeries>[
+        ReportSeries(
+          'amount',
+          'Возвраты',
+          ChartTone.refunds,
+          partial: sectionsPartial(input.completeness, _ref),
+        ),
       ],
       slots: slots,
     ),
@@ -2734,8 +2926,9 @@ ReportChartVariant? _refundDayVariant(ReportVisualInput input) {
 
 ReportChartVariant? _refundStaffVariant(
   List<ReportRow> rows,
-  List<ReportChartNote> notes,
-) {
+  List<ReportChartNote> notes, {
+  bool sharesPartial = false,
+}) {
   final byStaff = <String, List<ReportRow>>{};
   for (final r in rows) {
     (byStaff[_textOf(r, 'staff')] ??= <ReportRow>[]).add(r);
@@ -2750,6 +2943,8 @@ ReportChartVariant? _refundStaffVariant(
       seriesKey: 'amount',
       seriesLabel: 'Возвращено',
       tone: ChartTone.refunds,
+      // Возвраты прочитаны не все — доли от неполной суммы не печатать.
+      sharesPartial: sharesPartial,
       items: _desc(<RankedEntry>[
         for (final e in byStaff.entries)
           RankedEntry(
@@ -2799,10 +2994,13 @@ ReportVisual? receivablesVisual(ReportVisualInput input) {
   final invoices = debt.where((r) => _textOf(r, 'kind') == 'Счёт').toList();
   final visits = debt.where((r) => _textOf(r, 'kind') == 'Приём').toList();
   final paidUnmarked = input.liveRows.where((r) => !r.applies('due')).length;
-  final patients = <String>{for (final r in debt) _textOf(r, 'patient')};
+  // Пациенты — по ключу карты строки ([kReceivablePatientKey]), а не по
+  // имени: все счета без карты — «Без карты», и три долга трёх людей
+  // читались одним пациентом.
+  final patients = <String>{for (final r in debt) _patientOf(r)};
   final old = <String>{
     for (final r in debt)
-      if (_keyOf(r, 'age') == 'a90+') _textOf(r, 'patient'),
+      if (_keyOf(r, 'age') == 'a90+') _patientOf(r),
   };
 
   final charts = <ReportChart>[];
@@ -2901,7 +3099,29 @@ ReportVisual? receivablesVisual(ReportVisualInput input) {
   );
 }
 
+/// Пациент строки долга: ключ карты из определения отчёта; без него —
+/// сама строка (аноним — отдельный человек, не «один на всех»).
+String _patientOf(ReportRow r) {
+  final k = r[kReceivablePatientKey];
+  return k is String && k.isNotEmpty ? k : r.id;
+}
+
 ReportChart? _receivableAges(ReportVisualInput input, List<ReportRow> debt) {
+  final recvPartial = sectionsPartial(input.completeness, _recv);
+  // Число пациентов второй строкой под корзиной (макет: «14 пациентов» под
+  // «0–30 дней») — из тех же строк, что сумма столбца, поэтому отбор и
+  // поиск сужают его вместе с таблицей. Раньше число было только в
+  // подсказке: «много денег у одного» и «понемногу у многих» на графике не
+  // различались. Прочитано не всё — «6+ пациентов» (не менее шести; словами
+  // — в пометке карточки): «не менее 6 пациентов» под узким столбцом
+  // телефона обрезалось многоточием. Пустая корзина тогда — «0+», а не
+  // «0 пациентов»: среди непрочитанного должники могут быть.
+  String patientsLabel(int n) {
+    final word = _plural(n, 'пациент', 'пациента', 'пациентов');
+    if (!recvPartial) return word;
+    return word.replaceFirst('$n ', '$n+ ');
+  }
+
   final byAge = <String, List<ReportRow>>{};
   for (final r in debt) {
     (byAge[_keyOf(r, 'age')] ??= <ReportRow>[]).add(r);
@@ -2936,10 +3156,11 @@ ReportChart? _receivableAges(ReportVisualInput input, List<ReportRow> debt) {
         final (key, axis, title, rows) = buckets[i];
         final sum = _cellSum(rows, 'due');
         final noPrice = rows.where((r) => cellNum(r, 'due') == null).length;
-        final people = <String>{for (final r in rows) _textOf(r, 'patient')};
+        final people = <String>{for (final r in rows) _patientOf(r)};
         return ColumnSlotSpec(
           key: key,
           axisLabel: axis,
+          sublabel: patientsLabel(people.length),
           title: '${title[0].toUpperCase()}${title.substring(1)}',
           above: <num?>[
             for (var j = 0; j < series.length - 1; j++) j == i ? sum.value : 0,
@@ -2975,11 +3196,20 @@ ReportChart? _receivableAges(ReportVisualInput input, List<ReportRow> debt) {
         title: 'Возраст долга',
         subtitle: 'сом · дней долгу · чем темнее, тем дольше ждём оплату',
         spec: BucketColumnsSpec(
-          above: series,
+          // Задолженность прочитана не вся — корзины «не менее 44 тыс», а
+          // не «44 тыс» как точные (главная цифра рядом — «не менее»).
+          above: <ReportSeries>[
+            for (final s in series) s.withPartial(recvPartial),
+          ],
           slots: slots,
           unknownLabel: 'Цена не указана — сумма неизвестна',
         ),
-        notes: <ReportChartNote>[?_searchNote(input, 'долги')],
+        notes: <ReportChartNote>[
+          ..._plainNotes(input.completeness, const <String, String>{
+            kSecReceivables: 'суммы корзин и число пациентов',
+          }),
+          ?_searchNote(input, 'долги'),
+        ],
         footer:
             'Долгов по корзинам: '
             '${filled.map((i) => '${buckets[i].$2} — ${buckets[i].$4.length}').join(', ')}'
@@ -2990,9 +3220,12 @@ ReportChart? _receivableAges(ReportVisualInput input, List<ReportRow> debt) {
 }
 
 ReportChart? _receivableDebtors(ReportVisualInput input, List<ReportRow> debt) {
+  // По пациенту — ключом карты, а не именем: иначе все счета без карты
+  // складывались в одного «должника» «Без карты», а однофамильцы — в одного
+  // человека. Подпись — имя строки.
   final byPatient = <String, List<ReportRow>>{};
   for (final r in debt) {
-    (byPatient[_textOf(r, 'patient')] ??= <ReportRow>[]).add(r);
+    (byPatient[_patientOf(r)] ??= <ReportRow>[]).add(r);
   }
   if (byPatient.length < 2) return null;
   // Приёмы без цены у пациентов, у которых есть и известный долг: их сумма
@@ -3020,7 +3253,7 @@ ReportChart? _receivableDebtors(ReportVisualInput input, List<ReportRow> debt) {
     ];
     items.add(
       RankedEntry(
-        label: e.key,
+        label: _textOf(e.value.first, 'patient'),
         value: sum.known == 0 ? null : sum.value,
         rowId: e.value.length == 1 ? e.value.first.id : null,
         note: note.isEmpty ? null : note.join(' · '),
@@ -3040,6 +3273,8 @@ ReportChart? _receivableDebtors(ReportVisualInput input, List<ReportRow> debt) {
           tone: ChartTone.income,
           items: _desc(items),
           topN: 10,
+          // Задолженность прочитана не вся — доли от неполной суммы нет.
+          sharesPartial: sectionsPartial(input.completeness, _recv),
           othersComparable: false,
           residual: <RankedResidualSpec>[
             if (unpricedWithKnown > 0)

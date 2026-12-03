@@ -1,4 +1,5 @@
 import 'package:cadmir/app/theme.dart';
+import 'package:cadmir/core/charts/chart_tone.dart';
 import 'package:cadmir/core/utils/date_range.dart';
 import 'package:cadmir/features/finance/domain/cash_adjustment.dart';
 import 'package:cadmir/features/finance/domain/finance_ledger.dart';
@@ -424,7 +425,72 @@ void main() {
         _variant(v, 'expenses-list').notes.map((n) => n.text).join(' '),
         contains('Сторнировано: 1 операция на 250 сом'),
       );
-      expect(v.stats.single.value, 3);
+      expect(v.stats.firstWhere((f) => f.label == 'Операций').value, 3);
+    });
+
+    // Бриф «Расходы»: в ряду цифр — «Сторнировано: X сом — не в итогах»,
+    // когда сторнированное есть. Раньше оно было только пометкой под
+    // графиком: в списке и на телефоне (график свёрнут) его не было видно
+    // рядом с итогом, из которого оно исключено.
+    test('сторнированное — плиткой рядом с итогом, «не в итогах»', () {
+      for (final view in <String>['category', 'day', 'list']) {
+        final v = _visualOf(
+          kReportExpenses,
+          filters: <String, String?>{'view': view},
+        );
+        final voided = v.stats.firstWhere(
+          (f) => f.label == 'Сторнировано',
+          orElse: () => fail('$view: нет плитки «Сторнировано»'),
+        );
+        expect(voided.value, 250, reason: view);
+        expect(voided.sub, contains('не в итогах'), reason: view);
+        // Вне итогов — приглушённо (чипом, где представление его умеет).
+        expect(voided.muted, isTrue, reason: view);
+        expect(v.stats.where((f) => f.muted).map((f) => f.label), <String>[
+          'Сторнировано',
+        ], reason: view);
+        // В итог сторнированное не входит.
+        expect(v.hero!.value, 650, reason: view);
+      }
+      // Сторнированного нет — плитки нет (а не «0»).
+      final clean = _ctx();
+      final input = LedgerInput(
+        range: _week,
+        today: _today,
+        expenses: <CashExpense>[
+          for (final e in _expenses)
+            if (!e.voided) e,
+        ],
+      );
+      final v = reportVisualFor('expenses')!.build(
+        visualInputFor(
+          kReportExpenses,
+          ReportContext(
+            ledger: FinanceLedger.compute(input),
+            input: input,
+            periodLabel: clean.periodLabel,
+            today: _today,
+          ),
+        ),
+      )!;
+      expect(v.stats.map((f) => f.label), isNot(contains('Сторнировано')));
+    });
+
+    test('по дням: линия прошлого подписана названием периода', () {
+      final input = visualInputFor(
+        kReportExpenses,
+        _ctx(),
+        filters: const <String, String?>{'view': 'day'},
+        previous: _ctx(),
+        previousLabel: 'прошлая неделя (23.11.2026 – 29.11.2026)',
+      );
+      final v = expensesVisual(input)!;
+      final spec = _spec<TimeColumnsSpec>(v, 'expenses-day');
+      expect(spec.previousLabel, 'Прошлая неделя');
+      expect(
+        spec.slots.first.tip.map((l) => l.text),
+        contains(startsWith('прошлая неделя: ')),
+      );
     });
 
     test('раздел не загрузился — сообщение вместо графика, не ноль', () {
@@ -507,6 +573,74 @@ void main() {
       );
       expect(spec.marker?.key, 'saldo');
       expectNoFutureSlots(spec, _todayIso);
+    });
+
+    // «Найдена купюра +50» — не перемещение между ящиком и сейфом: деньги в
+    // кассе действительно изменились. Раньше шаг «Корректировки» в «мосте»
+    // был серой штриховкой перемещения, а подпись под графиком называла
+    // перемещением и его; на графике «По дням» те же корректировки были
+    // своим цветом. Теперь — свой вид со знаком и тот же цвет, что «По
+    // дням».
+    test('корректировки — свой вид со знаком и цвет, не перемещение', () {
+      final t = _tableOf(kReportCashflow);
+      final v = _visualOf(kReportCashflow);
+      final variant = _variant(v, 'cashflow-method');
+      final spec = variant.spec as WaterfallSpec;
+      final steps = <WaterfallStepSpec>[
+        for (final (_, list) in spec.panels) ...list,
+      ];
+      final corr = steps.where((s) => s.key == 'corrections').toList();
+      expect(corr, isNotEmpty);
+      for (final s in corr) {
+        expect(s.kind, isNot(ReportWaterfallKind.move));
+        expect(s.kind, ReportWaterfallKind.correction);
+        expect(s.tone, ChartTone.cat4);
+        expect(s.label, 'Корректировки');
+      }
+      // Со знаком, как в таблице: «найдена купюра» +50 у наличных.
+      expect(
+        spec.panels
+            .firstWhere((p) => p.$1 == 'Наличные')
+            .$2
+            .firstWhere((s) => s.key == 'corrections')
+            .value,
+        50,
+      );
+      expect(spec.sumOf('corrections').value, t.totals['corrections']);
+      // Перемещения — только изъятия и внесения.
+      expect(
+        <String>{
+          for (final s in steps)
+            if (s.kind == ReportWaterfallKind.move) s.key,
+        },
+        <String>{'withdrawals', 'deposits'},
+      );
+      expect(variant.footer, contains('Изъятия и внесения — перемещение'));
+      expect(variant.footer, contains('Корректировки — не перемещение'));
+
+      // «По дням» — тот же цвет и подпись; подпись под графиком не зовёт
+      // корректировки перемещением.
+      for (final (def, id) in <(ReportDefinition, String)>[
+        (kReportCashflow, 'cashflow-day'),
+        (kReportCashbook, 'cashbook-day'),
+      ]) {
+        final day = _visualOf(
+          def,
+          filters: const <String, String?>{'view': 'day'},
+        );
+        final dv = _variant(day, id);
+        final ds = dv.spec as TimeColumnsSpec;
+        final up = ds.above.firstWhere((s) => s.key == 'corrUp');
+        final down = ds.below.firstWhere((s) => s.key == 'corrDown');
+        expect(up.tone, ChartTone.cat4, reason: id);
+        expect(down.tone, ChartTone.cat4, reason: id);
+        expect(up.label, 'Корректировки', reason: id);
+        expect(
+          dv.footer,
+          contains('корректировки — не перемещение'),
+          reason: id,
+        );
+      }
     });
 
     test('способ × день: стопка способов = «Итого» поступлений', () {
@@ -712,21 +846,17 @@ void main() {
       expect(v.usedSummary, contains('Платежей за период'));
     });
 
-    test('по видам: оплаты и оплаты долгов = «Итого», возвраты числом', () {
-      final f = const <String, String?>{'view': 'type'};
+    // Без отбора вида — расходящиеся полосы (см. «проводка набора
+    // графиков»); с отбором одного вида сторона одна — рейтинг способов.
+    test('по видам с отбором «Оплаты» — рейтинг способов = «Итого»', () {
+      final f = const <String, String?>{'view': 'type', 'type': 'sale'};
       final t = _tableOf(kReportMethods, filters: f);
       final v = _visualOf(kReportMethods, filters: f);
       final spec = _spec<RankedSpec>(v, 'methods-type');
       expectChartMatchesTotals(spec, t.totals, const <String, List<String>>{
         'received': <String>['received'],
       });
-      expect(
-        spec.sumOf('sale').value + spec.sumOf('debt').value,
-        t.totals['received'],
-      );
-      // Возвраты — числом под полосой способа, из той же таблицы.
-      final card = spec.items.firstWhere((e) => e.label == 'Карта');
-      expect(card.note, contains('возвраты −300'));
+      expect(spec.items.first.label, 'Наличные');
     });
 
     test('по дням: суммы = «Итого», доли дня — 100 %', () {
@@ -1065,6 +1195,241 @@ void main() {
       // День без строк при неполном разделе — не ноль, а «—».
       final empty = sums.slots.firstWhere((s) => s.rowId == null);
       expect(empty.above.every((x) => x == null), isTrue);
+    });
+  });
+
+  // ── Проводка набора графиков: перемещения, подписи корзин, расходящиеся ──
+  //
+  // Набор `core/charts` научился штриховке перемещений, второй строке под
+  // столбцом и расходящимся полосам, но отчёты ими не пользовались: изъятия
+  // на графике «По дням» оставались сплошным серым «Прочие», под корзиной
+  // долга не было числа пациентов, а «По видам» отчёта 6 рисовал возвраты
+  // числом под полосой.
+  group('проводка набора графиков', () {
+    test('3 и 4 «По дням»: изъятия и внесения — перемещение, суммы те же', () {
+      for (final (def, id) in <(ReportDefinition, String)>[
+        (kReportCashflow, 'cashflow-day'),
+        (kReportCashbook, 'cashbook-day'),
+      ]) {
+        const f = <String, String?>{'view': 'day'};
+        final t = _tableOf(def, filters: f);
+        final spec = _spec<TimeColumnsSpec>(_visualOf(def, filters: f), id);
+        final dep = spec.above.firstWhere((s) => s.key == 'deposits');
+        final wd = spec.below.firstWhere((s) => s.key == 'withdrawals');
+        expect(dep.move, isTrue, reason: id);
+        expect(wd.move, isTrue, reason: id);
+        // Подпись — как пункт «моста» того же отчёта.
+        expect(dep.label, 'Перемещения (изъятия, внесения)', reason: id);
+        expect(wd.label, dep.label, reason: id);
+        for (final s in <ReportSeries>[...spec.above, ...spec.below]) {
+          if (s.key == 'deposits' || s.key == 'withdrawals') continue;
+          expect(s.move, isFalse, reason: '$id: ${s.key} — не перемещение');
+        }
+        expectChartMatchesTotals(spec, t.totals, const <String, List<String>>{
+          'withdrawals': <String>['withdrawals'],
+          'deposits': <String>['deposits'],
+        }, reason: id);
+      }
+    });
+
+    test('поиск оставил день с одним изъятием — подпись без «внесений»', () {
+      const f = <String, String?>{'view': 'day'};
+      final input = visualInputFor(
+        kReportCashflow,
+        _ctx(),
+        filters: f,
+        query: '03.12',
+      );
+      expect(input.table.rowCount, 1);
+      final v = reportVisualFor('cashflow')!.build(input)!;
+      final spec = _spec<TimeColumnsSpec>(v, 'cashflow-day');
+      expect(spec.above.where((s) => s.key == 'deposits'), isEmpty);
+      final wd = spec.below.firstWhere((s) => s.key == 'withdrawals');
+      expect(wd.label, 'Перемещения (изъятия)');
+      expectChartMatchesTotals(
+        spec,
+        input.table.totals,
+        const <String, List<String>>{
+          'withdrawals': <String>['withdrawals'],
+        },
+      );
+    });
+
+    test('8: под корзиной — число пациентов из строк этой корзины', () {
+      final spec = _spec<BucketColumnsSpec>(
+        _visualOf(kReportReceivables),
+        'receivables-age',
+      );
+      expect(
+        <String, String?>{for (final s in spec.slots) s.key: s.sublabel},
+        <String, String?>{
+          // A (счёт), J и K (приёмы; у K нет цены — пациент всё равно должен).
+          'a30': '3 пациента',
+          'a60': '0 пациентов',
+          'a90': '1 пациент',
+          'a90+': '1 пациент',
+        },
+      );
+      // Отбор «Счета»: подписи — по отобранным строкам, как таблица.
+      final inv = _spec<BucketColumnsSpec>(
+        _visualOf(
+          kReportReceivables,
+          filters: const <String, String?>{'kind': 'invoice'},
+        ),
+        'receivables-age',
+      );
+      expect(inv.slots.firstWhere((s) => s.key == 'a30').sublabel, '1 пациент');
+    });
+
+    test('8: задолженность прочитана не вся — «N+» в подписи', () {
+      final ctx = _ctx(
+        completeness: const LedgerCompleteness(
+          truncated: <String>{kSecReceivables},
+        ),
+      );
+      final spec = _spec<BucketColumnsSpec>(
+        _visualOf(kReportReceivables, ctx: ctx),
+        'receivables-age',
+      );
+      final a30 = spec.slots.firstWhere((s) => s.key == 'a30');
+      expect(a30.sublabel, '3+ пациента');
+      // Пустая корзина при неполных данных — не «0 пациентов»: среди
+      // непрочитанного должники могут быть.
+      final a60 = spec.slots.firstWhere((s) => s.key == 'a60');
+      expect(a60.sublabel, '0+ пациентов');
+      // Словами — в пометке карточки.
+      final notes = _variant(
+        _visualOf(kReportReceivables, ctx: ctx),
+        'receivables-age',
+      ).notes.map((n) => n.text).join(' ');
+      expect(notes, contains('число пациентов не меньше показанных'));
+    });
+
+    test('6 по видам: оплаты и долги вправо, возвраты влево = «Итого»', () {
+      const f = <String, String?>{'view': 'type'};
+      final t = _tableOf(kReportMethods, filters: f);
+      final spec = _spec<DivergingSpec>(
+        _visualOf(kReportMethods, filters: f),
+        'methods-type',
+      );
+      expect(spec.right.map((s) => s.key).toList(), <String>['sale', 'debt']);
+      expect(spec.right.map((s) => s.tone).toList(), <ChartTone>[
+        ChartTone.income,
+        ChartTone.debtPayments,
+      ]);
+      expect(spec.left.single.key, 'refunds');
+      expect(spec.left.single.tone, ChartTone.refunds);
+      // Порядок способов — постоянный, как в кассе, а не по сумме.
+      expect(spec.rows.map((r) => r.label).toList(), <String>[
+        'Наличные',
+        'Карта',
+        'Перевод',
+      ]);
+      expectChartMatchesTotals(spec, t.totals, const <String, List<String>>{
+        'received': <String>['sale', 'debt'],
+        'refunds': <String>['refunds'],
+      });
+      final cash = spec.rows.first;
+      expect(cash.right, <num?>[3400, 600]);
+      expect(cash.left, <num?>[0]);
+      final card = spec.rows[1];
+      expect(card.right, <num?>[3000, 0]);
+      expect(card.left, <num?>[300]);
+      // «Чистыми» — текстом из колонки отчёта, не полосой.
+      expect(card.figures.single.label, 'чистыми');
+      expect(card.figures.single.value, 2700);
+      expect(card.figures.single.signed, isTrue);
+      // Одной строки таблицы у способа нет (пары «способ × вид»): нажатие
+      // не открывает расшифровку одной пары под видом всего способа.
+      expect(card.rowId, isNull);
+    });
+
+    test('6 по видам: отбор кассира сужает строки, как таблицу', () {
+      const f = <String, String?>{'view': 'type', 'staff': 'k2'};
+      final t = _tableOf(kReportMethods, filters: f);
+      final spec = _spec<DivergingSpec>(
+        _visualOf(kReportMethods, filters: f),
+        'methods-type',
+      );
+      expect(spec.rows.map((r) => r.label).toList(), <String>[
+        'Наличные',
+        'Карта',
+      ]);
+      expectChartMatchesTotals(spec, t.totals, const <String, List<String>>{
+        'received': <String>['sale', 'debt'],
+        'refunds': <String>['refunds'],
+      });
+    });
+
+    test('6 по видам: «Возвраты» не загрузились — слева «—», не ноль', () {
+      final ctx = _ctx(
+        completeness: const LedgerCompleteness(failed: <String>{kSecRefunds}),
+      );
+      final spec = _spec<DivergingSpec>(
+        _visualOf(
+          kReportMethods,
+          ctx: ctx,
+          filters: const <String, String?>{'view': 'type'},
+        ),
+        'methods-type',
+      );
+      for (final r in spec.rows) {
+        expect(r.left, <num?>[null], reason: r.label);
+        expect(r.figures.single.value, isNull, reason: r.label);
+      }
+      expect(spec.sumOf('refunds').known, 0);
+      expect(spec.sumOf('sale').known, greaterThan(0));
+    });
+
+    // Аудит сказал: среднее «не менее» не бывает — по части платежей среднее
+    // может сдвинуться в любую сторону; а на «Обзоре» оно уже целым сомом.
+    test('средний чек: целым сомом и без «не менее» по неполным данным', () {
+      final full = _visualOf(kReportIncome);
+      final avg = full.stats.firstWhere((s) => s.label == 'Средний чек');
+      expect(avg.whole, isTrue);
+      final ctx = _ctx(
+        completeness: const LedgerCompleteness(
+          truncated: <String>{kSecPayments},
+        ),
+      );
+      final part = _visualOf(
+        kReportIncome,
+        ctx: ctx,
+      ).stats.firstWhere((s) => s.label == 'Средний чек');
+      expect(part.value, isNotNull);
+      expect(part.partial, isFalse);
+      expect(part.sub, contains('может измениться в любую сторону'));
+    });
+
+    test('сторнировано по неполным расходам — «не менее», не точное', () {
+      final ctx = _ctx(
+        completeness: const LedgerCompleteness(
+          truncated: <String>{kSecExpenses},
+        ),
+      );
+      final t = _tableOf(kReportExpenses, ctx: ctx);
+      expect(t.totals.isPartial('voided'), isTrue);
+      final v = _visualOf(kReportExpenses, ctx: ctx);
+      final tile = v.stats.firstWhere((s) => s.label == 'Сторнировано');
+      expect(tile.partial, isTrue);
+      final note = v.charts.single.variants.first.notes.firstWhere(
+        (n) => n.text.startsWith('Сторнировано'),
+      );
+      expect(note.text, contains('не менее'));
+    });
+
+    test('доля наличных по неполным платежам — словами, почему «—»', () {
+      final ctx = _ctx(
+        completeness: const LedgerCompleteness(
+          truncated: <String>{kSecPayments},
+        ),
+      );
+      final share = _visualOf(
+        kReportMethods,
+        ctx: ctx,
+      ).stats.firstWhere((s) => s.label == 'Доля наличных');
+      expect(share.value, isNull);
+      expect(share.sub, contains('не посчитано: платежи прочитаны не все'));
     });
   });
 

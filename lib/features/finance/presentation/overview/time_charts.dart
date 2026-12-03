@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:fl_chart/fl_chart.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 
 import '../../../../core/charts/charts.dart';
@@ -493,7 +494,10 @@ class _RevenueTimeCardState extends State<RevenueTimeCard>
       key: const ValueKey<String>('chart-revenue'),
       title: 'Поступления и начисления',
       subtitle:
-          '${_stepCaption(g)}, сом · нажмите столбец — операции'
+          // Касание сначала показывает подсказку («Подробнее ›» — операции),
+          // щелчок мышью — сразу операции: «нажмите — операции» было
+          // неправдой на телефоне.
+          '${_stepCaption(g)}, сом · нажмите столбец — подсказка и операции'
           '${hasPrev ? ' · линия — прошлый период ${widget.previousLabel}' : ''}',
       actions: actions(),
       footer: problem == null
@@ -702,11 +706,18 @@ enum FlowPart { net, expenses, result }
 /// «Результат» — линия с кружками на ТОЙ ЖЕ оси (не третий столбец и не
 /// вторая ось). Видно, что результат = верх − низ.
 ///
-/// ЗАЧЕМ СВОЙ ВИДЖЕТ. `ColumnChart` общего набора рисует столбцы и линию
-/// прошлого периода, но не линию результата с точками; столбцы, подписи
-/// оси и подсказка — те же детали набора (`ColumnGeometry`, `ChartScale`,
-/// `ChartTooltipBox`), так что вид одинаковый. Раньше здесь стояли три
-/// столбца рядом в каждой точке — 93 палочки за месяц.
+/// ЗАЧЕМ СВОЙ ВИДЖЕТ. Здесь раньше было сказано, что `ColumnChart` не умеет
+/// линию результата с точками, — это неправда: `ColumnDatum.marker` и
+/// `markerColor` рисуют ровно её. Свой виджет остался по другой причине:
+/// нажатие открывает операции ЧАСТИ столбца (чистые поступления, расходы
+/// или точку результата — [FlowPart]), а `ColumnChart.onTap` знает только
+/// столбец. Всё остальное — детали набора и его правила: касание выбирает
+/// столбец и показывает подсказку с «Подробнее ›» (раньше первое же
+/// касание открывало операции — не так, как соседний график «Обзора»),
+/// ширина оси — замером подписей ([ColumnChart.gutterFor]; раньше 34/48 px),
+/// делений не больше 5 на узком и 7 на широком, подписи не ложатся на
+/// столбцы, точки и линию результата. Раньше здесь стояли три столбца рядом
+/// в каждой точке — 93 палочки за месяц.
 ///
 /// Чистые поступления бывают отрицательными (в день только возвраты): такая
 /// часть рисуется вниз тем же цветом, а не пропадает — иначе день с
@@ -746,6 +757,21 @@ class FlowColumnChart extends StatefulWidget {
 class _FlowColumnChartState extends State<FlowColumnChart> {
   int? _hover;
 
+  /// Столбец и часть, выбранные касанием: подсказка закреплена, «Подробнее
+  /// ›» открывает операции этой части.
+  int? _selected;
+  FlowPart _selectedPart = FlowPart.result;
+
+  /// Сдвиг прокрутки вбок (0 — правый край): по нему прячутся подписи оси,
+  /// которые край окна резал бы пополам.
+  final ValueNotifier<double> _offset = ValueNotifier<double>(0);
+
+  @override
+  void dispose() {
+    _offset.dispose();
+    super.dispose();
+  }
+
   static const double _top = ColumnChart.topPad;
 
   @override
@@ -760,73 +786,106 @@ class _FlowColumnChartState extends State<FlowColumnChart> {
           '${last < 0 ? '' : '; ${pts[last].label}: результат ${chartMoney(pts[last].result!, signed: true)}'}'
           '. Все значения — в таблице.',
       child: ExcludeSemantics(
-        child: LayoutBuilder(
-          builder: (context, c) {
-            final narrow = c.maxWidth < 520;
-            final axisW = narrow ? 34.0 : 48.0;
-            final viewW = math.max(0.0, c.maxWidth - axisW);
-            final n = pts.length;
-            final scroll = n * widget.minSlot > viewW;
-            final contentW = scroll ? n * widget.minSlot : viewW;
-            final plotH = math.max(
-              40.0,
-              widget.height - _top - ColumnChart.axisBand,
-            );
-            final cols = FlowColumnChart.columnsOf(pts);
-            final geo = ColumnGeometry.compute(
-              columns: cols,
-              size: Size(contentW, plotH),
-              labels: ColumnLabels.none,
-            );
-            final axis = SizedBox(
-              width: axisW,
-              height: widget.height,
-              child: Stack(
-                clipBehavior: Clip.none,
-                children: [
-                  for (final t in geo.scale.ticks)
-                    Positioned(
-                      right: 6,
-                      left: 0,
-                      top: _top + geo.y(t) - 7,
-                      child: Text(
-                        chartCompact(t),
-                        textAlign: TextAlign.right,
-                        maxLines: 1,
-                        softWrap: false,
-                        overflow: TextOverflow.visible,
-                        style: ChartText.body(
-                          narrow ? 10 : 11,
-                          color: p.sub,
-                          tabular: true,
+        child: TapRegion(
+          // Касание мимо графика скрывает закреплённую подсказку.
+          onTapOutside: (_) {
+            if (_selected != null) setState(() => _selected = null);
+          },
+          child: LayoutBuilder(
+            builder: (context, c) {
+              final narrow = c.maxWidth < 520;
+              final cols = FlowColumnChart.columnsOf(pts);
+              final maxTicks = ColumnChart.maxTicksFor(narrow: narrow);
+              // Ось — замером подписей делений, как у ColumnChart: раньше
+              // постоянные 34/48 px, и «−100 тыс» заходила в область.
+              final axisW = ColumnChart.gutterFor(
+                columns: cols,
+                narrow: narrow,
+                base: DefaultTextStyle.of(context).style,
+                scaler: MediaQuery.textScalerOf(context),
+              );
+              final viewW = math.max(0.0, c.maxWidth - axisW);
+              final n = pts.length;
+              final scroll = n * widget.minSlot > viewW;
+              final contentW = scroll ? n * widget.minSlot : viewW;
+              final plotH = math.max(
+                40.0,
+                widget.height - _top - ColumnChart.axisBand,
+              );
+              final geo = ColumnGeometry.compute(
+                columns: cols,
+                size: Size(contentW, plotH),
+                labels: ColumnLabels.none,
+                maxTicks: maxTicks,
+              );
+              final tickStyle = DefaultTextStyle.of(context).style.merge(
+                ColumnChart.tickStyle(const TextStyle(), p, narrow),
+              );
+              final tickH = chartTextSize(context, '0', tickStyle).height;
+              final axis = SizedBox(
+                width: axisW,
+                height: widget.height,
+                child: Stack(
+                  clipBehavior: Clip.none,
+                  children: [
+                    for (final t in geo.scale.ticks)
+                      Positioned(
+                        right: 6,
+                        left: 0,
+                        top: _top + geo.y(t) - tickH / 2,
+                        child: Text(
+                          chartCompact(t),
+                          textAlign: TextAlign.right,
+                          maxLines: 1,
+                          softWrap: false,
+                          overflow: TextOverflow.visible,
+                          style: tickStyle,
                         ),
                       ),
-                    ),
-                ],
-              ),
-            );
-            final plot = SizedBox(
-              width: contentW,
-              height: widget.height,
-              child: _plot(context, p, geo, cols, contentW, plotH, narrow),
-            );
-            return Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                axis,
-                Expanded(
-                  child: scroll
-                      ? SingleChildScrollView(
-                          scrollDirection: Axis.horizontal,
-                          // Открывается на самых свежих датах.
-                          reverse: true,
-                          child: plot,
-                        )
-                      : plot,
+                  ],
                 ),
-              ],
-            );
-          },
+              );
+              final plot = SizedBox(
+                width: contentW,
+                height: widget.height,
+                child: _plot(
+                  context,
+                  p,
+                  geo,
+                  cols,
+                  contentW,
+                  plotH,
+                  narrow,
+                  window: scroll ? viewW : null,
+                ),
+              );
+              return Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  axis,
+                  Expanded(
+                    child: scroll
+                        ? NotificationListener<ScrollNotification>(
+                            onNotification: (e) {
+                              if (e.depth == 0 &&
+                                  e.metrics.axis == Axis.horizontal) {
+                                _offset.value = e.metrics.pixels;
+                              }
+                              return false;
+                            },
+                            child: SingleChildScrollView(
+                              scrollDirection: Axis.horizontal,
+                              // Открывается на самых свежих датах.
+                              reverse: true,
+                              child: plot,
+                            ),
+                          )
+                        : plot,
+                  ),
+                ],
+              );
+            },
+          ),
         ),
       ),
     );
@@ -839,40 +898,83 @@ class _FlowColumnChartState extends State<FlowColumnChart> {
     List<ColumnDatum> cols,
     double contentW,
     double plotH,
-    bool narrow,
-  ) {
+    bool narrow, {
+    double? window,
+  }) {
     final pts = widget.points;
     final n = pts.length;
-    final labelStyle = ChartText.body(
-      narrow ? 10 : 11,
-      color: p.sub,
-      tabular: true,
+    final labelStyle = DefaultTextStyle.of(context).style.merge(
+      ChartText.body(narrow ? 10 : 11, color: p.sub, tabular: true),
     );
-    final longest = pts.fold<int>(0, (m, x) => math.max(m, x.label.length));
-    final labelW = longest * (narrow ? 5.6 : 6.2) + 10;
+    // Ширина подписи — замером (раньше «символов × 5,6 px»).
+    var widest = 0.0;
+    for (final x in pts) {
+      widest = math.max(
+        widest,
+        chartTextSize(context, x.label, labelStyle).width,
+      );
+    }
+    final labelW = widest + 10;
     final every = math.max(1, (labelW / math.max(geo.slot, 1)).ceil());
-    final xLabels = <Widget>[
+    // (подпись, левый и правый край её текста).
+    final labelBoxes = <(Widget, double, double)>[
       for (var i = 0; i < n; i++)
         if ((n - 1 - i) % every == 0)
-          Positioned(
-            left: (geo.x(i) - math.max(labelW, geo.slot) / 2)
-                .clamp(
-                  0.0,
-                  math.max(0.0, contentW - math.max(labelW, geo.slot)),
-                )
-                .toDouble(),
-            width: math.max(labelW, geo.slot),
-            top: _top + plotH + 6,
-            child: Text(
-              pts[i].label,
-              textAlign: TextAlign.center,
-              maxLines: 1,
-              softWrap: false,
-              overflow: TextOverflow.clip,
-              style: labelStyle,
-            ),
-          ),
+          () {
+            final w = math.max(labelW, geo.slot);
+            final left = (geo.x(i) - w / 2)
+                .clamp(0.0, math.max(0.0, contentW - w))
+                .toDouble();
+            final tw = math.min(
+              w,
+              chartTextSize(context, pts[i].label, labelStyle).width,
+            );
+            final inkL = left + (w - tw) / 2;
+            return (
+              Positioned(
+                left: left,
+                width: w,
+                top: _top + plotH + 6,
+                child: Text(
+                  pts[i].label,
+                  textAlign: TextAlign.center,
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.clip,
+                  style: labelStyle,
+                ),
+              ),
+              inkL,
+              inkL + tw,
+            );
+          }(),
     ];
+    // Прокрутка: подпись, которую край окна резал бы пополам, не
+    // показывается — как у ColumnChart. Раньше график открывался на
+    // последних датах, и первая видимая подпись читалась обрубком «11»
+    // вместо «18.11».
+    final win = window;
+    final Widget xLabels = win == null
+        ? Stack(
+            clipBehavior: Clip.none,
+            children: [for (final l in labelBoxes) l.$1],
+          )
+        : ValueListenableBuilder<double>(
+            valueListenable: _offset,
+            builder: (context, off, _) {
+              final visR = contentW - off;
+              final visL = visR - win;
+              bool cut(double a, double b, double edge) =>
+                  a < edge - 0.5 && b > edge + 0.5;
+              return Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  for (final l in labelBoxes)
+                    if (!cut(l.$2, l.$3, visL) && !cut(l.$2, l.$3, visR)) l.$1,
+                ],
+              );
+            },
+          );
     // Подписи: наибольшие чистые поступления (над столбцом) и последний
     // результат (над его точкой). Остальное — в подсказке и таблице.
     //
@@ -898,15 +1000,13 @@ class _FlowColumnChartState extends State<FlowColumnChart> {
       }
     }
     final lastR = pts.lastIndexWhere((x) => x.result != null);
+    String? latestText;
     if (lastR >= 0) {
       final r = pts[lastR].result!;
-      labels.add((
-        geo.x(lastR),
-        _top + geo.y(r) - 22,
-        chartCompact(r).startsWith('−') || r == 0
-            ? chartCompact(r)
-            : '+${chartCompact(r)}',
-      ));
+      latestText = chartCompact(r).startsWith('−') || r == 0
+          ? chartCompact(r)
+          : '+${chartCompact(r)}';
+      labels.add((geo.x(lastR), _top + geo.y(r) - 22, latestText));
     }
     if (maxI != null) {
       labels.add((geo.x(maxI), _top + geo.y(maxV) - 17, chartCompact(maxV)));
@@ -919,13 +1019,24 @@ class _FlowColumnChartState extends State<FlowColumnChart> {
     // точкой «сегодня» ложилась на соседний высокий столбец чёрным по
     // бирюзе (видно на снимке «Обзора»). Теперь подпись поднимается над
     // всем, на что легла бы.
-    final obstacles = <Rect>[
-      for (final m in geo.marks) m.rect.shift(const Offset(0, _top)),
+    // Препятствия — как у ColumnChart ([ColumnObstacle]): части столбцов,
+    // точки результата и ОТРЕЗКИ линии результата между ними. Раньше
+    // линии среди препятствий не было, и подпись ложилась на неё.
+    final dots = <Offset>[
       for (var i = 0; i < n; i++)
         if (pts[i].result != null)
-          Rect.fromCircle(
-            center: Offset(geo.x(i), _top + geo.y(pts[i].result!)),
-            radius: 6,
+          Offset(geo.x(i), _top + geo.y(pts[i].result!)),
+    ];
+    final obstacles = <ColumnObstacle>[
+      for (final m in geo.marks)
+        ColumnObstacle.rect(m.rect.shift(const Offset(0, _top))),
+      for (final d in dots)
+        ColumnObstacle.rect(Rect.fromCircle(center: d, radius: 6)),
+      for (var i = 1; i < n; i++)
+        if (pts[i - 1].result != null && pts[i].result != null)
+          ColumnObstacle.segment(
+            Offset(geo.x(i - 1), _top + geo.y(pts[i - 1].result!)),
+            Offset(geo.x(i), _top + geo.y(pts[i].result!)),
           ),
     ];
     Rect lift(Rect r) {
@@ -934,14 +1045,22 @@ class _FlowColumnChartState extends State<FlowColumnChart> {
       // выше — повторяем, пока не ляжет свободно (не больше раз, чем
       // препятствий).
       for (var pass = 0; pass <= obstacles.length; pass++) {
-        final hit = obstacles.where((o) => o.overlaps(out)).toList();
-        if (hit.isEmpty) break;
-        final top = hit.map((o) => o.top).reduce(math.min);
+        double? top;
+        for (final o in obstacles) {
+          final t = o.topWithin(out);
+          if (t != null) top = top == null ? t : math.min(top, t);
+        }
+        if (top == null) break;
         out = out.shift(Offset(0, top - 3 - out.bottom));
       }
       return out.top < 0 ? out.shift(Offset(0, -out.top)) : out;
     }
 
+    // Выноска: подпись последнего результата, поднятая над соседними
+    // столбцами больше чем на 8 px, уже не «сидит» на своей точке — по
+    // какой из точек это число, приходилось угадывать. Тонкая (1 px)
+    // черта от подписи к точке это говорит.
+    Widget? leader;
     for (final (x, y, text) in labels) {
       final tp = TextPainter(
         text: TextSpan(text: text, style: valueStyle),
@@ -962,6 +1081,27 @@ class _FlowColumnChartState extends State<FlowColumnChart> {
       );
       if (placed.any((r) => r.inflate(2).overlaps(rect))) continue;
       placed.add(rect);
+      final natural = math.max(0.0, y);
+      if (lastR >= 0 &&
+          x == geo.x(lastR) &&
+          text == latestText &&
+          natural - rect.top > 8) {
+        final r = pts[lastR].result!;
+        final dotR = geo.slot >= 14 ? 4.0 : 3.0;
+        // До кольца точки (радиус + 2 px цвета фона), не на саму точку.
+        final dotTop = _top + geo.y(r) - dotR - 2;
+        final from = rect.bottom + 1;
+        if (dotTop - from >= 2) {
+          leader = Positioned(
+            key: const ValueKey<String>('flow-leader'),
+            left: x - 0.5,
+            top: from,
+            width: 1,
+            height: dotTop - from,
+            child: ColoredBox(color: p.muted),
+          );
+        }
+      }
       valueLabels.add(
         Positioned(
           left: rect.left,
@@ -977,9 +1117,16 @@ class _FlowColumnChartState extends State<FlowColumnChart> {
         ),
       );
     }
-    final hover = _hover;
+    final selected = _selected != null && _selected! < n ? _selected : null;
+    final hover = selected ?? (_hover != null && _hover! < n ? _hover : null);
     final tip = hover == null ? null : widget.tipOf?.call(hover);
+    final pinned = selected != null && hover == selected;
     const tipW = 230.0;
+    void open(int i, FlowPart part) {
+      setState(() => _selected = null);
+      widget.onTap(i, part);
+    }
+
     FlowPart partAt(int i, double dy) {
       final r = pts[i].result;
       final y = dy - _top;
@@ -1005,8 +1152,9 @@ class _FlowColumnChartState extends State<FlowColumnChart> {
             painter: _FlowPainter(geo: geo, points: pts, palette: p, top: _top),
           ),
         ),
+        ?leader,
         ...valueLabels,
-        ...xLabels,
+        Positioned.fill(child: xLabels),
         Positioned.fill(
           child: MouseRegion(
             cursor: SystemMouseCursors.click,
@@ -1020,11 +1168,34 @@ class _FlowColumnChartState extends State<FlowColumnChart> {
               onTapUp: (d) {
                 if (n == 0) return;
                 final i = geo.indexAt(d.localPosition.dx, n);
-                widget.onTap(i, partAt(i, d.localPosition.dy));
+                final part = partAt(i, d.localPosition.dy);
+                final mouse =
+                    d.kind == PointerDeviceKind.mouse ||
+                    d.kind == PointerDeviceKind.trackpad;
+                // Мышь: подсказка уже видна при наведении — щелчок открывает
+                // операции. Касание: выбор столбца и подсказка с «Подробнее
+                // ›» — как у ColumnChart. Раньше первое касание сразу
+                // открывало операции, а соседний график «Обзора» — подсказку.
+                if (mouse || widget.tipOf == null) {
+                  widget.onTap(i, part);
+                  return;
+                }
+                setState(() {
+                  if (_selected == i) {
+                    _selected = null;
+                  } else {
+                    _selected = i;
+                    _selectedPart = part;
+                  }
+                });
               },
               onLongPressStart: (d) {
                 if (n == 0) return;
-                setState(() => _hover = geo.indexAt(d.localPosition.dx, n));
+                final i = geo.indexAt(d.localPosition.dx, n);
+                setState(() {
+                  _selected = i;
+                  _selectedPart = partAt(i, d.localPosition.dy);
+                });
               },
             ),
           ),
@@ -1037,12 +1208,22 @@ class _FlowColumnChartState extends State<FlowColumnChart> {
               math.max(0.0, contentW - tipW),
             ),
             width: tipW,
-            child: IgnorePointer(
-              child: Align(
-                alignment: Alignment.topCenter,
-                child: ChartTooltipBox(tip: tip, maxWidth: tipW),
-              ),
-            ),
+            child: pinned
+                ? Align(
+                    alignment: Alignment.topCenter,
+                    child: ChartTooltipBox(
+                      tip: tip,
+                      maxWidth: tipW,
+                      actionLabel: ColumnChart.moreLabel,
+                      onAction: () => open(hover, _selectedPart),
+                    ),
+                  )
+                : IgnorePointer(
+                    child: Align(
+                      alignment: Alignment.topCenter,
+                      child: ChartTooltipBox(tip: tip, maxWidth: tipW),
+                    ),
+                  ),
           ),
       ],
     );
@@ -1111,15 +1292,7 @@ class _FlowPainter extends CustomPainter {
             stripe: color,
           );
         case ColumnMarkKind.unknown:
-          paintHatch(
-            canvas,
-            rrect,
-            background: p.unknownBg,
-            stripe: p.unknownStripe,
-            stripeWidth: 1.5,
-            period: 4,
-            border: p.unknownStripe,
-          );
+          paintUnknownHatch(canvas, rrect, p);
       }
     }
     final zy = geo.y(0).roundToDouble() + 0.5;
@@ -1322,9 +1495,10 @@ class _PatientsTimeCardState extends State<PatientsTimeCard>
 
 /// Линия пациентов: 2 px, лёгкая заливка, точки — только когда их мало;
 /// прошлый период — тонкая СПЛОШНАЯ серая линия (пунктир читался как
-/// прогноз). Последняя точка отмечена кружком всегда, но ЧИСЛОМ не
-/// подписана: значение — в подсказке и в таблице (здесь раньше стояло
-/// «последнее значение подписано», чего код не делал).
+/// прогноз). Последняя точка отмечена кружком и подписана числом
+/// (выборочная подпись: остальные значения — в подсказке и таблице).
+/// Раньше кружок стоял без числа, и «сколько сейчас» читалось только из
+/// подсказки, о которой на телефоне не узнать.
 class _PatientsLine extends StatelessWidget {
   const _PatientsLine({
     required this.slots,
@@ -1337,6 +1511,11 @@ class _PatientsLine extends StatelessWidget {
   final bool showPrevious;
   final double height;
   final void Function(int slot, {bool previous}) onTap;
+
+  /// Поля осей графика: по ним же считается место подписи последней точки
+  /// (fl_chart отдаёт под подписи ровно `reservedSize`).
+  static const double _axisLeft = 36;
+  static const double _axisBottom = 24;
 
   @override
   Widget build(BuildContext context) {
@@ -1362,10 +1541,16 @@ class _PatientsLine extends StatelessWidget {
                 ? FlSpot.nullSpot
                 : FlSpot(i.toDouble(), slots[i].current.patients!.toDouble()),
         ];
+        // Пропуск прошлого периода — разрыв линии (nullSpot), а не пропуск
+        // точки. Раньше точки без значения просто выбрасывались, и линия
+        // соединяла соседей через слот, где сравнения нет (несопоставимая
+        // неделя, прошлый период короче) — рисовала изменение, которого
+        // никто не считал.
         final previous = <FlSpot>[
           for (var i = 0; i < n; i++)
-            if (slots[i].previous?.patients != null)
-              FlSpot(i.toDouble(), slots[i].previous!.patients!.toDouble()),
+            slots[i].previous?.patients == null
+                ? FlSpot.nullSpot
+                : FlSpot(i.toDouble(), slots[i].previous!.patients!.toDouble()),
         ];
         final bars = <LineChartBarData>[
           LineChartBarData(
@@ -1388,7 +1573,7 @@ class _PatientsLine extends StatelessWidget {
               color: p.accrued.withValues(alpha: 0.08),
             ),
           ),
-          if (showPrevious && previous.isNotEmpty)
+          if (showPrevious && previous.any((s) => !s.isNull()))
             LineChartBarData(
               spots: previous,
               color: p.previous,
@@ -1396,105 +1581,168 @@ class _PatientsLine extends StatelessWidget {
               dotData: const FlDotData(show: false),
             ),
         ];
-        return SizedBox(
-          height: height,
-          child: LineChart(
-            duration: const Duration(milliseconds: 200),
-            LineChartData(
-              minX: -0.5,
-              maxX: n - 0.5,
-              minY: 0,
-              maxY: maxY.toDouble(),
-              borderData: FlBorderData(show: false),
-              gridData: FlGridData(
-                drawVerticalLine: false,
-                horizontalInterval: step,
-                getDrawingHorizontalLine: (v) =>
-                    FlLine(color: v == 0 ? p.zero : p.grid, strokeWidth: 1),
-              ),
-              titlesData: FlTitlesData(
-                topTitles: const AxisTitles(),
-                rightTitles: const AxisTitles(),
-                leftTitles: AxisTitles(
-                  sideTitles: SideTitles(
-                    showTitles: true,
-                    reservedSize: 36,
-                    interval: step,
-                    getTitlesWidget: (v, meta) => Padding(
-                      padding: const EdgeInsets.only(right: 6),
-                      child: Text(
-                        v.round().toString(),
-                        style: textStyle,
-                        textAlign: TextAlign.right,
-                        maxLines: 1,
-                        softWrap: false,
-                      ),
+        final chart = LineChart(
+          duration: const Duration(milliseconds: 200),
+          LineChartData(
+            minX: -0.5,
+            maxX: n - 0.5,
+            minY: 0,
+            maxY: maxY.toDouble(),
+            borderData: FlBorderData(show: false),
+            gridData: FlGridData(
+              drawVerticalLine: false,
+              horizontalInterval: step,
+              getDrawingHorizontalLine: (v) =>
+                  FlLine(color: v == 0 ? p.zero : p.grid, strokeWidth: 1),
+            ),
+            titlesData: FlTitlesData(
+              topTitles: const AxisTitles(),
+              rightTitles: const AxisTitles(),
+              leftTitles: AxisTitles(
+                sideTitles: SideTitles(
+                  showTitles: true,
+                  reservedSize: _axisLeft,
+                  interval: step,
+                  getTitlesWidget: (v, meta) => Padding(
+                    padding: const EdgeInsets.only(right: 6),
+                    child: Text(
+                      v.round().toString(),
+                      style: textStyle,
+                      textAlign: TextAlign.right,
+                      maxLines: 1,
+                      softWrap: false,
                     ),
                   ),
                 ),
-                bottomTitles: AxisTitles(
-                  sideTitles: SideTitles(
-                    showTitles: true,
-                    reservedSize: 24,
-                    interval: 1,
-                    getTitlesWidget: (v, meta) {
-                      if (v != v.roundToDouble()) {
-                        return const SizedBox.shrink();
-                      }
-                      final i = v.round();
-                      if (i < 0 || i >= n || (n - 1 - i) % every != 0) {
-                        return const SizedBox.shrink();
-                      }
-                      return Padding(
-                        padding: const EdgeInsets.only(top: 6),
-                        child: Text(
-                          timeAxisLabelOf(slots[i].current),
-                          style: textStyle,
-                        ),
-                      );
-                    },
-                  ),
-                ),
               ),
-              lineTouchData: LineTouchData(
-                // Точку выбирает ближайшая по горизонтали колонка: попасть
-                // пальцем в кружок в 4 точки на телефоне невозможно.
-                touchSpotThreshold: 40,
-                touchCallback: (event, response) {
-                  if (event is! FlTapUpEvent) return;
-                  final spots = response?.lineBarSpots;
-                  if (spots == null || spots.isEmpty) return;
-                  final s = spots.first;
-                  final i = s.x.round();
-                  if (i < 0 || i >= n) return;
-                  onTap(i, previous: s.barIndex == 1);
-                },
-                touchTooltipData: LineTouchTooltipData(
-                  getTooltipColor: (_) => p.tooltipBg,
-                  tooltipBorderRadius: BorderRadius.circular(10),
-                  fitInsideHorizontally: true,
-                  fitInsideVertically: true,
-                  maxContentWidth: 200,
-                  getTooltipItems: (spots) => <LineTooltipItem?>[
-                    for (final s in spots)
-                      LineTooltipItem(
-                        s.barIndex == 0
-                            ? '${slots[s.x.round()].current.label}\n'
-                                  'Пациентов: ${s.y.round()}'
-                            : 'Прошлый период: ${s.y.round()}',
-                        ChartText.body(
-                          12,
-                          color: s.barIndex == 0 ? p.tooltipFg : p.tooltipMuted,
-                          weight: s.barIndex == 0
-                              ? FontWeight.w700
-                              : FontWeight.w500,
-                        ),
+              bottomTitles: AxisTitles(
+                sideTitles: SideTitles(
+                  showTitles: true,
+                  reservedSize: _axisBottom,
+                  interval: 1,
+                  getTitlesWidget: (v, meta) {
+                    if (v != v.roundToDouble()) {
+                      return const SizedBox.shrink();
+                    }
+                    final i = v.round();
+                    if (i < 0 || i >= n || (n - 1 - i) % every != 0) {
+                      return const SizedBox.shrink();
+                    }
+                    return Padding(
+                      padding: const EdgeInsets.only(top: 6),
+                      child: Text(
+                        timeAxisLabelOf(slots[i].current),
+                        style: textStyle,
                       ),
-                  ],
+                    );
+                  },
                 ),
               ),
-              lineBarsData: bars,
             ),
+            lineTouchData: LineTouchData(
+              // Точку выбирает ближайшая по горизонтали колонка: попасть
+              // пальцем в кружок в 4 точки на телефоне невозможно.
+              touchSpotThreshold: 40,
+              touchCallback: (event, response) {
+                if (event is! FlTapUpEvent) return;
+                final spots = response?.lineBarSpots;
+                if (spots == null || spots.isEmpty) return;
+                final s = spots.first;
+                final i = s.x.round();
+                if (i < 0 || i >= n) return;
+                onTap(i, previous: s.barIndex == 1);
+              },
+              touchTooltipData: LineTouchTooltipData(
+                getTooltipColor: (_) => p.tooltipBg,
+                tooltipBorderRadius: BorderRadius.circular(10),
+                fitInsideHorizontally: true,
+                fitInsideVertically: true,
+                maxContentWidth: 200,
+                getTooltipItems: (spots) => <LineTooltipItem?>[
+                  for (final s in spots)
+                    LineTooltipItem(
+                      s.barIndex == 0
+                          ? '${slots[s.x.round()].current.label}\n'
+                                'Пациентов: ${s.y.round()}'
+                          : 'Прошлый период: ${s.y.round()}',
+                      ChartText.body(
+                        12,
+                        color: s.barIndex == 0 ? p.tooltipFg : p.tooltipMuted,
+                        weight: s.barIndex == 0
+                            ? FontWeight.w700
+                            : FontWeight.w500,
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            lineBarsData: bars,
+          ),
+        );
+        // Выборочная подпись последнего значения — над его точкой. Если
+        // линия входит в точку сверху (предыдущее значение больше) и снизу
+        // хватает места — под точкой: иначе линия перечёркивала бы число.
+        // Место — по той же геометрии, что у графика: поля осей
+        // [_axisLeft]/[_axisBottom], x от −0,5 до n − 0,5, y от 0 до maxY.
+        Widget? lastLabel;
+        if (lastI >= 0 && n > 0) {
+          final v = slots[lastI].current.patients!;
+          final text = chartCount(v);
+          // Стиль — уже слитый с DefaultTextStyle: им же меряем и рисуем
+          // (иначе межстрочный интервал темы сдвигал бы подпись).
+          final style = DefaultTextStyle.of(context).style.merge(
+            ChartText.body(
+              11,
+              color: p.ink,
+              weight: FontWeight.w700,
+              tabular: true,
+            ),
+          );
+          final tp = TextPainter(
+            text: TextSpan(text: text, style: style),
+            textDirection: TextDirection.ltr,
+            textScaler: MediaQuery.textScalerOf(context),
+            maxLines: 1,
+          )..layout();
+          final w = tp.width.ceilToDouble() + 1;
+          final h = tp.height;
+          tp.dispose();
+          final plotW = math.max(0.0, c.maxWidth - _axisLeft);
+          final plotH = math.max(0.0, height - _axisBottom);
+          final x = _axisLeft + (lastI + 0.5) / n * plotW;
+          final y = (1 - v / maxY) * plotH;
+          // Радиус точки 4 + кольцо 2 + зазор 2.
+          const gap = 8.0;
+          final before = lastI > 0 ? slots[lastI - 1].current.patients : null;
+          final fromAbove = before != null && before > v;
+          var top = y - gap - h;
+          if ((fromAbove || top < 0) && y + gap + h <= plotH) top = y + gap;
+          lastLabel = Positioned(
+            left: (x - w / 2)
+                .clamp(0.0, math.max(0.0, c.maxWidth - w))
+                .toDouble(),
+            top: math.max(0.0, top),
+            width: w,
+            child: IgnorePointer(
+              child: Text(
+                text,
+                key: const ValueKey<String>('patients-last-label'),
+                maxLines: 1,
+                softWrap: false,
+                overflow: TextOverflow.visible,
+                style: style,
+              ),
+            ),
+          );
+        }
+        return SizedBox(
+          height: height,
+          child: Stack(
+            clipBehavior: Clip.none,
+            children: [
+              Positioned.fill(child: chart),
+              ?lastLabel,
+            ],
           ),
         );
       },

@@ -2,7 +2,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
-import 'chart_hatch.dart';
+import 'chart_card.dart' show ChartTip, ChartTooltipBox, paintUnknownHatch;
 import 'chart_palette.dart';
 import 'chart_text.dart';
 
@@ -11,12 +11,15 @@ import 'chart_text.dart';
 /// НЕИЗВЕСТНО (раздел не загрузился): штриховка и «—».
 @immutable
 class HeatCell {
-  const HeatCell(this.value, {this.text});
+  const HeatCell(this.value, {this.text, this.tip});
 
   final num? value;
 
   /// Подпись в клетке; `null` — сокращённое значение.
   final String? text;
+
+  /// Подсказка при наведении (долгом нажатии); `null` — без подсказки.
+  final ChartTip? tip;
 }
 
 /// Ступень шкалы для значения [v] при наибольшем [max]: пять ступеней
@@ -50,9 +53,123 @@ class HeatGrid extends StatelessWidget {
   final List<List<HeatCell?>> cells;
   final String Function(num v) format;
   final double rowLabelWidth;
+
+  /// Наименьшая ширина клетки. Фактическая — не уже самой широкой подписи
+  /// клетки с полями ([cellPadding] с каждой стороны), см. [cellWidthFor].
   final double minCellWidth;
   final void Function(int row, int column)? onTap;
   final String? semanticLabel;
+
+  /// Поле подписи внутри клетки с каждой стороны.
+  static const double cellPadding = 4;
+
+  /// Стиль числа в клетке.
+  static TextStyle cellStyle(Color color) =>
+      ChartText.body(12, color: color, weight: FontWeight.w700, tabular: true);
+
+  /// Ширина клетки: не меньше [minCell] и не меньше самой широкой подписи
+  /// из [labels] плюс поля.
+  ///
+  /// Раньше ширина клетки была долей экрана (но не меньше 56 px), и на
+  /// телефоне сокращённые суммы обрезались многоточием — «215 т…», «98,4 …»:
+  /// число в клетке переставало быть числом. Теперь ширину задаёт самая
+  /// широкая подпись, а карта, если не помещается, листается вбок.
+  ///
+  /// [inherited] — стиль окружения (`DefaultTextStyle`): Text наследует его
+  /// (у Material — межбуквенный 0,25), и замер без него был бы уже, чем
+  /// нарисованная подпись.
+  static double cellWidthFor(
+    Iterable<String> labels, {
+    required double minCell,
+    TextScaler textScaler = TextScaler.noScaling,
+    TextStyle? inherited,
+  }) {
+    var widest = 0.0;
+    final own = cellStyle(const Color(0xFF000000));
+    final style = inherited == null ? own : inherited.merge(own);
+    for (final t in labels) {
+      final tp = TextPainter(
+        text: TextSpan(text: t, style: style),
+        textDirection: TextDirection.ltr,
+        textScaler: textScaler,
+        maxLines: 1,
+      )..layout();
+      widest = math.max(widest, tp.width);
+      tp.dispose();
+    }
+    // +2: запас на округление ширины глифов при отрисовке.
+    return math.max(minCell, widest.ceilToDouble() + cellPadding * 2 + 2);
+  }
+
+  /// Подпись клетки — та же, что рисуется.
+  String _label(HeatCell c) => c.text ?? format(c.value!);
+
+  /// Стиль заголовка колонки.
+  static TextStyle headStyle(Color color) =>
+      ChartText.body(11, color: color, weight: FontWeight.w600);
+
+  /// Наибольшее слово заголовков колонок: клетка не уже его, иначе
+  /// заголовок переносился ПОСРЕДИ слова («Консульта / ция»). Потолок
+  /// [maxHeaderWord] — чтобы одно длинное слово не раздувало всю карту
+  /// (оно тогда сокращается многоточием, как и раньше).
+  static const double maxHeaderWord = 140;
+
+  static double headerWordWidth(
+    Iterable<String> columns, {
+    TextScaler textScaler = TextScaler.noScaling,
+    TextStyle? inherited,
+  }) {
+    final own = headStyle(const Color(0xFF000000));
+    final style = inherited == null ? own : inherited.merge(own);
+    var widest = 0.0;
+    for (final c in columns) {
+      for (final w in c.split(RegExp(r'\s+'))) {
+        if (w.isEmpty) continue;
+        final tp = TextPainter(
+          text: TextSpan(text: w, style: style),
+          textDirection: TextDirection.ltr,
+          textScaler: textScaler,
+          maxLines: 1,
+        )..layout();
+        widest = math.max(widest, tp.width);
+        tp.dispose();
+      }
+    }
+    return math.min(maxHeaderWord, widest.ceilToDouble() + 2);
+  }
+
+  /// Стиль подписи строки.
+  static TextStyle rowStyle(Color color) => ChartText.body(12.5, color: color);
+
+  /// Наибольшее слово подписей строк — подпись строки не уже его (но не
+  /// шире [maxHeaderWord]), иначе она переносилась ПОСРЕДИ слова.
+  ///
+  /// Раньше так поправили только заголовки колонок: на телефоне (104 px)
+  /// строка «Капельница (гепатопротектор)» рвалась «Капельница (ге /
+  /// патопротектор)».
+  static double rowWordWidth(
+    Iterable<String> rows, {
+    TextScaler textScaler = TextScaler.noScaling,
+    TextStyle? inherited,
+  }) {
+    final own = rowStyle(const Color(0xFF000000));
+    final style = inherited == null ? own : inherited.merge(own);
+    var widest = 0.0;
+    for (final r in rows) {
+      for (final w in r.split(RegExp(r'\s+'))) {
+        if (w.isEmpty) continue;
+        final tp = TextPainter(
+          text: TextSpan(text: w, style: style),
+          textDirection: TextDirection.ltr,
+          textScaler: textScaler,
+          maxLines: 1,
+        )..layout();
+        widest = math.max(widest, tp.width);
+        tp.dispose();
+      }
+    }
+    return math.min(maxHeaderWord, widest.ceilToDouble() + 2);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -63,12 +180,31 @@ class HeatGrid extends StatelessWidget {
         if (c?.value != null) max = math.max(max, c!.value!);
       }
     }
-    final headStyle = ChartText.body(11, color: p.sub, weight: FontWeight.w600);
+    final head = headStyle(p.sub);
+    final scaler = MediaQuery.textScalerOf(context);
+    final inherited = DefaultTextStyle.of(context).style;
+    final minCell = math.max(
+      cellWidthFor(
+        <String>[
+          for (final r in cells)
+            for (final c in r)
+              if (c?.value != null) _label(c!),
+        ],
+        minCell: minCellWidth,
+        textScaler: scaler,
+        inherited: inherited,
+      ),
+      headerWordWidth(columns, textScaler: scaler, inherited: inherited),
+    );
+    final labelW = math.max(
+      rowLabelWidth,
+      rowWordWidth(rows, textScaler: scaler, inherited: inherited),
+    );
     final grid = LayoutBuilder(
       builder: (context, box) {
-        final need = rowLabelWidth + columns.length * (minCellWidth + 3);
+        final need = labelW + columns.length * (minCell + 3);
         final width = math.max(need, box.maxWidth);
-        final cellW = (width - rowLabelWidth) / math.max(1, columns.length) - 3;
+        final cellW = (width - labelW) / math.max(1, columns.length) - 3;
         final table = SizedBox(
           width: width,
           child: Column(
@@ -77,7 +213,7 @@ class HeatGrid extends StatelessWidget {
               Row(
                 crossAxisAlignment: CrossAxisAlignment.end,
                 children: [
-                  SizedBox(width: rowLabelWidth),
+                  SizedBox(width: labelW),
                   for (final c in columns)
                     Container(
                       width: cellW,
@@ -88,7 +224,7 @@ class HeatGrid extends StatelessWidget {
                         textAlign: TextAlign.center,
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
-                        style: headStyle,
+                        style: head,
                       ),
                     ),
                 ],
@@ -99,12 +235,12 @@ class HeatGrid extends StatelessWidget {
                   child: Row(
                     children: [
                       SizedBox(
-                        width: rowLabelWidth,
+                        width: labelW,
                         child: Text(
                           rows[r],
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis,
-                          style: ChartText.body(12.5, color: p.ink),
+                          style: rowStyle(p.ink),
                         ),
                       ),
                       for (var c = 0; c < columns.length; c++)
@@ -203,23 +339,32 @@ class HeatGrid extends StatelessWidget {
         width: w,
         height: 40,
         alignment: Alignment.center,
-        padding: const EdgeInsets.symmetric(horizontal: 4),
+        padding: const EdgeInsets.symmetric(horizontal: cellPadding),
         decoration: BoxDecoration(
           color: cell.value! <= 0 ? null : p.heat[step],
           borderRadius: BorderRadius.circular(6),
           border: cell.value! <= 0 ? Border.all(color: p.grid) : null,
         ),
         child: Text(
-          cell.text ?? format(cell.value!),
+          _label(cell),
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
-          style: ChartText.body(
-            12,
-            color: cell.value! <= 0 ? p.sub : p.heatText(step),
-            weight: FontWeight.w700,
-            tabular: true,
-          ),
+          style: cellStyle(cell.value! <= 0 ? p.sub : p.heatText(step)),
         ),
+      );
+    }
+    // Подсказка клетки (наведение, долгое нажатие на телефоне) — как у
+    // расходящихся полос. Раньше у клетки её не было: «сколько услуг и по
+    // какой цене» на карте сумм узнавалось только из таблицы.
+    final tip = cell?.tip;
+    if (tip != null) {
+      box = Tooltip(
+        richMessage: WidgetSpan(child: ChartTooltipBox(tip: tip)),
+        decoration: const BoxDecoration(),
+        padding: EdgeInsets.zero,
+        preferBelow: false,
+        waitDuration: const Duration(milliseconds: 250),
+        child: box,
       );
     }
     if (onTap == null || cell == null) return box;
@@ -233,13 +378,11 @@ class _UnknownCellPainter extends CustomPainter {
   final ChartPalette p;
 
   @override
-  void paint(Canvas canvas, Size size) => paintHatch(
+  void paint(Canvas canvas, Size size) => paintUnknownHatch(
     canvas,
     RRect.fromRectAndRadius(Offset.zero & size, const Radius.circular(6)),
-    background: p.unknownBg,
+    p,
     stripe: p.unknownStripe.withValues(alpha: 0.5),
-    stripeWidth: 1.5,
-    border: p.unknownStripe,
   );
 
   @override
