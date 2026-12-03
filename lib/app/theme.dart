@@ -158,7 +158,14 @@ class KozTheme {
         backgroundColor: chipBg,
         selectedColor: chipOnBg,
         checkmarkColor: chipOnFg,
+        // Семейство — явно: M3 берёт labelStyle чипа КАК ЕСТЬ, без слияния
+        // с textTheme, а у ThemeData своего семейства нет. Без него подписи
+        // чипов (полоса периода над «Финансами») в вебе шли шрифтом движка
+        // — Roboto с Google Fonts, а не встроенным Golos Text; на рабочем
+        // месте без интернета (ради него шрифты и лежат в сборке) они могли
+        // не отрисоваться вовсе.
         labelStyle: TextStyle(
+          fontFamily: AppTypography.golos,
           color: WidgetStateColor.resolveWith(
             (states) => states.contains(WidgetState.disabled)
                 ? chipDisabledFg

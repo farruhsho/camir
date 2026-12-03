@@ -111,22 +111,43 @@ bool _hasMarks(ReportTable t) =>
 /// итог бывает «не менее» и оттого, что раздел прочитан не весь, а строк с
 /// «—» нет вовсе. И в список попадали графы, чей итог «—» (неизвестен
 /// целиком), а не граница.
+///
+/// Причина — по графе, из [ReportTotals]: раньше любое «не менее» шло с
+/// фразой «раздел прочитан не весь или есть строки без суммы», и у
+/// расходников отчёта 15 («не менее» из-за позиции нормы без цены) файл
+/// называл причины, которых не было, — при полностью прочитанных разделах
+/// и числе в каждой строке. А «не более» вклада из-за возвратов без
+/// разбивки объяснялось бы границами строк, которых нет.
 String _partialNote(ReportTotals t, List<ReportColumn> cols) {
-  final low = <String>[
-    for (final c in cols)
-      if (c.summable && t[c.key] != null && t.isPartial(c.key)) c.label,
-  ];
-  final high = <String>[
-    for (final c in cols)
-      if (c.summable && t[c.key] != null && t.isUpper(c.key)) c.label,
-  ];
+  bool bound(ReportColumn c) => c.summable && t[c.key] != null;
+  final lowGap = <String>[], lowRow = <String>[], highRow = <String>[];
+  final highWhy = <String, List<String>>{};
+  for (final c in cols) {
+    if (!bound(c)) continue;
+    if (t.isPartial(c.key)) {
+      final row = t.rowBounds.contains(c.key);
+      if (row) lowRow.add(c.label);
+      // Причина не записана — прежняя формулировка, а не молчание.
+      if (t.gaps.contains(c.key) || !row) lowGap.add(c.label);
+    }
+    if (t.isUpper(c.key)) {
+      final why = t.upperReasons[c.key];
+      if (why != null) (highWhy[why] ??= <String>[]).add(c.label);
+      if (t.rowBounds.contains(c.key) || why == null) highRow.add(c.label);
+    }
+  }
   return <String>[
-    if (low.isNotEmpty)
+    if (lowGap.isNotEmpty)
       'не менее: раздел прочитан не весь или есть строки без суммы '
-          '(${low.join(', ')})',
-    if (high.isNotEmpty)
+          '(${lowGap.join(', ')})',
+    if (lowRow.isNotEmpty)
+      'не менее: у части строк известна только нижняя граница '
+          '(${lowRow.join(', ')})',
+    if (highRow.isNotEmpty)
       'не более: у части строк известна только верхняя граница '
-          '(${high.join(', ')})',
+          '(${highRow.join(', ')})',
+    for (final e in highWhy.entries)
+      'не более: ${e.key} (${e.value.join(', ')})',
   ].join('; ');
 }
 
@@ -448,6 +469,74 @@ const int _amberBg = 0xFFFFF4E2;
 const int _amber = 0xFFE0962A;
 const int _red = 0xFFB3261E;
 
+const String _kPdfVowels = 'аеёиоуыэюяАЕЁИОУЫЭЮЯaeiouyAEIOUY';
+
+/// С этих букв строка не начинается: «ь», «ъ», «й» остаются в слоге слева.
+const String _kPdfNoStart = 'ьъйЬЪЙ';
+
+final RegExp _kPdfLetter = RegExp('[A-Za-zА-Яа-яЁё]');
+
+/// Слоги слова для переноса заголовка таблицы PDF — по простым правилам
+/// русского переноса: между гласной и «согласная + гласная» (на-чис-лен),
+/// между двумя согласными (Мар-жи), «ь», «ъ», «й» — в слог слева (наль-
+/// ность); слог из одной буквы не отрывается, у каждого слога — гласная.
+/// Слова без двух слогов, числа, сокращения и знаки не делятся. Короткие
+/// слова (до 7 знаков) — тоже: в любую графу они влезают целиком, а пакет
+/// переносит по слогу и в конце строки, где «по вкла-|ду» читается хуже,
+/// чем «вкладу» строкой ниже.
+///
+/// ЗАЧЕМ. При 11+ колонках PDF идёт кеглем 6,5 и узкими графами, и пакет
+/// `pdf`, когда слово не влезает, рвал его посреди без дефиса:
+/// «Маржинал|ьность» в отчёте 15, «Доля начислен|ного» и «Изм.
+/// начисленног|о, %» в отчёте 10 — в документе, который уходит из системы.
+/// С этой функцией перенос — по слогу и с дефисом: «Маржи-|нальность».
+@visibleForTesting
+List<String> reportPdfSyllables(String word) {
+  final ch = word.split('');
+  final n = ch.length;
+  if (n < 8) return <String>[word];
+  bool vowel(int i) => _kPdfVowels.contains(ch[i]);
+  bool anyVowel(int from, int to) {
+    for (var i = from; i < to; i++) {
+      if (vowel(i)) return true;
+    }
+    return false;
+  }
+
+  final out = <String>[];
+  var last = 0;
+  // Разрыв ПЕРЕД буквой i: слева и справа не меньше двух знаков.
+  for (var i = 2; i <= n - 2; i++) {
+    if (i - last < 2) continue;
+    if (!_kPdfLetter.hasMatch(ch[i - 1]) || !_kPdfLetter.hasMatch(ch[i])) {
+      continue;
+    }
+    if (_kPdfNoStart.contains(ch[i])) continue;
+    if (!anyVowel(last, i) || !anyVowel(i, n)) continue;
+    final vcv = vowel(i - 1) && !vowel(i) && vowel(i + 1);
+    final cc = !vowel(i - 1) && !vowel(i);
+    if (!vcv && !cc) continue;
+    out.add(word.substring(last, i));
+    last = i;
+  }
+  out.add(word.substring(last));
+  return out;
+}
+
+/// Заголовок колонки таблицы PDF: слово, которое не влезает в графу,
+/// переносится по слогу и с дефисом ([reportPdfSyllables]), а не рвётся
+/// посреди.
+@visibleForTesting
+pw.RichText reportPdfHeaderText(
+  String label,
+  pw.TextStyle style,
+  pw.TextAlign align,
+) => pw.RichText(
+  text: pw.TextSpan(text: label, style: style),
+  textAlign: align,
+  hyphenation: reportPdfSyllables,
+);
+
 /// Собирает многостраничный PDF: шапка клиники, название, период, кто и
 /// когда сформировал, отбор, пометка неполноты, таблица с повтором
 /// заголовка на каждой странице, итог, номера страниц.
@@ -534,8 +623,16 @@ Future<Uint8List> buildReportPdf({
       repeat: true,
       decoration: pw.BoxDecoration(color: PdfColor.fromInt(_tealBg)),
       children: <pw.Widget>[
-        for (final c in cols) txt(c.label, head, align(c)),
-        if (marks) txt('Пометки', head),
+        for (final c in cols)
+          pw.Padding(
+            padding: pad,
+            child: reportPdfHeaderText(c.label, head, align(c)),
+          ),
+        if (marks)
+          pw.Padding(
+            padding: pad,
+            child: reportPdfHeaderText('Пометки', head, pw.TextAlign.left),
+          ),
       ],
     ),
   ];

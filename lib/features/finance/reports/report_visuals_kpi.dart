@@ -1,6 +1,5 @@
 import '../../../core/charts/chart_tone.dart';
-import '../domain/finance_ledger.dart'
-    show kLedgerSectionLabels, kSecInvoices, kSecPayments, kSecRefunds;
+import '../domain/finance_ledger.dart' show kSecRefunds, kUnallocatedRefundKey;
 import '../domain/service_contribution.dart';
 import 'report_engine.dart';
 import 'report_service_change.dart' show accrualExact, isResidualServiceRow;
@@ -170,27 +169,20 @@ String _coverageWhy(ServiceKpiSources s, bool accrualOk) {
 
 /// Сбой или неполнота разделов, от которых зависит весь отчёт: начисления
 /// (по отбору) и возвраты.
+///
+/// Тем же правилом, что строки таблицы ([kpiSectionGaps]). Раньше здесь
+/// любой из трёх разделов делал отчёт «неполным» при любом отборе: при
+/// «Счетах в долг» и усечённых возвратах таблица, главная цифра и Excel
+/// давали точный вклад, а мост и рейтинг — «Вклад не посчитан … поэтому в
+/// таблице «—»».
 ({bool failed, bool partial, String names}) _sectionsState(
   ReportVisualInput input,
 ) {
-  final c = input.completeness;
-  final accrual = input.filters['accrual'];
-  const all = <String>{kSecPayments, kSecInvoices, kSecRefunds};
-  final failed = <String>[
-    for (final s in all)
-      if (c.isFailed(s)) s,
-  ];
-  final partial = <String>[
-    for (final s in all)
-      if (c.isPartial(s)) s,
-  ];
-  final names = (failed.isNotEmpty ? failed : partial)
-      .map((s) => '«${kLedgerSectionLabels[s] ?? s}»')
-      .join(', ');
+  final g = kpiSectionGaps(input.completeness, input.filters['accrual']);
   return (
-    failed: failed.isNotEmpty,
-    partial: !accrualExact(c, accrual) || partial.isNotEmpty,
-    names: names,
+    failed: g.failed.isNotEmpty,
+    partial: g.partial.isNotEmpty,
+    names: kpiSectionNames(g.failed.isNotEmpty ? g.failed : g.partial),
   );
 }
 
@@ -312,7 +304,7 @@ ReportVisual? serviceKpiVisual(ReportVisualInput input) {
   String marginSub() {
     if (margin?.value != null) return 'вклад к чистой выручке услуг';
     if (allTotal?.value != null && allTotal!.atMost) {
-      return 'вклад не точный — только «не более»';
+      return 'вклад неточный — только «не более»';
     }
     if (allTotal?.value == null) return 'вклад не посчитан';
     return 'чистой выручки по услугам нет';
@@ -341,7 +333,7 @@ ReportVisual? serviceKpiVisual(ReportVisualInput input) {
     // Коротко: на телефоне плитка в три строки, «не менее» у числа уже
     // говорит, что убыточных может быть больше.
     final rest = inexact > 0
-        ? 'у $inexact ${_ofServices(inexact)} вклад не точный'
+        ? 'у $inexact ${_ofServices(inexact)} вклад неточный'
         : null;
     if (named == null && rest == null) {
       return 'только с точным вкладом';
@@ -403,11 +395,20 @@ ReportVisual? serviceKpiVisual(ReportVisualInput input) {
 /// «Лучшая услуга по вкладу» — среди строк с ТОЧНЫМ вкладом в показанной
 /// таблице. Граница «не более» выше неё или неизвестный вклад могли бы
 /// оказаться больше — тогда это сказано.
+///
+/// Только среди ОКАЗАННЫХ в периоде, как рейтинг: у строки «только возврат
+/// прошлой продажи» вклад точен, и раньше при клинике без норм плитка
+/// называла лучшей услугой «УЗИ печени −1 200» — услугу, которую в периоде
+/// не оказывали, с минусом, который сама строка называет возвратом.
 ReportFigureSpec _bestTile(
   ReportVisualInput input,
-  List<ReportRow> current,
+  List<ReportRow> all,
   String? found,
 ) {
+  final current = <ReportRow>[
+    for (final r in all)
+      if (!_isRefundOnly(r)) r,
+  ];
   ReportRow? best;
   num? bestV;
   for (final r in current) {
@@ -433,9 +434,11 @@ ReportFigureSpec _bestTile(
   return ReportFigureSpec(
     label: kKpiTileBest,
     value: bestV,
-    sub: best == null
-        ? 'точного вклада нет ни у одной услуги'
-        : cellText(best, kKpiColName),
+    sub: best != null
+        ? cellText(best, kKpiColName)
+        : (current.isEmpty
+              ? 'услуг прайса в периоде не оказано'
+              : 'точного вклада нет ни у одной услуги'),
     scope: scope.isEmpty ? null : scope.join(' · '),
   );
 }
@@ -526,10 +529,23 @@ ReportChart _bridge(
       ),
     // Процент за период ниже нуля — шаг «Процент врачам» не уход, а приход
     // («+200»): без слов это выглядело бы ошибкой знака.
+    //
+    // Итог «не менее» (у части строк врач или ставка неизвестны) — не факт:
+    // невычтенный процент может перевесить. Раньше и тогда говорилось
+    // «— «+300» сом: возвраты … вернули больше процента», хотя у шага стоит
+    // «не менее −300».
     if (t[kKpiColPercent] case final num pc when pc < 0)
       ReportChartNote(
-        'Процент врачам за период — «+${reportMoney(-pc)}» сом: возвраты чеков '
-        'прошлых периодов вернули больше процента, чем начислено в этом.',
+        t.isPartial(kKpiColPercent)
+            ? 'Процент врачам за период — «$kReportAtLeast '
+                  '−${reportMoney(-pc)}» сом: по строкам с известной ставкой '
+                  'возвраты чеков прошлых периодов вернули больше процента, '
+                  'чем начислено в этом, но у части строк врач или ставка '
+                  'неизвестны — процент по ним не вычтен, и итог может '
+                  'оказаться и выше нуля.'
+            : 'Процент врачам за период — «+${reportMoney(-pc)}» сом: '
+                  'возвраты чеков прошлых периодов вернули больше процента, '
+                  'чем начислено в этом.',
         kind: ReportNoteKind.info,
       ),
     if (input.searching)
@@ -570,17 +586,37 @@ ReportChart _bridge(
   // Остатки — словами под мостом, только когда мост нарисован: под
   // сообщением вместо него пояснение к шагам ни к чему. Неизвестная сумма —
   // «не посчитано», а не голое «—» («… прайсу» —, …» читалось обрывом).
+  //
+  // «Возвраты без разбивки» — отдельной фразой: «вклада у них нет» было
+  // неправдой для возврата — он уменьшает вклад какой-то услуги, только
+  // какой — неизвестно, поэтому итог вклада «не более».
   if (problem == null && residual.isNotEmpty) {
     String sumOf(ReportRow r) => r[kKpiColNet] is num
         ? '${_text(input, r, kKpiColNet)} сом'
         : 'не посчитано';
-    final parts = <String>[
-      for (final r in residual) '«${cellText(r, kKpiColName)}» (${sumOf(r)})',
+    String partOf(ReportRow r) => '«${cellText(r, kKpiColName)}» (${sumOf(r)})';
+    final unlinked = <String>[
+      for (final r in residual)
+        if (r.id != kUnallocatedRefundKey) partOf(r),
     ];
+    final refunds = <String>[
+      for (final r in residual)
+        if (r.id == kUnallocatedRefundKey) partOf(r),
+    ];
+    final upper = t.isUpper(kKpiColContribution);
     notes.add(
       ReportChartNote(
-        'В мост не входят остатки без услуги прайса — ${parts.join(', ')}: '
-        'в «Итого» таблицы они есть, а вклада у них нет.',
+        <String>[
+          if (unlinked.isNotEmpty)
+            'В мост не входят начисления без услуги прайса — '
+                '${unlinked.join(', ')}: в «Итого» таблицы они есть, а норм '
+                'и вклада у них нет.',
+          if (refunds.isNotEmpty)
+            'В мост не входят частичные возвраты, не отнесённые к услуге, — '
+                '${refunds.join(', ')}: они уменьшают выручку и вклад '
+                'какой-то услуги, но какой — неизвестно'
+                '${upper ? ', поэтому вклад — «$kReportAtMost»' : ''}.',
+        ].join(' '),
         kind: ReportNoteKind.info,
       ),
     );
@@ -765,17 +801,24 @@ ReportChartVariant _rankVariant(
                 : 'к прошлому ${reportMoney(d, signed: true)}',
           );
         }
+      // Оговорки вклада — и у «На услугу», и у «Маржинальности»: раньше
+      // они были только у «Вклада», и при переключении на маржинальность
+      // услуга врача на окладе вставала первой (97,6 %) без слов, что оклад
+      // не вычтен.
       case kKpiColPerUnit:
         if (_isLoss(r)) parts.add('убыточная');
         final q = r[kKpiColQty];
         if (q is num) parts.add('оказано ${reportNumber(q)}');
+        parts.addAll(_markReasons(r));
         parts.addAll(_boundReasons(input, r));
+        if (_isSalaried(r)) parts.add('врач на окладе — оклад не вычтен');
       default:
         if (_isLoss(r)) parts.add('убыточная');
         parts.add(
           'вклад ${_text(input, r, kKpiColContribution)} из '
           '${_text(input, r, kKpiColNet)}',
         );
+        if (_isSalaried(r)) parts.add('врач на окладе — оклад не вычтен');
     }
     return parts.isEmpty ? null : parts.join(' · ');
   }
@@ -890,7 +933,7 @@ ReportChartVariant _rankVariant(
     if (key == kKpiColMargin) {
       final c = r[kKpiColContribution];
       word = c is ReportBound
-          ? 'вклад не точен'
+          ? 'вклад неточен'
           : (c is num ? 'нет выручки' : _unknownWord(r));
     } else {
       word = _unknownWord(r);

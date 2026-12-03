@@ -123,10 +123,23 @@ ReportContext reportContextOf(
 
 /// Ключ ленивой загрузки отчёта 15 для вкладки [v]: клиника сессии и режим
 /// «все клиники» (в нём нормы и ставки не читаются).
-ServiceKpiQuery serviceKpiQueryOf(FinanceView v) => ServiceKpiQuery(
-  clinicId: ClinicScope.current ?? '',
-  allClinics: v.load.isMultiClinic,
-);
+///
+/// «Все клиники» — и тогда, когда клиника в расчёте одна, но НЕ клиника
+/// сессии. Владелец платформы в «Все клиники» получает клиники из реестра,
+/// а клиники без «Кассы» выпадают: при одной такой клинике X
+/// `isMultiClinic` ложно, и раньше к чекам X прикладывались нормы, цены
+/// склада, ставки и прайс клиники сессии (и её модули). Итог — «нет норм…
+/// Нормы заводятся в «Направления и услуги»» и «нет профиля сотрудника» у
+/// всех услуг и врачей X: «не найдено» там, где искали в другой клинике, а
+/// при совпавших uid — чужая ставка.
+ServiceKpiQuery serviceKpiQueryOf(FinanceView v) {
+  final session = ClinicScope.current ?? '';
+  final foreign = v.load.clinics.any((c) => c.clinicId != session);
+  return ServiceKpiQuery(
+    clinicId: session,
+    allClinics: v.load.isMultiClinic || foreign,
+  );
+}
 
 /// Формат выгрузки отчёта.
 enum ReportExportKind { excel, pdf, print }

@@ -11,7 +11,14 @@ import 'package:cadmir/features/finance/domain/payment_refund.dart';
 import 'package:cadmir/features/finance/domain/service_contribution.dart';
 import 'package:cadmir/features/finance/presentation/finance_states.dart';
 import 'package:cadmir/features/finance/presentation/reports/report_table.dart'
-    show ReportRowCard, kReportCardSummaries, reportCardTotalFigureTexts;
+    show
+        ReportRowCard,
+        kReportCardSummaries,
+        reportCardMainColumn,
+        reportCardMainText,
+        reportCardTotalFigureTexts;
+import 'package:cadmir/features/finance/presentation/reports/report_visual_view.dart'
+    show waterfallLegend;
 import 'package:cadmir/features/finance/presentation/reports/report_view.dart';
 import 'package:cadmir/features/finance/reports/report_context.dart';
 import 'package:cadmir/features/finance/reports/report_definitions.dart'
@@ -20,6 +27,7 @@ import 'package:cadmir/features/finance/reports/report_engine.dart';
 import 'package:cadmir/features/finance/reports/report_service_kpi.dart';
 import 'package:cadmir/features/finance/reports/report_visuals.dart';
 import 'package:cadmir/features/finance/reports/report_visuals_kpi.dart';
+import 'package:cadmir/features/payments/domain/invoice.dart';
 import 'package:cadmir/features/payments/domain/payment.dart';
 import 'package:cadmir/features/service_costing/domain/service_material.dart';
 import 'package:flutter/material.dart';
@@ -403,7 +411,7 @@ void main() {
       // Маржинальность от границы не считается — «не посчитано», и почему.
       final m = _stat(v, kKpiFigureMargin);
       expect(m.value, isNull);
-      expect(m.sub, contains('не точн'));
+      expect(m.sub, contains('неточн'));
     });
 
     test('вклад «—» — главная «не посчитано», почему — подписью', () {
@@ -457,7 +465,7 @@ void main() {
       final losses = _stat(_visual(_in(_mixedCtx())), kKpiFigureLosses);
       expect(losses.value, 0);
       expect(losses.partial, isTrue);
-      expect(losses.sub, contains('не точн'));
+      expect(losses.sub, contains('неточн'));
     });
 
     test('модуль норм выключен — «Покрыто нормами» не посчитано и почему', () {
@@ -777,7 +785,7 @@ void main() {
       );
       expect(_entry(spec, 'Осмотр').value, 80);
       final pcr = spec.aside.firstWhere((a) => a.label == 'ПЦР ВГС');
-      expect(pcr.valueText, contains('не точ'));
+      expect(pcr.valueText, contains('неточ'));
     });
 
     test('ставки скрыты правами — вместо рейтинга слова, почему', () {
@@ -1383,6 +1391,367 @@ void main() {
         tester.widget<Text>(total).style!.color,
         ChartPalette.of(tester.element(bar)).warnText,
       );
+    });
+  });
+
+  // ── Ревью слияния 4026bfa (claude/service-kpi → claude/reports-charts) ──
+  group('ревью слияния: графики и карточки', () {
+    testWidgets('MERGE-1: шаг моста 0 не нарисован — у легенды нет ни его '
+        'квадрата, ни его штриховки «не менее»', (tester) async {
+      late ChartPalette p;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: KozTheme.light(),
+          home: Builder(
+            builder: (c) {
+              p = ChartPalette.of(c);
+              return const SizedBox();
+            },
+          ),
+        ),
+      );
+      // Два фиброскана без врача: процент «не менее 0», расходники точны.
+      final v = _visual(
+        _in(
+          _ctxPayments(<Payment>[
+            _pay('F1', 2, <PaymentItem>[_item('fib', 1000)]),
+            _pay('F2', 3, <PaymentItem>[_item('fib', 1000)]),
+          ]),
+        ),
+      );
+      final spec = _bridgeOf(v);
+      expect(_step(spec, 'materials').value, 200);
+      expect(_step(spec, 'materials').bound, isNull);
+      expect(_step(spec, 'percent').value, 0);
+      expect(_step(spec, 'percent').bound, ReportBoundKind.atLeast);
+      final legend = waterfallLegend(spec, p);
+      expect(
+        legend.where(
+          (i) =>
+              i.kind == ChartLegendKind.bound && i.label.contains('Не менее'),
+        ),
+        isEmpty,
+        reason: '${legend.map((i) => i.label)}',
+      );
+      expect(
+        legend.any((i) => i.label.toLowerCase().contains('процент врачам')),
+        isFalse,
+        reason: '${legend.map((i) => i.label)}',
+      );
+      // «Не более» у вклада нарисовано — пункт остаётся.
+      expect(
+        legend.any(
+          (i) =>
+              i.kind == ChartLegendKind.bound && i.label.contains('Не более'),
+        ),
+        isTrue,
+      );
+    });
+
+    // УЗИ 1 500 у врача А (20 %), частичный возврат 1 000 в том же периоде.
+    ReportContext partialRefundCtx() => _ctxOf(
+      _input(
+        _range,
+        <Payment>[
+          _pay('U1', 3, <PaymentItem>[
+            _item('uzi', 1500, doc: 'dA', name: 'УЗИ печени'),
+          ], refunded: 1000),
+        ],
+        refunds: <PaymentRefund>[_refund('R1', 'U1', 1000, 5)],
+      ),
+      sources: _sources(),
+    );
+
+    test('HONESTY-1: частичный возврат без разбивки — главная цифра «не '
+        'более», маржинальность не посчитана, мост говорит почему', () {
+      final v = _visual(_in(partialRefundCtx()));
+      expect(v.hero!.value, 1166);
+      expect(v.hero!.atMost, isTrue);
+      expect(_stat(v, kKpiFigureMargin).value, isNull);
+      expect(_step(_bridgeOf(v), 'contribution').bound, ReportBoundKind.atMost);
+      final note = _bridgeVariant(
+        v,
+      ).notes.firstWhere((n) => n.text.contains('Возвраты без разбивки'));
+      // «вклада у них нет» — неправда для возврата: он уменьшает вклад
+      // какой-то услуги.
+      expect(note.text, isNot(contains('вклада у них нет')));
+      expect(note.text, contains(kReportAtMost));
+    });
+
+    test('HONESTY-2: «Лучшая услуга» — не та, у которой в периоде только '
+        'возврат прошлой продажи', () {
+      final old = _pay(
+        'OLD',
+        20,
+        <PaymentItem>[_item('uzi', 1500, doc: 'dA', name: 'УЗИ печени')],
+        month: 11,
+        refunded: 1500,
+      );
+      final input = LedgerInput(
+        range: _range,
+        today: _today,
+        payments: <Payment>[
+          // Консультация: норм нет — вклад «—».
+          for (var i = 1; i <= 5; i++)
+            _pay('C$i', 2 + i, <PaymentItem>[_item('cons', 800, doc: 'dB')]),
+        ],
+        refundedPayments: <Payment>[old],
+        refunds: <PaymentRefund>[_refund('RO', 'OLD', 1500, 4)],
+        staffNames: const <String, String>{'k1': 'Кассир'},
+        clinicNames: const <String, String>{'c1': 'Цадмир'},
+      );
+      final v = _visual(_in(_ctxOf(input, sources: _sources())));
+      final best = _stat(v, kKpiTileBest);
+      expect(best.value, isNull);
+      expect(best.sub, isNot(contains('УЗИ')));
+      expect(best.sub, contains('точного вклада нет'));
+    });
+
+    test('HONESTY-4: процент «не менее −300» — пояснение не выдаёт «+300» за '
+        'факт', () {
+      final old = _pay(
+        'OLD',
+        20,
+        <PaymentItem>[_item('uzi', 1500, doc: 'dA', name: 'УЗИ печени')],
+        month: 11,
+        refunded: 1500,
+      );
+      final input = LedgerInput(
+        range: _range,
+        today: _today,
+        // Строка без врача: процент по ней «не менее 0».
+        payments: <Payment>[
+          _pay('N1', 3, <PaymentItem>[_item('nodoc', 1200)]),
+        ],
+        refundedPayments: <Payment>[old],
+        refunds: <PaymentRefund>[_refund('RO', 'OLD', 1500, 4)],
+        staffNames: const <String, String>{'k1': 'Кассир'},
+        clinicNames: const <String, String>{'c1': 'Цадмир'},
+      );
+      final v = _visual(_in(_ctxOf(input, sources: _sources())));
+      final step = _step(_bridgeOf(v), 'percent');
+      expect(step.value, -300);
+      expect(step.bound, ReportBoundKind.atLeast);
+      final notes = _bridgeVariant(
+        v,
+      ).notes.where((n) => n.text.startsWith('Процент врачам за период'));
+      expect(notes, isNotEmpty);
+      for (final n in notes) {
+        expect(_n(n.text), isNot(contains('«+300» сом: возвраты')));
+        expect(n.text, contains(kReportAtLeast));
+      }
+    });
+
+    test('HONESTY-5: «Счета в долг» и усечённые возвраты — графики не '
+        'говорят «не посчитан», когда таблица точна', () {
+      final input = LedgerInput(
+        range: _range,
+        today: _today,
+        invoices: <Invoice>[
+          Invoice(
+            id: 'I1',
+            clinicId: 'c1',
+            patientName: 'Пациент I1',
+            items: const <PaymentItem>[
+              PaymentItem(
+                service: 'Фиброскан',
+                price: 1000,
+                serviceId: 'fib',
+                performerId: 'dA',
+                performerName: 'Врач А',
+              ),
+            ],
+            total: 1000,
+            status: kInvoiceOpen,
+            day: '2026-12-02',
+            createdBy: 'k1',
+            createdAt: DateTime(2026, 12, 2, 12),
+          ),
+        ],
+        staffNames: const <String, String>{'k1': 'Кассир'},
+        clinicNames: const <String, String>{'c1': 'Цадмир'},
+        completeness: const LedgerCompleteness(
+          truncated: <String>{kSecRefunds},
+        ),
+      );
+      final vin = _in(
+        _ctxOf(input, sources: _sources()),
+        filters: const <String, String?>{'accrual': 'invoice'},
+      );
+      // 1 000 − 100 − 200 — точно: при «Счетах в долг» возвратов в строках
+      // нет.
+      expect(vin.table.totals[kKpiColContribution], 700);
+      expect(vin.table.totals.isUpper(kKpiColContribution), isFalse);
+      final v = _visual(vin);
+      expect(v.hero!.value, 700);
+      expect(_bridgeVariant(v).problem, isNull);
+      for (final label in const <String>['Вклад', 'На услугу']) {
+        expect(_rankVariant(v, label).problem, isNull, reason: label);
+      }
+    });
+
+    test('VISUAL-5: «Маржинальность» и «На услугу» — у врача на окладе та '
+        'же оговорка, что у «Вклада»', () {
+      final v = _visual(_in(_mixedCtx()));
+      for (final label in const <String>['Маржинальность', 'На услугу']) {
+        final e = _entry(_rank(v, label), 'Осмотр');
+        expect(e.note, contains('оклад не вычтен'), reason: label);
+      }
+      // Причина границы — и у «На услугу» (ПЦР: позиция нормы без цены).
+      expect(
+        _entry(_rank(v, 'На услугу'), 'ПЦР ВГС').note,
+        contains('нет цены'),
+      );
+    });
+
+    test('VISUAL-9: «неточный» / «неточен» — слитно', () {
+      final v = _visual(_in(_mixedCtx()));
+      expect(_stat(v, kKpiFigureLosses).sub, contains('неточный'));
+      final upper = _visual(
+        _in(
+          _ctxPayments(<Payment>[
+            _pay('F1', 2, <PaymentItem>[_item('fib', 1000, doc: 'dA')]),
+            _pay('P1', 5, <PaymentItem>[_item('pcr', 2000, doc: 'dB')]),
+          ]),
+        ),
+      );
+      expect(_stat(upper, kKpiFigureMargin).sub, contains('неточный'));
+      final margin = _rank(v, 'Маржинальность');
+      expect(margin.aside.any((a) => a.valueText == 'вклад неточен'), isTrue);
+      expect(margin.aside.any((a) => a.valueText.contains('не точ')), isFalse);
+    });
+
+    test('VISUAL-3: карточка остатка — справа выручка с подписью, а не голое '
+        'число под «справа — вклад»', () {
+      final cols = serviceKpiColumns(withDiff: false);
+      final s = kReportCardSummaries['service_kpi']!;
+      const residual = ReportRow(
+        id: '~unlinked',
+        values: <String, Object?>{
+          kKpiColName: 'Не разложено по прайсу',
+          kKpiColQty: 2,
+          kKpiColNet: 1400,
+        },
+      );
+      final main = reportCardMainColumn(residual, cols, s)!;
+      expect(main.key, kKpiColNet);
+      expect(_n(reportCardMainText(residual, main, s)), 'выручка 1 400 сом');
+      // У услуги прайса справа — её вклад, без подписи (подпись над
+      // карточками: «справа — вклад»).
+      const service = ReportRow(
+        id: 'fib',
+        values: <String, Object?>{
+          kKpiColName: 'Фиброскан',
+          kKpiColNet: 2000,
+          kKpiColContribution: 1400,
+        },
+      );
+      final m2 = reportCardMainColumn(service, cols, s)!;
+      expect(m2.key, kKpiColContribution);
+      expect(_n(reportCardMainText(service, m2, s)), '1 400 сом');
+    });
+
+    Future<void> pumpCard(
+      WidgetTester tester,
+      ReportRow row,
+      List<ReportColumn> cols,
+      String report,
+    ) async {
+      tester.view.physicalSize = const Size(360, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: KozTheme.light(),
+          home: Scaffold(
+            body: ListView(
+              padding: const EdgeInsets.all(16),
+              children: <Widget>[
+                ReportRowCard(
+                  row: row,
+                  columns: cols,
+                  onTap: (_) {},
+                  summary: kReportCardSummaries[report]!,
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    }
+
+    List<String> cut(WidgetTester tester) => <String>[
+      for (final e
+          in find
+              .descendant(
+                of: find.byType(ReportRowCard),
+                matching: find.byType(RichText),
+              )
+              .evaluate())
+        if ((e.renderObject! as RenderParagraph).didExceedMaxLines)
+          (e.renderObject! as RenderParagraph).text.toPlainText(),
+    ];
+
+    testWidgets('VISUAL-1: карточка 360 px — изменение к прошлому в '
+        'миллионах не обрезано многоточием', (tester) async {
+      await pumpCard(
+        tester,
+        const ReportRow(
+          id: 'fib',
+          values: <String, Object?>{
+            kKpiColName: 'Фиброскан',
+            kKpiColNet: 2000000,
+            kKpiColContribution: 1500000,
+            kKpiColDiff: -1368000,
+          },
+        ),
+        serviceKpiColumns(withDiff: true),
+        'service_kpi',
+      );
+      expect(find.textContaining('к прошлому'), findsOneWidget);
+      expect(cut(tester), isEmpty);
+    });
+
+    testWidgets('VISUAL-2: карточка «Расходов» 360 px — «безналичными» не '
+        'обрезано', (tester) async {
+      await pumpCard(
+        tester,
+        const ReportRow(
+          id: 'rent',
+          values: <String, Object?>{
+            'name': 'Аренда',
+            'amount': 260000,
+            'cash': 100000,
+            'noncash': 160000,
+          },
+        ),
+        const <ReportColumn>[
+          ReportColumn('name', 'Статья', primary: true),
+          ReportColumn(
+            'amount',
+            'Сумма, сом',
+            type: ReportValueType.money,
+            summable: true,
+          ),
+          ReportColumn(
+            'cash',
+            'Наличными, сом',
+            type: ReportValueType.money,
+            summable: true,
+          ),
+          ReportColumn(
+            'noncash',
+            'Безналичными, сом',
+            type: ReportValueType.money,
+            summable: true,
+          ),
+        ],
+        'expenses',
+      );
+      expect(find.textContaining('безналичными'), findsOneWidget);
+      expect(cut(tester), isEmpty);
     });
   });
 }

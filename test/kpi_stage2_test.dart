@@ -1305,4 +1305,298 @@ void main() {
       expect(_xlsRow(d, 'Фиброскан'), contains(a.text));
     });
   });
+
+  // ── Ревью слияния 4026bfa (claude/service-kpi → claude/reports-charts) ──
+  group('ревью слияния: честность итогов и выгрузки', () {
+    ReportFigure fig(ReportData d, String label) =>
+        d.summary.firstWhere((f) => f.label == label);
+
+    // УЗИ 1 500 у врача А (20 %), частичный возврат 1 000 в том же периоде:
+    // возврат не разложен по услугам («Возвраты без разбивки»).
+    ReportContext partialRefundCtx() => _ctxOf(
+      _input(
+        _range,
+        <Payment>[
+          _pay('U1', 3, <PaymentItem>[
+            _item('uzi', 1500, doc: 'dA', name: 'УЗИ печени'),
+          ], refunded: 1000),
+        ],
+        refunds: <PaymentRefund>[_refund('R1', 'U1', 1000, 5)],
+      ),
+      sources: _sources(),
+    );
+
+    test('HONESTY-1: частичный возврат без разбивки — вклад всех услуг «не '
+        'более», маржинальность не посчитана, причина — в выгрузке', () {
+      final d = _kpi(partialRefundCtx());
+      expect(_row(d, kUnallocatedRefundKey)[kKpiColNet], -1000);
+      final t = buildReportTable(d, const ReportViewState());
+      expect(t.totals[kKpiColNet], 500);
+      // 1 500 − 34 − 300: возврат уменьшает вклад какой-то услуги, но
+      // какой — в документе не сказано. Точным 1 166 быть не может.
+      expect(t.totals[kKpiColContribution], 1166);
+      expect(t.totals.isUpper(kKpiColContribution), isTrue);
+      final total = fig(d, kKpiFigureTotal);
+      expect(total.value, 1166);
+      expect(total.atMost, isTrue);
+      expect(fig(d, kKpiFigureMargin).value, isNull);
+      expect(
+        d.warnings.any((w) => w.contains('Возвраты без разбивки')),
+        isTrue,
+      );
+      final note = reportPartialTotalsNote(t.totals, t.columns);
+      expect(note, contains('возврат'));
+      // У строк услуг границ нет — «у части строк известна только верхняя
+      // граница» было бы неправдой.
+      expect(note, isNot(contains('известна только верхняя граница')));
+      final itog = _sheet(
+        d,
+      ).firstWhere((r) => r.isNotEmpty && r.first.startsWith('ИТОГО'));
+      expect(itog.join(' | '), contains('не более'));
+      expect(
+        _params(d).any((p) => p.contains('не более 1 166')),
+        isTrue,
+        reason: '${_params(d)}',
+      );
+    });
+
+    test('MERGE-2: «не менее» расходников из-за позиции без цены — в '
+        'выгрузке так и сказано, а не «раздел прочитан не весь»', () {
+      final d = _kpi(
+        _ctxOf(
+          _input(_range, <Payment>[
+            _pay('F1', 2, <PaymentItem>[_item('fib', 1000, doc: 'dA')]),
+            _pay('P1', 5, <PaymentItem>[_item('pcr', 2000, doc: 'dB')]),
+          ]),
+          sources: _sources(),
+        ),
+      );
+      final t = buildReportTable(d, const ReportViewState());
+      expect(t.totals.isPartial(kKpiColMaterials), isTrue);
+      final note = reportPartialTotalsNote(t.totals, t.columns);
+      expect(note, isNot(contains('раздел прочитан не весь')));
+      expect(note, contains('нижняя граница'));
+      expect(note, contains('Расходники, сом'));
+    });
+
+    test('HONESTY-2: строка «только возврат прошлой продажи» — без группы '
+        'ABC: её минус — отмена другого периода', () {
+      final old = _pay(
+        'OLD',
+        20,
+        <PaymentItem>[_item('fib', 1000, doc: 'dA')],
+        month: 11,
+        refunded: 1000,
+      );
+      final input = LedgerInput(
+        range: _range,
+        today: _today,
+        payments: <Payment>[
+          _pay('U1', 3, <PaymentItem>[
+            _item('uzi', 1500, doc: 'dA', name: 'УЗИ печени'),
+          ]),
+        ],
+        refundedPayments: <Payment>[old],
+        refunds: <PaymentRefund>[_refund('RO', 'OLD', 1000, 4)],
+        staffNames: const <String, String>{'k1': 'Кассир'},
+        clinicNames: const <String, String>{'c1': 'Цадмир'},
+      );
+      final d = _kpi(_ctxOf(input, sources: _sources()));
+      expect(_row(d, 'fib').marks, contains(kKpiMarkRefundOnly));
+      expect(_row(d, 'fib')[kKpiColAbc], isNull);
+      // Оказанная услуга — одна, и её вклад точен: подпись прежняя.
+      final u = _row(d, 'uzi')[kKpiColAbc] as ReportText;
+      expect(u.text, 'A — основные 80 %');
+    });
+
+    test('HONESTY-6: прошлый период прочитан не весь — изменение вклада «—» '
+        'и сказано почему', () {
+      final p = _ctxOf(
+        _input(
+          _prevRange,
+          <Payment>[
+            _pay('QF', 10, <PaymentItem>[
+              _item('fib', 1000, doc: 'dA'),
+            ], month: 11),
+          ],
+          completeness: const LedgerCompleteness(
+            truncated: <String>{kSecRefunds},
+          ),
+        ),
+        sources: _sources(),
+      );
+      final ctx = _ctxOf(
+        _input(_range, <Payment>[
+          _pay('F1', 2, <PaymentItem>[_item('fib', 1000, doc: 'dA')]),
+        ]),
+        sources: _sources(),
+        previous: ReportPrevious(
+          state: ReportPreviousState.ready,
+          ctx: p,
+          label: 'прошлый месяц (ноябрь 2026)',
+        ),
+      );
+      final d = _kpi(ctx);
+      expect(_row(d, 'fib')[kKpiColContribution], 700);
+      expect(_row(d, 'fib')[kKpiColDiff], isNull);
+      expect(
+        d.warnings.any(
+          (w) =>
+              w.contains('прошлый период прочитан не весь') &&
+              w.contains('«Возвраты»'),
+        ),
+        isTrue,
+        reason: '${d.warnings}',
+      );
+    });
+
+    Invoice cancelledFib() => Invoice(
+      id: 'IX',
+      clinicId: 'c1',
+      patientName: 'Пациент IX',
+      items: const <PaymentItem>[
+        PaymentItem(
+          service: 'Фиброскан',
+          price: 1000,
+          serviceId: 'fib',
+          performerId: 'dA',
+          performerName: 'Врач А',
+        ),
+      ],
+      total: 1000,
+      status: kInvoiceCancelled,
+      cancelReason: 'ошибка регистратора',
+      day: '2026-12-04',
+      createdBy: 'k1',
+      createdAt: DateTime(2026, 12, 4, 12),
+    );
+
+    test('HONESTY-9: услуга, у которой в периоде только отменённый счёт, — '
+        'не строка с нулём и группой «C»', () {
+      final input = LedgerInput(
+        range: _range,
+        today: _today,
+        payments: <Payment>[
+          _pay('U1', 3, <PaymentItem>[
+            _item('uzi', 1500, doc: 'dA', name: 'УЗИ печени'),
+          ]),
+        ],
+        invoices: <Invoice>[cancelledFib()],
+        staffNames: const <String, String>{'k1': 'Кассир'},
+        clinicNames: const <String, String>{'c1': 'Цадмир'},
+      );
+      final d = _kpi(_ctxOf(input, sources: _sources()));
+      expect(d.rows.where((r) => r.id == 'fib'), isEmpty);
+      expect(<String>[for (final r in d.rows) r.id], <String>['uzi']);
+    });
+
+    test('HONESTY-9: в прошлом периоде оказывали, в этом — только отменённый '
+        'счёт: строка «не оказывалась», а не пропажа', () {
+      final p = _ctxOf(
+        _input(_prevRange, <Payment>[
+          _pay('QF', 10, <PaymentItem>[
+            _item('fib', 1000, doc: 'dA'),
+          ], month: 11),
+        ]),
+        sources: _sources(),
+      );
+      final input = LedgerInput(
+        range: _range,
+        today: _today,
+        payments: <Payment>[
+          _pay('U1', 3, <PaymentItem>[
+            _item('uzi', 1500, doc: 'dA', name: 'УЗИ печени'),
+          ]),
+        ],
+        invoices: <Invoice>[cancelledFib()],
+        staffNames: const <String, String>{'k1': 'Кассир'},
+        clinicNames: const <String, String>{'c1': 'Цадмир'},
+      );
+      final d = _kpi(
+        _ctxOf(
+          input,
+          sources: _sources(),
+          previous: ReportPrevious(
+            state: ReportPreviousState.ready,
+            ctx: p,
+            label: 'прошлый месяц (ноябрь 2026)',
+          ),
+        ),
+      );
+      final fib = _row(d, 'fib');
+      expect(fib.marks, contains(kKpiMarkGone));
+      // 0 − 700 ноября: самое сильное падение не потерялось.
+      expect(fib[kKpiColDiff], -700);
+    });
+
+    test('VISUAL-9: пояснение об изменении — без скобок в скобках', () {
+      final p = _ctxOf(
+        _input(_prevRange, <Payment>[
+          _pay('QF', 10, <PaymentItem>[
+            _item('fib', 1000, doc: 'dA'),
+          ], month: 11),
+        ]),
+        sources: _sources(),
+      );
+      final d = _kpi(
+        _ctxOf(
+          _input(_range, <Payment>[
+            _pay('F1', 2, <PaymentItem>[_item('fib', 1000, doc: 'dA')]),
+          ]),
+          sources: _sources(),
+          previous: ReportPrevious(
+            state: ReportPreviousState.ready,
+            ctx: p,
+            label: 'прошлый месяц (ноябрь 2026)',
+          ),
+        ),
+      );
+      final note = d.notes.firstWhere((n) => n.startsWith('Изменение вклада'));
+      expect(note, contains('к прошлому периоду: прошлый месяц (ноябрь 2026)'));
+      expect(note, isNot(contains('))')));
+    });
+
+    test('VISUAL-8: PDF — длинные слова заголовков переносятся по слогам, с '
+        'дефисом', () {
+      expect(reportPdfSyllables('Маржинальность'), <String>[
+        'Мар',
+        'жи',
+        'наль',
+        'ность',
+      ]);
+      expect(reportPdfSyllables('начисленного'), <String>[
+        'на',
+        'чис',
+        'лен',
+        'но',
+        'го',
+      ]);
+      // Числа, сокращения и знаки не делятся.
+      expect(reportPdfSyllables('сом'), <String>['сом']);
+      expect(reportPdfSyllables('Изм.'), <String>['Изм.']);
+      expect(reportPdfSyllables('%'), <String>['%']);
+      // Слог — только из целого слова: склейка даёт то же слово.
+      final services = buildReport(kReportServices, _uziCtx());
+      for (final c in <ReportColumn>[
+        ...serviceKpiColumns(withDiff: true),
+        ...services.columns,
+      ]) {
+        for (final w in c.label.split(' ')) {
+          final s = reportPdfSyllables(w);
+          expect(s.join(), w, reason: c.label);
+          for (final x in s) {
+            expect(x, isNotEmpty, reason: c.label);
+          }
+        }
+      }
+      // Заголовок таблицы PDF переносится этим правилом.
+      final cell = reportPdfHeaderText(
+        'Маржинальность',
+        const pw.TextStyle(),
+        pw.TextAlign.right,
+      );
+      expect(cell.hyphenation, isNotNull);
+      expect(cell.hyphenation!('Маржинальность'), hasLength(4));
+    });
+  });
 }

@@ -1,11 +1,22 @@
 import '../../../core/constants/period_scan.dart';
-import '../domain/finance_ledger.dart' show kSecRefunds;
+import '../domain/finance_ledger.dart'
+    show
+        LedgerCompleteness,
+        kLedgerSectionLabels,
+        kSecInvoices,
+        kSecPayments,
+        kSecRefunds,
+        kUnallocatedRefundKey;
 import '../domain/service_contribution.dart';
 import 'report_context.dart';
 import 'report_definitions.dart';
 import 'report_engine.dart';
 import 'report_service_change.dart'
-    show accrualExact, isResidualServiceRow, previousMarkerLabel;
+    show
+        accrualExact,
+        accrualSectionsOf,
+        isResidualServiceRow,
+        previousMarkerLabel;
 
 /// Отчёт 15 «Прибыльность услуг» — ТЗ «KPI по услугам», этап 2
 /// (`docs/finance/TZ_SERVICE_KPI.md`).
@@ -53,6 +64,12 @@ const String kKpiMarkResidual =
 
 /// Пометка услуги, которую в прошлом периоде оказывали, а в этом нет.
 const String kKpiMarkGone = 'в этом периоде не оказывалась — в прошлом была';
+
+/// Почему итог вклада «не более», хотя у строк услуг границ нет: частичные
+/// возвраты не разложены по услугам. Едет в пометку «Итого» выгрузки.
+const String kKpiUpperRefunds =
+    'частичные возвраты без разбивки по услугам уменьшают вклад, но чей — '
+    'неизвестно';
 
 /// Подпись на экране и в выгрузке: вклад — не прибыль (ТЗ §1).
 const String kKpiNoteNotProfit =
@@ -212,6 +229,37 @@ final ReportDefinition kReportServiceKpi = ReportDefinition(
   build: buildServiceKpi,
 );
 
+/// Разделы, из-за которых вклад периода не посчитать, при отборе
+/// [accrual] — по тому же правилу, что строки отчёта ([_periodOf]):
+///  * сбой платежей или счетов — при любом отборе ([accrualExact]), сбой
+///    возвратов — тоже при любом (чистая выручка «—», как в отчёте 10);
+///  * усечение — только разделов отбора, а возвратов — кроме «Счетов в
+///    долг» (при нём возвратов в строках нет).
+///
+/// ЗАЧЕМ ОДНО ПРАВИЛО. Графики считали неполными все три раздела при любом
+/// отборе: при «Счетах в долг» и усечённых возвратах таблица, главная
+/// цифра и Excel показывали точный вклад, а мост и рейтинг заменялись
+/// сообщением «Вклад не посчитан … поэтому в таблице «—»» — экран спорил
+/// сам с собой.
+({List<String> failed, List<String> partial}) kpiSectionGaps(
+  LedgerCompleteness c,
+  String? accrual,
+) => (
+  failed: <String>[
+    for (final s in const <String>[kSecPayments, kSecInvoices, kSecRefunds])
+      if (c.isFailed(s)) s,
+  ],
+  partial: <String>[
+    for (final s in const <String>[kSecPayments, kSecInvoices])
+      if (accrualSectionsOf(accrual).contains(s) && c.isPartial(s)) s,
+    if (accrual != 'invoice' && c.isPartial(kSecRefunds)) kSecRefunds,
+  ],
+);
+
+/// Подписи разделов для слов: «Платежи», «Возвраты».
+String kpiSectionNames(Iterable<String> sections) =>
+    sections.map((s) => '«${kLedgerSectionLabels[s] ?? s}»').join(', ');
+
 /// Значение ячейки из величины вклада: точное — числом, граница —
 /// [ReportBound], неизвестное — словом ([ReportUnknown]) или `null` («—»).
 Object? kpiCellOf(KpiValue v) {
@@ -292,6 +340,12 @@ _Period _periodOf(
   final byId = <String, ServiceContribution>{};
   for (final r in base.rows) {
     if (isResidualServiceRow(r.id)) continue;
+    // Строка, у которой в периоде только погашенное (отменённый счёт), —
+    // не оказанная услуга. Разрез отчёта 10 её держит (с нулями), и раньше
+    // отчёт 15 считал её услугой этого периода: точный вклад 0, группа
+    // «C», полоса 0 в рейтинге и строка в Excel — из одной отменённой
+    // записи. Погашенное выбывает из расчётов, графиков и выгрузки.
+    if (_onlyVoided(r)) continue;
     final q = r[kKpiColQty];
     final n = r[kKpiColNet];
     byId[r.id] = serviceContributionOf(
@@ -310,6 +364,12 @@ _Period _periodOf(
     linesExact: linesExact,
     netExact: netExact,
   );
+}
+
+/// Все операции строки разреза погашены.
+bool _onlyVoided(ReportRow r) {
+  final ops = r.drill?.call().operations;
+  return ops != null && ops.isNotEmpty && ops.every((o) => o.voided);
 }
 
 /// Строит отчёт 15.
@@ -341,11 +401,19 @@ ReportData buildServiceKpi(ReportContext ctx, Map<String, String?> f) {
   // «A — основные 80 %» обещало долю ВСЕГО вклада, и услуга на 0,2 % от
   // крупной «не более» получала «A» — в таблице и в Excel, где пояснения
   // рядом нет.
-  final exact = <String, num>{
+  //
+  // И только среди ОКАЗАННЫХ в периоде: у строки «только возврат прошлой
+  // продажи» вклад точен, но это отмена другого периода — рейтинг и
+  // «Убыточных услуг» её не считают, а группа ABC давала ей «C».
+  final provided = <String, ServiceContribution>{
     for (final e in cur.byId.entries)
+      if (!e.value.isRefundOnly) e.key: e.value,
+  };
+  final exact = <String, num>{
+    for (final e in provided.entries)
       if (e.value.contribution.isExact) e.key: e.value.contribution.value!,
   };
-  final amongExact = exact.length < cur.byId.length;
+  final amongExact = exact.length < provided.length;
   final abc = exact.isEmpty
       ? const <String, ReportText>{}
       : <String, ReportText>{
@@ -377,7 +445,9 @@ ReportData buildServiceKpi(ReportContext ctx, Map<String, String?> f) {
       );
       continue;
     }
-    final c = cur.byId[r.id]!;
+    // Нет в расчёте — в периоде только погашенное ([_onlyVoided]).
+    final c = cur.byId[r.id];
+    if (c == null) continue;
     final receipt = r[kKpiColName];
     final name = nameOf(r.id, receipt);
     services.add(
@@ -410,7 +480,12 @@ ReportData buildServiceKpi(ReportContext ctx, Map<String, String?> f) {
   // падении. Только при полных начислениях этого периода: при неполных
   // отсутствие строк — не «не оказывали».
   if (prev != null && cur.qtyExact) {
-    final seen = <String>{for (final r in base.rows) r.id};
+    // По показанным строкам: услуга, у которой в этом периоде только
+    // отменённый счёт, — «не оказывалась», а не пропажа из таблицы.
+    final seen = <String>{
+      for (final r in services) r.id,
+      for (final r in residual) r.id,
+    };
     for (final r in prev.base.rows) {
       if (seen.contains(r.id) || isResidualServiceRow(r.id)) continue;
       final pq = r[kKpiColQty];
@@ -475,6 +550,22 @@ ReportData buildServiceKpi(ReportContext ctx, Map<String, String?> f) {
   final rows = <ReportRow>[for (final e in ordered) e.$2, ...residual];
   final columns = serviceKpiColumns(withDiff: withDiff);
 
+  // ── Частичные возвраты без разбивки. Возврат уменьшает выручку (а с ней
+  // и вклад) какой-то услуги, но какой — в документе не сказано, и делить
+  // его пропорционально — догадка. Строка остатка вклада не несёт, поэтому
+  // раньше итог вклада печатался точным: «Итого» вклада больше «Итого»
+  // чистой выручки, главная цифра, маржинальность и Excel («данные
+  // полные») — завышенные, как точные. Возврат может только уменьшить вклад
+  // (процент возвращается не больше суммы) — итог «не более».
+  num refundsCut = 0;
+  for (final r in residual) {
+    final n = reportNumericOf(r[kKpiColNet]);
+    if (r.id == kUnallocatedRefundKey && n != null && n < 0) refundsCut -= n;
+  }
+  final upperColumns = refundsCut > 0
+      ? const <String, String>{kKpiColContribution: kKpiUpperRefunds}
+      : const <String, String>{};
+
   return ReportData(
     columns: columns,
     rows: rows,
@@ -484,13 +575,25 @@ ReportData buildServiceKpi(ReportContext ctx, Map<String, String?> f) {
       ..._baseWarnings(cur),
       ..._sourceWarnings(sources),
       ..._rowWarnings(cur.byId.values),
-      ...?_previousWarning(p.state, withDiff),
+      if (refundsCut > 0)
+        'Частичные возвраты на ${reportMoney(refundsCut)} сом не разложены '
+            'по услугам («Возвраты без разбивки»): они уменьшают выручку и '
+            'вклад какой-то услуги, но какой — в документе не сказано. Вклад '
+            'всех услуг — «не более», маржинальность не считается; вклад в '
+            'строках услуг — без этих возвратов.',
+      ...?_previousWarning(
+        p.state,
+        withDiff,
+        previous: prevCtx?.completeness,
+        accrual: accrual,
+      ),
     ],
     failedSections: base.failedSections,
     partialColumns: <String>{
       if (base.partialColumns.contains(kKpiColQty)) kKpiColQty,
     },
-    summary: _summary(cur, rows, columns, sources),
+    upperColumns: upperColumns,
+    summary: _summary(cur, rows, columns, sources, upperColumns),
     notes: <String>[
       kKpiNoteNotProfit,
       'Вклад не складывается с «Итогом» кассы и «Финансовым результатом»: '
@@ -512,17 +615,22 @@ ReportData buildServiceKpi(ReportContext ctx, Map<String, String?> f) {
       '«Не более» у вклада — у части позиций нормы нет цены или у части '
           'строк не указан врач или ставка: настоящий вклад такой или '
           'меньше. Убыточной услуга называется только при точном вкладе.',
-      'Группа ABC по вкладу — только среди услуг с точным вкладом: A — '
-          'первые 80 % их суммарного вклада, B — следующие 15 %, C — '
-          'остальное.',
+      'Группа ABC по вкладу — только среди оказанных в периоде услуг с '
+          'точным вкладом: A — первые 80 % их суммарного вклада, B — '
+          'следующие 15 %, C — остальное.',
       'Остатки («Не разложено по прайсу», «Возвраты без разбивки») — без '
           'вклада: у них нет ни услуги, ни норм. Их чистая выручка входит в '
-          '«Итого», вклад — нет.',
+          '«Итого», вклад — нет. Частичный возврат при этом уменьшает вклад '
+          'какой-то услуги, поэтому при «Возвратах без разбивки» итог вклада '
+          '— «не более».',
+      // Без скобок вокруг подписи: в ней свои («прошлый месяц (ноябрь
+      // 2026)»), и выходило «к прошлому периоду (прошлый месяц (ноябрь
+      // 2026))» — на экране и в PDF.
       if (withDiff)
-        'Изменение вклада — к прошлому периоду '
-            '(${p.label.isEmpty ? 'прошлый период' : p.label}), только когда '
-            'вклад точен в обоих периодах; нормы, цены и ставки для обоих — '
-            'текущие. Строки сопоставляются по услуге прайса, а не по '
+        'Изменение вклада — к прошлому периоду: '
+            '${p.label.isEmpty ? 'прошлый период' : p.label}. Считается, только '
+            'когда вклад точен в обоих периодах; нормы, цены и ставки для '
+            'обоих — текущие. Строки сопоставляются по услуге прайса, а не по '
             'названию в чеке.'
       else
         'Изменение вклада к прошлому периоду — при включённом «Сравнивать с '
@@ -561,10 +669,12 @@ List<ReportFigure> _summary(
   List<ReportRow> rows,
   List<ReportColumn> columns,
   ServiceKpiSources sources,
+  Map<String, String> upperColumns,
 ) {
   // Итог вклада — тем же движком, что «Итого» таблицы: цифра над таблицей
-  // и строка итога не могут разойтись.
-  final t = totalsOf(rows, columns);
+  // и строка итога не могут разойтись (и граница от частичных возвратов —
+  // та же).
+  final t = totalsOf(rows, columns, upperColumns: upperColumns);
   final total = t[kKpiColContribution];
   final upper = t.isUpper(kKpiColContribution);
   final services = <ReportRow>[
@@ -581,7 +691,13 @@ List<ReportFigure> _summary(
     netServices = netServices! + n;
   }
   final exactAll = total != null && !upper;
-  final contributions = cur.byId.values.toList();
+  // Убыточность — среди оказанных: строка «только возврат прошлой
+  // продажи» убыточной не бывает ([ServiceContribution.isLoss]) и о
+  // точности вклада оказанных услуг не говорит.
+  final contributions = <ServiceContribution>[
+    for (final c in cur.byId.values)
+      if (!c.isRefundOnly) c,
+  ];
   final anyExact = contributions.any((c) => c.contribution.isExact);
   final allExact = contributions.every((c) => c.contribution.isExact);
   final losses = contributions.where((c) => c.isLoss).length;
@@ -815,8 +931,28 @@ List<String> _rowWarnings(Iterable<ServiceContribution> all) {
   ];
 }
 
-List<String>? _previousWarning(ReportPreviousState s, bool withDiff) {
+List<String>? _previousWarning(
+  ReportPreviousState s,
+  bool withDiff, {
+  LedgerCompleteness? previous,
+  String? accrual,
+}) {
   if (!withDiff) return null;
+  // Прошлый период загружен, но прочитан не весь: изменение вклада у всех
+  // строк «—» (и в Excel), а оба порядка «Вклад растёт / падает» — без
+  // чисел. Раньше об этом молчали; отчёт 10 в том же случае говорит
+  // «прошлый период прочитан не весь (…)».
+  if (s == ReportPreviousState.ready && previous != null) {
+    final g = kpiSectionGaps(previous, accrual);
+    final names = kpiSectionNames(<String>[...g.failed, ...g.partial]);
+    if (names.isNotEmpty) {
+      return <String>[
+        'Изменение вклада — «—»: прошлый период прочитан не весь ($names). '
+            'Сравнение с неполным вкладом показало бы рост или падение, '
+            'которых может не быть.',
+      ];
+    }
+  }
   return switch (s) {
     ReportPreviousState.loading => const <String>[
       'Изменение вклада — «—»: прошлый период ещё загружается.',

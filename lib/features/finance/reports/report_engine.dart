@@ -428,6 +428,7 @@ class ReportData {
     this.failedSections = const <String>[],
     this.emptyText = 'За период строк нет',
     this.partialColumns = const <String>{},
+    this.upperColumns = const <String, String>{},
     this.sortPresets = const <ReportSortPreset>[],
   });
 
@@ -442,6 +443,7 @@ class ReportData {
       failedSections = const <String>[],
       emptyText = '',
       partialColumns = const <String>{},
+      upperColumns = const <String, String>{},
       sortPresets = const <ReportSortPreset>[];
 
   final List<ReportColumn> columns;
@@ -475,6 +477,17 @@ class ReportData {
   /// его в «не менее»; плитка над таблицей при этом всегда говорила «не
   /// менее». Выгрузка уносила «точный» итог из неполных данных.
   final Set<String> partialColumns;
+
+  /// Колонки, чей итог — «не более» по причине ВНЕ строк: колонка → причина
+  /// словами (едет в пометку итога выгрузки).
+  ///
+  /// ЗАЧЕМ. Отчёт 15: частичный возврат не разложен по услугам («Возвраты
+  /// без разбивки»), вклада у этой строки нет — и итог вклада печатался
+  /// точным, хотя возврат уменьшает вклад какой-то из услуг. «Итого» вклада
+  /// выходило больше «Итого» чистой выручки, а главная цифра, плитка
+  /// маржинальности и Excel («данные полные») выдавали завышенный вклад за
+  /// точный.
+  final Map<String, String> upperColumns;
 
   /// Порядки строк, названные словами («Растут сильнее всего»): в меню
   /// «Порядок» — первыми, до «колонка ↑/↓».
@@ -564,6 +577,9 @@ class ReportTotals {
     required this.values,
     this.partial = const <String>{},
     this.upper = const <String>{},
+    this.rowBounds = const <String>{},
+    this.gaps = const <String>{},
+    this.upperReasons = const <String, String>{},
     required this.count,
     this.voidedCount = 0,
   });
@@ -579,6 +595,24 @@ class ReportTotals {
   /// «не более 46 190» — а не точным числом, как если бы граница строки
   /// растворилась в сумме.
   final Set<String> upper;
+
+  /// Почему итог — граница; это нужно пометке итога в выгрузке. Раньше
+  /// «не менее» объяснялось одной фразой «раздел прочитан не весь или есть
+  /// строки без суммы» — и у расходников отчёта 15, ставших «не менее»
+  /// из-за позиции нормы без цены, выгрузка называла обе причины, хотя не
+  /// было ни той, ни другой.
+  ///
+  /// [rowBounds] — у части строк в ячейке граница ([ReportBound]) той же
+  /// стороны, что итог.
+  final Set<String> rowBounds;
+
+  /// [gaps] — «не менее» от «—» в строках или неполного раздела
+  /// ([ReportData.partialColumns]).
+  final Set<String> gaps;
+
+  /// [upperReasons] — «не более» по причине вне строк
+  /// ([ReportData.upperColumns]): колонка → причина словами.
+  final Map<String, String> upperReasons;
 
   /// Строк в итоге (без погашенных).
   final int count;
@@ -735,7 +769,12 @@ ReportTable buildReportTable(ReportData data, ReportViewState view) {
     });
     for (final label in order) {
       final rows = groups[label]!;
-      final t = totalsOf(rows, shown, partialColumns: data.partialColumns);
+      final t = totalsOf(
+        rows,
+        shown,
+        partialColumns: data.partialColumns,
+        upperColumns: data.upperColumns,
+      );
       lines.add(ReportLine.group(label, t));
       lines.addAll(rows.map(ReportLine.row));
       lines.add(ReportLine.subtotal(label, t));
@@ -744,7 +783,12 @@ ReportTable buildReportTable(ReportData data, ReportViewState view) {
   return ReportTable(
     columns: shown,
     lines: lines,
-    totals: totalsOf(found, shown, partialColumns: data.partialColumns),
+    totals: totalsOf(
+      found,
+      shown,
+      partialColumns: data.partialColumns,
+      upperColumns: data.upperColumns,
+    ),
     sourceCount: data.rows.length,
     view: view,
     groupColumn: groupCol,
@@ -760,6 +804,10 @@ ReportTable buildReportTable(ReportData data, ReportViewState view) {
 /// [partialColumns] — колонки неполного раздела ([ReportData.partialColumns]):
 /// их известный итог — «не менее», даже если «—» в строках нет.
 ///
+/// [upperColumns] — колонки, чей итог «не более» по причине вне строк
+/// ([ReportData.upperColumns]); только когда в колонке есть хоть одна
+/// применимая строка: сумма по пустому списку — не граница.
+///
 /// Границы в строках ([ReportBound]): сумма точных чисел и границ одной
 /// стороны — граница той же стороны («не более» + точные = «не более»).
 /// Границы РАЗНЫХ сторон в одной колонке (или «не более» рядом с «не менее»
@@ -770,10 +818,14 @@ ReportTotals totalsOf(
   Iterable<ReportRow> rows,
   List<ReportColumn> cols, {
   Set<String> partialColumns = const <String>{},
+  Map<String, String> upperColumns = const <String, String>{},
 }) {
   final sums = <String, num?>{};
   final partial = <String>{};
   final upper = <String>{};
+  final rowBounds = <String>{};
+  final gaps = <String>{};
+  final upperReasons = <String, String>{};
   var count = 0, voided = 0;
   final live = <ReportRow>[];
   for (final r in rows) {
@@ -807,20 +859,32 @@ ReportTotals totalsOf(
     }
     num? value = (known == 0 && unknown > 0) ? null : _round2(sum);
     final blank = unknown > 0 && c.unknownBlanksTotal;
-    final lowerSide =
-        atLeast > 0 ||
+    final gap =
         (unknown > 0 && !c.unknownBlanksTotal) ||
         (value != null && partialColumns.contains(c.key));
-    final upperSide = atMost > 0;
+    final lowerSide = atLeast > 0 || gap;
+    final outside = known > 0 ? upperColumns[c.key] : null;
+    final upperSide = atMost > 0 || outside != null;
     if (blank || (lowerSide && upperSide)) value = null;
-    if (!blank && !upperSide && lowerSide) partial.add(c.key);
-    if (value != null && upperSide) upper.add(c.key);
+    if (!blank && !upperSide && lowerSide) {
+      partial.add(c.key);
+      if (atLeast > 0) rowBounds.add(c.key);
+      if (gap) gaps.add(c.key);
+    }
+    if (value != null && upperSide) {
+      upper.add(c.key);
+      if (atMost > 0) rowBounds.add(c.key);
+      if (outside != null) upperReasons[c.key] = outside;
+    }
     sums[c.key] = value;
   }
   return ReportTotals(
     values: sums,
     partial: partial,
     upper: upper,
+    rowBounds: rowBounds,
+    gaps: gaps,
+    upperReasons: upperReasons,
     count: count,
     voidedCount: voided,
   );
