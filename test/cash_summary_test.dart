@@ -7,6 +7,13 @@ import 'package:flutter_test/flutter_test.dart';
 
 const String _day = '2026-08-02';
 
+/// Смена открыта в 08:00. Записи без `shift_id` относятся к смене по моменту
+/// операции (общее правило `belongsToShift`), поэтому фикстуры по умолчанию
+/// создаются в 12:00 — внутри окна смены, как и легаси-записи, проведённые в
+/// ней до появления поля.
+final DateTime _opened = DateTime(2026, 8, 2, 8);
+final DateTime _noon = DateTime(2026, 8, 2, 12);
+
 Payment _pay({
   required String id,
   required num total,
@@ -15,6 +22,8 @@ Payment _pay({
   String status = kPayPaid,
   String? shiftId,
   String? refundShiftId,
+  DateTime? createdAt,
+  DateTime? refundedAt,
 }) => Payment(
   id: id,
   patientName: 'Иванов И.',
@@ -26,6 +35,9 @@ Payment _pay({
   day: _day,
   shiftId: shiftId,
   refundShiftId: refundShiftId,
+  createdAt: createdAt ?? _noon,
+  refundedAt: refundedAt,
+  refundDay: status == kPayRefunded ? _day : null,
 );
 
 CashExpense _expense({
@@ -41,21 +53,34 @@ CashExpense _expense({
   method: method,
   day: _day,
   shiftId: shiftId,
+  createdAt: _noon,
 );
 
 CashWithdrawal _withdrawal({
   required String id,
   required num amount,
   String? shiftId,
-}) => CashWithdrawal(id: id, amount: amount, day: _day, shiftId: shiftId);
+}) => CashWithdrawal(
+  id: id,
+  amount: amount,
+  day: _day,
+  shiftId: shiftId,
+  createdAt: _noon,
+);
 
-CashShift _shift({String id = 's1', num opening = 1000, bool open = true}) =>
-    CashShift(
-      id: id,
-      day: _day,
-      openingAmount: opening,
-      status: open ? kShiftOpen : kShiftClosed,
-    );
+CashShift _shift({
+  String id = 's1',
+  num opening = 1000,
+  bool open = true,
+  DateTime? closedAt,
+}) => CashShift(
+  id: id,
+  day: _day,
+  openedAt: _opened,
+  closedAt: closedAt,
+  openingAmount: opening,
+  status: open ? kShiftOpen : kShiftClosed,
+);
 
 void main() {
   group('CashSummary — денежный ящик считает только наличные', () {
@@ -307,7 +332,7 @@ void main() {
           _pay(id: 'p1', total: 500),
           _pay(id: 'p2', total: 800, method: kPayCard),
         ],
-        refunds: [_pay(id: 'r1', total: 100)],
+        refunds: [_pay(id: 'r1', total: 100, status: kPayRefunded)],
         withdrawals: [_withdrawal(id: 'w1', amount: 200, shiftId: 'sh-2')],
         expenses: [_expense(id: 'e1', amount: 50, shiftId: 'sh-2')],
       );
@@ -382,7 +407,10 @@ void main() {
         payments: [
           _pay(id: 'mine', total: 1500, shiftId: 'old'),
           _pay(id: 'other', total: 9000, shiftId: 'new'),
-          _pay(id: 'orphan', total: 4000),
+          // Запись без смены, сделанная ДО открытия этой смены, — чужие
+          // деньги: к смене её относило бы только старое «всё без shift_id —
+          // текущей смене».
+          _pay(id: 'orphan', total: 4000, createdAt: DateTime(2026, 8, 1, 12)),
         ],
         refunds: const [],
         withdrawals: [_withdrawal(id: 'w', amount: 500, shiftId: 'old')],
@@ -394,12 +422,24 @@ void main() {
       expect(sum.inDrawer, 2000 + 1500 - 500);
     });
 
-    test('старый возврат без поля смены возврата — по смене платежа', () {
+    test('старый возврат без поля смены возврата — по моменту возврата', () {
+      // РАНЬШЕ forShift относил такой возврат к смене ПЛАТЕЖА, а `of` — к
+      // текущей открытой смене (аудит, расхождение G). Возврат, оформленный
+      // после полуночи из ящика ещё открытой вчерашней смены, при закрытии
+      // её «как смены прошлого дня» выпадал из расчёта, если платёж был из
+      // более ранней смены, — и кассиру писали недостачу. Теперь решает
+      // момент возврата: деньги ушли из того ящика, что был открыт.
       final sum = CashSummary.forShift(
         shift: _shift(id: 'old'),
         payments: const [],
         refunds: [
-          _pay(id: 'r', total: 300, status: kPayRefunded, shiftId: 'old'),
+          _pay(
+            id: 'r',
+            total: 300,
+            status: kPayRefunded,
+            shiftId: 'older',
+            refundedAt: DateTime(2026, 8, 3, 0, 30),
+          ),
         ],
         withdrawals: const [],
         expenses: const [],

@@ -6,16 +6,19 @@ import '../../../core/auth/module_access.dart';
 import '../../../core/constants/period_scan.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
-import '../../../core/utils/server_ack.dart';
 import '../../../core/utils/formatters.dart';
 import '../../../core/widgets/async_value_widget.dart';
 import '../../../core/widgets/koz_widgets.dart';
 import '../../../core/widgets/pay_method_selector.dart';
 import '../../auth/application/auth_controller.dart';
+import '../application/cash_providers.dart';
+import '../data/cash_docs.dart' show kLegacyReopenedInvoiceMessage;
 import '../data/invoices_repository.dart';
 import '../data/payments_repository.dart';
 import '../domain/invoice.dart';
 import '../domain/payment.dart';
+import 'cash_dialogs.dart';
+import 'cash_ui_logic.dart';
 
 String _som(num v) => formatMoney(v.toString());
 
@@ -54,7 +57,13 @@ class DebtsScreen extends ConsumerWidget {
         ),
       );
     }
-    final canTake = user?.can('payments.create') ?? false;
+    // Принять оплату долга — это деньги в кассу: только при открытой смене
+    // или исключением «без смены» (cash.override, причина от 10 символов).
+    // Раньше оплата долга проходила и при закрытой кассе, и эти деньги не
+    // попадали ни в одну сверку.
+    final cash = ref.watch(cashAvailabilityProvider);
+    final hasRight = user?.can('payments.create') ?? false;
+    final canTake = hasRight && cash.canTakeMoney;
     // Аннулирование долга — не то же, что приём оплаты. Экономически это
     // скидка сто процентов, и право для этого в проекте уже есть. Пока обе
     // кнопки стояли под одним флагом, любой кассир мог списать
@@ -111,6 +120,22 @@ class DebtsScreen extends ConsumerWidget {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
+                        if (hasRight && !cash.isOpen) ...[
+                          CashNote(
+                            tone: cash.blocksMoney
+                                ? CashTone.error
+                                : CashTone.warning,
+                            text: cash.blocksMoney
+                                ? 'Касса закрыта: приём оплаты по долгам '
+                                      'недоступен — откройте смену в кассе.'
+                                : cash.requiresOverrideReason
+                                ? 'Касса закрыта: оплату долга можно принять '
+                                      'только как исключение «без смены» — с '
+                                      'причиной не короче 10 символов.'
+                                : cash.explanation,
+                          ),
+                          const SizedBox(height: 12),
+                        ],
                         AppCard(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -159,7 +184,8 @@ class DebtsScreen extends ConsumerWidget {
                           _DebtTile(
                             balance: b,
                             canTake: canTake,
-                            canForgive: canForgive,
+                            canForgive: canForgive && hasRight,
+                            needsOverride: cash.requiresOverrideReason,
                           ),
                       ],
                     ),
@@ -179,10 +205,14 @@ class _DebtTile extends ConsumerWidget {
     required this.balance,
     required this.canTake,
     required this.canForgive,
+    required this.needsOverride,
   });
 
   final InvoiceBalance balance;
   final bool canTake;
+
+  /// Касса закрыта, у сотрудника `cash.override`: оплата — исключением.
+  final bool needsOverride;
 
   /// Право списать долг. Отдельно от [canTake]: принять деньги и простить
   /// их — разные решения, и второе ближе к скидке, чем к оплате.
@@ -281,12 +311,37 @@ class _DebtTile extends ConsumerWidget {
                 backgroundColor: AppColors.line2,
               ),
             ),
-            if (canTake) ...[
+            if ((canTake || canForgive) && balance.reopenedByRefund) ...[
               const SizedBox(height: 8),
+              // Счёт СТАРОЙ схемы: закрыт оплатой, по которой потом вернули
+              // деньги, ещё до того, как возврат научился переоткрывать счёт
+              // (решение D-3). Правила принимают оплату только по ОТКРЫТОМУ
+              // счёту, а обычный платёж провёл бы услугу в выручку второй
+              // раз. Кнопки нет — есть объяснение. У новых счетов возврат сам
+              // делает счёт открытым, и оплата принимается кнопкой ниже.
+              const CashNote(
+                tone: CashTone.warning,
+                text: kLegacyReopenedInvoiceMessage,
+              ),
+            ] else if (canTake || canForgive) ...[
+              const SizedBox(height: 8),
+              // Частично оплаченный счёт не аннулируют (так же решают
+              // правила по paid_amount): кнопки нет — есть объяснение, что
+              // делать. Видит его только тот, у кого есть право списания.
+              if (canForgive && !balance.cancellable) ...[
+                Text(
+                  invoiceCancelBlock(balance) ?? '',
+                  textAlign: TextAlign.end,
+                  style: const TextStyle(fontSize: 11.5, color: AppColors.sub),
+                ),
+                const SizedBox(height: 6),
+              ],
+              // Аннулирование — не денежная операция кассы (скидка 100 %),
+              // поэтому от смены не зависит; приём оплаты — зависит.
               Row(
                 mainAxisAlignment: MainAxisAlignment.end,
                 children: [
-                  if (balance.untouched && canForgive)
+                  if (balance.cancellable && canForgive)
                     TextButton(
                       onPressed: () => _cancel(context, ref),
                       style: TextButton.styleFrom(
@@ -294,12 +349,14 @@ class _DebtTile extends ConsumerWidget {
                       ),
                       child: const Text('Аннулировать'),
                     ),
-                  const SizedBox(width: 8),
-                  FilledButton.icon(
-                    onPressed: () => _takePayment(context, ref),
-                    icon: const Icon(Icons.payments_outlined, size: 18),
-                    label: const Text('Принять оплату'),
-                  ),
+                  if (canTake) ...[
+                    const SizedBox(width: 8),
+                    FilledButton.icon(
+                      onPressed: () => _takePayment(context, ref),
+                      icon: const Icon(Icons.payments_outlined, size: 18),
+                      label: const Text('Принять оплату'),
+                    ),
+                  ],
                 ],
               ),
             ],
@@ -316,75 +373,63 @@ class _DebtTile extends ConsumerWidget {
     // Контроллер берём ДО ожиданий: после оплаты плитка может исчезнуть из
     // списка, и обращение к её ref было бы ошибкой.
     final lastMethod = ref.read(lastPayMethodProvider.notifier);
-    final result = await showDialog<({num amount, String method})>(
-      context: context,
-      builder: (_) =>
-          _TakePaymentDialog(balance: balance, initialMethod: lastMethod.state),
-    );
-    if (result == null || !context.mounted) return;
+    final invoices = ref.read(invoicesRepositoryProvider);
+    final payments = ref.read(paymentsRepositoryProvider);
+    // Идентификатор попытки — один на окно: повтор после сбоя связи не
+    // проведёт оплату дважды.
+    final paymentId = payments.newPaymentId();
     final messenger = ScaffoldMessenger.of(context);
-    try {
-      // Остаток перечитываем ПЕРЕД проведением: пока диалог был открыт,
-      // коллега на другом рабочем месте мог принять часть долга.
-      final fresh = await ref
-          .read(invoicesRepositoryProvider)
-          .balanceOf(balance.invoice.id);
-      final error = validateInvoicePayment(
-        balance: fresh,
-        amount: result.amount,
-      );
-      if (error != null) throw PaymentException(error);
-
-      await ref
-          .read(paymentsRepositoryProvider)
-          .create(
+    final paid = await showDialog<Payment>(
+      context: context,
+      builder: (_) => _TakePaymentDialog(
+        balance: balance,
+        initialMethod: lastMethod.state,
+        needsOverride: needsOverride,
+        onSubmit: (amount, method, override) async {
+          // Остаток перечитываем ПЕРЕД проведением: пока окно было открыто,
+          // коллега на другом рабочем месте мог принять часть долга.
+          final fresh = await invoices.balanceOf(balance.invoice.id);
+          final error = validateInvoicePayment(balance: fresh, amount: amount);
+          if (error != null) throw PaymentException(error);
+          // Погашение счёта — тем же пакетом, что и платёж (слой данных):
+          // отдельной записи «закрыть счёт» после оплаты больше нет, и
+          // «половинок» (деньги приняты, счёт открыт) тоже.
+          final p = await payments.create(
             patientId: fresh.invoice.patientId,
             patientName: fresh.invoice.patientName,
             mrn: fresh.invoice.mrn,
-            // Строка чека без ссылки на прайс: разложить частичную оплату по
-            // услугам нечем, и отчёт честно покажет её в «не разложено».
-            items: [
-              PaymentItem(
-                service: 'Оплата по счёту от ${_dmy(fresh.invoice.day)}',
-                price: result.amount,
-              ),
-            ],
-            method: result.method,
-            invoiceId: fresh.invoice.id,
-          );
-      // Запоминаем способ только после проведения: отменённая или
-      // упавшая оплата не должна менять выбор по умолчанию.
-      lastMethod.state = result.method;
-      await ref.read(invoicesRepositoryProvider).settleIfPaid(fresh.invoice.id);
-      ref.invalidate(debtsProvider);
-      ref.invalidate(todayPaymentsProvider);
-      messenger.showSnackBar(
-        SnackBar(content: Text('Принято ${_som(result.amount)}')),
-      );
-    } on WriteNotConfirmed catch (e) {
-      // Диалог, а не всплывашка: текст длинный, и главное в нём — «не
-      // проводите повторно». Всплывашка уедет раньше, чем её прочтут, и
-      // кассир нажмёт «Принять» второй раз.
-      if (!context.mounted) return;
-      await showDialog<void>(
-        context: context,
-        barrierDismissible: false,
-        builder: (ctx) => AlertDialog(
-          title: const Text('Оплата не подтверждена'),
-          content: Text(e.toString()),
-          actions: [
-            FilledButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('Понятно'),
+            // Оплата раскладывается по строкам счёта пропорционально их
+            // суммам — вместе с исполнителями. Раньше здесь была одна
+            // безымянная строка, и всё, что оплачено через «Долги», уходило
+            // в «Выработке» в «Без исполнителя»: врачу процент не
+            // начислялся. Ссылки на прайс у долей нет намеренно: услугу
+            // учитывает сам счёт (день оказания), и разрезы «по услугам»
+            // оплату долга второй раз не считают. Сумма долей равна сумме
+            // оплаты точно — её сверяют правила счёта.
+            items: invoicePaymentItems(
+              invoice: fresh.invoice,
+              amount: amount,
+              label: 'Оплата по счёту от ${_dmy(fresh.invoice.day)}',
             ),
-          ],
-        ),
-      );
-    } catch (e) {
+            method: method,
+            invoiceId: fresh.invoice.id,
+            paymentId: paymentId,
+            overrideReason: override,
+          );
+          // Способ запоминаем только после проведения.
+          lastMethod.state = method;
+          return p;
+        },
+      ),
+    );
+    ref.invalidate(debtsProvider);
+    if (paid != null) {
       messenger.showSnackBar(
         SnackBar(
-          content: Text(friendlyError(e)),
-          backgroundColor: AppColors.red,
+          content: Text(
+            'Принято ${_som(paid.total)}'
+            '${paid.isOverride ? ' (без смены, исключение)' : ''}',
+          ),
         ),
       );
     }
@@ -456,27 +501,36 @@ class _DebtTile extends ConsumerWidget {
   }
 }
 
-/// Приём части долга: сумма и способ оплаты.
+/// Приём долга целиком или частью: сумма, способ и — при закрытой кассе с
+/// правом исключения — причина. Проводит сам (ошибка — в окне, рядом с
+/// введённой суммой); повторное нажатие во время проведения невозможно.
 class _TakePaymentDialog extends StatefulWidget {
   const _TakePaymentDialog({
     required this.balance,
     required this.initialMethod,
+    required this.onSubmit,
+    this.needsOverride = false,
   });
 
   final InvoiceBalance balance;
 
   /// Способ, выбранный при открытии, — последний из этой сессии.
   final String initialMethod;
+  final Future<Payment> Function(num amount, String method, String? override)
+  onSubmit;
+  final bool needsOverride;
 
   @override
   State<_TakePaymentDialog> createState() => _TakePaymentDialogState();
 }
 
-class _TakePaymentDialogState extends State<_TakePaymentDialog> {
+class _TakePaymentDialogState extends State<_TakePaymentDialog>
+    with CashSubmit<_TakePaymentDialog> {
   late final _amount = TextEditingController(
     // По умолчанию — весь остаток: чаще всего долг гасят целиком.
-    text: widget.balance.due.toString(),
+    text: moneyInputText(widget.balance.due),
   );
+  final _override = TextEditingController();
   late String _method = kPayMethods.contains(widget.initialMethod)
       ? widget.initialMethod
       : kPayCash;
@@ -484,19 +538,40 @@ class _TakePaymentDialogState extends State<_TakePaymentDialog> {
   @override
   void dispose() {
     _amount.dispose();
+    _override.dispose();
     super.dispose();
   }
 
-  num get _value => num.tryParse(_amount.text.trim().replaceAll(',', '.')) ?? 0;
+  num get _value => parseMoneyInput(_amount.text) ?? 0;
+
+  // Точность — первой: «0,001» прошла бы проверку «больше нуля», а строки
+  // платежа округляются до тыйына (invoicePaymentItems), и проведённое
+  // разошлось бы с введённым.
+  String? get _error =>
+      moneyDecimalsError(_amount.text) ??
+      validateInvoicePayment(balance: widget.balance, amount: _value) ??
+      (widget.needsOverride ? overrideReasonError(_override.text) : null);
+
+  @override
+  void onSubmit() {
+    if (_error != null) return;
+    submit(
+      () => widget.onSubmit(
+        _value,
+        _method,
+        widget.needsOverride ? _override.text.trim() : null,
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
-    final error = validateInvoicePayment(
-      balance: widget.balance,
-      amount: _value,
-    );
+    final error = _error;
+    final b = widget.balance;
+    final settles = _value > 0 && (b.due - _value) <= 0.005;
     return AlertDialog(
       title: const Text('Оплата по счёту'),
+      scrollable: true,
       content: SizedBox(
         width: 400,
         child: Column(
@@ -504,8 +579,8 @@ class _TakePaymentDialogState extends State<_TakePaymentDialog> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Text(
-              '${widget.balance.invoice.patientName} · '
-              'остаток ${_som(widget.balance.due)}',
+              '${b.invoice.patientName} · остаток ${_som(b.due)} из '
+              '${_som(b.invoice.total)}',
               style: const TextStyle(
                 fontWeight: FontWeight.w700,
                 color: AppColors.ink,
@@ -524,34 +599,43 @@ class _TakePaymentDialogState extends State<_TakePaymentDialog> {
                 isDense: true,
               ),
             ),
-            const SizedBox(height: 12),
+            const SizedBox(height: 6),
+            if (_value > 0)
+              Text(
+                settles
+                    ? 'Долг будет погашен полностью — счёт закроется тем же '
+                          'проведением.'
+                    : 'Частичная оплата — останется ${_som(b.due - _value)}.',
+                style: const TextStyle(fontSize: 12, color: AppColors.sub),
+              ),
+            const SizedBox(height: 10),
             // Кнопки в ряд вместо выпадающего списка: одно нажатие, и
             // выбранный способ виден сразу, а не прячется в свёрнутом поле.
             PayMethodSelector(
               value: _method,
               onChanged: (v) => setState(() => _method = v),
             ),
-            if (error != null) ...[
+            if (widget.needsOverride) ...[
+              const SizedBox(height: 12),
+              CashOverrideField(
+                controller: _override,
+                onChanged: () => setState(() {}),
+              ),
+            ],
+            if (error != null && _amount.text.isNotEmpty) ...[
               const SizedBox(height: 10),
               Text(
                 error,
                 style: const TextStyle(fontSize: 12, color: AppColors.red),
               ),
             ],
+            failureBox(),
           ],
         ),
       ),
       actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(context),
-          child: const Text('Отмена'),
-        ),
-        FilledButton(
-          onPressed: error != null
-              ? null
-              : () => Navigator.pop(context, (amount: _value, method: _method)),
-          child: const Text('Принять'),
-        ),
+        cancelButton(),
+        submitButton(label: 'Принять', enabled: error == null),
       ],
     );
   }

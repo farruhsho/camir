@@ -109,7 +109,8 @@ void main() {
       expect(clinicTypeFor(null).modules, contains(kModFibroscan));
     });
 
-    test('каталог = старые ключи + добавленные в версии 2, без «catalog»', () {
+    test('каталог = старые ключи + добавленные в версии 2 + после неё, без '
+        '«catalog»', () {
       const v1 = <String>{
         kModDashboard,
         kModReception,
@@ -120,9 +121,107 @@ void main() {
         kModPayments,
         kModAudit,
       };
-      expect(kAllModules.toSet(), <String>{...v1, ...kModulesAddedInV2});
+      expect(kAllModules.toSet(), <String>{
+        ...v1,
+        ...kModulesAddedInV2,
+        ..._modulesAfterV2,
+      });
       expect(kAllModules, isNot(contains(kModCatalog)));
       expect(kAllModules.length, kAllModules.toSet().length);
+    });
+
+    test('модули после версии 2 — во всех шаблонах профилей', () {
+      // Новая клиника получает «Финансы» сразу; у действующих их включает
+      // владелец.
+      for (final t in kClinicTypes) {
+        expect(t.modules, containsAll(_modulesAfterV2), reason: t.key);
+      }
+    });
+  });
+
+  group('«Финансы и аналитика» (модуль после версии 2)', () {
+    test('в каталоге: «Управление», подпись, требует «Кассу»', () {
+      final info = moduleInfo(kModFinance);
+      expect(info, isNotNull);
+      expect(kModFinance, 'finance');
+      expect(info!.label, 'Финансы и аналитика');
+      expect(info.group, kGroupManagement);
+      expect(info.requires, <String>{kModPayments});
+      expect(info.requiresAny, isEmpty);
+      expect(info.isCore, isFalse);
+      expect(kModuleLabels[kModFinance], 'Финансы и аналитика');
+    });
+
+    test('НЕ входит в модули версии 2 — у действующих клиник выключен', () {
+      expect(kModulesAddedInV2, isNot(contains(kModFinance)));
+      // Отдельная версия схемы не нужна: модуль, выключенный у старых
+      // документов, ничего «доприбавлять» не требует.
+      expect(kModulesSchemaVersion, 2);
+    });
+
+    test('старый список без modules_v — выключен', () {
+      final c = Clinic.fromMap(<String, dynamic>{
+        'id': 'default',
+        'type': 'hepatology',
+        'modules': <String>[
+          kModDashboard,
+          kModReception,
+          kModPatients,
+          kModAnalyses,
+          kModFibroscan,
+          kModInventory,
+          kModPayments,
+          kModAudit,
+        ],
+      });
+      expect(c.has(kModPayments), isTrue);
+      expect(c.storedModules, isNot(contains(kModFinance)));
+      expect(c.has(kModFinance), isFalse);
+    });
+
+    test('modules_v 2 без ключа — выключен, с ключом и кассой — включён', () {
+      final all = <String>[
+        for (final k in kAllModules)
+          if (k != kModFinance) k,
+      ];
+      final off = Clinic.fromMap(<String, dynamic>{
+        'id': 'c1',
+        'modules': all,
+        'modules_v': 2,
+      });
+      expect(off.has(kModFinance), isFalse);
+
+      final on = Clinic.fromMap(<String, dynamic>{
+        'id': 'c1',
+        'modules': <String>[...all, kModFinance],
+        'modules_v': 2,
+      });
+      expect(on.has(kModFinance), isTrue);
+    });
+
+    test('без «Кассы» не работает, но выбор владельца сохранён', () {
+      final c = Clinic.fromMap(<String, dynamic>{
+        'id': 'c1',
+        'modules': <String>[kModReception, kModFinance],
+        'modules_v': 2,
+      });
+      expect(c.storedModules, contains(kModFinance));
+      expect(c.has(kModFinance), isFalse);
+      expect(effectiveModules({kModFinance}), {kModPatients});
+      expect(effectiveModules({kModPayments, kModFinance}), {
+        kModPatients,
+        kModPayments,
+        kModFinance,
+      });
+    });
+
+    test('документ без списка модулей — шаблон профиля, «Финансы» '
+        'включены', () {
+      // Прежнее правило «нет списка — всё»: правила считают так же
+      // (`modules == null` — любой модуль включён). Скрипт миграции прода
+      // называет такие клиники в отчёте.
+      final legacy = Clinic.fromMap(<String, dynamic>{'id': 'default'});
+      expect(legacy.has(kModFinance), isTrue);
     });
   });
 
@@ -842,6 +941,10 @@ void main() {
     });
   });
 }
+
+/// Модули, появившиеся после версии 2 схемы: у действующих клиник выключены
+/// (в [kModulesAddedInV2] их нет), новые клиники получают их из шаблона.
+const Set<String> _modulesAfterV2 = <String>{kModFinance};
 
 /// Момент «г.м.д ч:мин по Бишкеку» — в UTC, чтобы пояс машины, где идут
 /// тесты, ни на что не влиял.

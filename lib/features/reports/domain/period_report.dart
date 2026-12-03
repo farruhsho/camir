@@ -1,5 +1,7 @@
 import '../../../core/utils/date_range.dart';
 import '../../encounters/domain/encounter.dart';
+import '../../finance/domain/finance_ledger.dart';
+import '../../finance/domain/payment_refund.dart';
 import '../../orders/domain/lab_order.dart';
 import '../../payments/domain/cash_expense.dart';
 import '../../inventory/domain/warehouse_movement.dart';
@@ -14,7 +16,8 @@ class ReportLine {
     required this.key,
     required this.label,
     required this.count,
-    required this.amount,
+    this.amount,
+    this.refunds,
   });
 
   /// Машинный ключ (id услуги, uid специалиста, статус) — для сопоставления.
@@ -24,98 +27,116 @@ class ReportLine {
   final String label;
 
   final int count;
-  final num amount;
+
+  /// Сумма строки; `null` — НЕ ПОСЧИТАНА (раздел денег не загрузился) или
+  /// у строки денег нет вовсе (счётчики приёмов и назначений).
+  ///
+  /// ЗАЧЕМ nullable. Раньше здесь стояло `b.accrued ?? 0`: упали счета или
+  /// платежи — карточка итогов честно писала «Начислено —», а строки ниже
+  /// показывали «Фиброскан · 12 шт · 0 сом», и Excel уносил 0 в каждую
+  /// строку услуги и специалиста. Отсутствие данных выглядело нулём.
+  final num? amount;
+
+  /// Возвраты, отнесённые к строке (только там, где отнесение точно
+  /// известно — см. `FinanceLedger`); `null` — к этому разрезу не
+  /// применимо.
+  final num? refunds;
 }
 
-/// Сводный отчёт за период.
+/// Сводный отчёт за период — модуль «Отчёты».
 ///
-/// Собирается ЧИСТОЙ функцией из уже загруженных списков: никакого Firestore,
-/// поэтому расчёт полностью тестируем. До появления периодного слоя вся
-/// система жила одним днём — единственным срезом был зашитый график выручки за
-/// 7 дней, и вопрос «сколько заработали за месяц» был неотвечаем.
+/// ДЕНЬГИ — ИЗ ЕДИНОГО РАСЧЁТА. Раньше отчёт складывал платежи, возвраты и
+/// расходы своей формулой («приход валовый, итог = приход − возвраты −
+/// расходы»), и каждая её правка была отдельным дефектом: возврат
+/// вычитался дважды, частичные возвраты не учитывались вовсе, средний чек
+/// считался не так, как в кассе. Теперь все денежные показатели — это
+/// [FinanceLedger] над теми же документами, что у «Финансов» (загрузчик
+/// `FinanceRepository`), и через ту же формулу смены, что у кассы. Отчёт
+/// только выбирает, какие показатели ledger показать, — своих сумм у него
+/// нет (сторож — test/dashboard_money_test.dart, «отчёт = ledger»).
+///
+/// Остальные разделы (приёмы, назначения, врачебные приёмы, склад, маржа)
+/// собираются здесь же чистой функцией из загруженных списков.
 class PeriodReport {
   const PeriodReport({
     required this.range,
-    required this.revenue,
-    required this.paidRevenue,
-    required this.refunds,
-    required this.expenses,
-    required this.paymentsCount,
-    required this.byService,
-    required this.byPerformer,
-    required this.expensesByCategory,
+    this.ledger,
+    this.moneyUnavailable,
+    this.moneyNotes = const <String>[],
+    this.byService = const <ReportLine>[],
+    this.byPerformer = const <ReportLine>[],
+    this.expensesByCategory = const <ReportLine>[],
     required this.visitsByStatus,
     required this.ordersByStatus,
     required this.encountersByDoctor,
     required this.newPatients,
-    required this.unlinkedRevenue,
+    this.unlinkedAccrued,
     this.costOfGoods = 0,
     this.uncostedWriteOffQty = 0,
     this.margins = const <ServiceMargin>[],
-    this.discounts = 0,
-    this.discountedChecks = 0,
-    this.discountsOnInvoices = 0,
+    this.discounts,
+    this.discountedChecks,
+    this.discountsOnInvoices,
     this.failedSections = const <String>{},
     this.truncatedSections = const <String>{},
+    this.deniedSections = const <String>{},
   });
-
-  /// Сколько из [discounts] дано при выставлении СЧЕТОВ, а не прямой оплатой.
-  ///
-  /// Разрез нужен в разговоре о скидках: рассрочка со скидкой и скидка в кассе
-  /// — разные решения, и смешивать их в одной цифре значит не дать директору
-  /// увидеть, где именно уходит маржа.
-  final num discountsOnInvoices;
-
-  /// Разделы, которые загрузить НЕ УДАЛОСЬ (нет прав, сбой запроса).
-  ///
-  /// Раньше такой раздел деградировал в пустой список, и отчёт показывал по
-  /// нему нули. Директор читал «Назначений за период: 0» и делал вывод, что
-  /// исследований не назначали — вместо того, чтобы узнать, что их не удалось
-  /// прочитать. Факт попадал в журнал ошибок, но журнал — не отчёт.
-  final Set<String> failedSections;
-
-  /// Разделы, УСЕЧЁННЫЕ потолком выборки: данных в периоде больше, чем
-  /// загружено, и суммы по ним неполные.
-  ///
-  /// Отдельно от [failedSections]: «не прочитали вовсе» и «прочитали часть» —
-  /// разные сообщения. Второе требует сузить период, а не повторить попытку.
-  final Set<String> truncatedSections;
-
-  /// Можно ли доверять числам отчёта как полным.
-  bool get isComplete => failedSections.isEmpty && truncatedSections.isEmpty;
-
-  bool failed(String section) => failedSections.contains(section);
-  bool truncated(String section) => truncatedSections.contains(section);
 
   final DateRange range;
 
-  /// Приход — сумма ВСЕХ платежей, проведённых в периоде, включая те, что
-  /// позже вернули.
-  ///
-  /// Именно валовый приход, а не «оплаченные за вычетом возвращённых». Иначе
-  /// возврат вычитался бы ДВАЖДЫ: первый раз тем, что платёж выпал из выручки,
-  /// второй — строкой «Возвраты». Ровно так и было: платёж 1000, возвращённый
-  /// в тот же день, давал итог −1000 вместо 0. Дефект прожил четыре волны,
-  /// потому что все тесты писались на возврат платежа ПРОШЛОГО периода — там
-  /// формула верна.
-  ///
-  /// Та же семантика, что у `CashSummary.grossIncome`: касса, дашборд и отчёты
-  /// обязаны считать деньги одной формулой, иначе их нельзя сверить.
-  final num revenue;
+  /// Единый расчёт по деньгам периода; `null` — денег в отчёте нет (касса
+  /// не ведётся, нет доступа, не загрузилось — причина в
+  /// [moneyUnavailable] или в [deniedSections]).
+  final FinanceLedger? ledger;
 
-  /// Приход за вычетом платежей, возвращённых в этом же периоде.
-  ///
-  /// Нужен разрезам по услугам и специалистам: возвращённая услуга не должна
-  /// числиться оказанной. Из-за этого Σ по разрезам НЕ равна [revenue] — и это
-  /// правильно, а не расхождение.
-  final num paidRevenue;
+  /// Почему денег нет — словами (не «0»). `null` — либо деньги есть, либо
+  /// касса у клиники не ведётся (тогда денежных разделов нет вовсе).
+  final String? moneyUnavailable;
 
-  /// Возвраты, оформленные в периоде (могут относиться к платежам прошлых
-  /// периодов — деньги ушли из кассы именно сейчас).
-  final num refunds;
+  /// Пояснения загрузчика денег (неполнота, «нет связи»).
+  final List<String> moneyNotes;
 
-  final num expenses;
-  final int paymentsCount;
+  LedgerTotals? get _t => ledger?.totals;
+
+  /// Поступило денег (все платежи периода, включая оплату долгов и позже
+  /// возвращённые) — как «Поступило» в «Финансах» и «Приход» в кассе.
+  num? get received => _t?.receivedTotal;
+
+  /// Из поступившего — оплата долгов.
+  num? get debtCollected => _t?.debtCollected;
+
+  /// Начислено (выручка по оказанию): прямые продажи + счета в долг.
+  num? get accrued => _t?.accrued;
+
+  /// Возвраты по дню возврата — полные и частичные.
+  num? get refunds => _t?.refundsTotal;
+
+  /// Расходы (без погашенных).
+  num? get expenses => _t?.expensesTotal;
+
+  /// Финансовый результат (кассовый): поступило − возвраты − расходы.
+  /// Изъятия — перемещение денег, не затрата; себестоимость — отдельный
+  /// показатель ([costOfGoods]), иначе одни деньги посчитались бы дважды.
+  num? get result => _t?.result;
+
+  /// Платежей в периоде.
+  int? get paymentsCount => _t?.paymentsCount;
+
+  /// Средний чек (прямые продажи); `null` — продаж не было или платежи не
+  /// загрузились: «0» был бы неправдой.
+  num? get averageCheck => _t?.averageCheck;
+
+  /// Начислено по строкам чека БЕЗ `service_id` («своя услуга» и платежи до
+  /// появления ссылки на прайс) — отдельной строкой, а не размазано.
+  final num? unlinkedAccrued;
+
+  /// Доля начисленного, разложенная по прайсу; `null` — не посчитано.
+  double? get servicedShare {
+    final a = accrued;
+    final u = unlinkedAccrued;
+    if (a == null || u == null) return null;
+    return a == 0 ? 1 : (a - u) / a;
+  }
 
   final List<ReportLine> byService;
   final List<ReportLine> byPerformer;
@@ -126,74 +147,108 @@ class PeriodReport {
 
   final int newPatients;
 
-  /// Выручка по строкам чека БЕЗ `service_id`.
+  /// Себестоимость израсходованного со склада — по партиям, из которых
+  /// реально списывали (FEFO).
   ///
-  /// Показывается отдельной строкой, а не размазывается по услугам: это честно
-  /// говорит директору, какая часть отчёта не разложена. Такие строки — это
-  /// «своя услуга» и записи, созданные до появления ссылки на прайс.
-  final num unlinkedRevenue;
-
-  /// Себестоимость израсходованного со склада — по партиям, из которых реально
-  /// списывали (FEFO).
-  ///
-  /// В [net] НЕ входит намеренно. Закупку обычно проводят и кассовым расходом
-  /// тоже; вычесть здесь ещё и себестоимость значило бы посчитать одни и те же
-  /// деньги дважды. Это отдельный показатель «во что обошёлся расходник»,
-  /// а не вторая статья затрат.
+  /// В [result] НЕ входит намеренно: закупку обычно проводят и кассовым
+  /// расходом тоже; вычесть здесь ещё и себестоимость значило бы посчитать
+  /// одни и те же деньги дважды.
   final num costOfGoods;
 
-  /// Количество, списанное без известной цены (партии без цены либо остаток,
-  /// накопленный до появления партий). Показывается рядом с [costOfGoods],
-  /// чтобы неполная себестоимость не выдавалась за полную.
+  /// Количество, списанное без известной цены. Показывается рядом с
+  /// [costOfGoods], чтобы неполная себестоимость не выдавалась за полную.
   final num uncostedWriteOffQty;
 
   /// Себестоимость посчитана для всего, что списали за период.
   bool get cogsComplete => uncostedWriteOffQty <= 0;
 
-  /// Маржа по услугам — считается по НОРМАМ расхода, а не по фактически
-  /// израсходованным партиям: списание со склада не знает, на какую услугу
-  /// пошло. Пустой список — норм не заведено ни для одной услуги периода.
+  /// Маржа по услугам — по НОРМАМ расхода. База — оказанные услуги (чеки
+  /// периода, кроме полностью возвращённых: возвращённую услугу обычно и не
+  /// оказали, а расходник на неё не тратили) — то же определение, что у
+  /// «Оплачено услуг» единого расчёта.
   final List<ServiceMargin> margins;
 
-  /// Сводка по марже.
   MarginSummary get marginSummary => summarizeMargins(margins);
 
-  /// Сумма скидок за период.
+  /// Сумма скидок за период (прямые чеки + выставленные счета); `null` —
+  /// денег в отчёте нет.
+  final num? discounts;
+  final int? discountedChecks;
+
+  /// Сколько из [discounts] дано при выставлении счетов.
+  final num? discountsOnInvoices;
+
+  /// Начислено по прайсу, если бы скидок не давали: начислено + скидки.
   ///
-  /// Ради этой строки скидки и сделаны полем, а не «своей услугой» с
-  /// уменьшенной ценой: так они были невидимы для отчётности и аудита, и
-  /// вопрос «сколько мы раздали скидками за месяц» был неотвечаем.
-  final num discounts;
+  /// Раньше база была «приход + скидки», и оплата долга в ней шла второй
+  /// раз (счёт уже учтён со своей скидкой, а его оплата — снова в приходе).
+  num? get accruedBeforeDiscounts =>
+      (accrued == null || discounts == null) ? null : accrued! + discounts!;
 
-  /// Сколько чеков прошло со скидкой.
-  final int discountedChecks;
+  /// Доля скидок от прайсовой стоимости начисленного; `null` — не посчитано.
+  double? get discountShare {
+    final base = accruedBeforeDiscounts;
+    if (base == null || discounts == null) return null;
+    return base == 0 ? 0 : discounts! / base;
+  }
 
-  /// Приход, если бы скидок не давали. [revenue] уже за их вычетом.
-  num get revenueBeforeDiscounts => revenue + discounts;
-
-  /// Доля скидок от прайсовой стоимости оказанного.
-  double get discountShare =>
-      revenueBeforeDiscounts == 0 ? 0 : discounts / revenueBeforeDiscounts;
-
-  /// Итог: приход − возвраты − расходы. Изъятия сюда не входят — это
-  /// перемещение денег, а не затрата. Себестоимость тоже не входит,
-  /// см. [costOfGoods].
+  /// Разделы, которые загрузить НЕ УДАЛОСЬ (сбой запроса).
   ///
-  /// Арифметика намеренно СХОДИТСЯ с тем, что видит директор на экране: он
-  /// складывает карточки глазами, и если итог с ними не бьётся, он перестаёт
-  /// верить отчёту целиком.
-  num get net => revenue - refunds - expenses;
+  /// Раньше такой раздел деградировал в пустой список, и отчёт показывал по
+  /// нему нули. Директор читал «Назначений за период: 0» и делал вывод, что
+  /// исследований не назначали — вместо того, чтобы узнать, что их не удалось
+  /// прочитать.
+  final Set<String> failedSections;
 
-  /// Средний чек по проведённым платежам.
-  num get averageCheck => paymentsCount == 0 ? 0 : revenue / paymentsCount;
+  /// Разделы, УСЕЧЁННЫЕ потолком выборки: данных больше, чем загружено.
+  final Set<String> truncatedSections;
 
-  /// Доля денег, которую удалось разложить по прайсу.
-  ///
-  /// Считается от [paidRevenue], а не от [revenue]: разрезы строятся по
-  /// НЕвозвращённым платежам, и сравнивать их с валовым приходом значило бы
-  /// показывать разрыв там, где его нет.
-  double get servicedShare =>
-      paidRevenue == 0 ? 1 : (paidRevenue - unlinkedRevenue) / paidRevenue;
+  /// Разделы, на которые у сотрудника НЕТ ПРАВА. Это не сбой — повтор не
+  /// поможет, — и раньше такие разделы показывались как «не загрузилось»:
+  /// бухгалтер искал неполадку там, где её нет. Они не запрашиваются вовсе.
+  final Set<String> deniedSections;
+
+  /// Деньги посчитаны по неполным данным (раздел не загрузился или усечён).
+  bool get moneyPartial => ledger != null && !ledger!.completeness.isComplete;
+
+  /// Можно ли доверять числам отчёта как полным (в пределах доступного).
+  bool get isComplete =>
+      failedSections.isEmpty &&
+      truncatedSections.isEmpty &&
+      moneyUnavailable == null &&
+      !moneyPartial;
+
+  bool failed(String section) => failedSections.contains(section);
+  bool truncated(String section) => truncatedSections.contains(section);
+  bool denied(String section) => deniedSections.contains(section);
+
+  /// Денежные разрезы, суммы которых НЕ посчитаны, — фразами для экрана и
+  /// выгрузки: «Начислено по услугам не посчитано — не загрузились: Счета».
+  /// Пусто — все суммы разрезов посчитаны.
+  List<String> get sliceGaps {
+    final l = ledger;
+    if (l == null) return const <String>[];
+    String why(Set<String> sections) {
+      final names = <String>[
+        for (final s in sections)
+          if (l.completeness.isFailed(s)) kLedgerSectionLabels[s] ?? s,
+      ];
+      return names.isEmpty ? '' : ' — не загрузились: ${names.join(', ')}';
+    }
+
+    const accrual = <String>{kSecPayments, kSecInvoices};
+    return <String>[
+      if (byService.any((x) => x.amount == null))
+        'Начислено по услугам не посчитано${why(accrual)}. Суммы строк — '
+            '«—», это НЕ ноль.',
+      if (byPerformer.any((x) => x.amount == null))
+        'Выработка специалистов не посчитана${why(accrual)}. Суммы строк — '
+            '«—», это НЕ ноль.',
+      if (expensesByCategory.any((x) => x.amount == null))
+        'Расходы по статьям не посчитаны${why(<String>{kSecExpenses})}. '
+            'Суммы строк — «—», это НЕ ноль.',
+    ];
+  }
 }
 
 /// Подписи статусов приёма для отчёта.
@@ -214,15 +269,61 @@ Map<String, String> visitStatusLabelsFor({required bool paymentsOn}) =>
         kVisitAwaitingPayment: 'Зарегистрирован',
       };
 
+/// Оказанные услуги по `service_id` — база маржи.
+///
+/// Определение — как у «Оплачено услуг» единого расчёта
+/// (`LedgerTotals.paidServicesAmount`): строки прямых продаж периода, кроме
+/// полностью возвращённых чеков. Сумма по всем ключам (с непривязанными)
+/// равна `paidServicesAmount` — это сверяет тест, чтобы определения не
+/// разошлись.
+List<({String serviceId, String serviceName, int count, num revenue})>
+renderedServicesOf(LedgerInput input) {
+  final range = input.range.normalized();
+  final seen = <String>{};
+  final acc = <String, ({String name, int count, num revenue})>{};
+  for (final p in input.payments) {
+    if (!seen.add(p.id)) continue;
+    if (p.day.isEmpty || !range.containsIso(p.day)) continue;
+    if (p.isDebtPayment || p.isFullyRefunded) continue;
+    for (final it in p.items) {
+      final id = it.serviceId ?? '';
+      final cur = acc[id];
+      acc[id] = (
+        name: cur?.name ?? it.service,
+        count: (cur?.count ?? 0) + it.qty,
+        revenue: (cur?.revenue ?? 0) + it.subtotal,
+      );
+    }
+  }
+  return <({String serviceId, String serviceName, int count, num revenue})>[
+    for (final e in acc.entries)
+      (
+        serviceId: e.key,
+        serviceName: e.value.name,
+        count: e.value.count,
+        revenue: e.value.revenue,
+      ),
+  ];
+}
+
 /// Собирает отчёт за период.
 ///
-/// [payments] — платежи, СОЗДАННЫЕ в периоде; [refunds] — платежи, ВОЗВРАЩЁННЫЕ
-/// в периоде (разные выборки, см. `PaymentsRepository`).
+/// Деньги: [money] — вход единого расчёта (то, что вернул загрузчик
+/// «Финансов»). Без него, при включённой кассе, вход собирается из
+/// [payments] (созданные в периоде), [refunds] (возвращённые целиком, по
+/// `refund_day`), [refundDocs] (документы `payment_refunds`), [expenses] и
+/// [invoices] — и считается ТЕМ ЖЕ [FinanceLedger.compute]. Второй формулы
+/// нет ни в одной ветке.
+///
+/// [moneyUnavailable] — деньги показать нельзя (нет доступа, сбой): ledger
+/// не строится, и экран говорит причину словами.
 PeriodReport buildPeriodReport({
   required DateRange range,
-  required List<Payment> payments,
-  required List<Payment> refunds,
-  required List<CashExpense> expenses,
+  LedgerInput? money,
+  List<Payment> payments = const <Payment>[],
+  List<Payment> refunds = const <Payment>[],
+  List<PaymentRefund> refundDocs = const <PaymentRefund>[],
+  List<CashExpense> expenses = const <CashExpense>[],
   required List<Visit> visits,
   List<LabOrder> orders = const <LabOrder>[],
   List<Encounter> encounters = const <Encounter>[],
@@ -232,65 +333,109 @@ PeriodReport buildPeriodReport({
   int newPatients = 0,
   Set<String> failedSections = const <String>{},
   Set<String> truncatedSections = const <String>{},
+  Set<String> deniedSections = const <String>{},
 
-  /// Счета периода. Нужны ради СКИДОК: скидку чаще всего дают как раз при
-  /// выставлении счёта с рассрочкой (курс ПВТ на несколько месяцев), и в
-  /// отчёте её не было вовсе — строка «Скидки за период» показывала только то,
-  /// что раздали прямой оплатой.
+  /// Счета периода — начисление в долг и СКИДКИ, выданные при выставлении
+  /// счёта (рассрочка курса ПВТ). Используются, только если [money] не
+  /// передан: у загрузчика счета уже внутри входа расчёта.
   List<Invoice> invoices = const <Invoice>[],
 
-  /// Работает ли у клиники «Касса». Нужен ради подписи статуса приёма, см.
-  /// [visitStatusLabelsFor].
+  /// Работает ли у клиники «Касса». Без неё денежных разделов нет вовсе, а
+  /// подпись статуса приёма другая ([visitStatusLabelsFor]).
   bool paymentsOn = true,
+  String? moneyUnavailable,
+  List<String> moneyNotes = const <String>[],
 }) {
-  final paid = payments.where((p) => !p.isRefunded).toList();
-  final liveInvoices = invoices.where((i) => !i.isCancelled).toList();
-
-  // ── Выручка по услугам ────────────────────────────────────────────────────
-  // Ключ — service_id. Строки без него сводятся в одну «не разложено»: если
-  // сгруппировать их по НАЗВАНИЮ, отчёт выглядел бы полным, хотя связь с
-  // прайсом потеряна и цифры не сойдутся с прайс-листом.
-  final services = <String, ({String label, int count, num amount})>{};
-  num unlinked = 0;
-  for (final p in paid) {
-    for (final item in p.items) {
-      final id = item.serviceId;
-      if (id == null || id.isEmpty) {
-        unlinked += item.subtotal;
-        continue;
-      }
-      final cur = services[id];
-      services[id] = (
-        label: item.service,
-        count: (cur?.count ?? 0) + item.qty,
-        amount: (cur?.amount ?? 0) + item.subtotal,
-      );
-    }
-  }
-
-  // ── Выработка по специалистам ─────────────────────────────────────────────
-  final performers = <String, ({String label, int count, num amount})>{};
-  for (final p in paid) {
-    for (final item in p.items) {
-      final id = item.performerId;
-      if (id == null || id.isEmpty) continue;
-      final cur = performers[id];
-      performers[id] = (
-        label: item.performerName ?? id,
-        count: (cur?.count ?? 0) + item.qty,
-        amount: (cur?.amount ?? 0) + item.subtotal,
-      );
-    }
-  }
-
-  // ── Расходы по статьям ────────────────────────────────────────────────────
-  final byCategory = <String, ({int count, num amount})>{};
-  for (final e in expenses) {
-    final cur = byCategory[e.category];
-    byCategory[e.category] = (
-      count: (cur?.count ?? 0) + 1,
-      amount: (cur?.amount ?? 0) + e.amount,
+  // ── Деньги: единый расчёт ────────────────────────────────────────────────
+  LedgerInput? input;
+  FinanceLedger? ledger;
+  if (paymentsOn && moneyUnavailable == null) {
+    input = money == null
+        ? null
+        : (money.range.normalized() == range.normalized()
+              ? money
+              : _withRange(money, range));
+    input ??= LedgerInput(
+      range: range,
+      payments: payments,
+      refundedPayments: refunds,
+      refunds: refundDocs,
+      expenses: expenses,
+      invoices: invoices,
     );
+    ledger = FinanceLedger.compute(input);
+  }
+
+  // Разрезы — строки ledger как есть: сумма строк равна итогу, а
+  // «не разложено по прайсу» и «возвраты без разбивки» — своими строками.
+  List<ReportLine> linesOf(LedgerGroup group) {
+    if (ledger == null) return const <ReportLine>[];
+    return <ReportLine>[
+      for (final b in ledger.buckets(group))
+        ReportLine(
+          key: b.key,
+          label: b.label,
+          count: b.qty,
+          amount: b.accrued,
+          refunds: b.refunds,
+        ),
+    ];
+  }
+
+  // Расходы по статьям: число — непогашенных расходов (погашенный расход в
+  // расчёт не входит, и считать его «штукой» статьи значило бы завысить).
+  List<ReportLine> expenseLines() {
+    if (ledger == null) return const <ReportLine>[];
+    return <ReportLine>[
+      for (final b in ledger.buckets(LedgerGroup.expenseCategory))
+        ReportLine(
+          key: b.key,
+          label: b.label,
+          count: ledger
+              .drill(LedgerGroup.expenseCategory, b.key)
+              .operations
+              .where((o) => o.counts)
+              .length,
+          amount: b.expenses,
+        ),
+    ];
+  }
+
+  num? unlinked;
+  if (ledger != null && ledger.totals.accrued != null) {
+    unlinked = 0;
+    for (final b in ledger.buckets(LedgerGroup.service)) {
+      if (b.key == kUnlinkedKey) unlinked = b.accrued ?? 0;
+    }
+  }
+
+  // ── Скидки: из тех же документов, что и деньги ───────────────────────────
+  // Двойного счёта нет: платёж в погашение счёта несёт строку «Оплата по
+  // счёту» без скидки — скидка уже учтена в самом счёте. Аннулированные счета
+  // исключены: услуга не выставлена вовсе. Возвращённые чеки — внутри: скидку
+  // дали и тогда, когда чек потом вернули.
+  num? discounts;
+  int? discountedChecks;
+  num? discountsOnInvoices;
+  if (input != null) {
+    final r = input.range.normalized();
+    bool inRange(String day) => day.isNotEmpty && r.containsIso(day);
+    final seenP = <String>{};
+    final seenI = <String>{};
+    final pays = <Payment>[
+      for (final p in input.payments)
+        if (inRange(p.day) && seenP.add(p.id)) p,
+    ];
+    final invs = <Invoice>[
+      for (final i in input.invoices)
+        if (inRange(i.day) && !i.isCancelled && seenI.add(i.id)) i,
+    ];
+    final onInvoices = invs.fold<num>(0, (s, i) => s + i.discountTotal);
+    discountsOnInvoices = onInvoices;
+    discounts = pays.fold<num>(0, (s, p) => s + p.discountTotal) + onInvoices;
+    discountedChecks =
+        pays.where((p) => p.hasDiscount).length +
+        invs.where((i) => i.discountTotal > 0).length;
   }
 
   // ── Счётчики по статусам ──────────────────────────────────────────────────
@@ -327,55 +472,25 @@ PeriodReport buildPeriodReport({
     doctors[key] = (doctors[key] ?? 0) + 1;
   }
 
-  List<ReportLine> lines(
-    Map<String, ({String label, int count, num amount})> src,
-  ) {
-    final out = [
-      for (final e in src.entries)
-        ReportLine(
-          key: e.key,
-          label: e.value.label,
-          count: e.value.count,
-          amount: e.value.amount,
-        ),
-    ];
-    // Самое денежное — сверху: отчёт читают с первой строки.
-    out.sort((a, b) => b.amount.compareTo(a.amount));
-    return out;
-  }
-
   List<ReportLine> countLines(
     Map<String, int> src,
     Map<String, String> labels,
   ) {
     final out = [
       for (final e in src.entries)
-        ReportLine(
-          key: e.key,
-          label: labels[e.key] ?? e.key,
-          count: e.value,
-          amount: 0,
-        ),
+        ReportLine(key: e.key, label: labels[e.key] ?? e.key, count: e.value),
     ];
     out.sort((a, b) => b.count.compareTo(a.count));
     return out;
   }
 
   // ── Маржа по услугам ──────────────────────────────────────────────────────
-  // Строится из УЖЕ посчитанного разреза по услугам, поэтому количество и
-  // выручка гарантированно те же, что видит директор строкой выше.
-  final serviceLines = lines(services);
-  final margins = (materials.isEmpty || unitCostOf == null)
+  final margins = (input == null || materials.isEmpty || unitCostOf == null)
       ? const <ServiceMargin>[]
       : buildServiceMargins(
           revenueByService: [
-            for (final l in serviceLines)
-              (
-                serviceId: l.key,
-                serviceName: l.label,
-                count: l.count,
-                revenue: l.amount,
-              ),
+            for (final s in renderedServicesOf(input))
+              if (s.serviceId.isNotEmpty) s,
           ],
           materials: materials,
           unitCostOf: unitCostOf,
@@ -383,24 +498,12 @@ PeriodReport buildPeriodReport({
 
   return PeriodReport(
     range: range,
-    // ВАЛОВЫЙ приход: без фильтра по статусу. Возвращённые платежи вычитает
-    // строка `refunds` — ровно один раз (см. док-комментарий поля).
-    revenue: payments.fold<num>(0, (s, p) => s + p.total),
-    paidRevenue: paid.fold<num>(0, (s, p) => s + p.total),
-    refunds: refunds.fold<num>(0, (s, p) => s + p.total),
-    expenses: expenses.fold<num>(0, (s, e) => s + e.amount),
-    paymentsCount: payments.length,
-    byService: serviceLines,
-    byPerformer: lines(performers),
-    expensesByCategory: [
-      for (final e in byCategory.entries)
-        ReportLine(
-          key: e.key,
-          label: e.key,
-          count: e.value.count,
-          amount: e.value.amount,
-        ),
-    ]..sort((a, b) => b.amount.compareTo(a.amount)),
+    ledger: ledger,
+    moneyUnavailable: paymentsOn ? moneyUnavailable : null,
+    moneyNotes: moneyNotes,
+    byService: linesOf(LedgerGroup.service),
+    byPerformer: linesOf(LedgerGroup.performer),
+    expensesByCategory: expenseLines(),
     visitsByStatus: countLines(
       visitStatuses,
       visitStatusLabelsFor(paymentsOn: paymentsOn),
@@ -408,33 +511,50 @@ PeriodReport buildPeriodReport({
     ordersByStatus: countLines(orderStatuses, kOrderStatusLabels),
     encountersByDoctor: [
       for (final e in doctors.entries)
-        ReportLine(key: e.key, label: e.key, count: e.value, amount: 0),
+        ReportLine(key: e.key, label: e.key, count: e.value),
     ]..sort((a, b) => b.count.compareTo(a.count)),
     newPatients: newPatients,
-    unlinkedRevenue: unlinked,
+    unlinkedAccrued: unlinked,
     costOfGoods: cogs,
     uncostedWriteOffQty: uncostedQty,
     margins: margins,
-    // По ВСЕМ платежам периода, а не только по неотменённым: скидку дали и
-    // тогда, когда чек потом вернули, — и в разговоре «сколько раздали» это
-    // считается.
-    // Скидки — из ДВУХ источников: прямые чеки и выставленные счета.
-    // Двойного счёта нет: платёж, созданный в погашение счёта, несёт одну
-    // строку «Оплата по счёту» без скидки — скидка уже учтена в самом счёте.
-    //
-    // Аннулированные счета исключены: услуга не выставлена вовсе, и скидка по
-    // ней не состоялась.
-    discounts:
-        payments.fold<num>(0, (s, p) => s + p.discountTotal) +
-        liveInvoices.fold<num>(0, (s, i) => s + i.discountTotal),
-    discountedChecks:
-        payments.where((p) => p.hasDiscount).length +
-        liveInvoices.where((i) => i.discountTotal > 0).length,
-    discountsOnInvoices: liveInvoices.fold<num>(
-      0,
-      (s, i) => s + i.discountTotal,
-    ),
+    discounts: discounts,
+    discountedChecks: discountedChecks,
+    discountsOnInvoices: discountsOnInvoices,
     failedSections: failedSections,
     truncatedSections: truncatedSections,
+    deniedSections: deniedSections,
   );
 }
+
+/// Вход расчёта [src] с другим периодом [range].
+///
+/// Ledger сам отбрасывает документы вне периода, поэтому достаточно сменить
+/// период: отчёт за день по выборке недели даёт ровно то, что даёт выборка
+/// дня. Без этого отчёт молча посчитал бы период ВХОДА, а не тот, что
+/// подписан в шапке (так поймал тест «отчёт за сегодня = дашборд»).
+LedgerInput _withRange(LedgerInput src, DateRange range) => LedgerInput(
+  range: range,
+  payments: src.payments,
+  refundedPayments: src.refundedPayments,
+  refunds: src.refunds,
+  invoices: src.invoices,
+  expenses: src.expenses,
+  withdrawals: src.withdrawals,
+  adjustments: src.adjustments,
+  shifts: src.shifts,
+  visits: src.visits,
+  receivables: src.receivables,
+  openShift: src.openShift,
+  openShiftDocs: src.openShiftDocs,
+  paymentLookup: src.paymentLookup,
+  staffNames: src.staffNames,
+  clinicNames: src.clinicNames,
+  completeness: src.completeness,
+  paymentsModuleOn: src.paymentsModuleOn,
+  today: src.today,
+  postCloseAdjustments: src.postCloseAdjustments,
+  cashStateUnknown: src.cashStateUnknown,
+  openShiftDocsMissing: src.openShiftDocsMissing,
+  closedCash: src.closedCash,
+);

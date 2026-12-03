@@ -7,13 +7,15 @@ import '../../../core/auth/clinic_scope.dart';
 import '../../../core/utils/date_range.dart';
 import '../../../core/utils/formatters.dart';
 import '../../audit/data/audit_repository.dart';
+import '../application/rejected_write.dart';
 import '../domain/cash_expense.dart';
 import '../domain/expense_category.dart';
-import 'open_shift.dart';
+import '../domain/payment.dart' show kPayMethodLabels;
+import 'cash_docs.dart';
+import 'cash_register_repository.dart';
 import 'payments_repository.dart';
 import '../../../core/constants/period_scan.dart';
 import '../../../core/utils/server_ack.dart';
-import '../domain/payment.dart';
 
 /// Встроенные статьи затрат — показываются в выпадашке всегда. UI объединяет их
 /// с пользовательскими статьями из [ExpensesRepository.categories] (без
@@ -29,7 +31,10 @@ const List<String> kDefaultExpenseCategories = <String>[
 ];
 
 final expensesRepositoryProvider = Provider<ExpensesRepository>(
-  (ref) => ExpensesRepository(FirebaseFirestore.instance),
+  (ref) => ExpensesRepository(
+    FirebaseFirestore.instance,
+    registers: ref.watch(cashRegisterRepositoryProvider),
+  ),
 );
 
 /// Расходы, оформленные СЕГОДНЯ (по полю `day`), свежие сверху — расход из
@@ -52,9 +57,19 @@ final expenseCategoriesProvider = FutureProvider<List<ExpenseCategory>>(
 /// денежном ящике уменьшают только НАЛИЧНЫЕ расходы (`method == cash`);
 /// безналичный расход влияет на прибыль, но не на сверку смены.
 class ExpensesRepository {
-  ExpensesRepository(this._db);
+  ExpensesRepository(this._db, {CashRegisterRepository? registers})
+    : _registers = registers ?? CashRegisterRepository(_db);
 
   final FirebaseFirestore _db;
+  final CashRegisterRepository _registers;
+
+  static String _clinic() {
+    final c = ClinicScope.current;
+    if (c == null || c.isEmpty) {
+      throw const PaymentException('Клиника не выбрана — войдите заново.');
+    }
+    return c;
+  }
 
   CollectionReference<Map<String, dynamic>> get _expenses =>
       _db.collection('cash_expenses');
@@ -107,76 +122,88 @@ class ExpensesRepository {
     return _parse(snap);
   }
 
-  /// Оформляет расход по статье [category]. [amount] > 0 (защита и на уровне
-  /// репозитория). [description] сохраняем только непустой. [method] — один из
-  /// [kPayMethods] (передаёт экран, по умолчанию наличные).
+  /// Оформляет расход по статье [category]. [amount] > 0. [description]
+  /// сохраняем только непустой. [method] — один из [kPayMethods].
   ///
   /// Остаток в денежном ящике уменьшает только расход, оплаченный НАЛИЧНЫМИ:
   /// карта и перевод физически деньги из кассы не вынимают (расчёт — в
-  /// `CashSummary`). Расход штампуется `shift_id` открытой смены.
-  static String? _blankToNull(String? v) {
-    final t = v?.trim();
-    return (t == null || t.isEmpty) ? null : t;
-  }
-
+  /// `CashSummary`). Но СМЕНА нужна при любом способе (правило
+  /// `cash_expenses`): раньше расход картой проводился без смены и не
+  /// попадал ни в одну сверку — «нет смены — нет денег» было «нет смены —
+  /// только наличных».
+  ///
+  /// [overrideReason] — расход при закрытой кассе по праву `cash.override`
+  /// (от 10 символов); при открытой смене не используется.
+  ///
+  /// Выплата процента сюда НЕ идёт: она уходит одним пакетом с отметкой
+  /// начисления (`PayrollRepository`), а обычный расход со ссылкой на
+  /// начисление правила отклонят.
   Future<void> addExpense({
     required num amount,
     required String category,
     String? description,
     required String method,
-
-    /// Начисление, выплатой по которому является этот расход.
-    ///
-    /// Нужно ПРАВИЛАМ: выплатной расход разрешён держателю `dashboard.view`
-    /// (директору, который начислил) только по ссылке на существующее
-    /// начисление и ровно на его сумму. Для обычных хозяйственных расходов
-    /// остаётся `null`.
-    String? payrollRunId,
+    String? overrideReason,
   }) async {
-    if (amount <= 0) {
-      throw ArgumentError.value(amount, 'amount', 'Сумма должна быть больше 0');
-    }
-    final uid = FirebaseAuth.instance.currentUser?.uid;
-    final cat = category.trim();
-    final desc = description?.trim();
-    final hasDesc = desc != null && desc.isNotEmpty;
-    final day = PaymentsRepository.todayIso();
-    final shiftId = await openShiftId(
-      _db,
-      clinicId: ClinicScope.current,
-      day: day,
+    final lock = await _registers.lockForMoney(overrideReason: overrideReason);
+    final clinic = _clinic();
+    final doc = buildExpenseDoc(
+      clinicId: clinic,
+      amount: amount,
+      category: category,
+      description: description,
+      method: method,
+      day: PaymentsRepository.todayIso(),
+      lock: lock,
+      createdBy: FirebaseAuth.instance.currentUser?.uid,
+      serverTime: FieldValue.serverTimestamp(),
     );
-    // Расход НАЛИЧНЫМИ уходит из ящика — только в открытой смене. Расход
-    // картой или переводом ящика не касается и смены не требует.
-    if (shiftId == null && method == kPayCash) {
-      throw const PaymentException(kNoShiftMessage);
-    }
+    final cat = doc['category'] as String;
+    final desc = doc['description'] as String?;
+    final tail = lock.isOverride
+        ? ' · без смены (исключение): ${lock.overrideReason}'
+        : '';
     final DocumentReference<Map<String, dynamic>> ref;
     // При отсутствии связи запись в очереди и уйдёт сама — запись журнала
     // ставится в ту же очередь. Раньше WriteNotConfirmed пролетал мимо
     // logAudit, и денежная операция не оставляла в журнале ни следа.
+    final money = formatMoney(amount.toString());
+    final how = kPayMethodLabels[method] ?? method;
     try {
-      ref = await addConfirmed(_expenses, <String, dynamic>{
-        'clinic_id': ClinicScope.current,
-        'amount': amount,
-        'category': cat,
-        if (hasDesc) 'description': desc,
-        'method': method,
-        'day': day,
-        'shift_id': ?shiftId,
-        'payroll_run_id': ?_blankToNull(payrollRunId),
-        'created_by': uid,
-        'created_at': FieldValue.serverTimestamp(),
-      }, what: 'расход');
+      ref = await addConfirmed(
+        _expenses,
+        doc,
+        what: 'расход',
+        // Как у изъятия: расход без связи, отклонённый сервером ПОЗЖЕ (смену
+        // закрыли на другом месте), раньше исчезал молча.
+        onRejected: rejectedMoneyWrite(
+          operation: 'expense_rejected',
+          entity: 'cash_expense',
+          clinicId: clinic,
+          summary:
+              'Расход $money · $cat ($how) НЕ принят сервером после '
+              'восстановления связи (смену, вероятно, уже закрыли). '
+              '${method == 'cash' ? 'Наличные выданы' : 'Расход оплачен'}, а '
+              'записи нет — оформите расход заново в открытой смене или '
+              'объясните расхождение при сверке.$tail',
+          changes: <String, dynamic>{
+            'amount': amount,
+            'category': cat,
+            'method': method,
+            'shift_id': lock.shiftId,
+            if (lock.isOverride) 'override_reason': lock.overrideReason,
+          },
+        ),
+      );
     } on WriteNotConfirmed {
       unawaited(
         logAudit(
           module: 'payments',
           entity: 'cash_expense',
-          action: 'create',
+          action: lock.isOverride ? 'override' : 'create',
           summary:
               'Расход ${formatMoney(amount.toString())} · $cat '
-              '(без связи, ожидает отправки)',
+              '(без связи, ожидает отправки)$tail',
         ),
       );
       rethrow;
@@ -187,11 +214,23 @@ class ExpensesRepository {
       module: 'payments',
       entity: 'cash_expense',
       entityId: ref.id,
-      action: 'create',
-      summary: hasDesc
-          ? 'Расход ${formatMoney(amount.toString())} · $cat · $desc'
-          : 'Расход ${formatMoney(amount.toString())} · $cat',
+      action: lock.isOverride ? 'override' : 'create',
+      summary: desc != null
+          ? 'Расход ${formatMoney(amount.toString())} · $cat · $desc$tail'
+          : 'Расход ${formatMoney(amount.toString())} · $cat$tail',
+      changes: lock.isOverride
+          ? <String, dynamic>{'override_reason': lock.overrideReason}
+          : null,
     );
+  }
+
+  /// Расходы смены [shiftId] по ссылке (два равенства — индекс не нужен).
+  Future<List<CashExpense>> forShift(String shiftId) async {
+    final snap = await _expenses
+        .where('clinic_id', isEqualTo: ClinicScope.current)
+        .where('shift_id', isEqualTo: shiftId)
+        .get();
+    return _parse(snap);
   }
 
   /// Пользовательские статьи затрат клиники по алфавиту (RU-aware, без учёта

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -5,17 +7,23 @@ import '../../../core/auth/clinic_types.dart';
 import '../../../core/auth/module_access.dart';
 import '../../../core/export/xlsx_export.dart';
 import '../../../core/theme/app_colors.dart';
+import '../../finance/presentation/finance_colors.dart';
 import '../../../core/utils/date_range.dart';
 import '../../../core/utils/error_messages.dart';
 import '../../../core/utils/formatters.dart';
 import '../../../core/widgets/async_value_widget.dart';
 import '../../../core/widgets/koz_widgets.dart';
+import '../../audit/data/audit_repository.dart';
 import '../../auth/application/auth_controller.dart';
+import '../../finance/domain/finance_ledger.dart' show LedgerMetric;
 import '../data/reports_repository.dart';
 import '../../service_costing/domain/service_material.dart';
 import '../domain/period_report.dart';
 
 String _som(num v) => formatMoney(v.toString());
+
+/// Сумма или прочерк: `null` — не посчитано, и это НЕ ноль.
+String _somOr(num? v) => v == null ? '—' : _som(v);
 
 /// Экран «Отчёты» — сводка за произвольный период.
 ///
@@ -37,14 +45,14 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
     final user = ref.watch(authControllerProvider).user;
     if (!(user?.can('reports.view') ?? false)) {
       return Scaffold(
-        backgroundColor: AppColors.bg,
+        backgroundColor: context.fc.canvas,
         appBar: AppBar(title: const Text('Отчёты')),
-        body: const Center(
+        body: Center(
           child: Padding(
             padding: EdgeInsets.all(24),
             child: Text(
               'Недостаточно прав для доступа к отчётам.',
-              style: TextStyle(color: AppColors.sub),
+              style: TextStyle(color: context.fc.sub),
             ),
           ),
         ),
@@ -58,7 +66,7 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
     final paymentsOn = ref.watch(moduleOnProvider(kModPayments));
 
     return Scaffold(
-      backgroundColor: AppColors.bg,
+      backgroundColor: context.fc.canvas,
       appBar: AppBar(
         title: const Text('Отчёты'),
         actions: [
@@ -88,19 +96,37 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
                       // сверяют выручку и считают процент врачам, и узнать о
                       // неполноте надо раньше, чем глаз зацепится за сумму.
                       _completenessNotice(r),
-                      if (paymentsOn) ...[
+                      // Деньги — из единого расчёта (тот же, что «Финансы»
+                      // и касса). Нет расчёта при включённой кассе — нет
+                      // доступа или не загрузилось: говорим это словами
+                      // вместо карточек с нулями.
+                      if (paymentsOn && r.ledger == null) _moneyUnavailable(r),
+                      if (r.ledger != null) ...[
                         _totals(r),
                         const SizedBox(height: 16),
                         _marginSection(r),
                       ],
                       _cogsNotice(r),
-                      if (paymentsOn) ...[
-                        _table('Выручка по услугам', r.byService, money: true),
+                      if (r.ledger != null) ...[
+                        _table(
+                          'Начислено по услугам',
+                          r.byService,
+                          money: true,
+                          note:
+                              'Начислено — до возвратов; возвраты по услуге — '
+                              'там, где известно, за какую услугу вернули '
+                              'деньги. Частичные возвраты — строкой «Возвраты '
+                              'без разбивки».',
+                        ),
                         _unlinkedNotice(r),
                         _table(
-                          'Выработка специалистов',
+                          'Выработка специалистов (начислено)',
                           r.byPerformer,
                           money: true,
+                          note:
+                              'Это начисленное по строкам чеков. Сумма к '
+                              'выплате процента — в разделе «Выработка»: там '
+                              'частичные возвраты распределены по строкам.',
                         ),
                         _table(
                           'Расходы по статьям',
@@ -133,40 +159,97 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
   /// читалось как «исследований не назначали». А потолок выборки показал бы
   /// часть года как год.
   Widget _completenessNotice(PeriodReport r) {
-    if (r.isComplete) return const SizedBox.shrink();
-    final lines = <String>[
-      if (r.truncatedSections.isNotEmpty)
-        'Данных в периоде больше, чем удалось загрузить '
-            '(${r.truncatedSections.join(', ')}). Суммы по этим разделам '
-            'НЕПОЛНЫЕ — сузьте период.',
-      if (r.failedSections.isNotEmpty)
-        'Не загрузилось: ${r.failedSections.join(', ')}. По этим разделам '
-            'показаны нули, но это НЕ значит, что данных не было — возможно, '
-            'нет прав или не прошёл запрос.',
-    ];
+    final lines = periodReportIncompleteLines(r);
+    final denied = periodReportDeniedLine(r);
+    if (lines.isEmpty && denied == null) return const SizedBox.shrink();
     return Padding(
       padding: const EdgeInsets.only(bottom: 16),
-      child: Container(
-        padding: const EdgeInsets.all(12),
-        decoration: BoxDecoration(
-          color: AppColors.redBg,
-          borderRadius: BorderRadius.circular(AppColors.rField),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            for (final l in lines)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 2),
-                child: Text(
-                  l,
-                  style: const TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w600,
-                    color: AppColors.red,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (lines.isNotEmpty)
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: context.fc.redBg,
+                borderRadius: BorderRadius.circular(AppColors.rField),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  for (final l in lines)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 2),
+                      child: Text(
+                        l,
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: AppColors.red,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          // «Нет доступа» — не сбой: серым, отдельно от красного «не
+          // загрузилось». Раньше это было одно сообщение, и бухгалтер
+          // искал неполадку там, где её нет.
+          if (denied != null) ...[
+            if (lines.isNotEmpty) const SizedBox(height: 8),
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: context.fc.line2,
+                borderRadius: BorderRadius.circular(AppColors.rField),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Icon(Icons.lock_outline, size: 16, color: context.fc.sub),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      denied,
+                      style: TextStyle(fontSize: 12.5, color: context.fc.sub),
+                    ),
                   ),
+                ],
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  /// Денег в отчёте нет при включённой кассе — причина словами.
+  Widget _moneyUnavailable(PeriodReport r) {
+    final denied = r.denied(ReportsRepository.sMoney);
+    final text =
+        r.moneyUnavailable ??
+        'Денежные показатели не посчитаны — нажмите «Обновить».';
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 16),
+      child: AppCard(
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Icon(
+              denied ? Icons.lock_outline : Icons.cloud_off_outlined,
+              size: 20,
+              color: denied ? context.fc.sub : AppColors.red,
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                text,
+                style: TextStyle(
+                  fontSize: 13,
+                  color: denied ? context.fc.sub : AppColors.red,
                 ),
               ),
+            ),
           ],
         ),
       ),
@@ -196,7 +279,7 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
             : 'Среди загруженного записей нет — но загружено не всё '
                   '(см. выше).',
         textAlign: TextAlign.center,
-        style: const TextStyle(color: AppColors.sub),
+        style: TextStyle(color: context.fc.sub),
       ),
     );
   }
@@ -207,19 +290,15 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
       children: [
         Row(
           children: [
-            const Icon(
-              Icons.insights_outlined,
-              size: 20,
-              color: AppColors.accent,
-            ),
+            Icon(Icons.insights_outlined, size: 20, color: context.fc.accent),
             const SizedBox(width: 8),
             Expanded(
               child: Text(
                 'Отчёт ${r.range.label}',
-                style: const TextStyle(
+                style: TextStyle(
                   fontSize: 16,
                   fontWeight: FontWeight.w700,
-                  color: AppColors.ink,
+                  color: context.fc.ink,
                 ),
               ),
             ),
@@ -274,60 +353,93 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
     }
   }
 
-  Widget _totals(PeriodReport r) => Column(
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    children: [
-      // Общая сетка плиток, а не Row из четырёх Expanded: на телефоне четыре
-      // плитки вставали в строку по ~85 px, и «1 245 300 сом» сжималось до
-      // нечитаемых 8–9 px. Сетка на узком экране переносит их в две колонки.
-      KpiGrid(
-        height: 116,
-        cards: [
-          KpiCard(
-            icon: Icons.payments_outlined,
-            value: _som(r.revenue),
-            // «Приход», а не «Выручка»: это ВАЛОВЫЙ приход, из которого
-            // возвраты вычитает соседняя карточка. Так арифметика на
-            // экране сходится глазами — директор складывает карточки, и
-            // если итог с ними не бьётся, он перестаёт верить отчёту.
-            label: 'Приход',
-            accent: true,
-          ),
-          KpiCard(
-            icon: Icons.undo_outlined,
-            value: _som(r.refunds),
-            label: 'Возвраты',
-          ),
-          KpiCard(
-            icon: Icons.shopping_cart_checkout,
-            value: _som(r.expenses),
-            label: 'Расходы',
-          ),
-          KpiCard(
-            icon: Icons.account_balance_outlined,
-            value: _som(r.net),
-            label: 'Итог',
-          ),
-        ],
-      ),
-      const SizedBox(height: 10),
-      Wrap(
-        spacing: 8,
-        runSpacing: 8,
-        children: [
-          Pill(label: 'Платежей: ${r.paymentsCount}'),
-          Pill(label: 'Средний чек: ${_som(r.averageCheck)}'),
-          if (r.discounts > 0)
+  /// Денежные итоги — показатели единого расчёта, те же, что в «Финансах».
+  ///
+  /// Арифметика карточек СХОДИТСЯ глазами: поступило − возвраты − расходы =
+  /// результат. Начислено (выручка по оказанию), остаток кассы и долги — это
+  /// другие величины, и они не смешиваются с поступлениями: начисление в
+  /// долг денег не приносит, а оплата долга не начисляет услугу второй раз.
+  Widget _totals(PeriodReport r) {
+    final ledger = r.ledger!;
+    // Показатель, чей раздел не загрузился, — прочерк; посчитанный по
+    // неполным данным — с пометкой «не меньше».
+    String value(num? v, LedgerMetric m) =>
+        ledger.isFailed(m) ? '—' : _somOr(v);
+    String? partial(LedgerMetric m) => ledger.isPartial(m) ? 'не меньше' : null;
+    final debts = r.debtCollected ?? 0;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // Общая сетка плиток, а не Row из четырёх Expanded: на телефоне четыре
+        // плитки вставали в строку по ~85 px, и «1 245 300 сом» сжималось до
+        // нечитаемых 8–9 px. Сетка на узком экране переносит их в две колонки.
+        KpiGrid(
+          height: 116,
+          cards: [
+            KpiCard(
+              icon: Icons.payments_outlined,
+              value: value(r.received, LedgerMetric.received),
+              // «Поступило», как в «Финансах» и «Приход» в кассе: все платежи
+              // периода, включая позже возвращённые, — возвраты вычитает
+              // соседняя карточка, ровно один раз.
+              label: 'Поступило',
+              trend: partial(LedgerMetric.received),
+              accent: true,
+            ),
+            KpiCard(
+              icon: Icons.undo_outlined,
+              value: value(r.refunds, LedgerMetric.refunds),
+              label: 'Возвраты',
+              trend: partial(LedgerMetric.refunds),
+            ),
+            KpiCard(
+              icon: Icons.shopping_cart_checkout,
+              value: value(r.expenses, LedgerMetric.expenses),
+              label: 'Расходы',
+              trend: partial(LedgerMetric.expenses),
+            ),
+            KpiCard(
+              icon: Icons.account_balance_outlined,
+              value: value(r.result, LedgerMetric.result),
+              label: 'Результат (кассовый)',
+              trend: partial(LedgerMetric.result),
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
             Pill(
               label:
-                  'Скидки: ${_som(r.discounts)} '
-                  '(${(r.discountShare * 100).toStringAsFixed(1)}% от прайса, '
-                  'чеков: ${r.discountedChecks})',
+                  'Начислено (оказано): '
+                  '${value(r.accrued, LedgerMetric.accrued)}',
             ),
-        ],
-      ),
-    ],
-  );
+            Pill(
+              label:
+                  'Платежей: '
+                  '${r.paymentsCount ?? '—'}',
+            ),
+            Pill(
+              label:
+                  'Средний чек: '
+                  '${r.averageCheck == null ? (ledger.isFailed(LedgerMetric.averageCheck) ? '—' : 'продаж нет') : _som(r.averageCheck!)}',
+            ),
+            if (debts > 0)
+              Pill(label: 'Из поступившего — оплата долгов: ${_som(debts)}'),
+            if ((r.discounts ?? 0) > 0)
+              Pill(
+                label:
+                    'Скидки: ${_som(r.discounts!)} '
+                    '(${((r.discountShare ?? 0) * 100).toStringAsFixed(1)}% '
+                    'от прайса, чеков: ${r.discountedChecks ?? 0})',
+              ),
+          ],
+        ),
+      ],
+    );
+  }
 
   /// Маржа по услугам — по НОРМАМ расхода.
   ///
@@ -349,13 +461,13 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
           children: [
             Row(
               children: [
-                const Expanded(
+                Expanded(
                   child: Text(
                     'Маржа по услугам',
                     style: TextStyle(
                       fontSize: 15,
                       fontWeight: FontWeight.w700,
-                      color: AppColors.ink,
+                      color: context.fc.ink,
                     ),
                   ),
                 ),
@@ -374,7 +486,7 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
               'Выручка ${_som(s.revenueCovered)} − расходники '
               '${_som(s.costCovered)}. Зарплаты, аренда и оборудование сюда '
               'НЕ входят: это маржа по расходным материалам, а не прибыль.',
-              style: const TextStyle(fontSize: 11.5, color: AppColors.sub),
+              style: TextStyle(fontSize: 11.5, color: context.fc.sub),
             ),
             const SizedBox(height: 10),
             for (final m in withNorms) _marginRow(m),
@@ -385,7 +497,7 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
               Container(
                 padding: const EdgeInsets.all(10),
                 decoration: BoxDecoration(
-                  color: AppColors.amberBg,
+                  color: context.fc.amberBg,
                   borderRadius: BorderRadius.circular(AppColors.rField),
                 ),
                 child: Text(
@@ -442,7 +554,7 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
             style: TextStyle(
               fontSize: 13,
               fontWeight: FontWeight.w600,
-              color: m.isLoss ? AppColors.red : AppColors.ink,
+              color: m.isLoss ? AppColors.red : context.fc.ink,
             ),
           ),
         ],
@@ -464,12 +576,12 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text(
+            Text(
               'Себестоимость израсходованного',
               style: TextStyle(
                 fontSize: 15,
                 fontWeight: FontWeight.w700,
-                color: AppColors.ink,
+                color: context.fc.ink,
               ),
             ),
             const SizedBox(height: 8),
@@ -483,10 +595,10 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
                 ),
                 Text(
                   _som(r.costOfGoods),
-                  style: const TextStyle(
+                  style: TextStyle(
                     fontSize: 13,
                     fontWeight: FontWeight.w600,
-                    color: AppColors.ink,
+                    color: context.fc.ink,
                   ),
                 ),
               ],
@@ -498,7 +610,7 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
               '${r.cogsComplete ? '' : ' Для '
                         '${r.uncostedWriteOffQty} ед. цена неизвестна — эта часть '
                         'в сумму не попала.'}',
-              style: const TextStyle(fontSize: 12, color: AppColors.sub),
+              style: TextStyle(fontSize: 12, color: context.fc.sub),
             ),
           ],
         ),
@@ -506,32 +618,44 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
     );
   }
 
-  /// Честно показываем, какая часть выручки не разложена по прайсу.
+  /// Честно показываем, какая часть начисленного не разложена по прайсу.
   ///
   /// Молча «дорисовывать» такие строки в разрез по услугам нельзя: отчёт
   /// выглядел бы полным, а сумма не сходилась бы с прайс-листом.
   Widget _unlinkedNotice(PeriodReport r) {
-    if (r.unlinkedRevenue <= 0) return const SizedBox.shrink();
+    final unlinked = r.unlinkedAccrued;
+    final share = r.servicedShare;
+    if (unlinked == null || unlinked <= 0 || share == null) {
+      return const SizedBox.shrink();
+    }
     return Padding(
       padding: const EdgeInsets.only(bottom: 16),
       child: Container(
         padding: const EdgeInsets.all(12),
         decoration: BoxDecoration(
-          color: AppColors.amberBg,
+          color: context.fc.amberBg,
           borderRadius: BorderRadius.circular(AppColors.rField),
         ),
         child: Text(
-          'Не разложено по прайсу: ${_som(r.unlinkedRevenue)} '
-          '(${((1 - r.servicedShare) * 100).toStringAsFixed(0)}% выручки). '
-          'Это строки «своя услуга» и платежи, созданные до появления ссылки '
-          'на прайс-лист.',
+          'Не разложено по прайсу: ${_som(unlinked)} '
+          '(${((1 - share) * 100).toStringAsFixed(0)}% начисленного). '
+          'Это строки «своя услуга», платежи, созданные до появления ссылки '
+          'на прайс-лист, и расхождение суммы чека с суммой его строк.',
           style: const TextStyle(fontSize: 12, color: AppColors.amber),
         ),
       ),
     );
   }
 
-  Widget _table(String title, List<ReportLine> lines, {bool money = false}) {
+  /// Таблица разреза. [money] — строки с суммой (и возвратами, если они
+  /// отнесены к строке); [note] — пояснение под заголовком, что именно
+  /// считается.
+  Widget _table(
+    String title,
+    List<ReportLine> lines, {
+    bool money = false,
+    String? note,
+  }) {
     if (lines.isEmpty) return const SizedBox.shrink();
     return Padding(
       padding: const EdgeInsets.only(bottom: 16),
@@ -541,17 +665,25 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
           children: [
             Text(
               title,
-              style: const TextStyle(
+              style: TextStyle(
                 fontSize: 15,
                 fontWeight: FontWeight.w700,
-                color: AppColors.ink,
+                color: context.fc.ink,
               ),
             ),
+            if (note != null) ...[
+              const SizedBox(height: 4),
+              Text(
+                note,
+                style: TextStyle(fontSize: 11.5, color: context.fc.sub),
+              ),
+            ],
             const SizedBox(height: 10),
             for (final l in lines)
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 4),
                 child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Expanded(
                       child: Text(
@@ -559,15 +691,39 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
                         style: const TextStyle(fontSize: 13),
                       ),
                     ),
-                    Text(
-                      money
-                          ? '${l.count} шт · ${_som(l.amount)}'
-                          : '${l.count}',
-                      style: const TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600,
-                        color: AppColors.ink,
-                      ),
+                    const SizedBox(width: 8),
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        Text(
+                          money
+                              ? '${l.count} шт · ${_somOr(l.amount)}'
+                              : '${l.count}',
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                            color: context.fc.ink,
+                          ),
+                        ),
+                        // Сумма не посчитана (раздел не загрузился) — словами
+                        // под прочерком, а не «0 сом».
+                        if (money && l.amount == null)
+                          Text(
+                            'не посчитано',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: context.fc.muted,
+                            ),
+                          ),
+                        if (money && (l.refunds ?? 0) > 0)
+                          Text(
+                            'возвраты −${_som(l.refunds!)}',
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              color: AppColors.red,
+                            ),
+                          ),
+                      ],
                     ),
                   ],
                 ),
@@ -579,93 +735,7 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
   }
 
   Future<void> _export(PeriodReport r, {required bool paymentsOn}) async {
-    // Один плоский лист «раздел · показатель · количество · сумма»: бухгалтеру
-    // нужна выгрузка, которую можно свести в своей таблице, а не наша вёрстка.
-    //
-    // Без «Кассы» денежных строк в файле нет вовсе: строка «Приход: 0»
-    // уехала бы из системы и читалась бы как «денег не было».
-    final rows = <List<Object?>>[
-      if (paymentsOn) ...[
-        <Object?>['Итоги', 'Приход (валовый)', r.paymentsCount, r.revenue],
-        <Object?>['Итоги', 'Оказано (без возвращённых)', '', r.paidRevenue],
-        <Object?>['Итоги', 'Возвраты', '', r.refunds],
-        <Object?>['Итоги', 'Расходы', '', r.expenses],
-        <Object?>['Итоги', 'Итог', '', r.net],
-        if (r.discounts > 0) ...[
-          <Object?>[
-            'Итоги',
-            'По прайсу (до скидок)',
-            '',
-            r.revenueBeforeDiscounts,
-          ],
-          <Object?>['Итоги', 'Скидки', r.discountedChecks, r.discounts],
-        ],
-        if (r.unlinkedRevenue > 0)
-          <Object?>['Итоги', 'Не разложено по прайсу', '', r.unlinkedRevenue],
-      ],
-      if (r.costOfGoods > 0)
-        <Object?>[
-          'Итоги',
-          'Себестоимость израсходованного (не входит в Итог)',
-          '',
-          r.costOfGoods,
-        ],
-      if (!r.cogsComplete)
-        <Object?>[
-          'Итоги',
-          'Списано без известной цены, ед.',
-          r.uncostedWriteOffQty,
-          '',
-        ],
-      if (paymentsOn) ...[
-        for (final l in r.byService)
-          <Object?>['Услуги', l.label, l.count, l.amount],
-        for (final m in r.margins.where((x) => !x.cost.hasNoNorms))
-          <Object?>[
-            'Маржа по услугам',
-            '${m.serviceName}${m.cost.complete ? '' : ' (с/с неполная)'}',
-            m.count,
-            m.margin,
-          ],
-        if (r.marginSummary.servicesWithoutNorms > 0)
-          <Object?>[
-            'Маржа по услугам',
-            'Без норм расхода: ${r.marginSummary.servicesWithoutNorms} услуг',
-            '',
-            r.marginSummary.revenueWithoutNorms,
-          ],
-        for (final l in r.byPerformer)
-          <Object?>['Специалисты', l.label, l.count, l.amount],
-        for (final l in r.expensesByCategory)
-          <Object?>['Расходы', l.label, l.count, l.amount],
-      ],
-      for (final l in r.visitsByStatus)
-        <Object?>['Приёмы', l.label, l.count, ''],
-      for (final l in r.ordersByStatus)
-        <Object?>['Назначения', l.label, l.count, ''],
-      for (final l in r.encountersByDoctor)
-        <Object?>['Приёмы врачей', l.label, l.count, ''],
-      // Оговорка о неполноте едет В ФАЙЛЕ. Выгрузку пересылают, печатают и
-      // сверяют по ней деньги уже без экрана с полосой предупреждения; файл,
-      // где часть года выглядит как год, опаснее отсутствия файла.
-      if (r.truncatedSections.isNotEmpty)
-        <Object?>[
-          'ВНИМАНИЕ',
-          'Данные НЕПОЛНЫЕ — загружено не всё: '
-              '${r.truncatedSections.join(', ')}. Сузьте период.',
-          '',
-          '',
-        ],
-      if (r.failedSections.isNotEmpty)
-        <Object?>[
-          'ВНИМАНИЕ',
-          'Не загрузилось: ${r.failedSections.join(', ')}. Нули по этим '
-              'разделам не означают отсутствия данных.',
-          '',
-          '',
-        ],
-    ];
-
+    final rows = periodReportXlsxRows(r, paymentsOn: paymentsOn);
     try {
       await exportRowsToXlsx(
         fileName: 'Отчёт_${r.range.fromIso}_${r.range.toIso}',
@@ -675,6 +745,20 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
             : 'Отчёт ${r.range.label} — ДАННЫЕ НЕПОЛНЫЕ',
         headers: const <String>['Раздел', 'Показатель', 'Кол-во', 'Сумма, сом'],
         rows: rows,
+      );
+      // Кто и что выгрузил — в журнал, как выгрузки «Финансов»: файл с
+      // деньгами уходит из системы, и вопрос «откуда у них эти цифры» без
+      // следа не разобрать.
+      unawaited(
+        logAudit(
+          module: 'reports',
+          entity: 'report',
+          entityId: 'period',
+          action: 'export',
+          summary:
+              'Выгрузка «Отчёт ${r.range.label}» — Excel, строк: '
+              '${rows.length}${r.isComplete ? '' : ' (данные неполные)'}',
+        ),
       );
     } catch (e) {
       if (mounted) {
@@ -687,4 +771,130 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
       }
     }
   }
+}
+
+/// Неполнота отчёта — фразами: усечение, сбои, предупреждения единого
+/// расчёта денег (те же, что в «Финансах») и несчитанные суммы разрезов.
+/// Эти же строки едут в Excel.
+List<String> periodReportIncompleteLines(PeriodReport r) => <String>[
+  if (r.truncatedSections.isNotEmpty)
+    'Данных в периоде больше, чем удалось загрузить '
+        '(${r.truncatedSections.join(', ')}). Суммы по этим разделам '
+        'НЕПОЛНЫЕ — сузьте период.',
+  if (r.failedSections.isNotEmpty)
+    'Не загрузилось: ${r.failedSections.join(', ')}. Данных по этим '
+        'разделам на экране нет, но это НЕ значит, что их не было — не '
+        'прошёл запрос.',
+  ...?r.ledger?.warnings,
+  ...r.sliceGaps,
+  ...r.moneyNotes,
+];
+
+/// Разделы без доступа — одной строкой; `null` — таких нет.
+String? periodReportDeniedLine(PeriodReport r) => r.deniedSections.isEmpty
+    ? null
+    : 'Нет доступа: ${r.deniedSections.join(', ')}. Эти разделы в отчёт '
+          'не вошли — их видят сотрудники с соответствующим правом.';
+
+/// Строки выгрузки отчёта в Excel: «раздел · показатель · кол-во · сумма».
+///
+/// Один плоский лист: бухгалтеру нужна выгрузка, которую можно свести в
+/// своей таблице, а не наша вёрстка. Деньги — те же показатели единого
+/// расчёта, что на экране и в «Финансах». Без расчёта (касса не ведётся, нет
+/// доступа, сбой) денежных строк в файле нет вовсе: строка «Поступило: 0»
+/// уехала бы из системы и читалась бы как «денег не было». Не посчитанная
+/// сумма — ПУСТАЯ ячейка (а не 0), и в конце файла — строка «ВНИМАНИЕ» с
+/// причиной.
+List<List<Object?>> periodReportXlsxRows(
+  PeriodReport r, {
+  required bool paymentsOn,
+}) {
+  final ledger = r.ledger;
+  final debts = r.debtCollected ?? 0;
+  Object money(num? v) => v ?? '';
+  return <List<Object?>>[
+    if (ledger != null) ...[
+      <Object?>['Итоги', 'Поступило', r.paymentsCount ?? '', money(r.received)],
+      if (debts > 0) <Object?>['Итоги', 'в т. ч. оплата долгов', '', debts],
+      <Object?>['Итоги', 'Возвраты', '', money(r.refunds)],
+      <Object?>['Итоги', 'Расходы', '', money(r.expenses)],
+      <Object?>[
+        'Итоги',
+        'Результат (поступило − возвраты − расходы)',
+        '',
+        money(r.result),
+      ],
+      <Object?>['Итоги', 'Начислено (оказано)', '', money(r.accrued)],
+      <Object?>['Итоги', 'Средний чек', '', money(r.averageCheck)],
+      if ((r.discounts ?? 0) > 0) ...[
+        <Object?>[
+          'Итоги',
+          'Начислено по прайсу (до скидок)',
+          '',
+          money(r.accruedBeforeDiscounts),
+        ],
+        <Object?>['Итоги', 'Скидки', r.discountedChecks ?? '', r.discounts],
+      ],
+      if ((r.unlinkedAccrued ?? 0) > 0)
+        <Object?>['Итоги', 'Не разложено по прайсу', '', r.unlinkedAccrued],
+    ],
+    if (r.costOfGoods > 0)
+      <Object?>[
+        'Итоги',
+        'Себестоимость израсходованного (не входит в результат)',
+        '',
+        r.costOfGoods,
+      ],
+    if (!r.cogsComplete)
+      <Object?>[
+        'Итоги',
+        'Списано без известной цены, ед.',
+        r.uncostedWriteOffQty,
+        '',
+      ],
+    if (ledger != null) ...[
+      for (final l in r.byService) ...[
+        <Object?>['Начислено по услугам', l.label, l.count, money(l.amount)],
+        if ((l.refunds ?? 0) > 0)
+          <Object?>['Возвраты по услугам', l.label, '', l.refunds],
+      ],
+      for (final m in r.margins.where((x) => !x.cost.hasNoNorms))
+        <Object?>[
+          'Маржа по услугам',
+          '${m.serviceName}${m.cost.complete ? '' : ' (с/с неполная)'}',
+          m.count,
+          m.margin ?? '',
+        ],
+      if (r.marginSummary.servicesWithoutNorms > 0)
+        <Object?>[
+          'Маржа по услугам',
+          'Без норм расхода: ${r.marginSummary.servicesWithoutNorms} услуг',
+          '',
+          r.marginSummary.revenueWithoutNorms,
+        ],
+      for (final l in r.byPerformer)
+        <Object?>['Специалисты (начислено)', l.label, l.count, money(l.amount)],
+      for (final l in r.expensesByCategory)
+        <Object?>['Расходы', l.label, l.count, money(l.amount)],
+    ],
+    for (final l in r.visitsByStatus) <Object?>['Приёмы', l.label, l.count, ''],
+    for (final l in r.ordersByStatus)
+      <Object?>['Назначения', l.label, l.count, ''],
+    for (final l in r.encountersByDoctor)
+      <Object?>['Приёмы врачей', l.label, l.count, ''],
+    // Оговорки едут В ФАЙЛЕ. Выгрузку пересылают, печатают и сверяют по ней
+    // деньги уже без экрана с полосой предупреждения; файл, где часть года
+    // выглядит как год, опаснее отсутствия файла.
+    if (paymentsOn && ledger == null)
+      <Object?>[
+        'ВНИМАНИЕ',
+        r.moneyUnavailable ?? 'Денежные показатели не посчитаны.',
+        '',
+        '',
+      ],
+    for (final l in periodReportIncompleteLines(r))
+      <Object?>['ВНИМАНИЕ', l, '', ''],
+    if (periodReportDeniedLine(r) != null)
+      <Object?>['ВНИМАНИЕ', periodReportDeniedLine(r), '', ''],
+  ];
 }

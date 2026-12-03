@@ -85,8 +85,18 @@ service cloud.firestore {
     //
     // Владелец платформы не блокируется никогда — даже если его домашнюю
     // клинику приостановили по ошибке: иначе снять приостановку было бы некому.
+    //
+    // Профиль разбирается ОДИН раз и передаётся аргументом (workingAs):
+    // раньше isActive() звал staffData() дважды (через staffOk() и для
+    // activeAs), а hasPerm() — трижды. По замеру на эмуляторе это была
+    // четверть всей стоимости hasPerm, а hasPerm стоит на каждом пути кассы,
+    // где после замка смены и связи с приёмом запас до предела в 1000
+    // выражений сжался до полутора сотен.
     function isActive() {
-      return staffOk() && activeAs(staffData());
+      return hasStaff() && workingAs(staffData());
+    }
+    function workingAs(s) {
+      return s.get('disabled', false) != true && activeAs(s);
     }
     function activeAs(s) {
       return s.get('is_platform_admin', false) == true
@@ -112,8 +122,13 @@ service cloud.firestore {
       return isActive() && staffData().get('is_superuser', false) == true;
     }
     // Есть ли у сотрудника право p (супер-админ имеет все права).
+    // То же, что isActive() && permAs(staffData(), p), но профиль
+    // разбирается один раз (см. комментарий у isActive).
     function hasPerm(p) {
-      return isActive() && permAs(staffData(), p);
+      return hasStaff() && permWorkingAs(staffData(), p);
+    }
+    function permWorkingAs(s, p) {
+      return workingAs(s) && permAs(s, p);
     }
     function permAs(s, p) {
       return s.get('is_superuser', false) == true
@@ -274,9 +289,15 @@ service cloud.firestore {
     // лаборатория — их спрашивают чаще всего) граф не разбирается вовсе:
     // одна проверка «m in [...]». Список в ней — ровно ключи клауз ниже
     // (сверяет тот же сторож).
+    //
+    // «Финансы» (finance) своих коллекций не имеют — это экран поверх кассы,
+    // и moduleOn('finance') в правилах нигде не стоит. Клауза здесь всё равно
+    // нужна: граф обязан совпадать с kModuleCatalog целиком, иначе первый,
+    // кто закроет модулем коллекцию «Финансов», получит модуль, работающий
+    // без «Кассы», и не узнает об этом.
     function moduleDepsOk(d, m) {
       return !(m in ['cabinets', 'debts', 'payroll', 'orders', 'service_costing',
-                     'fibrosis_indices', 'followup', 'notices'])
+                     'fibrosis_indices', 'followup', 'notices', 'finance'])
         || ((m != 'cabinets' || rawHave(d, 'reception'))
           && (m != 'debts' || rawHave(d, 'payments'))
           && (m != 'payroll' || rawHave(d, 'payments'))
@@ -285,7 +306,8 @@ service cloud.firestore {
           && (m != 'fibrosis_indices' || rawHave(d, 'analyses'))
           && (m != 'followup' || rawHave(d, 'analyses')
               || rawHave(d, 'fibroscan') || rawHave(d, 'therapy'))
-          && (m != 'notices' || rawHave(d, 'encounters')));
+          && (m != 'notices' || rawHave(d, 'encounters'))
+          && (m != 'finance' || rawHave(d, 'payments')));
     }
     // Существующий документ принадлежит клинике сотрудника (read/update/delete).
     // Документ без `clinic_id` (наследие до мультиарендности) не принадлежит
@@ -301,12 +323,6 @@ service cloud.firestore {
     }
 
     // ---- кассовая дисциплина: дневной ключ ----
-    // Дневной ключ `YYYY-MM-DD` из отметки времени запроса (серверное время).
-    function dayKey(ts) {
-      return string(ts.year())
-        + '-' + (ts.month() < 10 ? '0' : '') + string(ts.month())
-        + '-' + (ts.day() < 10 ? '0' : '') + string(ts.day());
-    }
     // Поле `day` кассовых документов задаёт КЛИЕНТ (PaymentsRepository.todayIso
     // считает его от локального времени устройства), а по нему собирается весь
     // дневной отчёт и сверка смены. Раньше правила его не проверяли вовсе, то
@@ -323,13 +339,158 @@ service cloud.firestore {
     //     выходные без интернета.
     // Вперёд допускаем только сутки (часовой пояс), назад — трое. Подстановка
     // произвольной даты (прошлый месяц, следующий год) при этом закрыта.
+    //
+    // ПОЧЕМУ СРАВНЕНИЕ ДАТ, А НЕ СТРОК. Раньше здесь пять раз строился
+    // дневной ключ из request.time (по ключу на каждый день окна) — около
+    // сотни выражений на КАЖДУЮ денежную запись из предела в 1000. Когда к
+    // кассе добавились замок смены, связь с приёмом и разбивка по способам,
+    // самые длинные пути (оплата приёма со скидкой, частичный возврат,
+    // выплата процента) упёрлись в предел: отказ сотруднику со всеми
+    // правами. Окно то же самое — дни UTC [сегодня − 3; сегодня + 1]: полночь
+    // дня d в нём ⟺ d > now − 4 сут и d ≤ now + 1 сут при любом времени суток
+    // now. Несуществующая дата (2026-13-45) — ошибка вычисления, то есть отказ.
     function isCurrentDay(d) {
       return d is string
-        && (d == dayKey(request.time + duration.value(1, 'd'))
-            || d == dayKey(request.time)
-            || d == dayKey(request.time - duration.value(1, 'd'))
-            || d == dayKey(request.time - duration.value(2, 'd'))
-            || d == dayKey(request.time - duration.value(3, 'd')));
+        && d.matches('[0-9]{4}-[0-9]{2}-[0-9]{2}')
+        && dayInWindow(
+             timestamp.date(int(d[0:4]), int(d[5:7]), int(d[8:10])));
+    }
+    function dayInWindow(t) {
+      return t > request.time - duration.value(4, 'd')
+        && t <= request.time + duration.value(1, 'd');
+    }
+
+    // ---- касса: замок смены и контролируемое исключение «без смены» ----
+    // (docs/finance/PLAN.md §2.1, §2.8)
+    //
+    // ЗАЧЕМ. «Нет смены — нет денег» раньше держалось ТОЛЬКО на клиенте:
+    // правила пропускали платёж и возврат без shift_id, а у расходов и изъятий
+    // смену не смотрели вовсе. Прямой запрос проводил деньги мимо любой
+    // сверки, и тесты это закрепляли («платёж без смены по-прежнему
+    // проходит»). Кроме того, две открытые смены одновременно ничем не
+    // запрещались: два устройства, нажавшие «Открыть смену» в одну секунду,
+    // открывали две, и остаток на начало учитывался дважды.
+    //
+    // Теперь у кассы есть документ cash_registers/{клиника}__{код} с полем
+    // open_shift_id — замок «одна открытая смена на кассу». Денежный документ
+    // несёт register_id и shift_id, и правило сверяет: касса своей клиники
+    // держит ИМЕННО эту смену, и смена открыта. Исключение — право
+    // cash.override (директор, администратор) с причиной от 10 символов; такая
+    // запись идёт БЕЗ смены (shift_id нет или null) и помечена причиной в
+    // отчётах.
+    //
+    // ПРОВЕРКА КАССЫ НЕ ВСТРОЕНА В isActive()/hasPerm() — НАМЕРЕННО. Урок
+    // «оплаты платформы»: проверка в основании прав закрывает всё сразу.
+    // Здесь это значило бы, что закрытая касса останавливает приём врача,
+    // анализы и карты. Медицинская работа от кассы не зависит; поэтому
+    // cashOpenOk() стоит ОТДЕЛЬНЫМ условием только в денежных коллекциях.
+    function cashOpenOk(d) {
+      return overrideOk(d) || lockedShiftOk(d);
+    }
+    // Документ d ссылается на ОТКРЫТУЮ смену, которую держит касса его
+    // клиники. Клиника кассы сравнивается с d.clinic_id: каждое правило, где
+    // это вызывается, отдельно требует createSameClinic(), так что это та же
+    // клиника сотрудника — а лишний разбор профиля стоил бы выражений.
+    //
+    // Статус смены проверяется ВДОБАВОК к замку: замок, указывающий на уже
+    // закрытую смену, возможен только после ручной миграции, и платёж в
+    // закрытую смену разъехался бы с её замороженным снимком отчёта.
+    //
+    // День документа — day, у возврата — refund_day (других дней у денежных
+    // документов нет: набор ключей каждого закрыт). Вызывающее правило уже
+    // проверило его isCurrentDay.
+    function lockedShiftOk(d) {
+      let rid = d.get('register_id', '');
+      let sid = d.get('shift_id', '');
+      return rid is string && rid != '' && sid is string && sid != ''
+        && registerHolds(
+             get(/databases/$(database)/documents/cash_registers/$(rid)).data,
+             sid, d.clinic_id)
+        && shiftOpenSince(shiftDoc(sid),
+                          d.get('day', d.get('refund_day', '')));
+    }
+    // Смена открыта, и день документа не раньше дня смены минус сутки.
+    //
+    // РАНЬШЕ день денежного документа держало только окно isCurrentDay
+    // (сегодня − 3 суток): 1–3 числа в ТЕКУЩУЮ открытую смену проводили
+    // платёж, расход или изъятие днём прошлого месяца — выручка закрытого
+    // месяца менялась после сдачи отчёта, а снимок смены (по shift_id) и
+    // дневная аналитика (по day) расходились. Документ всё равно обязан
+    // ссылаться на смену, которую мы здесь уже прочитали, так что проверка
+    // бесплатна по обращениям к документам. Сутки допуска — часы двух
+    // устройств около полуночи: день смены ставит одно, день платежа —
+    // другое. Исключение «без смены» (overrideOk) живёт на прежнем окне.
+    function shiftOpenSince(s, day) {
+      return s.get('status', '') == 'open'
+        && dayFromShift(day, s.get('day', ''));
+    }
+    // Строки ISO сравниваются лексикографически — в обычном случае (тот же
+    // день) хватает одного сравнения; дата строится только на границе суток.
+    function dayFromShift(day, sday) {
+      return day >= sday
+        || dayStamp(day) + duration.value(1, 'd') >= dayStamp(sday);
+    }
+    function dayStamp(d) {
+      return timestamp.date(int(d[0:4]), int(d[5:7]), int(d[8:10]));
+    }
+    function registerHolds(reg, sid, c) {
+      return reg.get('open_shift_id', null) == sid
+        && reg.get('clinic_id', '') == c;
+    }
+    // Исключение «без смены». Дешёвые проверки первыми: у обычной записи со
+    // сменой ветка обрывается на первом же сравнении. Право смотрится через
+    // permNow — rule, вызвавший cashOpenOk, уже проверил hasPerm (а значит,
+    // профиль и клинику), и повторять это ради второго права — лишние сотни
+    // выражений из предела в 1000.
+    function overrideOk(d) {
+      return d.get('shift_id', null) == null
+        && d.get('override_reason', null) is string
+        && d.override_reason.trim().size() >= 10
+        && permNow('cash.override');
+    }
+    // Право p у вошедшего БЕЗ повторной проверки профиля и клиники. Только
+    // для правил, где на верхнем уровне уже стоит hasPerm(...)/isActive().
+    function permNow(p) {
+      return permAs(staffData(), p);
+    }
+    // Денежное равенство с допуском на представление дробей: правила и
+    // клиент считают в двоичной плавающей точке, и 0.1 + 0.2 у них
+    // одинаково не равно 0.3. Допуск — тот же, что sameMoney в
+    // lib/features/payments/domain/payment.dart (полтыйына).
+    function sameMoney(a, b) {
+      return math.abs(a - b) < 0.005;
+    }
+    // Часть суммы платежа p (способ оплаты pm), пришедшая способом m.
+    // Работает и для платежей старой схемы (без cash_amount/card_amount/
+    // transfer_amount): разбивка выводится из method/splits — так же, как
+    // Payment.cashAmount на клиенте. Способ передаётся аргументом, чтобы не
+    // читать его заново на каждой из трёх частей.
+    function payPart(p, pm, m) {
+      return pm == 'mixed'
+        ? p.get('splits', {}).get(m, 0)
+        : (pm == m ? p.total : 0);
+    }
+    // Сумма денежного документа: число, конечное, в разумных пределах.
+    //
+    // РАНЬШЕ суммы проверялись только знаком (`>= 0`, `> 0`), и Infinity
+    // проходил (Inf >= 0, Inf == Inf). Платёж, внесение или открытие смены
+    // «на бесконечность» необратимо отравляли учёт: ожидаемый остаток смены
+    // становился Infinity, разница при закрытии — NaN, sameMoney(NaN) ложно,
+    // и честный кассир не мог закрыть смену; возврат по такому платежу тоже
+    // не проходил (Inf − Inf = NaN). Одно сравнение с потолком отсекает и
+    // Infinity, и NaN (любое сравнение с NaN ложно) и дешевле math.isInfinite
+    // по пределу в 1000 выражений. Потолок 10^12 сом заведомо больше любой
+    // суммы клиники и заведомо меньше границы, где двоичная дробь теряет
+    // тыйыны.
+    //
+    // ОБЩИЙ помощник: им же проверяется цена приёма (service_price).
+    function money(x) {
+      return x is number && x >= 0 && x < 1000000000000;
+    }
+    // То же для сумм, которым знак разрешён: ожидаемый остаток смены после
+    // корректировки «−» может уйти в минус.
+    function moneySigned(x) {
+      return x is number && x > -1000000000000 && x < 1000000000000;
     }
 
     // ---- пациенты ----
@@ -338,7 +499,11 @@ service cloud.firestore {
       allow create: if hasPerm('patients.create') && createSameClinic();
       allow update: if hasPerm('patients.update')
         && sameClinic() && createSameClinic();
-      allow delete: if isSuper() && sameClinic();
+      // УДАЛЕНИЕ ЗАКРЫТО ВСЕМ, включая супер-админа клиники. Раньше он
+      // удалял карту, и анализы, приёмы ЭМК, платежи и курсы терапии
+      // оставались ссылками в никуда. Медицинская запись не удаляется (п. 3
+      // принципов проекта); клиент карт не удаляет нигде.
+      allow delete: if false;
     }
 
     // ---- визиты (регистратура/очередь) ----
@@ -378,31 +543,150 @@ service cloud.firestore {
         && hasPerm('visits.update')
         && moduleOn('reception') && moduleOn('cabinets')
         && sameClinic() && createSameClinic();
-      allow create: if hasPerm('visits.create') && moduleOn('reception')
-        && createSameClinic();
-      allow update: if hasPerm('visits.update') && moduleOn('reception')
-        && sameClinic() && createSameClinic()
-        && ((resource.data.status == 'awaiting_payment'
-              && (request.resource.data.status in ['cancelled', 'no_show']
-                  // «Оплачен» — только там, где есть касса: без неё отметка
-                  // «оплачен» означала бы деньги, которых никто не принимал.
-                  || (request.resource.data.status == 'paid'
-                      && moduleOn('payments'))
-                  // Клиника без «Кассы»: оплаты здесь нет, и приём закрывается
-                  // сразу из «ждёт оплаты». Проверяется модуль САМОЙ клиники,
-                  // без исключения для владельца платформы (moduleOn его
-                  // пропускает): иначе у владельца в клинике с кассой приём
-                  // закрывался бы мимо оплаты.
-                  || (request.resource.data.status == 'done'
-                      && !clinicHasModule(myClinic(), 'payments'))))
-            || (resource.data.status == 'paid'
-              && request.resource.data.status == 'done'))
-        && request.resource.data.day == resource.data.day
-        && request.resource.data.queue_number == resource.data.queue_number
-        && request.resource.data.mrn == resource.data.mrn
-        && request.resource.data.get('created_by', '')
-             == resource.data.get('created_by', '');
-      allow delete: if isSuper() && moduleOn('reception') && sameClinic();
+      // Платный приём заводится только при открытой кассе (PLAN §2.9):
+      // иначе пациента записывают на услугу, оплатить которую некому, и он
+      // стоит у закрытой кассы. См. visitCashOk.
+      //
+      // Приём РОЖДАЕТСЯ «ждёт оплаты» и с честной ценой — visitCreateOk,
+      // дешёвая проверка полей, стоит первой.
+      allow create: if visitCreateOk(request.resource.data)
+        && hasPerm('visits.create') && moduleOn('reception')
+        && createSameClinic()
+        && visitCashOk(request.resource.data);
+      // Маршрут статусов и закреплённые поля — visitStatusOk. Он стоит ПЕРВЫМ:
+      // это дешёвая проверка ключей и статусов, а права и модули дороги по
+      // пределу в 1000 выражений (см. комментарий у вызова в кабинет).
+      allow update: if visitStatusOk(id)
+        && hasPerm('visits.update') && moduleOn('reception')
+        && sameClinic() && createSameClinic();
+      // УДАЛЕНИЕ ЗАКРЫТО ВСЕМ. Раньше супер-админ удалял любой приём, в том
+      // числе оплаченный: платёж со ссылкой visit_id оставался висеть без
+      // приёма, а очередь дня теряла номер. Ошибочный приём отменяют
+      // (cancelled), оплаченный — возвращают через кассу.
+      allow delete: if false;
+    }
+
+    // Маршрут статусов приёма:
+    //   awaiting_payment → paid (только с платежом) | cancelled | no_show
+    //   awaiting_payment → done (только у клиники без «Кассы»)
+    //   paid             → done (НЕ зависит от кассы)
+    //
+    // «ОПЛАЧЕН» — ТОЛЬКО С ПЛАТЕЖОМ. Раньше переход awaiting_payment → paid
+    // требовал лишь visits.update — оно есть у регистратора, у которого нет
+    // ни одного права кассы. Приём становился «оплаченным» без денег, и
+    // «оплаченные/неоплаченные услуги» по статусу приёма были вымыслом.
+    // Теперь приём несёт payment_id, а платёж (getAfter — в том же пакете или
+    // уже существующий) обязан ссылаться на ЭТОТ приём и быть проведённым.
+    // Платёж в свою очередь требует, чтобы приём в итоге был оплачен им же
+    // (payLinksOk), — половинок «деньги взяты, приём ждёт» нет. Отдельная
+    // проверка модуля «Касса» на этом переходе больше не нужна: платёж без
+    // кассы не создать.
+    //
+    // paid → done кассу не проверяет: деньги уже приняты, а завершение —
+    // медицинско-административное действие. Закрытая касса не должна
+    // останавливать врача.
+    //
+    // ЗАКРЕПЛЕНО при любой смене статуса: день, талон, карта, автор, а также
+    // цена, услуга и пациент. Без последних под видом оплаты переписывали
+    // цену (оплачена дешёвая услуга — в приёме дорогая) или пациента.
+    // payment_id ставится только переходом в «оплачен» и дальше неизменен.
+    //
+    // Закрепление — через затронутые ключи, а не через сравнение значений:
+    // одна разность вместо восьми сравнений — запас по пределу выражений на
+    // самом тяжёлом запросе правил.
+    function visitStatusOk(vid) {
+      let keys = request.resource.data.diff(resource.data).affectedKeys();
+      let was = resource.data.status;
+      let now = request.resource.data.status;
+      return !keys.hasAny(['day', 'queue_number', 'mrn', 'created_by',
+                           'service_price', 'service_id', 'patient_id',
+                           'patient_name'])
+        && (was == 'awaiting_payment' && now == 'paid'
+            ? visitPaymentOk(vid, request.resource.data.get('payment_id', ''))
+            : (!keys.hasAny(['payment_id'])
+               && ((was == 'awaiting_payment'
+                     && now in ['cancelled', 'no_show'])
+                   || (was == 'paid' && now == 'done')
+                   // Клиника без «Кассы»: оплаты здесь нет, и приём
+                   // закрывается сразу из «ждёт оплаты». Проверяется модуль
+                   // САМОЙ клиники, без исключения для владельца платформы
+                   // (moduleOn его пропускает): иначе у владельца в клинике с
+                   // кассой приём закрывался бы мимо оплаты.
+                   || (was == 'awaiting_payment' && now == 'done'
+                       && !clinicHasModule(myClinic(), 'payments')))));
+    }
+    function visitPaymentOk(vid, pid) {
+      return pid is string && pid != ''
+        && paysVisit(
+             getAfter(/databases/$(database)/documents/payments/$(pid)).data,
+             vid, resource.data.clinic_id);
+    }
+    function paysVisit(p, vid, c) {
+      return p.get('visit_id', '') == vid
+        && p.get('status', '') == 'paid'
+        && p.get('clinic_id', '') == c;
+    }
+    // Создаваемый приём: статус «ждёт оплаты», без следов оплаты, цена —
+    // нет её или честное число.
+    //
+    // РАНЬШЕ create статус не смотрел вовсе, а маршрут «оплачен — только с
+    // платежом» стоял лишь на update. Регистратор (visits.create, ни одного
+    // права кассы) одной записью заводил приём сразу status 'paid' или
+    // 'done' — услуга оказана, денег нет, а дебиторка и «не оплачено
+    // услуг» (они берут только awaiting_payment) его не видели. Клиент
+    // всегда пишет awaiting_payment; клиника без «Кассы» доходит до done
+    // переходом awaiting_payment → done (visitStatusOk).
+    //
+    // ЦЕНА. Раньше visitCashOk считал приём бесплатным при `!(price is
+    // number) || price <= 0`: цена строкой ('2500' — клиент читает её через
+    // num.tryParse как 2500) или null при выбранной услуге обходили запрет
+    // платной записи при закрытой кассе, а цена −50000 занижала дебиторку
+    // (receivablesOf складывает цены без отсечки). Теперь цена — null или
+    // число в [0; 10^12) (money), а приём, называющий услугу (service_id —
+    // из прайса, service_name — своя), обязан нести её цену: клиент без
+    // цены услугу не записывает («Не удалось определить услугу»).
+    function visitCreateOk(d) {
+      let price = d.get('service_price', null);
+      return d.get('status', '') == 'awaiting_payment'
+        && !d.keys().hasAny(['payment_id', 'paid_at', 'done_at'])
+        && (price == null
+            ? !d.keys().hasAny(['service_id', 'service_name'])
+            : money(price));
+    }
+    // Платный приём (service_price > 0) у клиники с «Кассой» — только при
+    // открытой смене: запрос несёт register_id кассы, и касса своей клиники
+    // держит ОТКРЫТУЮ смену. Либо право cash.override С ПРИЧИНОЙ от 10
+    // символов (как overrideOk у денег): раньше ветка исключения причину не
+    // требовала, и след оставался только в журнале, который пишется по
+    // возможности. Клиника без «Кассы» — как раньше. Модуль — САМОЙ клиники
+    // (clinicHasModule, не moduleOn): владелец платформы в клинике с кассой
+    // тоже записывает платного пациента только при открытой кассе.
+    //
+    // Тип и знак цены уже проверил visitCreateOk: здесь она null или число.
+    function visitCashOk(d) {
+      let price = d.get('service_price', null);
+      return !(price is number && price > 0)
+        || !clinicHasModule(myClinic(), 'payments')
+        || registerIsOpen(d.get('register_id', ''), d.clinic_id)
+        || (d.get('override_reason', null) is string
+            && d.override_reason.trim().size() >= 10
+            && permNow('cash.override'));
+    }
+    function registerIsOpen(rid, c) {
+      return rid is string && rid != ''
+        && registerOpenFor(
+             get(/databases/$(database)/documents/cash_registers/$(rid)).data, c);
+    }
+    // Касса держит смену, и эта смена ОТКРЫТА. Раньше хватало
+    // open_shift_id != null: замок, оставшийся на уже закрытой смене (так
+    // бывает после миграции, выполненной до выкатки, — старый клиент
+    // закрывает смену, не трогая кассу), пропускал платную запись при
+    // закрытой кассе до следующего открытия смены. lockedShiftOk у денег
+    // статус смены смотрел и раньше.
+    function registerOpenFor(reg, c) {
+      return reg.get('clinic_id', '') == c
+        && reg.get('open_shift_id', null) is string
+        && shiftDoc(reg.open_shift_id).get('status', '') == 'open';
     }
 
     // ---- врачебные приёмы (ЭМК) ----
@@ -513,7 +797,10 @@ service cloud.firestore {
         && request.resource.data.day == resource.data.day
         && request.resource.data.analysis_type_name
              == resource.data.analysis_type_name;
-      allow delete: if isSuper() && moduleOn('orders') && sameClinic();
+      // УДАЛЕНИЕ ЗАКРЫТО ВСЕМ. Раньше супер-админ удалял любое назначение,
+      // в том числе оплаченное, — оно исчезало бесследно. Ошибочное
+      // назначение отменяют переходом в cancelled (маршрут выше).
+      allow delete: if false;
     }
 
     // Ключи мягкого гашения результата исследования. Гасят одним переходом:
@@ -631,19 +918,43 @@ service cloud.firestore {
     // Модуль — «Касса» (payments), откуда бы ни шла запись: оплата приёма в
     // регистратуре и погашение долга пишут сюда же, и без кассы их нет.
     match /payments/{id} {
-      allow read: if hasPerm('payments.read') && moduleOn('payments')
+      // Чтение по id ЕЩЁ НЕ СОЗДАННОГО документа (resource == null) — ответ
+      // «документа нет», а не отказ: так клиент узнаёт, проведена ли уже
+      // попытка оплаты с этим id (идемпотентность повтора). sameClinic()
+      // читает resource.data и на отсутствующем документе дал бы ошибку
+      // вычисления, то есть отказ. Утечки нет: о несуществующем документе
+      // сообщать нечего. Список (list) — только своей клиники.
+      allow get: if hasPerm('payments.read') && moduleOn('payments')
+        && (resource == null || sameClinic() || isPlatform());
+      allow list: if hasPerm('payments.read') && moduleOn('payments')
         && (sameClinic() || isPlatform());
       // Создаёт кассир; фиксируем автора, стартовый статус и текущий день
       // (см. isCurrentDay — защита от проведения выручки задним числом).
-      allow create: if hasPerm('payments.create') && moduleOn('payments')
+      //
+      // Набор ключей ЗАКРЫТ. Раньше на создании проверялись отдельные поля, а
+      // лишние проходили: платёж можно было создать сразу с refund_day, и
+      // отчёт по дню возврата считал его и приходом, и возвратом. Теперь
+      // refunded_amount / last_refund_id / refund_day на создании не
+      // пропускаются вовсе — возврат бывает только документом возврата.
+      //
+      // Смена обязательна (cashOpenOk): касса своей клиники держит эту
+      // открытую смену, либо cash.override с причиной и БЕЗ смены.
+      // created_at — серверное время записи: по нему потом судят о сроках.
+      allow create: if request.resource.data.keys().hasOnly(paymentKeys())
         && request.resource.data.status == 'paid'
         && request.resource.data.created_by == request.auth.uid
+        && request.resource.data.created_at == request.time
         && isCurrentDay(request.resource.data.get('day', ''))
-        && validShiftRef()
+        && request.resource.data.items is list
+        && payAmountsOk(request.resource.data)
+        && hasPerm('payments.create') && moduleOn('payments')
         && validDiscount()
-        && createSameClinic();
-      // Правок ровно две, и обе узкие: возврат и одноразовая привязка чека ККМ.
-      allow update: if (refundUpdate() || fiscalAttachUpdate())
+        && createSameClinic()
+        && cashOpenOk(request.resource.data)
+        && payLinksOk(request.resource.data, id);
+      // Правок ровно две, и обе узкие: возврат (новой схемой — вместе с
+      // документом payment_refunds) и одноразовая привязка чека ККМ.
+      allow update: if (refundUpdate(id) || fiscalAttachUpdate())
         && moduleOn('payments');
       // УДАЛЕНИЕ ЗАКРЫТО ВСЕМ, включая супер-админа клиники. Заголовок блока
       // объявляет кассу append-only, и `allow update` сведён к двум узким
@@ -672,104 +983,234 @@ service cloud.firestore {
       // Второй ловит наценку, проведённую мимо прайса. Первая версия проверяла
       // его только внутри ветки «есть скидка», и наценка проскакивала: при
       // gross < total признак скидки ложен, и проверка не выполнялась вовсе.
-      return request.resource.data.total >= 0
-        && grossTotal() >= request.resource.data.total
-        && (!hasDiscount()
-            || (hasPerm('payments.discount')
-                && request.resource.data.get('discount_reason', '').size() >= 3));
+      // Право скидки — через permNow: правило платежа уже проверило
+      // hasPerm('payments.create'), а повтор проверки профиля и клиники ради
+      // второго права стоил бы сотни выражений на самом длинном пути кассы.
+      // По той же причине итог до скидок читается один раз (gross), а «есть
+      // ли скидка» — равенством: при gross >= total отсутствие скидки и есть
+      // gross == total.
+      return discountOk(request.resource.data,
+                        request.resource.data.get('gross_total',
+                                                  request.resource.data.total));
     }
-
-    // Итог до скидок. Отсутствие поля означает «скидки не было», поэтому
-    // умолчание — сам итог, а не ноль: иначе legacy-чек не прошёл бы проверку.
-    function grossTotal() {
-      return request.resource.data.get(
-        'gross_total', request.resource.data.total);
-    }
-
-    function hasDiscount() {
-      return grossTotal() > request.resource.data.total;
-    }
-
-    // Смена, в которую клиент записывает платёж, обязана существовать, быть
-    // ОТКРЫТОЙ и принадлежать той же клинике.
     //
-    // Поле `shift_id` проставляет КЛИЕНТ, а на нём держится вся сверка кассы
-    // (CashSummary отбирает операции смены именно по нему). Без проверки платёж
-    // можно было записать в чужую или уже закрытую смену: сверка закрытой
-    // смены разошлась бы задним числом, а её расхождение уже сохранено в
-    // документе и никем не пересчитывается.
+    // Суммы — через money(): итог и итог до скидок конечны (см. money).
+    // Основание — без пробелов по краям: «   » основанием не считается.
+    function discountOk(d, gross) {
+      return money(d.total)
+        && gross >= d.total
+        && gross < 1000000000000
+        && (gross == d.total
+            || (permNow('payments.discount')
+                && d.get('discount_reason', '').trim().size() >= 3));
+    }
+
+    // Итог до скидок читается в validDiscount() одним разом: отсутствие поля
+    // gross_total означает «скидки не было», поэтому умолчание — сам итог, а
+    // не ноль: иначе legacy-чек не прошёл бы проверку.
+
+    // Ключи, с которыми платёж создаётся. Всё, что пишет PaymentsRepository,
+    // плюс поля новой схемы: касса, разбивка по способам, причина
+    // исключения «без смены», ссылки на приём и счёт.
+    function paymentKeys() {
+      return ['clinic_id', 'patient_id', 'patient_name', 'mrn', 'visit_id',
+              'invoice_id', 'items', 'total', 'gross_total', 'discount_reason',
+              'method', 'splits', 'cash_amount', 'card_amount',
+              'transfer_amount', 'status', 'note', 'fiscal_number', 'day',
+              'register_id', 'shift_id', 'override_reason', 'created_by',
+              'created_at'];
+    }
+
+    // Способ оплаты и разбивка по способам — одним проходом.
     //
-    // Отсутствие `shift_id` допустимо: платежи вне смены и записи, созданные до
-    // появления поля, остаются валидными — иначе касса встала бы там, где смену
-    // просто не открыли.
-    function validShiftRef() {
-      return !('shift_id' in request.resource.data)
-        || request.resource.data.shift_id == null
-        || (exists(/databases/$(database)/documents/cash_shifts/$(request.resource.data.shift_id))
-            && shiftDoc(request.resource.data.shift_id).get('clinic_id', '') == myClinic()
-            && shiftDoc(request.resource.data.shift_id).get('status', '') == 'open');
+    // Способ — из перечня; splits — только у mixed, только по известным
+    // способам, без отрицательных частей и в сумме равны итогу. Раньше способ
+    // не проверялся вовсе, а отрицательная наличная часть смешанного чека
+    // уменьшала ожидаемый остаток ящика — то есть позволяла вынуть наличные
+    // без недостачи при сверке.
+    //
+    // cash_amount / card_amount / transfer_amount — денормализация разбивки
+    // (по ней считается ящик). Если клиент их пишет, они обязаны совпадать с
+    // method/splits: «наличный» чек с cash_amount = 0 вынул бы деньги из
+    // ожидаемого остатка, не создав недостачи.
+    //
+    // Части считаются один раз и передаются аргументами: раздельные проверки
+    // способа и разбивки по замеру стоили по сотне выражений каждая.
+    function payAmountsOk(d) {
+      return d.method == 'mixed'
+        ? mixedOk(d, d.splits)
+        : (d.method in ['cash', 'card', 'transfer']
+           && d.get('splits', null) == null
+           && partsMatch(d,
+                d.method == 'cash' ? d.total : 0,
+                d.method == 'card' ? d.total : 0,
+                d.method == 'transfer' ? d.total : 0));
+    }
+    function mixedOk(d, s) {
+      return s is map
+        && s.keys().hasOnly(['cash', 'card', 'transfer'])
+        && splitPartsOk(d, s.get('cash', 0), s.get('card', 0),
+                        s.get('transfer', 0));
+    }
+    function splitPartsOk(d, c, k, t) {
+      return c >= 0 && k >= 0 && t >= 0
+        && sameMoney(c + k + t, d.total)
+        && partsMatch(d, c, k, t);
+    }
+    function partsMatch(d, c, k, t) {
+      return !d.keys().hasAny(['cash_amount', 'card_amount', 'transfer_amount'])
+        || (d.get('cash_amount', 0) == c
+            && d.get('card_amount', 0) == k
+            && d.get('transfer_amount', 0) == t);
+    }
+    // Связанные записи — одним пакетом (PLAN §0).
+    //  * visit_id: платёж приёма обязан в ИТОГЕ пакета отметить этот приём
+    //    оплаченным именно им (payment_id). Раньше это были две отдельные
+    //    записи: сбой между ними давал «деньги взяты, приём ждёт оплаты», и
+    //    кассир брал деньги второй раз. Теперь второй платёж за уже
+    //    оплаченный приём не проходит вовсе — payment_id приёма указывает на
+    //    первый.
+    //  * invoice_id: платёж по счёту обязан ТЕМ ЖЕ пакетом провести себя по
+    //    счёту — счёт после пакета указывает на него (last_payment_id).
+    //    Сумму, статус «открыт», клинику и закрытие счёта проверяет правило
+    //    самого счёта (invoicePaying, docs/finance/PLAN.md, решение D-3):
+    //    его правка без нового платежа на ровно эту сумму не проходит.
+    //    Раньше здесь проверялся только статус счёта, а закрыть счёт можно
+    //    было ЛЮБЫМ платежом по нему — копеечным или старым частичным, и
+    //    остаток долга исчезал из «Долгов» без права на списание.
+    //  * ОБЕ ССЫЛКИ СРАЗУ — отказ (RV-1). Раньше связи проверялись
+    //    независимо, и один платёж на 2500 закрывал приём за 2500 и ЛЮБОЙ
+    //    открытый счёт клиники на 2500: в кассе одна сумма вместо двух, а
+    //    долг по счёту исчезал без права payments.discount и без следа в
+    //    возвратах и скидках. Клиент обе ссылки не передаёт никогда (оплата
+    //    приёма — из регистратуры, долга — из «Долгов»). Зеркало — в
+    //    invoicePaymentFits.
+    //
+    // Развилка по visit_id вместо двух независимых «или»: запрет второй
+    // ссылки стоит ДО getAfter и не стоит ни одного лишнего чтения поля —
+    // на самом длинном пути кассы (оплата приёма) это важно для предела в
+    // 1000 выражений.
+    function payLinksOk(d, pid) {
+      return d.get('visit_id', null) == null
+        ? (d.get('invoice_id', null) == null
+           || getAfter(/databases/$(database)/documents/invoices/$(d.invoice_id)).data
+                .get('last_payment_id', '') == pid)
+        : (d.get('invoice_id', null) == null
+           && paysBack(
+                getAfter(/databases/$(database)/documents/visits/$(d.visit_id)).data,
+                pid, d));
+    }
+    // Приём после пакета оплачен ЭТИМ платежом — и платёж не меньше цены
+    // приёма до скидок.
+    //
+    // РАНЬШЕ сумма не сверялась с ценой: приём за 2500 отмечался оплаченным
+    // платежом на 100 без gross_total — validDiscount видел «скидки нет», и
+    // скидка 96 % проходила без права payments.discount и без основания;
+    // долг по приёму исчезал из дебиторки. Теперь меньшая сумма возможна
+    // только КАК СКИДКА (gross_total ≥ цены, total < gross_total), а скидка
+    // требует права и основания (discountOk). Цена приёма закреплена на
+    // смене статуса (visitStatusOk), поэтому getAfter видит прежнюю цену.
+    // Приём старой записи без цены или с ценой-не-числом — как раньше.
+    function paysBack(v, pid, d) {
+      return v.get('clinic_id', '') == d.clinic_id
+        && v.get('status', '') == 'paid'
+        && v.get('payment_id', '') == pid
+        && (!(v.get('service_price', null) is number)
+            || d.get('gross_total', d.total) - v.service_price > -0.005);
     }
 
     function shiftDoc(id) {
       return get(/databases/$(database)/documents/cash_shifts/$(id)).data;
     }
 
-    // Возврат: paid -> refunded, при этом сумма/состав/день/способ/имя
-    // пациента НЕ меняются. Это же отсекает двойной возврат (из refunded
-    // перейти нельзя). Клиника обязана совпадать до и после.
-    function refundUpdate() {
-      return hasPerm('payments.refund')
+    // Возврат НОВОЙ схемы (PLAN §2.7): частичный или полный, всегда вместе с
+    // документом payment_refunds/{last_refund_id} в одном пакете.
+    //
+    // СТАРЫЙ ПУТЬ ЗАКРЫТ. Раньше возврат был только полным и только сменой
+    // статуса платежа paid → refunded: без документа, без суммы, с
+    // необязательной причиной, без смены (refund_shift_id мог отсутствовать).
+    // Теперь правка платежа при возврате — ровно:
+    //   refunded_amount  = прежний (или 0 у платежа старой схемы) + сумма
+    //                      документа возврата; не больше итога;
+    //   last_refund_id   = id НОВОГО документа возврата (до пакета его нет);
+    //   status/refund_day — только при полном возврате (refunded и текущий
+    //                      день), при частичном не трогаются: старые экраны
+    //                      читают refund_day как «возвращён целиком»;
+    //   refunded_by/at   — вошедший и серверное время, если пишутся;
+    //   refunded_cash/card/transfer — накопленные возвраты по способам:
+    //                      прежние (у платежа без полей — 0) плюс части
+    //                      документа возврата, каждая не больше части платежа
+    //                      этим способом (refundWithinParts).
+    // Набор ключей закрыт: сумма, состав, способ, разбивка, смена, чек ККМ и
+    // скидка возвратом не переписываются (раньше это держали пятнадцать
+    // отдельных сравнений, теперь — hasOnly).
+    //
+    // Существующие возвраты старой схемы (refunded без refunded_amount)
+    // остаются как есть и читаются как полный возврат в день refund_day.
+    // Повторный возврат по ним невозможен: статус уже не paid.
+    //
+    // Порядок — ради предела выражений: сначала ключи (у привязки чека ККМ
+    // эта ветка обрывается здесь), потом права и документ возврата.
+    function refundUpdate(pid) {
+      let d = request.resource.data;
+      let keys = d.diff(resource.data).affectedKeys();
+      let rid = d.get('last_refund_id', '');
+      return keys.hasOnly(['refunded_amount', 'last_refund_id', 'status',
+                           'refund_day', 'refunded_at', 'refunded_by',
+                           'refunded_cash', 'refunded_card',
+                           'refunded_transfer', 'updated_at', 'updated_by'])
+        && keys.hasAll(['refunded_amount', 'last_refund_id'])
         && resource.data.status == 'paid'
-        && request.resource.data.status == 'refunded'
-        // День возврата — тоже текущий: иначе возврат можно было бы «увести» в
-        // произвольный день и вынуть деньги из чужого отчёта.
-        && isCurrentDay(request.resource.data.get('refund_day', ''))
-        && request.resource.data.total == resource.data.total
-        && request.resource.data.items == resource.data.items
-        && request.resource.data.day == resource.data.day
-        && request.resource.data.method == resource.data.method
-        // splits пиннятся вместе с method: наличный остаток кассы считается
-        // именно из них (Payment.cashAmount), поэтому подмена разбивки при
-        // возврате позволила бы вынуть наличные, не создав недостачи.
-        && request.resource.data.get('splits', {})
-             == resource.data.get('splits', {})
-        && request.resource.data.patient_name == resource.data.patient_name
-        && request.resource.data.created_by == resource.data.created_by
-        && request.resource.data.created_at == resource.data.created_at
-        && request.resource.data.get('patient_id', '')
-             == resource.data.get('patient_id', '')
-        && request.resource.data.get('mrn', '') == resource.data.get('mrn', '')
-        // Смена, в которую платёж попал, при возврате не переписывается —
-        // иначе возврат мог бы «переехать» в чужую сверку.
-        && request.resource.data.get('shift_id', '')
-             == resource.data.get('shift_id', '')
-        // Чек ККМ возвратом не переписывается: иначе через «возврат» можно было
-        // бы подменить номер уже фискализированной продажи.
-        && request.resource.data.get('fiscal_number', '')
-             == resource.data.get('fiscal_number', '')
-        // Скидка и её основание при возврате тоже неизменны: иначе возврат стал
-        // бы способом задним числом «объяснить» уже проведённую скидку.
-        && request.resource.data.get('gross_total', 0)
-             == resource.data.get('gross_total', 0)
-        && request.resource.data.get('discount_reason', '')
-             == resource.data.get('discount_reason', '')
-        // Смена, в которую оформлен возврат, — ОТКРЫТАЯ смена своей клиники.
-        // Возврат относится к смене, из ящика которой ушли деньги; ссылка на
-        // чужую или закрытую смену увела бы возврат из сверки и позволила бы
-        // вынуть наличные без недостачи.
-        && validRefundShiftRef()
+        && d.refunded_amount is number
+        && d.refunded_amount - resource.data.total < 0.005
+        && rid is string && rid != ''
+        && (sameMoney(d.refunded_amount, resource.data.total)
+            ? (d.status == 'refunded'
+               && isCurrentDay(d.get('refund_day', '')))
+            : !keys.hasAny(['status', 'refund_day']))
+        && (!keys.hasAny(['refunded_by'])
+            || d.refunded_by == request.auth.uid)
+        && (!keys.hasAny(['refunded_at'])
+            || d.refunded_at == request.time)
+        && hasPerm('payments.refund')
         && sameClinic()
-        && createSameClinic();
+        // Документ возврата — НОВЫЙ: иначе одним старым возвратом можно было
+        // бы раз за разом наращивать refunded_amount.
+        && !exists(/databases/$(database)/documents/payment_refunds/$(rid))
+        && refundDocFits(
+             getAfter(/databases/$(database)/documents/payment_refunds/$(rid)).data,
+             pid, d.refunded_amount, resource.data.get('refunded_amount', 0));
     }
-
-    function validRefundShiftRef() {
-      return !('refund_shift_id' in request.resource.data)
-        || request.resource.data.refund_shift_id == null
-        || (exists(/databases/$(database)/documents/cash_shifts/$(request.resource.data.refund_shift_id))
-            && shiftDoc(request.resource.data.refund_shift_id)
-                 .get('clinic_id', '') == myClinic()
-            && shiftDoc(request.resource.data.refund_shift_id)
-                 .get('status', '') == 'open');
+    // Арифметика возврата живёт ЗДЕСЬ, на правке платежа, а не в правиле
+    // документа возврата: оно и так требует, чтобы платёж в том же пакете
+    // указывал на него (last_refund_id), а изменить last_refund_id может
+    // только эта правка. Правило документа возврата — самое тяжёлое в
+    // кассе по пределу в 1000 выражений (касса, смена, день, платёж до и
+    // после, счёт), и повтор той же арифметики там съедал запас.
+    function refundDocFits(r, pid, after, before) {
+      return r.payment_id == pid
+        && sameMoney(after, before + r.amount)
+        && refundWithinParts(r, resource.data, request.resource.data,
+                             resource.data.get('method', ''));
+    }
+    // Накопленный возврат каждым способом: после пакета — ровно прежний
+    // (у платежа без поля — 0) плюс часть документа, и не больше части
+    // платежа этим способом. Поле после пакета обязательно (умолчание −1):
+    // правка платежа без него не сходится ни с одной частью.
+    function refundWithinParts(r, p, after, pm) {
+      return refundPartFits(r.get('cash_amount', 0), p.get('refunded_cash', 0),
+                            after.get('refunded_cash', -1),
+                            payPart(p, pm, 'cash'))
+        && refundPartFits(r.get('card_amount', 0), p.get('refunded_card', 0),
+                          after.get('refunded_card', -1),
+                          payPart(p, pm, 'card'))
+        && refundPartFits(r.get('transfer_amount', 0),
+                          p.get('refunded_transfer', 0),
+                          after.get('refunded_transfer', -1),
+                          payPart(p, pm, 'transfer'));
+    }
+    function refundPartFits(part, was, now, paid) {
+      return sameMoney(now, was + part) && now - paid < 0.005;
     }
 
     // Фискализация, шаг 0: привязка номера чека облачной ККМ к уже
@@ -787,12 +1228,17 @@ service cloud.firestore {
     //
     // Состав и сумма платежа этой правкой не затрагиваются вовсе: список
     // разрешённых ключей закрыт hasOnly.
+    //
+    // Привязывает кассир (payments.create) ИЛИ ведущий ККМ (kkm.manage):
+    // экран «ККМ» со списком чеков без номера — у бухгалтера, который денег
+    // не принимает (PLAN §2.4). Ключи проверяются первыми: у возврата эта
+    // ветка обрывается на них, не тратя права.
     function fiscalAttachUpdate() {
-      return hasPerm('payments.create')
+      return touched().hasOnly(['fiscal_number', 'fiscal_refund_number',
+                                'fiscal_attached_by', 'fiscal_attached_at'])
+        && (hasPerm('payments.create') || hasPerm('kkm.manage'))
         && sameClinic() && createSameClinic()
         && request.resource.data.status == resource.data.status
-        && touched().hasOnly(['fiscal_number', 'fiscal_refund_number',
-                              'fiscal_attached_by', 'fiscal_attached_at'])
         && request.resource.data.fiscal_attached_by == request.auth.uid
         // Правка обязана нести номер: одни только служебные поля
         // (кто/когда привязал) без самого чека — это запись ни о чём.
@@ -821,6 +1267,113 @@ service cloud.firestore {
     // Ключи, затронутые правкой текущего документа.
     function touched() {
       return request.resource.data.diff(resource.data).affectedKeys();
+    }
+
+    // ---- касса: возвраты (частичные и полные) — payment_refunds ----
+    // (PLAN §2.7)
+    //
+    // Возврат — отдельный неизменный документ, а не статус платежа: так
+    // появились частичные возвраты, обязательная причина и своя смена
+    // (деньги уходят из ящика ТЕКУЩЕЙ смены, а не смены платежа).
+    //
+    // Создаётся ТОЛЬКО пакетом с правкой платежа (refundUpdate): платёж
+    // после пакета обязан указывать на этот документ (last_refund_id), и его
+    // refunded_amount — ровно прежний (у платежа старой схемы — 0) плюс
+    // сумма возврата. Без второй записи первая отклоняется: «возврат без
+    // платежа» и «платёж без возврата» не проходят.
+    //
+    // Части по способам (cash/card/transfer) обязательны в сумме и, ВМЕСТЕ С
+    // ПРЕЖНИМИ возвратами, не больше соответствующей части платежа: иначе
+    // возврат карточного чека наличными вынимал бы деньги из ящика, которых
+    // там никогда не было.
+    //
+    // РАНЬШЕ предел стоял на ОДИН документ: чек {cash 400, card 600} три
+    // раза возвращали наличными (400 + 400 + 200) — каждый документ ≤ 400,
+    // сумма ≤ 1000, — и из ящика уходило 1000 наличных при 400 пришедших.
+    // Теперь платёж ведёт накопленные возвраты по способам
+    // (refunded_cash/card/transfer, как refunded_amount), и каждый возврат
+    // обязан прибавить к ним ровно свои части, не выйдя за часть платежа.
+    //
+    // Возврат по платежу со счётом (invoice_id) — тем же пакетом с правкой
+    // счёта (invoiceRefunding): документ несёт invoice_id платежа, счёт после
+    // пакета указывает на этот возврат (last_refund_id) и уменьшает
+    // paid_amount на его сумму. Иначе возврат не возвращал бы долг на
+    // сервере, и счёт оставался бы «оплаченным» при отданных деньгах.
+    //
+    // Возврат идёт в ТЕКУЩУЮ открытую смену (или исключением): платёж
+    // прошлой, уже закрытой смены или прошлого дня вернуть можно — деньги
+    // уходят из ящика сегодняшней смены.
+    match /payment_refunds/{id} {
+      // get несуществующего — «нет» (повтор попытки возврата), см. payments.
+      allow get: if hasPerm('payments.read') && moduleOn('payments')
+        && (resource == null || sameClinic() || isPlatform());
+      allow list: if hasPerm('payments.read') && moduleOn('payments')
+        && (sameClinic() || isPlatform());
+      allow create: if request.resource.data.keys().hasOnly([
+            'clinic_id', 'payment_id', 'invoice_id', 'amount', 'cash_amount',
+            'card_amount', 'transfer_amount', 'reason', 'register_id',
+            'shift_id', 'override_reason', 'refund_day', 'fiscal_number',
+            'created_by', 'created_at'])
+        && request.resource.data.created_by == request.auth.uid
+        && request.resource.data.created_at == request.time
+        // День возврата — текущий: иначе возврат «уводили» бы в
+        // произвольный день и вынимали деньги из чужого отчёта.
+        && isCurrentDay(request.resource.data.get('refund_day', ''))
+        // Причина ОБЯЗАТЕЛЬНА (раньше поле было подписано «необязательно»):
+        // возврат — это деньги, ушедшие из кассы.
+        && request.resource.data.reason is string
+        && request.resource.data.reason.trim().size() >= 3
+        && money(request.resource.data.amount)
+        && request.resource.data.amount > 0
+        && refundPartsOk(request.resource.data)
+        && request.resource.data.payment_id is string
+        && request.resource.data.payment_id != ''
+        && hasPerm('payments.refund') && moduleOn('payments')
+        && createSameClinic()
+        && cashOpenOk(request.resource.data)
+        && refundFitsPayment(request.resource.data, id,
+             get(/databases/$(database)/documents/payments/$(request.resource.data.payment_id)).data,
+             getAfter(/databases/$(database)/documents/payments/$(request.resource.data.payment_id)).data);
+      // Единственная правка — разовая привязка номера чека ККМ возврата (как
+      // у платежа: требовать чек в момент возврата значит останавливать
+      // кассу вместе с аппаратом). Сумма, причина и смена неизменны.
+      allow update: if touched().hasOnly(['fiscal_number', 'fiscal_attached_by',
+                                          'fiscal_attached_at'])
+        && resource.data.get('fiscal_number', '') == ''
+        && request.resource.data.get('fiscal_number', '') is string
+        && request.resource.data.fiscal_number.trim().size() > 0
+        && request.resource.data.get('fiscal_attached_by', '') == request.auth.uid
+        && (hasPerm('payments.create') || hasPerm('kkm.manage'))
+        && moduleOn('payments')
+        && sameClinic();
+      // Денежный документ не удаляется никем.
+      allow delete: if false;
+    }
+    function refundPartsOk(r) {
+      return r.get('cash_amount', 0) >= 0
+        && r.get('card_amount', 0) >= 0
+        && r.get('transfer_amount', 0) >= 0
+        && sameMoney(r.get('cash_amount', 0) + r.get('card_amount', 0)
+                       + r.get('transfer_amount', 0), r.amount);
+    }
+    // before/after — платёж до и после пакета. Платёж после пакета обязан
+    // указывать на этот документ (last_refund_id) — значит, его правка
+    // прошла refundUpdate, где и сверены сумма и части по способам
+    // (refundDocFits). Здесь — только то, что видно с этой стороны.
+    function refundFitsPayment(r, rid, before, after) {
+      return before.get('clinic_id', '') == r.clinic_id
+        && before.get('status', '') == 'paid'
+        && after.get('last_refund_id', '') == rid
+        && refundInvoiceOk(r, rid, before.get('invoice_id', null));
+    }
+    // Документ возврата несёт invoice_id ПЛАТЕЖА (или оба без счёта), и
+    // счёт после пакета указывает на этот возврат. Сумму и переоткрытие
+    // счёта проверяет правило самого счёта (invoiceRefunding).
+    function refundInvoiceOk(r, rid, iid) {
+      return r.get('invoice_id', null) == iid
+        && (iid == null
+            || getAfter(/databases/$(database)/documents/invoices/$(iid)).data
+                 .get('last_refund_id', '') == rid);
     }
 
     // ---- справочник поставщиков ----
@@ -968,20 +1521,48 @@ service cloud.firestore {
     // расчёт обязан оставаться воспроизводимым. Единственная разрешённая
     // правка — отметка о фактической выплате.
     match /payroll_runs/{id} {
-      allow read: if hasPerm('payments.read') && moduleOn('payroll')
+      // Читает тот, кто ведёт выплаты (payroll.manage: директор, главный
+      // бухгалтер), и тот, кто видит финансовую аналитику (finance.view).
+      //
+      // РАНЬШЕ читал и держатель payments.read — кассир, Ресепшен,
+      // администратор: процент, базу и сумму начисления каждого врача. При
+      // этом staff кассиру закрыт именно из-за ПРОЦЕНТА ЗАРПЛАТЫ (см.
+      // specialists). Решение владельца (D-2): касса читается по
+      // payments.read целиком, выплаты врачам — нет. Клиент читает
+      // payroll_runs только в «Выработке» (PayrollRepository, экран под
+      // payroll.manage).
+      //
+      // get и list — раздельно. Начисление проверяет «уже начислено?»
+      // чтением документа по составному id ДО записи, а документа ещё нет:
+      // sameClinic() читает resource.data, на отсутствующем документе это
+      // ошибка вычисления, то есть отказ. Начислить не мог никто, кроме
+      // владельца платформы (isPlatform). Отсутствующий документ отвечает
+      // «нет» по префиксу id (payoutDocId: клиника__исполнитель__период) —
+      // о чужих начислениях так не узнать.
+      allow get: if (hasPerm('payroll.manage') || hasPerm('finance.view'))
+        && moduleOn('payroll')
+        && (resource == null
+              ? (id.split('__')[0] == myClinic() || isPlatform())
+              : (sameClinic() || isPlatform()));
+      allow list: if (hasPerm('payroll.manage') || hasPerm('finance.view'))
+        && moduleOn('payroll')
         && (sameClinic() || isPlatform());
-      // Начисляет тот, кто видит деньги целиком, — право дашборда директора.
+      // Начисляет держатель `payroll.manage` (директор, главный бухгалтер).
+      //
+      // РАНЬШЕ здесь стояло `dashboard.view` — право ЭКРАНА дашборда, которое
+      // молча значило «начислять и выплачивать зарплату». Каталог ролей при
+      // этом уверял, что директор «только смотрит». Теперь операция названа
+      // своим правом (PLAN §6), а `dashboard.view` остаётся правом экрана.
       //
       // ТРЕБОВАТЬ ЗДЕСЬ ЕЩЁ И `payments.create` НЕЛЬЗЯ, хотя соблазн есть:
       // начисление — ДВЕ записи (этот документ и расход кассы), и вторая
-      // закрыта правом кассы. Но ни одна роль не несёт обоих прав сразу —
-      // у директора `dashboard.view` без кассы, у ресепшена и кассира
-      // наоборот, — поэтому такое требование не починило бы разрыв, а
-      // закрыло бы начисление вообще всем, кроме супер-админа. Разрыв
-      // лечится с другой стороны: см. `payrollPayout()` в cash_expenses, где
-      // ВЫПЛАТНОЙ расход разрешён держателю `dashboard.view` — узко, по
-      // ссылке на существующее начисление и ровно на его сумму.
-      allow create: if hasPerm('dashboard.view') && moduleOn('payroll')
+      // закрыта правом кассы. Но ни директор, ни бухгалтер денег не
+      // принимают, — такое требование закрыло бы начисление вообще всем,
+      // кроме супер-админа. Разрыв лечится с другой стороны: см.
+      // `payrollPayout()` в cash_expenses, где ВЫПЛАТНОЙ расход разрешён
+      // держателю `payroll.manage` — узко, по ссылке на начисление, ровно на
+      // его сумму и только вместе с отметкой «выплачено».
+      allow create: if hasPerm('payroll.manage') && moduleOn('payroll')
         // ИДЕМПОТЕНТНОСТЬ — в имени документа, и правило её ПРОВЕРЯЕТ.
         //
         // `payoutDocId` складывает клинику, исполнителя и период: второй раз
@@ -1003,11 +1584,35 @@ service cloud.firestore {
         && request.resource.data.percent <= 100
         && request.resource.data.performer_id is string
         && request.resource.data.performer_id != ''
-        && createSameClinic();
-      allow update: if hasPerm('dashboard.view') && moduleOn('payroll')
-        && sameClinic() && createSameClinic()
-        && request.resource.data.diff(resource.data).affectedKeys()
-             .hasOnly(['paid_at', 'paid_by', 'paid_by_name']);
+        && createSameClinic()
+        // Исполнитель — сотрудник ЭТОЙ клиники (уволенный тоже: процент за
+        // отработанный период ему положен). РАНЬШЕ performer_id был любой
+        // строкой: id начисления уникален только по паре «исполнитель +
+        // период», и начисление с выплатой на вымышленного исполнителя
+        // проходило. Клиент начисляет только по профилям staff своей
+        // клиники — ставка берётся оттуда (PayrollRepository.forPeriod).
+        // Чтение стоит последним: id выше уже сверен с clinic__performer__…,
+        // поэтому в performer_id нет «/», и путь не уйдёт в чужую коллекцию;
+        // профиля нет — ошибка вычисления, то есть отказ.
+        //
+        // Сумму правила с выработкой не сверяют (выработку они не считают):
+        // начислить своему сотруднику больше заработанного держатель
+        // payroll.manage по-прежнему может. Это доверенное право.
+        && get(/databases/$(database)/documents/staff/$(request.resource.data.performer_id))
+             .data.get('clinic_id', '') == request.resource.data.clinic_id;
+      // Отметка «выплачено» — ОДИН РАЗ. Раньше правились ключи paid_*, и
+      // УДАЛЕНИЕ paid_at тоже было правкой: после снятия отметки ветка
+      // payrollPayout снова пропускала выплатной расход — вторая выплата по
+      // тому же начислению. Теперь paid_at ставится только там, где его нет,
+      // серверным временем, и после этого документ заморожен целиком.
+      allow update: if request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['paid_at', 'paid_by', 'paid_by_name'])
+        && resource.data.get('paid_at', null) == null
+        && request.resource.data.get('paid_at', null) == request.time
+        && request.resource.data.get('paid_by', request.auth.uid)
+             == request.auth.uid
+        && hasPerm('payroll.manage') && moduleOn('payroll')
+        && sameClinic() && createSameClinic();
       // Удалить нельзя даже супер-админу: удаление начисления открыло бы
       // возможность заплатить за тот же период второй раз.
       allow delete: if false;
@@ -1016,45 +1621,183 @@ service cloud.firestore {
     // ---- касса: счета (частичная оплата и задолженность) ----
     // Счёт говорит, что оказано и сколько должны; платёж — сколько денег
     // пришло. Долг это разница. Счёт САМ ПО СЕБЕ не выручка и в кассу не
-    // попадает, поэтому проверки дня здесь нет: выставить счёт задним числом
-    // безвредно, деньги от этого не появятся.
+    // попадает.
+    //
+    // paid_amount (решение владельца D-3) — ЧИСТАЯ сумма, оставшаяся у
+    // клиники по счёту: платежи по нему минус возвраты по этим платежам.
+    // Создаётся 0; каждый платёж с invoice_id тем же пакетом прибавляет ровно
+    // свой total (invoicePaying), каждый возврат по такому платежу — вычитает
+    // свою сумму (invoiceRefunding). Это серверная защита: «оплачен» — только
+    // когда paid_amount дошёл до итога, аннулирование — только пока по счёту
+    // ничего не принято. Долг на экране по-прежнему считает арифметика
+    // клиента (balancesOf). У счёта старше поля (до миграции) paid_amount
+    // читается как 0.
     match /invoices/{id} {
       allow read: if hasPerm('payments.read') && moduleOn('debts')
         && (sameClinic() || isPlatform());
-      allow create: if hasPerm('payments.create') && moduleOn('debts')
+      // Счёт с ценой выставляется только при открытой кассе (PLAN §2.9) — по
+      // тем же правилам, что платёж: касса своей клиники держит эту смену,
+      // либо cash.override с причиной. Иначе долг заводили бы в обход кассы
+      // в выходной, и выручка по оказанию появлялась бы вне любой смены.
+      //
+      // ДЕНЬ — ТЕКУЩИЙ, НАБОР КЛЮЧЕЙ ЗАКРЫТ. Раньше здесь стояло «выставить
+      // счёт задним числом безвредно» — это перестало быть правдой, когда
+      // день счёта стал днём НАЧИСЛЕНИЯ в «Финансах» и срезом дебиторки:
+      // счёт на 50 000 днём прошлого месяца менял «Начислено» уже сданного
+      // отчёта, а счёт будущим днём выводил долг из сегодняшней дебиторки.
+      // Лишние ключи (paid_amount ≠ 0, settle_payment_id, cancel_*) на
+      // создании не проходят: счёт не рождается оплаченным или погашенным.
+      // Скидка счёта — как у платежа: право и основание (discountOk).
+      allow create: if request.resource.data.keys().hasOnly(invoiceKeys())
         && request.resource.data.status == 'open'
         && request.resource.data.created_by == request.auth.uid
-        && request.resource.data.total is number
+        && request.resource.data.created_at == request.time
+        && isCurrentDay(request.resource.data.get('day', ''))
+        && request.resource.data.items is list
         && request.resource.data.total > 0
-        && createSameClinic();
-      // Состав и сумма счёта НЕИЗМЕННЫ: по нему уже могли принять деньги, и
-      // правка суммы задним числом либо создала бы долг из ничего, либо
-      // списала бы существующий. Меняется только статус — по маршруту
-      // open → paid | cancelled, из которых выхода нет.
-      allow update: if hasPerm('payments.create') && moduleOn('debts')
-        && sameClinic() && createSameClinic()
+        && request.resource.data.get('paid_amount', 0) == 0
+        && hasPerm('payments.create') && moduleOn('debts')
+        && discountOk(request.resource.data,
+                      request.resource.data.get('gross_total',
+                                                request.resource.data.total))
+        && createSameClinic()
+        && cashOpenOk(request.resource.data);
+      // Состав, сумма, день, пациент, касса, пометка исключения и автор
+      // счёта НЕИЗМЕННЫ: по нему уже могли принять деньги, и правка суммы
+      // задним числом либо создала бы долг из ничего, либо списала бы
+      // существующий. РАНЬШЕ закреплялись пять полей поштучно, а остальные
+      // (override_reason, shift_id, patient_name…) переписывались под видом
+      // закрытия или аннулирования. Теперь правок ровно три, каждая —
+      // закрытым набором ключей:
+      //
+      //   1. ОПЛАТА (invoicePaying) — пакетом с НОВЫМ платежом по счёту:
+      //      paid_amount растёт ровно на его total; дошёл до итога — тем же
+      //      пакетом «оплачен» с settle_payment_id = этот платёж. РАНЬШЕ
+      //      счёт закрывался ЛЮБЫМ проведённым платежом по нему — старым
+      //      частичным или копеечным, — и остаток долга исчезал из «Долгов»
+      //      и дебиторки без права на списание.
+      //   2. ВОЗВРАТ (invoiceRefunding) — пакетом с НОВЫМ документом возврата
+      //      по платежу этого счёта: paid_amount уменьшается на его сумму;
+      //      «оплаченный» счёт, у которого долг вернулся, тем же пакетом
+      //      снова «открыт» — и оплата принимается обычным путём. РАНЬШЕ
+      //      переход paid → open был закрыт, и такой долг принять было
+      //      нельзя вовсе («обратитесь к руководителю»).
+      //   3. АННУЛИРОВАНИЕ — только пока по счёту ничего не принято
+      //      (paid_amount < 0.005), с причиной, под отдельным правом; кто и
+      //      когда — вошедший и серверное время. РАНЬШЕ аннулировали и
+      //      частично оплаченный счёт (принятые деньги оставались в кассе без
+      //      основания), причина «   » проходила, а cancelled_by можно было
+      //      записать чужой.
+      allow update: if invoicePaying()
+        && hasPerm('payments.create') && moduleOn('debts') && sameClinic()
+        && invoicePaymentNew(id, request.resource.data.last_payment_id);
+      allow update: if invoiceRefunding()
+        && hasPerm('payments.refund') && moduleOn('debts') && sameClinic()
+        && invoiceRefundNew(id, request.resource.data.last_refund_id);
+      // Аннулирование под ОТДЕЛЬНЫМ правом. Списать долг экономически то же,
+      // что дать скидку сто процентов, и в проекте для этого уже есть
+      // `payments.discount` — отдельное право с обязательным основанием.
+      // Пока аннулирование шло под `payments.create`, любой кассир мог снять
+      // задолженность пациента тем же правом, которым принимает деньги.
+      allow update: if request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['status', 'cancel_reason', 'cancelled_by',
+                       'cancelled_at'])
         && resource.data.status == 'open'
-        && request.resource.data.status in ['paid', 'cancelled']
-        && request.resource.data.total == resource.data.total
-        && request.resource.data.items == resource.data.items
-        && request.resource.data.day == resource.data.day
-        && request.resource.data.get('patient_id', '')
-             == resource.data.get('patient_id', '')
-        && request.resource.data.created_by == resource.data.created_by
-        // Аннулирование — только с причиной И под ОТДЕЛЬНЫМ правом.
-        //
-        // Списать долг экономически то же, что дать скидку сто процентов, и в
-        // проекте для этого уже есть `payments.discount` — отдельное право с
-        // обязательным основанием. Пока аннулирование шло под
-        // `payments.create`, любой кассир мог снять задолженность пациента тем
-        // же правом, которым принимает деньги: разделения, ради которого
-        // скидку и вынесли в отдельное право, здесь не было.
-        && (request.resource.data.status != 'cancelled'
-            || (hasPerm('payments.discount')
-                && request.resource.data.get('cancel_reason', '').size() >= 3));
+        && request.resource.data.status == 'cancelled'
+        && resource.data.get('paid_amount', 0) < 0.005
+        && request.resource.data.get('cancel_reason', '').trim().size() >= 3
+        && request.resource.data.get('cancelled_by', '') == request.auth.uid
+        && request.resource.data.get('cancelled_at', null) == request.time
+        && hasPerm('payments.create') && moduleOn('debts') && sameClinic()
+        && permNow('payments.discount');
       // Счёт не удаляется даже супер-админом: он основание для долга, и
       // бесследно убрать его значит переписать историю расчётов.
       allow delete: if false;
+    }
+    // Ключи счёта при создании — ровно то, что пишет buildInvoiceDoc
+    // (сторож test/cash_data_rules_keys_test.dart сверяет списки).
+    function invoiceKeys() {
+      return ['clinic_id', 'patient_id', 'patient_name', 'mrn', 'visit_id',
+              'items', 'total', 'gross_total', 'status', 'day',
+              'discount_reason', 'note', 'register_id', 'shift_id',
+              'override_reason', 'paid_amount', 'created_by', 'created_at'];
+    }
+    // Оплата по счёту: ключи, «не больше итога», закрытие ровно при
+    // paid_amount ≈ total. Кто и когда закрыл — вошедший и серверное время.
+    // Дешёвые проверки — здесь, документ платежа — в invoicePaymentNew.
+    function invoicePaying() {
+      let d = request.resource.data;
+      let keys = d.diff(resource.data).affectedKeys();
+      return keys.hasOnly(['paid_amount', 'last_payment_id', 'status',
+                           'settle_payment_id', 'settled_by', 'settled_at'])
+        && keys.hasAll(['paid_amount', 'last_payment_id'])
+        && resource.data.status == 'open'
+        && d.last_payment_id is string && d.last_payment_id != ''
+        && d.paid_amount is number
+        // Переплата по счёту не принимается: лишние деньги не объясняются
+        // ничем и всплывут расхождением при закрытии смены.
+        && d.paid_amount - resource.data.total < 0.005
+        && (d.paid_amount - resource.data.total > -0.005
+            ? (d.status == 'paid'
+               && d.get('settle_payment_id', '') == d.last_payment_id
+               && d.get('settled_by', '') == request.auth.uid
+               && d.get('settled_at', null) == request.time)
+            : !keys.hasAny(['status', 'settle_payment_id', 'settled_by',
+                            'settled_at']));
+    }
+    // Платёж — НОВЫЙ (создаётся этим же пакетом): иначе одним старым
+    // платежом наращивали бы paid_amount раз за разом. После пакета он
+    // проведён, своей клиники, по этому счёту, и paid_amount вырос ровно
+    // на его итог (у счёта без поля — от нуля).
+    //
+    // Платёж НЕ несёт приёма (visit_id): зеркало запрета в payLinksOk
+    // (RV-1). Один платёж, гасящий и приём, и счёт, оставлял в кассе одну
+    // сумму вместо двух; правка счёта такой платёж не принимает, даже если
+    // правило платежа когда-нибудь ослабят.
+    function invoicePaymentNew(iid, pid) {
+      return !exists(/databases/$(database)/documents/payments/$(pid))
+        && invoicePaymentFits(
+             getAfter(/databases/$(database)/documents/payments/$(pid)).data,
+             iid, request.resource.data.paid_amount,
+             resource.data.get('paid_amount', 0));
+    }
+    function invoicePaymentFits(p, iid, after, before) {
+      return p.get('invoice_id', '') == iid
+        && p.get('visit_id', null) == null
+        && p.get('status', '') == 'paid'
+        && p.get('clinic_id', '') == resource.data.clinic_id
+        && sameMoney(after, before + p.total);
+    }
+    // Возврат по счёту: ключи; «оплаченный» счёт, у которого долг вернулся,
+    // — снова «открыт», settle_payment_id снят (null). Иначе статус не
+    // трогается: открытый остаётся открытым, аннулированный —
+    // аннулированным.
+    function invoiceRefunding() {
+      let d = request.resource.data;
+      let keys = d.diff(resource.data).affectedKeys();
+      return keys.hasOnly(['paid_amount', 'last_refund_id', 'status',
+                           'settle_payment_id'])
+        && keys.hasAll(['paid_amount', 'last_refund_id'])
+        && d.last_refund_id is string && d.last_refund_id != ''
+        && d.paid_amount is number
+        && (resource.data.status == 'paid'
+              && d.paid_amount - resource.data.total < -0.005
+            ? (d.status == 'open' && d.get('settle_payment_id', '') == null)
+            : !keys.hasAny(['status', 'settle_payment_id']));
+    }
+    // Документ возврата — НОВЫЙ, по платежу этого счёта (его invoice_id
+    // сверяет правило payment_refunds с платежом), и paid_amount уменьшился
+    // ровно на его сумму.
+    function invoiceRefundNew(iid, rid) {
+      return !exists(/databases/$(database)/documents/payment_refunds/$(rid))
+        && invoiceRefundFits(
+             getAfter(/databases/$(database)/documents/payment_refunds/$(rid)).data,
+             iid, request.resource.data.paid_amount,
+             resource.data.get('paid_amount', 0));
+    }
+    function invoiceRefundFits(r, iid, after, before) {
+      return r.get('invoice_id', '') == iid
+        && sameMoney(after, before - r.amount);
     }
 
     // ---- касса: прайс-лист услуг (кассир читает, чтобы собрать чек) ----
@@ -1110,29 +1853,48 @@ service cloud.firestore {
     match /cash_shifts/{id} {
       allow read: if hasPerm('payments.read') && moduleOn('payments')
         && (sameClinic() || isPlatform());
-      // Открывает кассир; фиксируем автора, стартовый статус `open` и день.
-      allow create: if hasPerm('payments.create') && moduleOn('payments')
+      // ОТКРЫТИЕ — только пакетом с замком кассы (PLAN §2.1, §2.2): касса
+      // register_id после пакета держит ИМЕННО эту смену. Раньше смена
+      // открывалась сама по себе, и две открытые смены одновременно правила
+      // не запрещали (гонка двух устройств): остаток на начало учитывался
+      // дважды, платежи уходили в ту, что нашлась первой.
+      //
+      // Остаток на начало — неотрицательное число; если он расходится с
+      // пересчётом прошлой смены кассы (last_counted), нужна причина: иначе
+      // разница между «пересчитано вчера» и «на начало сегодня» исчезала без
+      // документа — это канал утечки наличных.
+      allow create: if request.resource.data.keys().hasOnly([
+            'clinic_id', 'register_id', 'day', 'opening_amount',
+            'opening_reason', 'status', 'opened_by', 'opened_at'])
         && request.resource.data.status == 'open'
         && request.resource.data.opened_by == request.auth.uid
-        && isCurrentDay(request.resource.data.get('day', ''))
-        && createSameClinic();
-      // Единственная правка — закрытие смены: open -> closed, при этом
-      // начальный остаток/день/автор открытия НЕ меняются (реконсиляция
-      // должна сходиться; повторное закрытие отсекается — из closed нельзя).
-      allow update: if hasPerm('payments.create') && moduleOn('payments')
-        && resource.data.status == 'open'
-        && request.resource.data.status == 'closed'
-        && request.resource.data.opening_amount == resource.data.opening_amount
-        && request.resource.data.day == resource.data.day
-        && request.resource.data.opened_by == resource.data.opened_by
-        // Разрыв фискализации закрывается только с объяснением. Смену НЕ
-        // запираем намертво (ККМ ломается, а уйти с открытой сменой нельзя —
-        // следующая откроется поверх и сверка развалится), но и закрыть молча
-        // не даём: причина остаётся в документе смены и в журнале.
-        && (request.resource.data.get('fiscal_gap_count', 0) == 0
-            || request.resource.data.get('fiscal_gap_reason', '').size() >= 10)
+        && request.resource.data.opened_at == request.time
+        && shiftOpenDayOk(request.resource.data.get('day', ''))
+        && money(request.resource.data.opening_amount)
+        && request.resource.data.register_id is string
+        && request.resource.data.register_id != ''
+        && hasPerm('payments.create') && moduleOn('payments')
+        && createSameClinic()
+        && shiftTakesLock(id,
+             getAfter(/databases/$(database)/documents/cash_registers/$(request.resource.data.register_id)).data);
+      // ЗАКРЫТИЕ — ровно один переход open → closed с закрытым набором
+      // ключей (shiftClosing). Начальный остаток, день и автор открытия при
+      // этом не затрагиваются; из closed выхода нет — закрытая смена
+      // неизменна, исправления только корректировками (cash_adjustments).
+      //
+      // Закрытие БОЛЬШЕ НЕ ЗАВИСИТ ОТ ККМ (PLAN §2.2): пропущенные номера
+      // чеков не требуют объяснения при закрытии — они попадают в снимок
+      // (report.fiscal) и в реестр ККМ, где их и закрывают. Раньше кассир с
+      // каждым возвратом получал неустранимый «разрыв» и обязательную
+      // причину в конце дня.
+      //
+      // Смену, которую держит касса, закрывают только вместе с освобождением
+      // замка (shiftLockReleased). Старые открытые смены вне замка
+      // закрываются тем же правилом без кассы.
+      allow update: if shiftClosing()
+        && hasPerm('payments.create') && moduleOn('payments')
         && sameClinic()
-        && createSameClinic();
+        && shiftLockReleased(id);
       // УДАЛЕНИЕ ЗАКРЫТО ВСЕМ, включая супер-админа клиники. Заголовок блока
       // объявляет кассу append-only, и `allow update` сведён к двум узким
       // переходам — но delete оставался открытым, то есть весь append-only
@@ -1142,16 +1904,473 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // ---- касса: выплата процента специалисту (общая для изъятий и расходов) ----
-    // Выплата процента специалисту — расход кассы, который заводит ТОТ ЖЕ,
-    // кто начислил.
+    // День открываемой смены — МЕСТНЫЕ сегодня или вчера (RV-3).
     //
-    // Без этой ветки начисление разрывалось пополам: директор (право
-    // `dashboard.view`) создавал документ начисления, а на расходе кассы
-    // получал отказ — и оставался с суммой, навсегда висящей как
-    // «начислено, не выплачено»: повторить нельзя (идентификатор занят),
-    // закрыть нечем. Он при этом уже подтвердил диалог «сумма уйдёт
-    // расходом из кассы, переиграть будет нельзя».
+    // РАНЬШЕ здесь стояло окно isCurrentDay — дни UTC [сегодня − 3;
+    // сегодня + 1]. Окно в трое суток назад нужно денежным документам,
+    // которые долетают из офлайн-очереди позже, но открытие смены без связи
+    // невозможно (клиент читает кассу с сервера и пишет бишкекский день
+    // shiftOpenDayIso(), cash_docs.dart). Зато день смены задаёт клиент, а день
+    // документа в смене держится от дня смены (shiftOpenSince): 1–3 числа
+    // кассир прямым запросом открывал смену днём 29-го прошлого месяца, и
+    // через неё платежи, расходы и изъятия шли днём уже сданного месяца.
+    //
+    // Местный день — Бишкек, UTC+6 круглый год (перехода на летнее время
+    // нет; kClinicUtcOffset в lib/core/auth/clinic_types.dart). При местном
+    // «сейчас» L = request.time + 6 ч полночь (UTC) дня d попадает в
+    // (L − 2 сут; L] ⟺ d — местные сегодня или вчера, при любом часе суток:
+    // L − 2 сут = request.time − 42 ч. «Вчера» оставлено ради компьютера с
+    // поясом UTC (браузер с защитой от отпечатков, неверный пояс): с 00:00
+    // до 06:00 по Бишкеку его дата ещё вчерашняя (у клиента до правки
+    // shiftOpenDayIso, на неперезагруженной вкладке). Местное «завтра» не
+    // проходит: нынешний клиент пишет бишкекскую дату по своим часам, и
+    // «завтра» бывает только у компьютера со спешащими часами.
+    //
+    // Глубже, чем на сутки, этим окном уже не уйти; но многодневная смена и
+    // допуск дня документа «смена − 1 сутки» по-прежнему позволяют провести
+    // документ днём прошлого месяца 1-го–2-го числа. Настоящий замок
+    // «сданный месяц неизменен» — отдельный документ закрытия периода,
+    // которого в проекте пока нет.
+    function shiftOpenDayOk(d) {
+      return d is string
+        && d.matches('[0-9]{4}-[0-9]{2}-[0-9]{2}')
+        && dayStamp(d) > request.time - duration.value(42, 'h')
+        && dayStamp(d) <= request.time + duration.value(6, 'h');
+    }
+    // reg — касса ПОСЛЕ пакета открытия: своей клиники, держит эту смену;
+    // остаток на начало совпадает с пересчётом прошлой смены, либо есть
+    // причина от 10 символов (kOpeningReasonMinLength).
+    function shiftTakesLock(sid, reg) {
+      return reg.get('clinic_id', '') == request.resource.data.clinic_id
+        && reg.get('open_shift_id', null) == sid
+        && (reg.get('last_counted', null) == null
+            || request.resource.data.opening_amount == reg.last_counted
+            || request.resource.data.get('opening_reason', '').trim().size() >= 10);
+    }
+    // Закрытие смены и снимок отчёта (PLAN §2.3).
+    //
+    // Суммы снимка считает клиент одной функцией (ShiftReport.compute):
+    // правила не умеют суммировать платежи. Проверяемо здесь то, что
+    // раньше не проверялось вовсе и давало «зелёную» историю при любой
+    // недостаче: типы и знаки, связь снимка с документом смены и
+    // арифметика difference = counted − expected_cash. Совпадение снимка с
+    // пересчётом по операциям показывает сверка в модуле «Финансы».
+    //
+    // Кто и когда закрыл — вошедший и серверное время, а не текст клиента.
+    // Расхождение (difference ≠ 0) — только с причиной от 10 символов.
+    function shiftClosing() {
+      let d = request.resource.data;
+      return d.diff(resource.data).affectedKeys().hasOnly([
+               'status', 'counted_amount', 'expected_amount', 'difference',
+               'difference_reason', 'closed_by', 'closed_at', 'report',
+               'fiscal_gap_count', 'fiscal_gap_reason', 'updated_at',
+               'updated_by'])
+        && resource.data.status == 'open'
+        && d.status == 'closed'
+        && d.closed_by == request.auth.uid
+        && d.closed_at == request.time
+        && money(d.counted_amount)
+        && d.report is map
+        && reportShapeOk(d.report, resource.data.opening_amount)
+        && d.report.counted == d.counted_amount
+        && d.expected_amount == d.report.expected_cash
+        && sameMoney(d.difference, d.counted_amount - d.report.expected_cash)
+        && d.report.difference == d.difference
+        && (sameMoney(d.difference, 0)
+            || d.get('difference_reason', '').trim().size() >= 10);
+    }
+    // Форма снимка: версия, остаток на начало равен остатку смены, итоги
+    // разделов неотрицательны. expected_cash знака не проверяет: формула
+    // допускает минус (корректировка «−» больше остатка), и запирать из-за
+    // этого смену значило бы оставить кассира без выхода. Но он КОНЕЧЕН
+    // (moneySigned): снимок с Infinity навсегда врал бы в истории кассы, а
+    // difference = counted − Infinity сверке не поддаётся.
+    function reportShapeOk(r, opening) {
+      return r.v is int
+        && r.opening == opening
+        && r.income.total >= 0
+        && r.refunds.total >= 0
+        && r.expenses.total >= 0
+        && r.withdrawals.total >= 0
+        && r.deposits.total >= 0
+        && r.adjustments['in'] >= 0
+        && r.adjustments['out'] >= 0
+        && moneySigned(r.expected_cash);
+    }
+    // Смену, которую держит касса, закрывают только вместе с освобождением
+    // замка: иначе касса «держала» бы закрытую смену, и открыть новую было
+    // бы нельзя (или платежи шли бы в закрытую). У смены старой схемы
+    // register_id нет — она относится к основной кассе клиники: именно её
+    // «усыновляет» касса при переходе (см. registerAdopts).
+    function shiftLockReleased(sid) {
+      let rid = resource.data.get('register_id',
+                                  resource.data.clinic_id + '__main');
+      return !exists(/databases/$(database)/documents/cash_registers/$(rid))
+        || get(/databases/$(database)/documents/cash_registers/$(rid)).data
+             .get('open_shift_id', null) != sid
+        || getAfter(/databases/$(database)/documents/cash_registers/$(rid)).data
+             .get('open_shift_id', null) == null;
+    }
+
+    // ---- касса: кассовое место и замок смены — cash_registers ----
+    // (PLAN §2.1)
+    //
+    // cash_registers/{клиника}__{код}: open_shift_id — открытая смена кассы
+    // (ЗАМОК: одна на кассу), last_counted — пересчёт последней закрытой
+    // смены, last_closed_shift_id — она сама. Детерминированный id и есть
+    // замок: два устройства не заведут две «основные» кассы, а правило
+    // открытия смены читает ровно этот документ.
+    //
+    // Писать — только в пакете с открытием или закрытием смены (getAfter
+    // смены). Отдельно касса не правится: иначе замок снимали бы, не закрыв
+    // смену, а last_counted подгоняли бы под нужный остаток на начало.
+    //
+    // Новые кассы, кроме основной ({клиника}__main), заводит только
+    // супер-админ: интерфейс ведёт одну кассу, а вторая касса, заведённая
+    // кассиром, обходила бы замок «одна смена» второй открытой сменой.
+    match /cash_registers/{rid} {
+      // Кассы ещё нет (новая клиника, до миграции) — get отвечает «нет», а не
+      // отказом, но только по id СВОЕЙ клиники ({clinic}__{code}): иначе
+      // первое открытие смены (ensureRegister) не смогло бы узнать, что кассу
+      // надо завести.
+      allow get: if hasPerm('payments.read') && moduleOn('payments')
+        && (resource == null
+              ? (rid.split('__')[0] == myClinic() || isPlatform())
+              : (sameClinic() || isPlatform()));
+      allow list: if hasPerm('payments.read') && moduleOn('payments')
+        && (sameClinic() || isPlatform());
+      // Создание — при первом открытии смены (open_shift_id = новая смена в
+      // том же пакете) либо «усыновлением» уже открытой смены своей клиники
+      // при переходе на кассы; либо пустой кассой (open_shift_id = null).
+      // last_counted на создании не задаётся: подставленный пересчёт
+      // «оправдывал» бы любой остаток на начало (его заполняет миграция и
+      // первое закрытие смены).
+      allow create: if request.resource.data.keys().hasOnly([
+            'clinic_id', 'name', 'open_shift_id', 'last_counted',
+            'last_closed_shift_id', 'updated_at', 'updated_by'])
+        && request.resource.data.get('last_counted', null) == null
+        && request.resource.data.get('last_closed_shift_id', null) == null
+        && rid.split('__')[0] == request.resource.data.clinic_id
+        && hasPerm('payments.create') && moduleOn('payments')
+        && createSameClinic()
+        && (rid == request.resource.data.clinic_id + '__main'
+            || staffData().get('is_superuser', false) == true)
+        && (request.resource.data.get('open_shift_id', null) == null
+            || registerAdopts(rid, request.resource.data.open_shift_id));
+      // Открытие смены (замок свободен → эта смена) или закрытие (замок →
+      // null, last_counted = пересчёт закрытой смены).
+      allow update: if (registerOpens(rid) || registerReleases())
+        && hasPerm('payments.create') && moduleOn('payments')
+        && sameClinic() && createSameClinic();
+      allow delete: if false;
+    }
+    // Касса rid держит смену sid: смена ПОСЛЕ пакета открыта, своей клиники
+    // и этой кассы. Смена старой схемы (без register_id) — смена основной
+    // кассы: так при переходе касса «усыновляет» уже открытую смену, и
+    // кассира не заставляют закрывать её посреди дня.
+    function registerAdopts(rid, sid) {
+      return sid is string && sid != ''
+        && shiftFitsRegister(
+             getAfter(/databases/$(database)/documents/cash_shifts/$(sid)).data,
+             rid, request.resource.data.clinic_id);
+    }
+    function shiftFitsRegister(s, rid, c) {
+      return s.get('clinic_id', '') == c
+        && s.get('status', '') == 'open'
+        && s.get('register_id', c + '__main') == rid;
+    }
+    // Правка замка «свободен → смена» — ТОЛЬКО на смену, которая создаётся
+    // в этом же пакете (её до пакета нет). Тогда смену проверяет cash_shifts
+    // create, а с ним shiftTakesLock: остаток на начало = пересчёт прошлой
+    // смены или причина от 10 символов.
+    //
+    // РАНЬШЕ правка замка принимала любую уже открытую смену своей клиники,
+    // в том числе сироту старой схемы (без register_id, opening_amount 0),
+    // которую миграция только перечисляет. Утром кассир одной правкой
+    // захватывал замок такой сменой: разница между «пересчитано вчера»
+    // (last_counted 12000) и «на начало» (0) исчезала без причины — тот
+    // самый канал утечки наличных, ради которого проверка остатка заведена.
+    // Усыновление уже открытой смены осталось только в allow create кассы:
+    // это первый переход клиники на кассы, его и делает клиент.
+    function registerOpens(rid) {
+      let sid = request.resource.data.get('open_shift_id', '');
+      return request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['open_shift_id', 'updated_at', 'updated_by'])
+        && sid is string && sid != ''
+        && !exists(/databases/$(database)/documents/cash_shifts/$(sid))
+        && registerFree(resource.data.get('open_shift_id', null))
+        && registerAdopts(rid, sid);
+    }
+    // Замок свободен: смены нет, либо замок указывает на смену, которой нет
+    // или которая уже закрыта (такое возможно только после ручной миграции,
+    // и без этого касса встала бы намертво: новую смену открыть нельзя, а
+    // старую закрывать уже нечего).
+    function registerFree(held) {
+      return held == null
+        || !exists(/databases/$(database)/documents/cash_shifts/$(held))
+        || shiftDoc(held).get('status', '') == 'closed';
+    }
+    function registerReleases() {
+      let held = resource.data.get('open_shift_id', null);
+      return request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['open_shift_id', 'last_counted',
+                         'last_closed_shift_id', 'updated_at', 'updated_by'])
+        && held is string
+        && request.resource.data.get('open_shift_id', '') == null
+        && request.resource.data.get('last_closed_shift_id', '') == held
+        && shiftCountedAs(
+             getAfter(/databases/$(database)/documents/cash_shifts/$(held)).data,
+             request.resource.data.get('last_counted', null),
+             resource.data.clinic_id);
+    }
+    function shiftCountedAs(s, lc, c) {
+      return s.get('clinic_id', '') == c
+        && s.get('status', '') == 'closed'
+        && s.get('counted_amount', null) == lc;
+    }
+
+    // ---- касса: внесения и корректировки — cash_adjustments ----
+    // (PLAN §2.6)
+    //
+    // Раньше корректировок как сущности не было: расхождение смены жило
+    // только полем difference, а внести наличные в ящик (размен) было
+    // нечем — их проводили «платежом без пациента» или не проводили вовсе.
+    //
+    //   deposit                       — внесение наличных: payments.create,
+    //                                   только в открытую смену кассы;
+    //   correction_in/correction_out — исправление остатка: cash.adjust,
+    //                                   причина от 10 символов; в открытую
+    //                                   смену кассы ЛИБО поправка закрытой
+    //                                   смены своей клиники (target_shift_id,
+    //                                   без shift_id — открытую смену она не
+    //                                   трогает). Документ закрытой смены
+    //                                   при этом не меняется: отчёты
+    //                                   показывают «скорректировано после
+    //                                   закрытия: ±N».
+    // Неизменны: правка и удаление закрыты всем.
+    match /cash_adjustments/{id} {
+      allow read: if hasPerm('payments.read') && moduleOn('payments')
+        && (sameClinic() || isPlatform());
+      allow create: if request.resource.data.keys().hasOnly([
+            'clinic_id', 'register_id', 'shift_id', 'target_shift_id', 'type',
+            'amount', 'method', 'reason', 'day', 'created_by', 'created_at'])
+        && request.resource.data.created_by == request.auth.uid
+        && request.resource.data.created_at == request.time
+        && isCurrentDay(request.resource.data.get('day', ''))
+        && money(request.resource.data.amount)
+        && request.resource.data.amount > 0
+        && request.resource.data.method in ['cash', 'card', 'transfer']
+        && request.resource.data.reason is string
+        && isActive() && moduleOn('payments')
+        && createSameClinic()
+        && (depositOk(request.resource.data)
+            || correctionOk(request.resource.data));
+      allow update, delete: if false;
+    }
+    function depositOk(d) {
+      return d.type == 'deposit'
+        && d.method == 'cash'
+        && d.reason.trim().size() >= 3
+        && d.get('target_shift_id', null) == null
+        && permNow('payments.create')
+        && lockedShiftOk(d);
+    }
+    function correctionOk(d) {
+      return d.type in ['correction_in', 'correction_out']
+        && d.reason.trim().size() >= 10
+        && permNow('cash.adjust')
+        && (d.get('target_shift_id', null) == null
+            ? lockedShiftOk(d)
+            : (d.get('shift_id', null) == null
+               && closedShiftOf(d.target_shift_id, d.clinic_id)));
+    }
+    function closedShiftOf(sid, c) {
+      return sid is string && sid != ''
+        && shiftClosedFor(shiftDoc(sid), c);
+    }
+    function shiftClosedFor(s, c) {
+      return s.get('clinic_id', '') == c
+        && s.get('status', '') == 'closed';
+    }
+
+    // ---- фискальные смены ККМ — kkm_shifts ----
+    // (PLAN §2.4)
+    //
+    // Реальной интеграции с аппаратом нет и не было: фискальная смена
+    // ведётся вручную, Z-отчёт вводится с ленты. Она НЕЗАВИСИМА от
+    // внутренней смены — закрыть одну, не закрывая другую, можно (ради
+    // этого их и развели: сломанная ККМ больше не запирает кассу).
+    // Ведёт держатель kkm.manage (кассир, ресепшен, администратор,
+    // бухгалтер, директор). Переход open → closed — один раз, с номером
+    // Z-отчёта и его итогами; после закрытия документ неизменен.
+    //
+    // ОДНА ОТКРЫТАЯ ФИСКАЛЬНАЯ СМЕНА НА КАССУ — замок kkm_locks/{касса}
+    // (ниже), по образцу замка внутренней смены. Раньше единственность
+    // держал клиент схемой «проверил, потом записал»: два устройства,
+    // нажавшие «Открыть смену ККМ» одновременно, открывали две, и одна
+    // продажа попадала в окна обеих — ни одна сверка с Z-отчётом не
+    // сходилась. Через REST вторая открывалась и без гонки. register_id
+    // тоже был любой непустой строкой.
+    match /kkm_shifts/{id} {
+      allow read: if (hasPerm('kkm.manage') || hasPerm('payments.read'))
+        && moduleOn('payments')
+        && (sameClinic() || isPlatform());
+      // ОТКРЫТИЕ — только пакетом с замком: касса register_id своей клиники,
+      // замок после пакета держит ИМЕННО эту смену.
+      allow create: if request.resource.data.keys().hasOnly([
+            'clinic_id', 'register_id', 'status', 'opened_at', 'opened_by',
+            'note'])
+        && request.resource.data.status == 'open'
+        && request.resource.data.opened_by == request.auth.uid
+        && request.resource.data.opened_at == request.time
+        && kkmRegisterOk(request.resource.data.register_id,
+                         request.resource.data.clinic_id)
+        && hasPerm('kkm.manage') && moduleOn('payments')
+        && createSameClinic()
+        && kkmLockHolds(
+             getAfter(/databases/$(database)/documents/kkm_locks/$(request.resource.data.register_id)).data,
+             id, request.resource.data.clinic_id);
+      // ЗАКРЫТИЕ — вместе с освобождением замка, если замок держит эту
+      // смену. Смена, открытая ДО замка (её замок не держит), закрывается
+      // как раньше: иначе её нечем было бы закрыть.
+      allow update: if kkmClosing()
+        && hasPerm('kkm.manage') && moduleOn('payments')
+        && sameClinic()
+        && kkmLockReleased(id);
+      allow delete: if false;
+    }
+    // Касса фискальной смены — касса СВОЕЙ клиники: основная
+    // ({клиника}__main, её id детерминирован, и документа может ещё не быть
+    // — фискальную смену открывают и до первой смены кассы) либо заведённая
+    // касса этой клиники.
+    function kkmRegisterOk(rid, c) {
+      return rid is string
+        && (rid == c + '__main'
+            || (rid.split('__')[0] == c
+                && get(/databases/$(database)/documents/cash_registers/$(rid)).data
+                     .get('clinic_id', '') == c));
+    }
+    function kkmLockHolds(lock, sid, c) {
+      return lock.get('clinic_id', '') == c
+        && lock.get('open_kkm_shift_id', null) == sid;
+    }
+    function kkmLockReleased(sid) {
+      let rid = resource.data.get('register_id',
+                                  resource.data.clinic_id + '__main');
+      return !exists(/databases/$(database)/documents/kkm_locks/$(rid))
+        || get(/databases/$(database)/documents/kkm_locks/$(rid)).data
+             .get('open_kkm_shift_id', null) != sid
+        || getAfter(/databases/$(database)/documents/kkm_locks/$(rid)).data
+             .get('open_kkm_shift_id', null) == null;
+    }
+
+    // ---- замок фискальной смены ККМ — kkm_locks/{касса} ----
+    // open_kkm_shift_id — открытая фискальная смена кассы (одна). Id
+    // документа — id кассы ({клиника}__{код}): два устройства не заведут
+    // два замка одной кассы.
+    //
+    // Пишется ТОЛЬКО пакетом с открытием или закрытием фискальной смены:
+    //   • открытие — замок свободен (нет смены, её нет или она закрыта), и
+    //     смена создаётся в ЭТОМ ЖЕ пакете (её до пакета нет), открыта,
+    //     своей клиники и этой кассы;
+    //   • освобождение — замок держал смену, и после пакета она закрыта.
+    // Отдельной правкой замок не снять: иначе «освободили» бы замок открытой
+    // смены и открыли вторую.
+    //
+    // Отдельный документ, а не поле cash_registers: замок кассы стоит на
+    // горячем пути каждого платежа (registerHolds), и расширять его ключи
+    // ради ККМ значило бы трогать самое дорогое по пределу выражений место.
+    match /kkm_locks/{rid} {
+      // Замка ещё нет — get отвечает «нет», а не отказом, но только по id
+      // СВОЕЙ клиники: иначе первое открытие фискальной смены не узнало бы,
+      // что замок свободен.
+      allow get: if (hasPerm('kkm.manage') || hasPerm('payments.read'))
+        && moduleOn('payments')
+        && (resource == null
+              ? (rid.split('__')[0] == myClinic() || isPlatform())
+              : (sameClinic() || isPlatform()));
+      allow list: if (hasPerm('kkm.manage') || hasPerm('payments.read'))
+        && moduleOn('payments')
+        && (sameClinic() || isPlatform());
+      allow create: if request.resource.data.keys().hasOnly(kkmLockKeys())
+        && rid.split('__')[0] == request.resource.data.clinic_id
+        && kkmLockStamp()
+        && hasPerm('kkm.manage') && moduleOn('payments')
+        && createSameClinic()
+        && kkmLockTakes(rid);
+      allow update: if request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['open_kkm_shift_id', 'updated_at', 'updated_by'])
+        && kkmLockStamp()
+        && hasPerm('kkm.manage') && moduleOn('payments')
+        && sameClinic() && createSameClinic()
+        && (kkmLockTakes(rid) || kkmLockReleases(rid));
+      allow delete: if false;
+    }
+    function kkmLockKeys() {
+      return ['clinic_id', 'open_kkm_shift_id', 'updated_at', 'updated_by'];
+    }
+    function kkmLockStamp() {
+      return request.resource.data.get('updated_by', '') == request.auth.uid
+        && request.resource.data.get('updated_at', null) == request.time;
+    }
+    // Замок → новая смена: она создаётся в этом пакете, а прежняя смена
+    // (если была) закрыта или пропала.
+    function kkmLockTakes(rid) {
+      let sid = request.resource.data.get('open_kkm_shift_id', '');
+      return sid is string && sid != ''
+        && !exists(/databases/$(database)/documents/kkm_shifts/$(sid))
+        && kkmShiftFits(
+             getAfter(/databases/$(database)/documents/kkm_shifts/$(sid)).data,
+             rid, request.resource.data.clinic_id, 'open')
+        && (resource == null
+            || kkmLockFree(resource.data.get('open_kkm_shift_id', null)));
+    }
+    function kkmLockFree(held) {
+      return held == null
+        || !exists(/databases/$(database)/documents/kkm_shifts/$(held))
+        || get(/databases/$(database)/documents/kkm_shifts/$(held)).data
+             .get('status', '') == 'closed';
+    }
+    // Замок → null: держал смену, и после пакета она закрыта.
+    function kkmLockReleases(rid) {
+      let held = resource.data.get('open_kkm_shift_id', null);
+      return held is string
+        && request.resource.data.get('open_kkm_shift_id', '') == null
+        && kkmShiftFits(
+             getAfter(/databases/$(database)/documents/kkm_shifts/$(held)).data,
+             rid, resource.data.clinic_id, 'closed');
+    }
+    function kkmShiftFits(s, rid, c, status) {
+      return s.get('clinic_id', '') == c
+        && s.get('register_id', '') == rid
+        && s.get('status', '') == status;
+    }
+    function kkmClosing() {
+      let d = request.resource.data;
+      return d.diff(resource.data).affectedKeys().hasOnly([
+               'status', 'closed_at', 'closed_by', 'z_number', 'z_totals',
+               'note'])
+        && resource.data.status == 'open'
+        && d.status == 'closed'
+        && d.closed_by == request.auth.uid
+        && d.closed_at == request.time
+        && d.z_number is string
+        && d.z_number.trim().size() > 0
+        && d.z_totals is map
+        && d.z_totals.keys().hasOnly(['cash', 'card', 'refunds'])
+        && d.z_totals.cash is number && d.z_totals.cash >= 0
+        && d.z_totals.card is number && d.z_totals.card >= 0
+        && d.z_totals.refunds is number && d.z_totals.refunds >= 0;
+    }
+
+    // ---- касса: выплата процента специалисту (ветка расхода кассы) ----
+    // Выплата процента специалисту — расход кассы, который заводит ТОТ ЖЕ,
+    // кто начислил (payroll.manage: директор, главный бухгалтер).
+    //
+    // Без этой ветки начисление разрывалось пополам: начисливший создавал
+    // документ начисления, а на расходе кассы получал отказ (права кассы у
+    // него нет) — и оставался с суммой, навсегда висящей как «начислено, не
+    // выплачено»: повторить нельзя (идентификатор занят), закрыть нечем.
     //
     // Послабление УЗКОЕ, и каждое условие здесь не формальность:
     //  * статья расхода — ровно выплатная, другие сюда не попадут;
@@ -1159,79 +2378,162 @@ service cloud.firestore {
     //    произвольный расход этим правом не завести;
     //  * сумма совпадает с суммой начисления — иначе через выплату можно
     //    было бы вынуть из кассы больше, чем начислено;
-    //  * начисление ещё не оплачено (`paid_at` отсутствует) — вторая
-    //    выплата по тому же начислению не пройдёт;
+    //  * начисление ДО пакета не оплачено, а ПОСЛЕ — отмечено «выплачено»
+    //    (paid_at): выплата и отметка идут ОДНИМ пакетом. Раньше это были
+    //    две записи, и пока отметки не было, ту же выплату проводили и
+    //    расходом, и изъятием (или дважды расходом с двух устройств) — по
+    //    одному начислению уходило две суммы. Выплата СЛЕДУЮЩИМ пакетом
+    //    видит paid_at уже до себя и отклоняется;
+    //  * id расхода — «<начисление>__payout» (payoutExpenseId в
+    //    payroll_repository.dart; проверяется в allow create cash_expenses,
+    //    где виден id документа). Отметка paid_at одна на ПАКЕТ, а не на
+    //    расход: get видит начисление до пакета, getAfter — после, и для
+    //    каждого из N расходов ОДНОГО пакета оба условия одинаково верны.
+    //    Раньше здесь было написано, что вторая выплата отклоняется, — это
+    //    было верно только между пакетами: пакетом из N расходов по
+    //    начислению на 10 000 из кассы уходило N × 10 000, а начисление
+    //    выглядело как одна выплата (RV-2). С одним возможным id второй
+    //    расход по начислению — это правка уже созданного, и её закрывает
+    //    allow update (только сторно). Повтор той же выплаты после сбоя
+    //    связи — тот же id, поэтому второй расход не появляется и так.
+    //    Старые выплатные расходы со случайными id правило не трогает: оно
+    //    действует только на создание. Обычный расход занять этот id не
+    //    может (ветка обычного расхода отклоняет id с окончанием
+    //    «__payout»), иначе выплату по начислению можно было закрыть
+    //    навсегда, проведя расход с её id заранее;
     //  * модуль «Выработка» включён: выплата — его функция, и без него
-    //    ветка не должна открывать кассу держателю `dashboard.view`.
+    //    ветка не должна открывать кассу держателю payroll.manage;
+    //  * смена — как у любого расхода (cashOpenOk в cash_expenses): выплата
+    //    наличными из закрытой кассы не принадлежала бы ни одной сверке.
     //
-    // Раньше функция стояла ДВУМЯ дословными копиями — в cash_withdrawals и
-    // в cash_expenses, и любую правку легко было внести только в одну.
+    // Раньше ветка стояла и в cash_withdrawals. Клиент выплачивает только
+    // расходом (PayrollRepository), а второй путь был лишь вторым способом
+    // заплатить дважды, — из изъятий он убран.
     //
     // Дешёвые проверки (статья, ссылка) стоят ПЕРВЫМИ, а документ начисления
-    // читается один раз и передаётся аргументом: это самый дорогой по
-    // пределу в 1000 выражений путь кассы (права дважды, модуль с
-    // зависимостью, начисление, текущий день), и у обычного расхода кассира
-    // он теперь обрывается на первом же сравнении.
+    // передаётся аргументом: это самый дорогой по пределу в 1000 выражений
+    // путь кассы, и у обычного расхода кассира он обрывается на первом же
+    // сравнении.
     function payrollPayout() {
       let runId = request.resource.data.get('payroll_run_id', '');
       return request.resource.data.category == 'Зарплата (процент)'
-        && runId != ''
-        && hasPerm('dashboard.view')
+        && runId is string && runId != ''
+        && hasPerm('payroll.manage')
         && moduleOn('payroll')
         && exists(/databases/$(database)/documents/payroll_runs/$(runId))
         && payoutMatchesRun(
-             get(/databases/$(database)/documents/payroll_runs/$(runId)).data);
+             get(/databases/$(database)/documents/payroll_runs/$(runId)).data,
+             getAfter(/databases/$(database)/documents/payroll_runs/$(runId)).data);
     }
-    function payoutMatchesRun(run) {
-      return run.clinic_id == myClinic()
+    function payoutMatchesRun(run, runAfter) {
+      return run.clinic_id == request.resource.data.clinic_id
         && run.amount == request.resource.data.amount
-        && !('paid_at' in run);
+        && run.get('paid_at', null) == null
+        && runAfter.get('paid_at', null) != null;
+    }
+    // Ключи изъятия и расхода при создании. Поля гашения (voided…) сюда не
+    // входят: запись не рождается погашенной — гасят её отдельным переходом.
+    function withdrawalKeys() {
+      return ['clinic_id', 'amount', 'reason', 'day', 'register_id',
+              'shift_id', 'override_reason', 'created_by', 'created_at'];
+    }
+    function expenseKeys() {
+      return ['clinic_id', 'amount', 'category', 'description', 'method',
+              'day', 'register_id', 'shift_id', 'override_reason',
+              'payroll_run_id', 'created_by', 'created_at'];
+    }
+    // СТОРНО ошибочного расхода или изъятия (PLAN §2.6): гашение на самом
+    // документе по праву cash.adjust, ровно один раз (isVoiding: false →
+    // true, все четыре поля вместе), причина от 10 символов, кто и когда —
+    // вошедший и серверное время. Погашенное остаётся видимым и выбывает из
+    // расчётов; переписать его после гашения нельзя — из voided выхода нет.
+    function cashVoiding() {
+      return isVoiding()
+        && request.resource.data.void_reason.trim().size() >= 10
+        && request.resource.data.voided_by == request.auth.uid
+        && request.resource.data.voided_at == request.time;
     }
 
-    // ---- касса: изъятия наличных (append-only, только создание) ----
+    // ---- касса: изъятия наличных ----
+    // Раньше сумма не проверялась ни на знак, ни на тип (отрицательное
+    // изъятие скрывало излишек), причина была необязательна, а смену правила
+    // не смотрели вовсе — изъятие можно было записать в закрытую смену или
+    // вне смены. Теперь: сумма > 0, причина, открытая смена кассы (или
+    // cash.override с причиной и без смены).
     match /cash_withdrawals/{id} {
       allow read: if hasPerm('payments.read') && moduleOn('payments')
         && (sameClinic() || isPlatform());
-      // Оформляет кассир; фиксируем автора и день. Правка запрещена
-      // (append-only). Ветка выплаты процента — см. payrollPayout() выше;
-      // она стоит первой: у расхода кассира она обрывается на сравнении
-      // статьи, а директору не приходится платить за отказ
-      // hasPerm('payments.create') из предела в 1000 выражений.
-      allow create: if (payrollPayout() || hasPerm('payments.create'))
-        && moduleOn('payments')
+      allow create: if request.resource.data.keys().hasOnly(withdrawalKeys())
+        && money(request.resource.data.amount)
+        && request.resource.data.amount > 0
+        && request.resource.data.reason is string
+        && request.resource.data.reason.trim().size() >= 3
         && request.resource.data.created_by == request.auth.uid
+        && request.resource.data.created_at == request.time
         && isCurrentDay(request.resource.data.get('day', ''))
-        && createSameClinic();
-      allow update: if false;
-      // УДАЛЕНИЕ ЗАКРЫТО ВСЕМ, включая супер-админа клиники. Заголовок блока
-      // объявляет кассу append-only, и `allow update` сведён к двум узким
-      // переходам — но delete оставался открытым, то есть весь append-only
-      // обходился одним нажатием: платёж исчезал, сверка смены сходилась, и
-      // доказать, что деньги были, становилось нечем. Ошибочный платёж
-      // гасится возвратом, а не стиранием.
+        && hasPerm('payments.create') && moduleOn('payments')
+        && createSameClinic()
+        && cashOpenOk(request.resource.data);
+      // Единственная правка — сторно (см. cashVoiding).
+      allow update: if cashVoiding()
+        && hasPerm('cash.adjust') && moduleOn('payments')
+        && sameClinic();
+      // УДАЛЕНИЕ ЗАКРЫТО ВСЕМ, включая супер-админа клиники: удалённое
+      // изъятие делает сверку смены «сходящейся», и доказать, что деньги
+      // вынимали, становится нечем. Ошибочное изъятие гасится сторно.
       allow delete: if false;
     }
 
-    // ---- касса: расходы наличных (append-only, только создание) ----
-    // Зеркалит cash_withdrawals: оформляет кассир, фиксируем автора и день;
-    // правка запрещена (append-only).
+    // ---- касса: расходы ----
+    // Как изъятие, плюс способ из перечня и статья. Смена нужна при ЛЮБОМ
+    // способе (PLAN §2.9): безналичный расход ящика не касается, но без
+    // смены он не попадал бы ни в одну сверку, а «нет смены — нет денег»
+    // стало бы «нет смены — только наличных».
+    //
+    // Расход со ссылкой на начисление (payroll_run_id) — ТОЛЬКО веткой
+    // выплаты: иначе кассир проводил бы «выплату» мимо отметки начисления, и
+    // по одному начислению уходило бы две суммы.
     match /cash_expenses/{id} {
       allow read: if hasPerm('payments.read') && moduleOn('payments')
         && (sameClinic() || isPlatform());
-      // Ветка выплаты процента — см. payrollPayout() выше (первой — по той
-      // же причине, что в cash_withdrawals).
-      allow create: if (payrollPayout() || hasPerm('payments.create'))
-        && moduleOn('payments')
+      // Ветка выплаты процента — см. payrollPayout() выше; она стоит первой:
+      // у расхода кассира она обрывается на сравнении статьи.
+      allow create: if request.resource.data.keys().hasOnly(expenseKeys())
+        && money(request.resource.data.amount)
+        && request.resource.data.amount > 0
+        && request.resource.data.method in ['cash', 'card', 'transfer']
+        && request.resource.data.category is string
+        && request.resource.data.category != ''
         && request.resource.data.created_by == request.auth.uid
+        && request.resource.data.created_at == request.time
         && isCurrentDay(request.resource.data.get('day', ''))
-        && createSameClinic();
-      allow update: if false;
-      // УДАЛЕНИЕ ЗАКРЫТО ВСЕМ, включая супер-админа клиники. Заголовок блока
-      // объявляет кассу append-only, и `allow update` сведён к двум узким
-      // переходам — но delete оставался открытым, то есть весь append-only
-      // обходился одним нажатием: платёж исчезал, сверка смены сходилась, и
-      // доказать, что деньги были, становилось нечем. Ошибочный платёж
-      // гасится возвратом, а не стиранием.
+        // Выплата — ровно один расход на начисление: id документа выводится
+        // из начисления (см. payrollPayout, RV-2). Условие стоит ПОСЛЕ
+        // payrollPayout(): там payroll_run_id уже проверен как непустая
+        // строка, и сложение строк не упадёт на обычном расходе без ссылки.
+        //
+        // Обычный расход НЕ может занять id выплаты (волна 6, X6). Id
+        // выплаты предсказуем (клиника__исполнитель__период__payout), и
+        // РАНЬШЕ любой держатель payments.create проводил обычный расход с
+        // таким id. После этого законная выплата по начислению отклонялась
+        // навсегда: set по занятому id — это правка, правка расхода —
+        // только сторно, а другого id ветка выплаты не допускает. Окончание
+        // проверяется целиком (matches — совпадение всей строки), так что
+        // id, где «__payout» стоит не в конце, обычному расходу доступен.
+        && ((payrollPayout()
+             && id == request.resource.data.payroll_run_id + '__payout')
+            || (request.resource.data.get('payroll_run_id', '') in ['', null]
+                && !id.matches('.*__payout')
+                && hasPerm('payments.create')))
+        && moduleOn('payments')
+        && createSameClinic()
+        && cashOpenOk(request.resource.data);
+      // Единственная правка — сторно (см. cashVoiding).
+      allow update: if cashVoiding()
+        && hasPerm('cash.adjust') && moduleOn('payments')
+        && sameClinic();
+      // УДАЛЕНИЕ ЗАКРЫТО ВСЕМ, включая супер-админа клиники: ошибочный
+      // расход гасится сторно, а не стиранием.
       allow delete: if false;
     }
 
@@ -1321,7 +2623,11 @@ service cloud.firestore {
     // здесь лежит ровно то, что нужно списку: кто, как зовут, в какой роли,
     // работает ли. Пишет только тот, кто управляет персоналом.
     match /specialists/{uid} {
-      allow read: if (hasPerm('payments.create') || hasPerm('dashboard.view'))
+      // Отчёты «по врачам» и «по кассирам» в «Финансах» и «Выработка»
+      // называют людей по этому справочнику: бухгалтеру (finance.view,
+      // payroll.manage) он нужен так же, как директору.
+      allow read: if (hasPerm('payments.create') || hasPerm('dashboard.view')
+            || hasPerm('finance.view') || hasPerm('payroll.manage'))
         && (sameClinic() || isPlatform());
       allow write: if (isSuper() || isPlatform())
         && (request.resource.data.get('clinic_id', myClinic()) == myClinic()
@@ -1417,7 +2723,11 @@ service cloud.firestore {
         // тем же правом `dashboard.view`, которым уже закрыты дашборд,
         // отчёты и сама «Выработка». ЗАПИСЬ при этом по-прежнему только у
         // супер-админа и владельца платформы: роль и права себе не выдать.
-        || (hasPerm('dashboard.view')
+        //
+        // payroll.manage — то же чтение для того, кто ведёт выплаты:
+        // главный бухгалтер не держит dashboard.view, а «Выработка» без
+        // ставок из staff не открывается вовсе.
+        || ((hasPerm('dashboard.view') || hasPerm('payroll.manage'))
             && resource.data.clinic_id == myClinic());
       // Платформенный админ заводит кого угодно; клинический супер-админ —
       // только в свою клинику и без платформенного флага. Роль нельзя

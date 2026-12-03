@@ -16,12 +16,16 @@ import '../../features/clinics/data/clinics_repository.dart';
 import '../../features/dashboard/data/dashboard_repository.dart';
 import '../../features/fibroscan/data/fibroscan_repository.dart';
 import '../../features/fibroscan_refs/data/fibroscan_refs_repository.dart';
+import '../../features/finance/application/finance_providers.dart';
 import '../../features/inventory/data/categories_repository.dart';
 import '../../features/inventory/data/suppliers_repository.dart';
 import '../../features/inventory/data/warehouse_repository.dart';
 import '../../features/patients/application/search_index_healer.dart';
 import '../../features/patients/presentation/patients_screen.dart';
+import '../../features/payments/application/cash_providers.dart';
+import '../../features/payments/data/cash_adjustments_repository.dart';
 import '../../features/payments/data/cash_repository.dart';
+import '../../features/payments/data/refunds_repository.dart';
 import '../../features/payments/data/expenses_repository.dart';
 import '../../features/payments/data/payments_repository.dart';
 import '../../features/payments/data/services_repository.dart';
@@ -102,6 +106,24 @@ final List<ProviderOrFamily> kClinicScopedProviders = <ProviderOrFamily>[
   // Достройка поискового индекса — своя для каждой клиники: после смены
   // клиники или входа другого сотрудника проверка должна пройти заново.
   searchIndexHealerProvider,
+  // «Финансы»: выбранный период, сравнение и «все клиники» владельца. Не
+  // данные, а выбор — но выбор ЭТОГО сотрудника в ЭТОЙ клинике: следующий
+  // вошедший начинает с «Этого месяца», а не с чужого периода и чужого
+  // охвата клиник. Сброс в полночь заодно пересчитывает пресет от нового дня.
+  financePeriodProvider,
+  financeCompareProvider,
+  financeAllClinicsProvider,
+  // Касса по замку (docs/finance/PLAN.md §2.1): документ кассы, её состояние
+  // для экранов, сводка текущей смены и сегодняшние возвраты, внесения и
+  // счета. Все держат деньги ЭТОЙ клиники — следующий вошедший на общем
+  // компьютере иначе увидел бы чужую смену и чужой остаток в ящике.
+  cashRegisterProvider,
+  cashAvailabilityProvider,
+  currentCashSummaryProvider,
+  shiftLinkedDocsProvider,
+  todayRefundDocsProvider,
+  todayAdjustmentsProvider,
+  todayInvoicesProvider,
 ];
 
 /// Сбрасывает все привязанные к клинике провайдеры.

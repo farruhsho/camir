@@ -15,6 +15,11 @@ import 'payment.dart';
 /// физически не вынимает деньги из ящика — он уменьшает прибыль, но не остаток.
 /// Раньше из кассы вычиталась вся сумма независимо от способа, и сверка смены
 /// не сходилась на величину безналичных расходов.
+///
+/// ОШИБОЧНЫЙ РАСХОД гасится, а не удаляется и не правится ([voided] + причина,
+/// право `cash.adjust`). До гашения исправить ошибку было нечем вообще: расход,
+/// введённый дважды, навсегда занижал остаток смены. Погашенный расход остаётся
+/// видимым (перечёркнутым), но выбывает из всех расчётов — см. [counts].
 class CashExpense {
   const CashExpense({
     required this.id,
@@ -26,6 +31,13 @@ class CashExpense {
     this.shiftId,
     this.createdBy,
     this.createdAt,
+    this.clinicId,
+    this.payrollRunId,
+    this.overrideReason,
+    this.voided = false,
+    this.voidReason,
+    this.voidedBy,
+    this.voidedAt,
   });
 
   final String id;
@@ -53,8 +65,36 @@ class CashExpense {
   final String? createdBy;
   final DateTime? createdAt;
 
+  /// Клиника документа — для разреза «по клиникам».
+  final String? clinicId;
+
+  /// Начисление процента (`payroll_runs/{id}`), выплатой которого стал расход.
+  final String? payrollRunId;
+
+  /// Причина проведения расхода БЕЗ открытой смены (`override_reason`, право
+  /// `cash.override`). Поле писалось и раньше (`CashLock.toFields`), но модель
+  /// его не читала: расход-исключение в отчётах выглядел обычным, фильтр
+  /// «Без смены (исключение)» его не находил, а PLAN §2.8 требует помечать
+  /// такие операции в отчётах.
+  final String? overrideReason;
+
+  /// Расход проведён вне смены по исключению.
+  bool get isOverride => overrideReason != null;
+
+  /// Расход погашен (сторно). Остаётся в списках, но не в суммах.
+  final bool voided;
+  final String? voidReason;
+  final String? voidedBy;
+  final DateTime? voidedAt;
+
   /// Расход оплачен наличными — только такой уменьшает остаток в ящике.
   bool get isCash => method == kPayCash;
+
+  /// Участвует ли расход в расчётах: погашенный — нет.
+  bool get counts => !voided;
+
+  /// Сумма по способам — в той же форме, что у платежей и возвратов.
+  MethodAmounts get amounts => MethodAmounts.single(method, amount);
 
   factory CashExpense.fromMap(Map<String, dynamic> map) {
     DateTime? ts(dynamic v) {
@@ -78,6 +118,29 @@ class CashExpense {
       shiftId: str(map['shift_id']),
       createdBy: str(map['created_by']),
       createdAt: ts(map['created_at']),
+      clinicId: str(map['clinic_id']),
+      payrollRunId: str(map['payroll_run_id']),
+      overrideReason: str(map['override_reason']),
+      voided: map['voided'] == true,
+      voidReason: str(map['void_reason']),
+      voidedBy: str(map['voided_by']),
+      voidedAt: ts(map['voided_at']),
     );
   }
+}
+
+/// Минимальная длина причины гашения расхода или изъятия.
+///
+/// Та же планка, что у корректировок кассы (`cash_adjustments`): «ошибка» в
+/// одно слово ничего не объясняет тому, кто будет сверять смену через месяц.
+const int kVoidReasonMinLength = 10;
+
+/// Проверка причины гашения: `null` — годится, иначе текст ошибки.
+String? validateVoidReason(String? reason) {
+  final text = (reason ?? '').trim();
+  if (text.length < kVoidReasonMinLength) {
+    return 'Укажите причину сторно (не короче $kVoidReasonMinLength '
+        'символов) — она остаётся в документе и в журнале.';
+  }
+  return null;
 }

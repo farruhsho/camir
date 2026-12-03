@@ -6,6 +6,7 @@ import '../core/auth/clinic_scope.dart';
 import '../core/auth/clinic_types.dart';
 import '../core/auth/module_access.dart';
 import '../core/theme/theme_controller.dart';
+import '../core/update/new_version_banner.dart';
 import '../core/utils/day_rollover.dart';
 import '../features/auth/application/auth_controller.dart';
 import 'router.dart';
@@ -75,8 +76,12 @@ class CadmirApp extends ConsumerWidget {
       // Сторож смены суток оборачивает ВСЁ приложение, а не отдельный экран:
       // дневные подписки живут дольше любого экрана, и следить за датой должен
       // тот, кто живёт столько же (см. DayRolloverGuard).
-      builder: (context, child) =>
-          DayRolloverGuard(child: child ?? const SizedBox.shrink()),
+      // Полоса «Вышла новая версия» — там же, над навигатором: она видна на
+      // экране входа и на любом экране после него, и вход/выход её не
+      // сбрасывает (см. NewVersionBanner).
+      builder: (context, child) => DayRolloverGuard(
+        child: NewVersionBanner(child: child ?? const SizedBox.shrink()),
+      ),
     );
   }
 }

@@ -2,6 +2,23 @@ import 'package:flutter/material.dart';
 
 import '../theme/app_colors.dart';
 
+/// Подсказка под полем причины: сколько ещё не хватает до [minLength]
+/// символов. Длина — по `trim()`, как в правилах Firestore: «          » из
+/// пробелов причиной не считается. `null` — причина достаточной длины
+/// (или порог не задан).
+String? reasonLengthHint(String text, int minLength) {
+  if (minLength <= 1) return null;
+  final n = text.trim().length;
+  if (n >= minLength) return null;
+  return 'Не короче $minLength символов (сейчас $n)';
+}
+
+/// Причина годится: не пустая и не короче [minLength] символов по `trim()`.
+bool reasonIsEnough(String text, int minLength) {
+  final n = text.trim().length;
+  return n > 0 && n >= minLength;
+}
+
 /// Диалог необратимого действия, требующий ПРИЧИНУ.
 ///
 /// Появился потому, что такой диалог понадобился в третий раз: скрыть
@@ -14,6 +31,13 @@ import '../theme/app_colors.dart';
 /// никогда: кнопка подтверждения неактивна, пока поле пустое, — иначе
 /// «обязательная причина» проверялась бы только правилами Firestore, и человек
 /// узнавал бы о требовании из отказа сервера.
+///
+/// [minLength] — нижний порог длины причины (по `trim()`), если его требуют
+/// правила: аннулирование счёта, списание долга, сторно (3 или 10 символов).
+/// Раньше диалог проверял только «не пусто», и причину «ош» сервер отклонял
+/// уже после нажатия — с текстом «недостаточно прав». Теперь под полем
+/// написано «не короче N символов (сейчас M)», а кнопка неактивна, пока
+/// причина короче.
 Future<String?> askReason(
   BuildContext context, {
   required String title,
@@ -22,12 +46,67 @@ Future<String?> askReason(
   String hint = 'заведено по ошибке, дубликат…',
   String confirmText = 'Подтвердить',
   int maxLength = 160,
+  int minLength = 1,
 }) async {
-  final controller = TextEditingController();
   final reason = await showDialog<String>(
     context: context,
-    builder: (ctx) => AlertDialog(
-      title: Text(title),
+    builder: (_) => _ReasonDialog(
+      title: title,
+      message: message,
+      label: label,
+      hint: hint,
+      confirmText: confirmText,
+      maxLength: maxLength,
+      minLength: minLength,
+    ),
+  );
+  final trimmed = reason?.trim();
+  if (trimmed == null || !reasonIsEnough(trimmed, minLength)) return null;
+  return trimmed;
+}
+
+/// Окно причины. Поле живёт в состоянии окна и освобождается вместе с ним:
+/// раньше контроллер освобождался сразу после `showDialog`, пока окно ещё
+/// доигрывало анимацию закрытия, и перестроение поля на последнем кадре
+/// падало «controller was used after being disposed».
+class _ReasonDialog extends StatefulWidget {
+  const _ReasonDialog({
+    required this.title,
+    required this.message,
+    required this.label,
+    required this.hint,
+    required this.confirmText,
+    required this.maxLength,
+    required this.minLength,
+  });
+
+  final String title;
+  final String message;
+  final String label;
+  final String hint;
+  final String confirmText;
+  final int maxLength;
+  final int minLength;
+
+  @override
+  State<_ReasonDialog> createState() => _ReasonDialogState();
+}
+
+class _ReasonDialogState extends State<_ReasonDialog> {
+  final _controller = TextEditingController();
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final text = _controller.text;
+    final enough = reasonIsEnough(text, widget.minLength);
+    return AlertDialog(
+      title: Text(widget.title),
       content: SizedBox(
         width: 420,
         child: Column(
@@ -35,17 +114,22 @@ Future<String?> askReason(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Text(
-              message,
+              widget.message,
               style: const TextStyle(fontSize: 13, color: AppColors.sub),
             ),
             const SizedBox(height: 12),
             TextField(
-              controller: controller,
+              key: const Key('reason-dialog-field'),
+              controller: _controller,
               autofocus: true,
-              maxLength: maxLength,
+              maxLength: widget.maxLength,
+              // Подсказка о длине и кнопка следят за полем.
+              onChanged: (_) => setState(() {}),
               decoration: InputDecoration(
-                labelText: label,
-                hintText: hint,
+                labelText: widget.label,
+                hintText: widget.hint,
+                helperText: reasonLengthHint(text, widget.minLength),
+                helperStyle: const TextStyle(color: AppColors.amber),
                 isDense: true,
               ),
             ),
@@ -54,23 +138,18 @@ Future<String?> askReason(
       ),
       actions: [
         TextButton(
-          onPressed: () => Navigator.of(ctx).pop(),
+          onPressed: () => Navigator.of(context).pop(),
           child: const Text('Отмена'),
         ),
-        // Кнопка следит за полем: без причины подтвердить нельзя.
-        ValueListenableBuilder<TextEditingValue>(
-          valueListenable: controller,
-          builder: (_, value, _) => FilledButton(
-            onPressed: value.text.trim().isEmpty
-                ? null
-                : () => Navigator.of(ctx).pop(value.text.trim()),
-            child: Text(confirmText),
-          ),
+        // Без причины нужной длины подтвердить нельзя.
+        FilledButton(
+          key: const Key('reason-dialog-confirm'),
+          onPressed: enough
+              ? () => Navigator.of(context).pop(text.trim())
+              : null,
+          child: Text(widget.confirmText),
         ),
       ],
-    ),
-  );
-  controller.dispose();
-  final trimmed = reason?.trim();
-  return (trimmed == null || trimmed.isEmpty) ? null : trimmed;
+    );
+  }
 }

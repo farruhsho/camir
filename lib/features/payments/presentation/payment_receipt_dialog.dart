@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
 import '../../../core/utils/formatters.dart';
+import '../../../core/utils/server_ack.dart';
 import '../data/payments_repository.dart';
 import '../domain/fiscal.dart';
 import '../domain/payment.dart';
@@ -26,7 +27,7 @@ Future<void> showPaymentReceipt(BuildContext context, Payment p) {
 /// только «Готово», и номер переносили отдельно: найти платёж в списке, «Чек
 /// ККМ», набрать, мышкой «Привязать» — 9–11 нажатий на каждую оплату картой.
 /// Пустое поле ничего не блокирует: ККМ ломается, и «Позже» оставляет платёж
-/// в списке с пометкой «нужен чек», как и раньше.
+/// в списке с пометкой «без чека ККМ», как и раньше.
 class _PaymentReceiptDialog extends ConsumerStatefulWidget {
   const _PaymentReceiptDialog({required this.payment});
 
@@ -67,12 +68,31 @@ class _PaymentReceiptDialogState extends ConsumerState<_PaymentReceiptDialog> {
           .attachFiscalNumber(widget.payment.id, n);
       messenger.showSnackBar(SnackBar(content: Text('Чек № $n привязан')));
       if (mounted) Navigator.pop(context);
+    } on WriteNotConfirmed {
+      // Связь пропала между проверкой и записью: номер уже в очереди и уйдёт
+      // сам. Окно закрываем — держать его открытым незачем, а повторный ввод
+      // упёрся бы в «у платежа уже есть чек». Раньше запись без связи ждала
+      // сервер без конца: крутилка, обе кнопки неактивны, ни слова о связи,
+      // а в регистратуре — вся очередь без «Оплатить».
+      messenger.showSnackBar(
+        const SnackBar(
+          content: Text(kFiscalQueuedMessage),
+          duration: Duration(seconds: 8),
+        ),
+      );
+      if (mounted) Navigator.pop(context);
     } catch (e) {
       // Окно НЕ закрываем: набранный номер остаётся в поле, и после сбоя
       // связи его можно отправить ещё раз, а не вспоминать заново.
+      // Текст «нет связи» — для ЭТОГО окна: здесь есть «Позже».
       messenger.showSnackBar(
         SnackBar(
-          content: Text(friendlyError(e)),
+          content: Text(
+            fiscalAttachErrorText(
+              friendlyError(e),
+              FiscalAttachPlace.receiptWindow,
+            ),
+          ),
           backgroundColor: AppColors.red,
         ),
       );

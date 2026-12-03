@@ -28,6 +28,8 @@ const Map<String, String> kRoleChoices = <String, String>{
   roleNurse: roleNurse,
   roleStorekeeper: roleStorekeeper,
   roleReception: roleReception,
+  roleAdministrator: roleAdministrator,
+  roleChiefAccountant: roleChiefAccountant,
   roleDirector: roleDirector,
   roleSuperadmin: roleSuperadmin,
 };
@@ -66,6 +68,14 @@ const Map<String, String> kPermissionLabels = <String, String>{
   'services.manage': 'Услуги: управление',
   'audit.read': 'Журнал: просмотр',
   'catalog.manage': 'Справочники: правка',
+  // Подписи финансовых прав говорят, ЧТО человек сможет сделать с деньгами:
+  // владелец выдаёт их точечно и должен понимать цену галочки.
+  'finance.view': 'Финансы: обзор, аналитика и отчёты',
+  'finance.export': 'Финансы: выгрузка в Excel и PDF',
+  'cash.adjust': 'Касса: корректировки остатка и сторно',
+  'cash.override': 'Касса: оплата и возврат без открытой смены (с причиной)',
+  'payroll.manage': 'Выработка: начисление и выплата процента',
+  'kkm.manage': 'ККМ: фискальные смены и Z-отчёты',
 };
 
 /// Плитка сотрудника со всеми действиями владельца («Сменить роль», «Права»,

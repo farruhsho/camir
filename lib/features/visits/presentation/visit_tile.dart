@@ -121,12 +121,21 @@ class VisitTile extends StatelessWidget {
           DetailRow('Цена', formatMoney(v.servicePrice.toString())),
         if (v.note != null)
           DetailRow('Заметка (консультация регистратуры)', v.note!),
+        // Платный приём, записанный при закрытой кассе по праву
+        // cash.override: причина видна прямо в приёме, а не только в
+        // журнале — по ней разбирают, почему пациента записали, когда
+        // принять оплату было некому.
+        if (v.overrideReason != null)
+          DetailRow('Записан при закрытой кассе', v.overrideReason!),
         DetailRow.section('Время'),
         DetailRow('Зарегистрирован', _fmtTs(v.createdAt)),
         DetailRow('Оплачен', _fmtTs(v.paidAt)),
         DetailRow('Завершён', _fmtTs(v.doneAt)),
         DetailRow.section('Служебное'),
         DetailRow('ID приёма', v.id),
+        // Платёж, которым оплачен приём (ставится тем же пакетом, что и
+        // платёж): по нему находят чек в кассе и в расшифровке «Финансов».
+        if (v.paymentId != null) DetailRow('ID платежа', v.paymentId!),
       ],
     );
   }

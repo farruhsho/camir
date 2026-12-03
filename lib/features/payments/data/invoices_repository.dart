@@ -1,18 +1,26 @@
+import 'dart:async';
+
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/utils/error_reporter.dart';
 import '../../../core/utils/server_ack.dart';
 import '../../../core/auth/clinic_scope.dart';
 import '../../audit/data/audit_repository.dart';
 import '../domain/invoice.dart';
 import '../domain/payment.dart';
+import 'cash_docs.dart';
+import 'cash_register_repository.dart';
 import 'payments_repository.dart';
 import '../../../core/constants/period_scan.dart';
 import '../../../core/utils/date_range.dart';
 
 final invoicesRepositoryProvider = Provider<InvoicesRepository>(
-  (ref) => InvoicesRepository(FirebaseFirestore.instance),
+  (ref) => InvoicesRepository(
+    FirebaseFirestore.instance,
+    registers: ref.watch(cashRegisterRepositoryProvider),
+  ),
 );
 
 /// Незакрытые счета вместе с остатками — экран задолженностей.
@@ -56,15 +64,22 @@ class DebtsReport {
 /// и выразить долг через платёж значило бы либо записать в кассу деньги,
 /// которых в ящике нет, либо потерять факт оказания услуги.
 class InvoicesRepository {
-  InvoicesRepository(this._db);
+  InvoicesRepository(this._db, {CashRegisterRepository? registers})
+    : _registers = registers ?? CashRegisterRepository(_db);
 
   final FirebaseFirestore _db;
+  final CashRegisterRepository _registers;
 
   CollectionReference<Map<String, dynamic>> get _col =>
       _db.collection('invoices');
 
   /// Выставляет счёт. Оплата проводится отдельно — счёт сам по себе денег в
   /// кассу не приносит и в выручку не попадает.
+  ///
+  /// Счёт с ценой выставляется только при открытой смене кассы — по тем же
+  /// правилам, что платёж (`register_id` + `shift_id`), либо как исключение
+  /// [overrideReason] по праву `cash.override`. Иначе долг заводили бы в
+  /// обход кассы, и выручка по оказанию появлялась бы вне любой смены.
   Future<Invoice> create({
     String? patientId,
     required String patientName,
@@ -73,6 +88,7 @@ class InvoicesRepository {
     required List<PaymentItem> items,
     String? discountReason,
     String? note,
+    String? overrideReason,
   }) async {
     if (items.isEmpty) {
       throw const PaymentException('Счёт без услуг выставить нельзя.');
@@ -87,38 +103,104 @@ class InvoicesRepository {
     if (total <= 0) {
       throw const PaymentException('Сумма счёта должна быть больше нуля.');
     }
-
-    final uid = FirebaseAuth.instance.currentUser?.uid;
-    final name = patientName.trim().isEmpty ? 'Без карты' : patientName.trim();
-    final ref = await addConfirmed(_col, <String, dynamic>{
-      'clinic_id': ClinicScope.current,
-      'patient_id': ?patientId,
-      'patient_name': name,
-      'mrn': ?mrn,
-      'visit_id': ?visitId,
-      'items': items.map((i) => i.toMap()).toList(),
+    final clinic = ClinicScope.current;
+    if (clinic == null || clinic.isEmpty) {
+      throw const PaymentException('Клиника не выбрана — войдите заново.');
+    }
+    final lock = await _registers.lockForMoney(overrideReason: overrideReason);
+    final doc = buildInvoiceDoc(
+      clinicId: clinic,
+      patientId: patientId,
+      patientName: patientName,
+      mrn: mrn,
+      visitId: visitId,
+      items: items,
+      discountReason: discountReason,
+      note: note,
+      day: PaymentsRepository.todayIso(),
+      lock: lock,
+      createdBy: FirebaseAuth.instance.currentUser?.uid,
+      serverTime: FieldValue.serverTimestamp(),
+    );
+    final name = doc['patient_name'] as String;
+    final tail = lock.isOverride
+        ? ' · без смены (исключение): ${lock.overrideReason}'
+        : '';
+    final changes = <String, dynamic>{
       'total': total,
-      'gross_total': items.fold<num>(0, (s, i) => s + i.gross),
-      'status': kInvoiceOpen,
-      'day': PaymentsRepository.todayIso(),
-      'discount_reason': ?_trimmedOrNull(discountReason),
-      'note': ?_trimmedOrNull(note),
-      'created_by': uid,
-      'created_at': FieldValue.serverTimestamp(),
-    }, what: 'счёт');
+      if (lock.isOverride) 'override_reason': lock.overrideReason,
+    };
+    final DocumentReference<Map<String, dynamic>> ref;
+    try {
+      ref = await addConfirmed(
+        _col,
+        doc,
+        what: 'счёт',
+        // Счёт, ушедший в очередь без связи, сервер может отклонить ПОЗЖЕ —
+        // например, если смена тем временем закрылась на другом месте.
+        // РАНЬШЕ такой отказ проглатывался: документ молча исчезал из кэша,
+        // а пациент ушёл с «долгом», которого в учёте нет. Теперь отказ
+        // уходит в журнал ошибок и в журнал аудита — с суммой, чтобы
+        // руководитель увидел, какой долг надо выставить заново.
+        onRejected: (e) {
+          unawaited(
+            reportError(e, module: 'payments', operation: 'invoice_rejected'),
+          );
+          unawaited(
+            logAudit(
+              module: 'payments',
+              entity: 'invoice',
+              action: 'rejected',
+              summary:
+                  'Счёт НЕ принят сервером после восстановления связи: '
+                  '$name · $total — выставьте его заново$tail',
+              changes: changes,
+            ),
+          );
+        },
+      );
+    } on WriteNotConfirmed {
+      // Счёт в очереди и уйдёт сам — запись журнала должна уйти следом, как
+      // у изъятия и платежа. Раньше исключение пролетало мимо logAudit, и
+      // выставленный без связи счёт не оставлял в журнале ни следа.
+      unawaited(
+        logAudit(
+          module: 'payments',
+          entity: 'invoice',
+          action: lock.isOverride ? 'override' : 'create',
+          summary:
+              'Выставлен счёт (без связи, ожидает отправки): $name · $total'
+              '$tail',
+          changes: changes,
+        ),
+      );
+      rethrow;
+    }
     // Счёт — обязательство пациента; неподтверждённый счёт нельзя выдавать
     // за выставленный, иначе долг разойдётся с тем, что видит пациент.
     await logAudit(
       module: 'payments',
       entity: 'invoice',
       entityId: ref.id,
-      action: 'create',
-      summary: 'Выставлен счёт: $name · $total',
-      changes: <String, dynamic>{'total': total},
+      action: lock.isOverride ? 'override' : 'create',
+      summary: 'Выставлен счёт: $name · $total$tail',
+      changes: changes,
     );
-    final doc = await ref.get();
-    return Invoice.fromMap({...?doc.data(), 'id': doc.id});
+    final saved = await ref.get();
+    return Invoice.fromMap({...?saved.data(), 'id': saved.id});
   }
+
+  /// Счета, выставленные СЕГОДНЯ (по `day`) — «выдано в долг» в сводке
+  /// смены. Два равенства — составной индекс не нужен.
+  Stream<List<Invoice>> watchToday() => _col
+      .where('clinic_id', isEqualTo: ClinicScope.current)
+      .where('day', isEqualTo: PaymentsRepository.todayIso())
+      .snapshots()
+      .map(
+        (snap) => snap.docs
+            .map((d) => Invoice.fromMap({...d.data(), 'id': d.id}))
+            .toList(),
+      );
 
   /// Незакрытые счета с остатками, самые старые сверху.
   ///
@@ -169,11 +251,24 @@ class InvoicesRepository {
         .orderBy('refund_day', descending: true)
         .limit(fetch)
         .get();
-    final snaps = await Future.wait([openFuture, refundFuture]);
+    // Частичные возвраты НОВОЙ схемы `refund_day` на платеже не ставят:
+    // платёж остаётся «оплачен», а долг по счёту частично возвращается.
+    // Их видно только по документам возврата — без этой выборки такой долг
+    // не появлялся бы в списке вовсе.
+    final partialFuture = _db
+        .collection('payment_refunds')
+        .where('clinic_id', isEqualTo: ClinicScope.current)
+        .orderBy('refund_day', descending: true)
+        .limit(fetch)
+        .get();
+    final snaps = await Future.wait([openFuture, refundFuture, partialFuture]);
     final openSnap = snaps[0];
     final refundSnap = snaps[1];
+    final partialSnap = snaps[2];
     var fromCache =
-        openSnap.metadata.isFromCache || refundSnap.metadata.isFromCache;
+        openSnap.metadata.isFromCache ||
+        refundSnap.metadata.isFromCache ||
+        partialSnap.metadata.isFromCache;
 
     final invoices = <Invoice>[
       for (final d in openSnap.docs) Invoice.fromMap({...d.data(), 'id': d.id}),
@@ -183,6 +278,21 @@ class InvoicesRepository {
     for (final d in refundSnap.docs) {
       final id = d.data()['invoice_id']?.toString() ?? '';
       // Возврат платежа без счёта долга не создаёт: оплата была сразу.
+      if (id.isNotEmpty && !known.contains(id)) refundedInvoiceIds.add(id);
+    }
+    // Платежи частичных возвратов — по одному чтению: возвраты редки. Счёт
+    // берём из самого платежа (в документе возврата его нет).
+    final partialPaymentIds = <String>{
+      for (final d in partialSnap.docs)
+        if ((d.data()['payment_id']?.toString() ?? '').isNotEmpty)
+          d.data()['payment_id'].toString(),
+    };
+    final partialPayments = await Future.wait(
+      partialPaymentIds.map((id) => _db.collection('payments').doc(id).get()),
+    );
+    for (final d in partialPayments) {
+      if (d.metadata.isFromCache) fromCache = true;
+      final id = d.data()?['invoice_id']?.toString() ?? '';
       if (id.isNotEmpty && !known.contains(id)) refundedInvoiceIds.add(id);
     }
     // Счета, по которым был возврат, — по одному чтению на счёт: возвраты по
@@ -204,7 +314,9 @@ class InvoicesRepository {
     DebtsReport report(List<InvoiceBalance> items) => DebtsReport(
       items: items,
       openTruncated: openSnap.docs.length > kPeriodScanCeiling,
-      refundsTruncated: refundSnap.docs.length > kPeriodScanCeiling,
+      refundsTruncated:
+          refundSnap.docs.length > kPeriodScanCeiling ||
+          partialSnap.docs.length > kPeriodScanCeiling,
       fromCache: fromCache,
     );
     if (invoices.isEmpty) return report(const <InvoiceBalance>[]);
@@ -267,50 +379,29 @@ class InvoicesRepository {
     return out;
   }
 
-  /// Закрывает счёт, когда он оплачен целиком.
-  ///
-  /// Вызывается ПОСЛЕ проведения платежа: пока деньги не в кассе, счёт закрывать
-  /// нельзя. Если остаток ещё есть, метод ничего не делает — это нормальный
-  /// ход частичной оплаты, а не ошибка.
-  Future<void> settleIfPaid(String invoiceId) async {
-    final balance = await balanceOf(invoiceId);
-    if (!balance.isSettled || !balance.invoice.isOpen) return;
-    await _col.doc(invoiceId).update(<String, dynamic>{
-      'status': kInvoicePaid,
-      'settled_at': FieldValue.serverTimestamp(),
-      'settled_by': FirebaseAuth.instance.currentUser?.uid,
-    });
-    await logAudit(
-      module: 'payments',
-      entity: 'invoice',
-      entityId: invoiceId,
-      action: 'status_change',
-      summary: 'Счёт оплачен полностью',
-    );
-  }
+  // РАНЬШЕ здесь был settleIfPaid: закрывал «оплаченный по арифметике»
+  // счёт ПОСЛЕДНИМ проведённым платежом по нему. Ни один экран его не
+  // вызывал, а правила теперь закрывают счёт только тем же пакетом, что и
+  // платёж, доведший paid_amount до итога (решение D-3), — метод убран,
+  // чтобы его не «оживили» как обход.
 
   /// Аннулирует счёт. Причина обязательна: счёт — обязательство пациента, и
   /// снять его молча нельзя.
+  ///
+  /// Аннулировать можно только счёт, по которому НИЧЕГО не принято (так же
+  /// проверяют правила по `paid_amount`). Частично оплаченный счёт закрывают
+  /// приёмом остатка; если услугу не оказали — сначала возвращают принятое.
   Future<void> cancel(String invoiceId, {required String reason}) async {
-    final r = reason.trim();
-    if (r.length < 3) {
-      throw const PaymentException('Укажите причину аннулирования счёта.');
-    }
+    final update = buildInvoiceCancelUpdate(
+      reason: reason,
+      by: FirebaseAuth.instance.currentUser?.uid,
+      serverTime: FieldValue.serverTimestamp(),
+    );
+    final r = update['cancel_reason'] as String;
     final balance = await balanceOf(invoiceId);
-    // По оплаченному хотя бы частично счёту нужен возврат, а не аннулирование:
-    // иначе деньги остались бы в кассе без основания.
-    if (!balance.untouched) {
-      throw const PaymentException(
-        'По счёту уже есть оплаты. Сначала оформите возврат, потом '
-        'аннулируйте счёт.',
-      );
-    }
-    await _col.doc(invoiceId).update(<String, dynamic>{
-      'status': kInvoiceCancelled,
-      'cancel_reason': r,
-      'cancelled_at': FieldValue.serverTimestamp(),
-      'cancelled_by': FirebaseAuth.instance.currentUser?.uid,
-    });
+    final block = invoiceCancelBlock(balance);
+    if (block != null) throw PaymentException(block);
+    await updateConfirmed(_col.doc(invoiceId), update, what: 'аннулирование');
     await logAudit(
       module: 'payments',
       entity: 'invoice',
@@ -349,10 +440,5 @@ class InvoicesRepository {
       );
     }
     return out;
-  }
-
-  static String? _trimmedOrNull(String? v) {
-    final t = v?.trim();
-    return (t == null || t.isEmpty) ? null : t;
   }
 }

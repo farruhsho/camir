@@ -137,3 +137,7 @@ test/rules/node_modules/
 test/rules/package-lock.json
 firebase-debug.log
 firestore-debug.log
+
+# Локальное состояние netlify CLI (привязка папки к сайту, кэш выкатки).
+# deploy.sh задаёт сайт явно (--site), привязка в репозитории не нужна.
+.netlify/

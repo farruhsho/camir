@@ -2,6 +2,27 @@ import 'package:cadmir/core/auth/role_catalog.dart';
 import 'package:cadmir/features/staff/presentation/staff_tile.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+/// Права, которыми видны или двигаются деньги клиники: касса, долги,
+/// выработка, дашборд и отчёты с выручкой, финансовая аналитика.
+const Set<String> _moneyPermissions = <String>{
+  'payments.read',
+  'payments.create',
+  'payments.refund',
+  'payments.discount',
+  'dashboard.view',
+  'reports.view',
+  ...kFinancePermissions,
+};
+
+/// Права ввода и правки медицинских записей.
+const Set<String> _medicalWrite = <String>{
+  'analyses.write',
+  'fibroscan.write',
+  'encounters.write',
+  'orders.write',
+  'catalog.manage',
+};
+
 void main() {
   group('Каталог ролей', () {
     test('мастер-список прав = объединение всех ролей', () {
@@ -16,6 +37,26 @@ void main() {
       );
     });
 
+    test('у каждой роли права только из каталога и без повторов', () {
+      // Опечатка в коде права («payments.crete») не ловится ничем, кроме
+      // этого: правила такого кода не знают и молча отказывают, а экран
+      // показывает кнопку — сотрудник читает «Недостаточно прав».
+      for (final entry in kRolePermissions.entries) {
+        for (final p in entry.value) {
+          expect(
+            kAssignablePermissions,
+            contains(p),
+            reason: 'роль ${entry.key}: права $p нет в kAssignablePermissions',
+          );
+        }
+        expect(
+          entry.value.length,
+          entry.value.toSet().length,
+          reason: 'роль ${entry.key}: повтор права',
+        );
+      }
+    });
+
     test('у каждого назначаемого права есть русская подпись', () {
       for (final code in kAssignablePermissions) {
         expect(
@@ -26,11 +67,29 @@ void main() {
       }
     });
 
+    test('финансовые права — в мастер-списке и подписаны', () {
+      expect(kFinancePermissions.toSet(), <String>{
+        'finance.view',
+        'finance.export',
+        'cash.adjust',
+        'cash.override',
+        'payroll.manage',
+        'kkm.manage',
+      });
+      for (final p in kFinancePermissions) {
+        expect(kAssignablePermissions, contains(p), reason: p);
+        expect(kPermissionLabels[p], isNotNull, reason: p);
+      }
+    });
+
     test('каждая роль из kCadmirRoles есть в выпадашке и в правах', () {
       for (final role in kCadmirRoles) {
         expect(kRolePermissions.containsKey(role), isTrue, reason: role);
         expect(kRoleChoices.containsKey(role), isTrue, reason: role);
       }
+      // И обратно: роль в карте прав, которой нет в списке ролей, нельзя
+      // назначить — её права мертвы.
+      expect(kRolePermissions.keys.toSet(), kCadmirRoles.toSet());
     });
 
     test('staff.manage не входит ни в одну роль', () {
@@ -44,18 +103,46 @@ void main() {
     });
   });
 
-  group('Роль «Директор» — управленческий доступ без права ввода', () {
+  group('Роль «Директор» — владелец клиники', () {
     late final List<String> perms = permissionsForRole(roleDirector);
 
-    test('видит дашборд и журнал аудита', () {
+    test('видит дашборд, журнал аудита и финансы', () {
       expect(perms, contains('dashboard.view'));
       expect(perms, contains('audit.read'));
+      expect(perms, contains('finance.view'));
+      expect(perms, contains('finance.export'));
     });
 
-    test('не проводит деньги и не правит медзаписи и справочники', () {
-      for (final forbidden in <String>[
+    test('выплаты процента — правом payroll.manage, а не дашбордом', () {
+      // Раньше выплату директору давал `dashboard.view`: право с именем
+      // «просмотр» означало запись денег.
+      expect(perms, contains('payroll.manage'));
+    });
+
+    test('ведёт управленческие финансовые операции', () {
+      for (final p in <String>['cash.adjust', 'cash.override', 'kkm.manage']) {
+        expect(perms, contains(p), reason: p);
+      }
+    });
+
+    test('владелец ведёт и кассу: оплата, возврат, скидка (решение D-1)', () {
+      // РАНЬШЕ здесь стоял запрет: «не стоит за кассой». Из-за него
+      // cash.override у директора работал только на выплате процента —
+      // принять оплату или оформить возврат при закрытой кассе он не мог,
+      // хотя именно ради таких случаев исключение ему и выдано. Владелец
+      // клиники распоряжается финансами целиком.
+      for (final p in <String>[
+        'payments.read',
         'payments.create',
         'payments.refund',
+        'payments.discount',
+      ]) {
+        expect(perms, contains(p), reason: p);
+      }
+    });
+
+    test('не правит медзаписи, справочники и стойку', () {
+      for (final forbidden in <String>[
         'analyses.write',
         'fibroscan.write',
         'catalog.manage',
@@ -71,21 +158,231 @@ void main() {
       }
     });
 
-    test('все права директора — только на чтение', () {
+    test('пишет только управленческие финансовые операции', () {
+      // Честная замена прежнего «все права директора — только на чтение»:
+      // тот тест проверял окончание имени права и зеленел, пока
+      // `dashboard.view` открывал директору выплаты. Здесь — явный перечень
+      // того, что директор МЕНЯЕТ; новое право записи у директора должно
+      // появиться в нём осознанно.
+      const managementWrites = <String>{
+        'finance.export',
+        'cash.adjust',
+        'cash.override',
+        'payroll.manage',
+        'kkm.manage',
+        // Касса владельца (решение D-1).
+        'payments.create',
+        'payments.refund',
+        'payments.discount',
+      };
       for (final p in perms) {
-        // `.read` — чтение коллекции, `.view` — доступ к экрану, который сам
-        // ничего не пишет (дашборд, recall-лист). Всё остальное директору не
-        // положено: он смотрит цифры, а не вводит данные.
         expect(
-          p.endsWith('.read') || p.endsWith('.view'),
+          p.endsWith('.read') ||
+              p.endsWith('.view') ||
+              managementWrites.contains(p),
           isTrue,
-          reason: 'право $p не является правом чтения',
+          reason: 'право $p — запись вне перечня управленческих операций',
         );
       }
     });
 
     test('не является супер-админской ролью', () {
       expect(isSuperRole(roleDirector), isFalse);
+    });
+  });
+
+  group('Роль «Главный бухгалтер»', () {
+    late final List<String> perms = permissionsForRole(roleChiefAccountant);
+
+    test('обзор, отчёты, выгрузки, журнал, корректировки, выплаты, ККМ', () {
+      for (final p in <String>[
+        'finance.view',
+        'finance.export',
+        'reports.view',
+        'audit.read',
+        'payments.read',
+        'cash.adjust',
+        'payroll.manage',
+        'kkm.manage',
+      ]) {
+        expect(perms, contains(p), reason: p);
+      }
+    });
+
+    test('не принимает деньги и не обходит замок смены', () {
+      // Кто исправляет остаток, тот сам в кассу не приносит: иначе
+      // корректировка — способ скрыть свою недостачу.
+      for (final p in <String>[
+        'payments.create',
+        'payments.refund',
+        'payments.discount',
+        'cash.override',
+      ]) {
+        expect(perms, isNot(contains(p)), reason: p);
+      }
+    });
+
+    test('не вводит медданные и не заводит пациентов', () {
+      for (final p in <String>[
+        ..._medicalWrite,
+        'patients.create',
+        'patients.update',
+        'visits.create',
+        'visits.update',
+        'inventory.manage',
+        'inventory.write_off',
+        'services.manage',
+      ]) {
+        expect(perms, isNot(contains(p)), reason: p);
+      }
+    });
+
+    test('без дашборда: его медицинские секции бухгалтеру закрыты', () {
+      expect(perms, isNot(contains('dashboard.view')));
+    });
+
+    test('не является супер-админской ролью', () {
+      expect(isSuperRole(roleChiefAccountant), isFalse);
+    });
+  });
+
+  group('Роль «Администратор»', () {
+    late final List<String> perms = permissionsForRole(roleAdministrator);
+
+    test('касса, исключение «без смены», приём, ККМ, отчёты кассы', () {
+      for (final p in <String>[
+        'payments.read',
+        'payments.create',
+        'payments.refund',
+        'cash.override',
+        'kkm.manage',
+        'reports.view',
+        'visits.create',
+        'visits.read',
+        'visits.update',
+        'patients.read',
+        'patients.create',
+        'patients.update',
+      ]) {
+        expect(perms, contains(p), reason: p);
+      }
+    });
+
+    test('умеет всё, что регистратор и кассир', () {
+      // Старший фронт-офиса подменяет любого из них — иначе в день, когда
+      // кассира нет, оплату приёма проводить некому.
+      expect(perms, containsAll(permissionsForRole(roleRegistrar)));
+      expect(perms, containsAll(permissionsForRole(roleCashier)));
+    });
+
+    test('не корректирует остаток, не выплачивает процент, без аналитики', () {
+      for (final p in <String>[
+        'cash.adjust',
+        'payroll.manage',
+        'finance.view',
+        'finance.export',
+        'dashboard.view',
+        'audit.read',
+        'services.manage',
+        'catalog.manage',
+      ]) {
+        expect(perms, isNot(contains(p)), reason: p);
+      }
+    });
+
+    test('не является супер-админской ролью', () {
+      // «Администратор клиники» в ClinicsRepository.createClinicAdmin — это
+      // Супер-админ; роль «Администратор» с ним не совпадает.
+      expect(isSuperRole(roleAdministrator), isFalse);
+    });
+  });
+
+  group('Финансы: разделение обязанностей', () {
+    test('принимает деньги и корректирует остаток сразу только владелец', () {
+      // Принявший деньги не исправляет итог своей же кассы — иначе
+      // корректировка становится способом скрыть свою недостачу. Исключение
+      // одно и осознанное: Директор — владелец клиники (решение D-1), ему
+      // финансы доступны целиком, и прятать недостачу ему не от кого.
+      // Супер-админ — вне каталога (флаг isSuperuser), его здесь нет.
+      final both = <String>{
+        for (final entry in kRolePermissions.entries)
+          if (entry.value.contains('payments.create') &&
+              entry.value.contains('cash.adjust'))
+            entry.key,
+      };
+      expect(both, <String>{roleDirector});
+    });
+
+    test('главный бухгалтер корректирует, но денег не принимает', () {
+      // Разделение обязанностей после D-1 держится на бухгалтере: он
+      // исправляет остаток кассы и потому сам в неё не приносит.
+      final acc = permissionsForRole(roleChiefAccountant);
+      expect(acc, contains('cash.adjust'));
+      for (final p in <String>[
+        'payments.create',
+        'payments.refund',
+        'payments.discount',
+        'cash.override',
+      ]) {
+        expect(acc, isNot(contains(p)), reason: p);
+      }
+    });
+
+    test('обходить замок смены могут только директор и администратор', () {
+      final holders = <String>{
+        for (final entry in kRolePermissions.entries)
+          if (entry.value.contains('cash.override')) entry.key,
+      };
+      expect(holders, <String>{roleDirector, roleAdministrator});
+    });
+
+    test('выплаты процента — директор и главный бухгалтер', () {
+      final holders = <String>{
+        for (final entry in kRolePermissions.entries)
+          if (entry.value.contains('payroll.manage')) entry.key,
+      };
+      expect(holders, <String>{roleDirector, roleChiefAccountant});
+    });
+
+    test('ККМ ведут те, кто стоит у кассы, и контроль', () {
+      for (final r in <String>[
+        roleCashier,
+        roleReception,
+        roleAdministrator,
+        roleChiefAccountant,
+        roleDirector,
+      ]) {
+        expect(permissionsForRole(r), contains('kkm.manage'), reason: r);
+      }
+    });
+
+    test('врач, лаборант, медсестра, кладовщик — без единого финансового '
+        'права', () {
+      for (final r in <String>[
+        roleDoctor,
+        roleLabTech,
+        roleNurse,
+        roleStorekeeper,
+      ]) {
+        final leaked = permissionsForRole(
+          r,
+        ).toSet().intersection(_moneyPermissions);
+        expect(leaked, isEmpty, reason: '$r: $leaked');
+      }
+    });
+
+    test('кассир и ресепшен — без аналитики, корректировок и выплат', () {
+      for (final r in <String>[roleCashier, roleReception]) {
+        for (final p in <String>[
+          'finance.view',
+          'finance.export',
+          'cash.adjust',
+          'cash.override',
+          'payroll.manage',
+        ]) {
+          expect(permissionsForRole(r), isNot(contains(p)), reason: '$r $p');
+        }
+      }
     });
   });
 

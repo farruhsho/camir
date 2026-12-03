@@ -213,8 +213,37 @@ void main() {
     expect(
       moduleGateProblems(
         spoil(
-          "&& hasPerm('dashboard.view')\n        && moduleOn('payroll')",
-          "&& hasPerm('dashboard.view')",
+          "&& hasPerm('payroll.manage')\n        && moduleOn('payroll')",
+          "&& hasPerm('payroll.manage')",
+        ),
+      ),
+      isNotEmpty,
+    );
+    // 6а) Новая денежная коллекция без модуля «Касса» в одном операторе:
+    //     возврат проходил бы у клиники, не купившей кассу.
+    expect(
+      moduleGateProblems(
+        spoil(
+          "&& hasPerm('payments.refund') && moduleOn('payments')\n"
+              '        && createSameClinic()\n'
+              '        && cashOpenOk(request.resource.data)\n'
+              '        && refundFitsPayment(',
+          "&& hasPerm('payments.refund')\n"
+              '        && createSameClinic()\n'
+              '        && cashOpenOk(request.resource.data)\n'
+              '        && refundFitsPayment(',
+        ),
+      ),
+      isNotEmpty,
+    );
+    // 6б) Замок кассы закрыт модулем «Касса» и при правке.
+    expect(
+      moduleGateProblems(
+        spoil(
+          "allow update: if (registerOpens(rid) || registerReleases())\n"
+              "        && hasPerm('payments.create') && moduleOn('payments')",
+          "allow update: if (registerOpens(rid) || registerReleases())\n"
+              "        && hasPerm('payments.create')",
         ),
       ),
       isNotEmpty,
@@ -463,6 +492,18 @@ const Map<String, String> _gatedAll = <String, String>{
   'cash_shifts': kModPayments,
   'cash_withdrawals': kModPayments,
   'cash_expenses': kModPayments,
+  // Касса и финансы (docs/finance/PLAN.md §2): замок смены, возвраты,
+  // внесения и корректировки, фискальные смены ККМ — всё это операции
+  // «Кассы». Модуль «Финансы и аналитика» (kModFinance) своих коллекций не
+  // имеет: это экран поверх этих данных, и закрывать их им значило бы
+  // отнять кассу у клиники, купившей кассу без аналитики.
+  'cash_registers': kModPayments,
+  'payment_refunds': kModPayments,
+  'cash_adjustments': kModPayments,
+  'kkm_shifts': kModPayments,
+  // Замок фискальной смены (одна открытая на кассу) — часть ККМ, то есть
+  // «Кассы»: пишется только пакетом с открытием и закрытием kkm_shifts.
+  'kkm_locks': kModPayments,
   'invoices': kModDebts,
   'payroll_runs': kModPayroll,
   'encounters': kModEncounters,

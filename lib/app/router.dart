@@ -19,6 +19,8 @@ import '../features/clinics/domain/clinic.dart';
 import '../features/clinics/presentation/clinic_suspended_screen.dart';
 import '../features/clinics/presentation/clinics_screen.dart';
 import '../features/dashboard/presentation/dashboard_screen.dart';
+import '../features/finance/presentation/finance_screen.dart';
+import '../features/finance/presentation/kkm/kkm_screen.dart';
 import '../features/fibroscan/presentation/fibroscan_screen.dart';
 import '../features/fibroscan_refs/presentation/fibroscan_refs_screen.dart';
 import '../features/inventory/presentation/inventory_screen.dart';
@@ -137,6 +139,20 @@ final routerProvider = Provider<GoRouter>((ref) {
             path: '/reports',
             builder: (_, _) => const ReportsScreen(),
           ),
+          // Финансы и аналитика (модуль finance, право finance.view): обзор,
+          // смены, ККМ и бухгалтерские отчёты за общий период.
+          GoRoute(
+            onExit: confirmLeave,
+            path: '/finance',
+            builder: (_, _) => const FinanceScreen(),
+          ),
+          // ККМ отдельным разделом — для кассира (kkm.manage без
+          // finance.view): фискальная смена живёт рядом с кассой.
+          GoRoute(
+            onExit: confirmLeave,
+            path: '/kkm',
+            builder: (_, _) => const KkmScreen(),
+          ),
           GoRoute(
             onExit: confirmLeave,
             path: '/orders',
@@ -222,9 +238,17 @@ final routerProvider = Provider<GoRouter>((ref) {
 /// ни одним экраном), и лаборант каждый день открывал бы пустой список.
 /// Когда врач начнёт назначать исследования из приёма, дом лаборанта —
 /// '/orders'.
-const Map<String, String> kRoleHome = <String, String>{
-  roleLabTech: '/analyses',
-  roleStorekeeper: '/inventory',
+///
+/// Главный бухгалтер — на «Финансы»: у него есть visits.read (дебиторка по
+/// приёмам), и по порядку меню он попадал бы в Регистратуру, где только
+/// смотрит очередь. Значение — СПИСОК предпочтений: у клиники «Финансы»
+/// могут быть выключены, и тогда дом — «Отчёты», затем «Касса». Маршрут
+/// берётся, только если он среди разрешённых, — поэтому выключенный модуль
+/// не даёт петли редиректа.
+const Map<String, List<String>> kRoleHome = <String, List<String>>{
+  roleLabTech: <String>['/analyses'],
+  roleStorekeeper: <String>['/inventory'],
+  roleChiefAccountant: <String>['/finance', '/reports', '/payments'],
 };
 
 /// Role-aware home: the first shell destination this user may see —
@@ -258,8 +282,9 @@ String? _roleHome(AuthUser? user, List<AppDestination> allowed) {
   if (user == null || user.isSuperuser || user.roles.isEmpty) return null;
   if (!user.roles.every(kRoleHome.containsKey)) return null;
   for (final role in user.roles) {
-    final route = kRoleHome[role]!;
-    if (allowed.any((d) => d.route == route)) return route;
+    for (final route in kRoleHome[role]!) {
+      if (allowed.any((d) => d.route == route)) return route;
+    }
   }
   return null;
 }

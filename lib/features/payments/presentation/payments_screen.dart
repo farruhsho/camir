@@ -7,14 +7,14 @@ import 'package:go_router/go_router.dart';
 
 import '../../../core/auth/clinic_types.dart';
 import '../../../core/auth/module_access.dart';
+import '../../../core/export/xlsx_export.dart';
 import '../../../core/pdf/pdf_brand.dart';
 import '../../../core/search/patient_search_index.dart' show normalizeForSearch;
-import '../../../core/export/xlsx_export.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
-import '../../../core/utils/server_ack.dart';
 import '../../../core/utils/formatters.dart';
 import '../../../core/utils/input_formatters.dart';
+import '../../../core/utils/server_ack.dart';
 import '../../../core/widgets/async_value_widget.dart';
 import '../../../core/widgets/confirm_dialog.dart';
 import '../../../core/widgets/detail_sheet.dart';
@@ -22,38 +22,39 @@ import '../../../core/widgets/koz_widgets.dart';
 import '../../../core/widgets/patient_search.dart';
 import '../../../core/widgets/pay_method_selector.dart';
 import '../../auth/application/auth_controller.dart';
+import '../../finance/domain/finance_ledger.dart';
+import '../../finance/domain/ledger_operation.dart';
+import '../../finance/domain/shift_report.dart';
 import '../../patients/data/patients_repository.dart';
 import '../../patients/domain/patient.dart';
-import '../data/cash_repository.dart';
+import '../../staff/data/staff_repository.dart';
+import '../../staff/domain/staff_member.dart';
+import '../application/cash_providers.dart';
+import '../data/cash_adjustments_repository.dart';
+import '../data/cash_register_repository.dart';
+import '../data/cash_repository.dart'
+    show cashRepositoryProvider, todayWithdrawalsProvider;
 import '../data/expenses_repository.dart';
 import '../data/invoices_repository.dart';
 import '../data/payments_repository.dart';
-import '../../staff/data/staff_repository.dart';
-import '../../staff/domain/staff_member.dart';
+import '../data/refunds_repository.dart';
 import '../data/services_repository.dart';
-import '../domain/cash_expense.dart';
 import '../domain/cash_shift.dart';
-import '../domain/cash_summary.dart';
-import '../domain/fiscal.dart';
-import '../domain/cash_withdrawal.dart';
 import '../domain/expense_category.dart';
+import '../domain/fiscal.dart';
 import '../domain/payment.dart';
 import '../domain/service_item.dart';
+import 'cash_dialogs.dart';
+import 'cash_operation_tile.dart';
+import 'cash_refund_action.dart';
 import 'cash_report_pdf.dart';
+import 'cash_shift_line_card.dart';
+import 'cash_shift_screen.dart';
+import 'cash_ui_logic.dart';
 import 'payment_receipt_dialog.dart';
 import 'price_list_screen.dart';
-import '../data/cash_history_repository.dart';
-import '../../../core/utils/date_range.dart';
 
 String _som(num v) => formatMoney(v.toString());
-
-/// Источник кассы прочитан и сейчас не в ошибке.
-///
-/// Одного `hasValue` мало: после сбоя потока Riverpod держит ПРЕЖНЮЮ выдачу
-/// (`hasValue` и `hasError` истинны одновременно), а слушатель Firestore после
-/// ошибки больше ничего не пришлёт. Такой снимок застыл — платёж или возврат,
-/// проведённый коллегой после сбоя, в нём уже не появится.
-bool _loaded(AsyncValue<Object?> v) => v.hasValue && !v.hasError;
 
 /// Дата+время для детального просмотра, локальное время `dd.MM.yyyy HH:mm`.
 String _fmtDateTime(DateTime? d) {
@@ -63,18 +64,10 @@ String _fmtDateTime(DateTime? d) {
   return '${two(l.day)}.${two(l.month)}.${l.year} ${two(l.hour)}:${two(l.minute)}';
 }
 
-/// Только время `HH:mm` (для строки статуса смены).
-String _fmtTime(DateTime? d) {
-  if (d == null) return '—';
-  final l = d.toLocal();
-  String two(int v) => v.toString().padLeft(2, '0');
-  return '${two(l.hour)}:${two(l.minute)}';
-}
-
-/// ISO `YYYY-MM-DD` → `ДД.ММ.ГГГГ` (для заголовков отчёта); иначе как есть.
-String _dmyIso(String iso) {
-  final m = RegExp(r'^(\d{4})-(\d{2})-(\d{2})').firstMatch(iso);
-  return m == null ? iso : '${m.group(3)}.${m.group(2)}.${m.group(1)}';
+/// `2026-11-16` → `16.11.2026`.
+String _dmy(String iso) {
+  final p = iso.split('-');
+  return p.length == 3 ? '${p[2]}.${p[1]}.${p[0]}' : iso;
 }
 
 /// SnackBar-хелпер экрана кассы.
@@ -84,8 +77,73 @@ void _snack(BuildContext context, String msg, {bool error = false}) {
   );
 }
 
-/// Касса «Цадмир»: дневной отчёт (собрано / платежей / возвраты) + список
-/// платежей за день + проведение нового платежа и возврат. Валюта — KGS «сом».
+/// Долгая подготовка (чтение с сервера) с окном «подождите»: кассир видит,
+/// что нажатие принято, и не жмёт второй раз. Ошибка — словами.
+Future<T?> _withProgress<T>(
+  BuildContext context,
+  String text,
+  Future<T> Function() run,
+) async {
+  final nav = Navigator.of(context, rootNavigator: true);
+  unawaited(
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      useRootNavigator: true,
+      builder: (_) => PopScope(
+        canPop: false,
+        child: AlertDialog(
+          content: Row(
+            children: [
+              const SizedBox(
+                width: 22,
+                height: 22,
+                child: CircularProgressIndicator(strokeWidth: 2.5),
+              ),
+              const SizedBox(width: 16),
+              Expanded(child: Text(text)),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
+  try {
+    final r = await run();
+    nav.pop();
+    return r;
+  } catch (e) {
+    nav.pop();
+    if (context.mounted) {
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Не получилось'),
+          content: Text(friendlyError(e)),
+          actions: [
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Понятно'),
+            ),
+          ],
+        ),
+      );
+    }
+    return null;
+  }
+}
+
+/// Касса: состояние смены, сводка текущей смены (одна формула —
+/// `CashSummary` с документами возврата и корректировками), платежи и
+/// операции кассы, открытие и закрытие смены с полным отчётом, возвраты,
+/// внесения, изъятия, расходы, корректировки, сторно. Валюта — KGS «сом».
+///
+/// ЧТО ИЗМЕНИЛОСЬ И ЗАЧЕМ. Раньше экран считал сводку по выборкам «за
+/// сегодня» без документов возврата и корректировок: частичные возвраты,
+/// внесения и вчерашние операции смены, идущей через полночь, на нём не
+/// были видны, а закрытие смены писало число, посчитанное экраном. Теперь
+/// смену определяет замок кассы, сводку — `currentCashSummaryProvider`,
+/// а закрытие пересчитывает отчёт с сервера и сохраняет снимок.
 class PaymentsScreen extends ConsumerWidget {
   const PaymentsScreen({super.key});
 
@@ -110,51 +168,45 @@ class PaymentsScreen extends ConsumerWidget {
 
     final canCreate = user?.can('payments.create') ?? false;
     final canManageServices = user?.can('services.manage') ?? false;
-    final payments = ref.watch(todayPaymentsProvider);
-    // Возвраты, смена, изъятия и расходы держим как AsyncValue, а не сразу
-    // `valueOrNull ?? const []`. Раньше сбой любого из этих потоков (или ещё
-    // не пришедшая первая выдача) был неотличим от «движений не было»: плитки
-    // показывали «Возвраты 0 сом», «Изъято 0 сом», а «В кассе» — сумму,
-    // завышенную на непрочитанное. Дашборд в той же ситуации уже ставил
-    // прочерк, и директор видел «—», а кассир — уверенное число.
-    final refundsAsync = ref.watch(todayRefundsProvider);
-    // Смена и изъятия за день — нужны для строки статуса и расчёта «В кассе».
-    final shiftAsync = ref.watch(currentShiftProvider);
-    final withdrawalsAsync = ref.watch(todayWithdrawalsProvider);
-    // Расходы (cash_expenses) за день — уменьшают остаток «В кассе».
-    final expensesAsync = ref.watch(todayExpensesProvider);
-    final shift = shiftAsync.valueOrNull;
-    // Непрочитанный источник в расчёт не идёт вовсе — ни пустым, ни старым
-    // снимком: зависящие от него плитки ниже показываются прочерком.
-    final refundsToday = _loaded(refundsAsync)
-        ? refundsAsync.requireValue
-        : const <Payment>[];
-    final withdrawals = _loaded(withdrawalsAsync)
-        ? withdrawalsAsync.requireValue
-        : const <CashWithdrawal>[];
-    final expenses = _loaded(expensesAsync)
-        ? expensesAsync.requireValue
-        : const <CashExpense>[];
-    // Какие источники кассы упали, а какие ещё не пришли — для пояснения под
-    // плитками. Смена тоже здесь: без неё неизвестен остаток на начало.
-    final sources = <String, AsyncValue<Object?>>{
-      'смена': shiftAsync,
-      'возвраты': refundsAsync,
-      'изъятия': withdrawalsAsync,
-      'расходы': expensesAsync,
-    };
-    final failedSources = [
-      for (final e in sources.entries)
-        if (e.value.hasError) e.key,
-    ];
-    final pendingSources = [
-      for (final e in sources.entries)
-        if (!e.value.hasError && !e.value.hasValue) e.key,
-    ];
-    final firstSourceError = [
-      for (final v in sources.values)
-        if (v.hasError) v.error,
-    ].firstOrNull;
+    final canKkm =
+        (user?.can('kkm.manage') ?? false) &&
+        ref.watch(moduleOnProvider(kModPayments));
+    final availability = ref.watch(cashAvailabilityProvider);
+    final viewAsync = ref.watch(currentCashSummaryProvider);
+    final stale =
+        ref.watch(staleOpenShiftsProvider).valueOrNull ?? const <CashShift>[];
+    final names = cashStaffNames(ref, user);
+    // Где у вошедшего действует исключение «без смены»: шапка обещает его
+    // только там, где у человека есть кнопка (cash.override без
+    // payments.create — это не «вам доступно исключение» в кассе).
+    final reach = cashOverrideReach(
+      hasOverride: availability.canOverride,
+      can: (p) => user?.can(p) ?? false,
+      payrollOn: ref.watch(moduleOnProvider(kModPayroll)),
+    );
+
+    // Новая оплата: при открытой смене — обычная; при закрытой кассе — только
+    // как исключение у того, у кого есть cash.override И payments.create; без
+    // права — кнопки нет (шапка объясняет почему). «Неизвестно» — пусть
+    // решают правила.
+    Widget? fab;
+    if (canCreate) {
+      if (availability.requiresOverrideReason && reach.money) {
+        fab = FloatingActionButton.extended(
+          backgroundColor: AppColors.amber,
+          onPressed: () => _newPayment(context, ref, overrideMode: true),
+          icon: const Icon(Icons.lock_clock_outlined),
+          label: const Text('Провести без смены'),
+        );
+      } else if (availability.isOpen ||
+          availability.status == CashStatus.unknown) {
+        fab = FloatingActionButton.extended(
+          onPressed: () => _newPayment(context, ref),
+          icon: const Icon(Icons.add_card),
+          label: const Text('Новый платёж'),
+        );
+      }
+    }
 
     return Scaffold(
       backgroundColor: AppColors.bg,
@@ -171,204 +223,114 @@ class PaymentsScreen extends ConsumerWidget {
                 ),
               ),
             ),
+          if (canKkm)
+            IconButton(
+              tooltip: 'ККМ: фискальные смены и Z-отчёты',
+              icon: const Icon(Icons.receipt_long_outlined, size: 20),
+              onPressed: () => context.push('/kkm'),
+            ),
           IconButton(
-            tooltip: 'История кассы за период',
+            tooltip: 'История кассы и смен',
             icon: const Icon(Icons.history, size: 20),
-            // Экран кассы показывает только сегодняшний день. Вопрос «что было
-            // во вторник» и «почему в той смене недостача» задают постоянно, а
-            // посмотреть это было негде — ни здесь, ни в отчётах.
             onPressed: () => context.push('/cash-history'),
           ),
           IconButton(
-            tooltip: 'Отчёт кассы',
+            tooltip: 'Отчёт кассы (печать / Excel)',
             icon: const Icon(Icons.summarize_outlined, size: 20),
-            onPressed: () => _exportCashReport(context, ref),
+            onPressed: () => _exportReport(context, ref, names),
           ),
           IconButton(
             tooltip: 'Обновить',
             icon: const Icon(Icons.refresh, size: 20),
-            onPressed: () {
-              ref.invalidate(todayPaymentsProvider);
-              ref.invalidate(todayRefundsProvider);
-              ref.invalidate(currentShiftProvider);
-              ref.invalidate(todayWithdrawalsProvider);
-              ref.invalidate(todayExpensesProvider);
-              ref.invalidate(expenseCategoriesProvider);
-            },
+            onPressed: () => _refreshAll(ref),
           ),
         ],
       ),
-      floatingActionButton: canCreate
-          ? FloatingActionButton.extended(
-              onPressed: () => _newPayment(context, ref),
-              icon: const Icon(Icons.add_card),
-              label: const Text('Новый платёж'),
-            )
-          : null,
-      // Тело кассы НЕ заворачивается целиком в загрузку списка платежей.
-      //
-      // Раньше заворачивалось, и сбой одного запроса — хоть транзиентный, пока
-      // строится индекс, — превращал ВЕСЬ экран в «Операция невозможна…» с
-      // кнопкой «Повторить»: исчезали и смена, и кнопки открытия/закрытия, и
-      // незакрытые смены прошлых дней. Теперь смена управляется всегда, а
-      // ошибка списка показывается на месте списка.
+      floatingActionButton: fab,
+      // Тело НЕ заворачивается целиком в загрузку: состояние кассы и
+      // управление сменой видны всегда, а сбой сводки показывается на месте
+      // сводки (раньше сбой одного запроса прятал и кнопки смены).
       body: SafeArea(
-        child: Builder(
-          builder: (context) {
-            final items = payments.valueOrNull ?? const <Payment>[];
-            final stale =
-                ref.watch(staleOpenShiftsProvider).valueOrNull ??
-                const <CashShift>[];
-            // ЕДИНЫЙ расчёт кассы (см. CashSummary): экран, дневной отчёт,
-            // сверка смены и дашборд считают по одной и той же формуле, а в
-            // денежный ящик попадают только наличные операции.
-            final summary = CashSummary.of(
-              shift: shift,
-              payments: items,
-              refunds: refundsToday,
-              withdrawals: withdrawals,
-              expenses: expenses,
-            );
-
+        child: LayoutBuilder(
+          builder: (context, c) {
+            final wide = c.maxWidth >= 1100;
             return ListView(
               padding: const EdgeInsets.fromLTRB(16, 16, 16, 96),
               children: [
                 Center(
                   child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 760),
+                    constraints: BoxConstraints(maxWidth: wide ? 1200 : 760),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        // Незакрытые смены прошлых дней — ПЕРВЫМИ: пока они
-                        // висят, деньги тех дней не сверены, а открыть новую
-                        // смену поверх них система не даст.
+                        // Незакрытые смены вне замка — ПЕРВЫМИ: пока они
+                        // висят, их деньги не сверены, а новую смену поверх
+                        // них система не откроет.
                         for (final st in stale)
                           _StaleShiftCard(
                             shift: st,
                             canManage: canCreate,
-                            onClose: () => _closeStaleShift(context, ref, st),
+                            onClose: () =>
+                                _closeShift(context, ref, st, stale: true),
                           ),
-                        _ShiftBar(
-                          shift: shift,
-                          shiftKnown: _loaded(shiftAsync),
-                          shiftFailed: shiftAsync.hasError,
-                          onRetryShift: () =>
-                              ref.invalidate(currentShiftProvider),
-                          canManage: canCreate,
+                        _CashHeader(
+                          availability: availability,
+                          cashierName: availability.shift == null
+                              ? null
+                              : cashStaffName(
+                                  availability.shift!.openedBy,
+                                  names,
+                                ),
+                          canCreate: canCreate,
+                          reach: reach,
+                          canAdjust: user?.can('cash.adjust') ?? false,
                           blockedBy: stale.isEmpty ? null : stale.first,
+                          onRetry: () => _refreshAll(ref),
                           onOpen: () => _openShift(context, ref),
-                          onWithdraw: () => _withdraw(context, ref),
-                          onExpense: () => _addExpense(context, ref),
-                          onClose: () => _closeShift(
-                            context,
-                            ref,
-                            shift!,
-                            summary.inDrawer,
-                          ),
+                          onClose: () =>
+                              _closeShift(context, ref, availability.shift!),
+                          onDeposit: () => _deposit(context, ref),
+                          onWithdraw: () =>
+                              _withdraw(context, ref, availability),
+                          onExpense: () => _expense(context, ref, availability),
+                          onCorrection: () => _correction(context, ref),
+                          onShiftCard: availability.shift == null
+                              ? null
+                              : () => openShiftCard(
+                                  context,
+                                  availability.shift!.id,
+                                ),
                         ),
                         const SizedBox(height: 16),
-                        if (payments.hasError)
-                          _InlineError(
-                            text:
-                                'Платежи за сегодня не загрузились: '
-                                '${friendlyError(payments.error!)}',
-                            onRetry: () =>
-                                ref.invalidate(todayPaymentsProvider),
-                          )
-                        else if (!payments.hasValue)
-                          const Padding(
-                            padding: EdgeInsets.symmetric(vertical: 24),
+                        viewAsync.when(
+                          skipLoadingOnReload: true,
+                          loading: () => const Padding(
+                            padding: EdgeInsets.symmetric(vertical: 32),
                             child: Center(child: CircularProgressIndicator()),
-                          )
-                        else ...[
-                          _Report(
-                            summary: summary,
-                            expenses: expenses,
-                            payments: items,
-                            shiftKnown: _loaded(shiftAsync),
-                            refundsKnown: _loaded(refundsAsync),
-                            withdrawalsKnown: _loaded(withdrawalsAsync),
-                            expensesKnown: _loaded(expensesAsync),
                           ),
-                          // Прочерк без слов принимают за поломку экрана —
-                          // говорим, чего ждём.
-                          if (failedSources.isEmpty &&
-                              pendingSources.isNotEmpty) ...[
-                            const SizedBox(height: 8),
-                            Text(
-                              'Ещё загружаются: '
-                              '${pendingSources.join(', ')}. Зависящие от '
-                              'них суммы пока показаны прочерком.',
-                              style: const TextStyle(
-                                fontSize: 12,
-                                color: AppColors.sub,
-                              ),
-                            ),
-                          ],
-                        ],
-                        // Сбой возвратов, изъятий, расходов или смены — своей
-                        // строкой с «Повторить», как у платежей: прочерки на
-                        // плитках сами по себе не объясняют, что не так и что
-                        // делать. Показывается и при упавших платежах — это
-                        // другие запросы.
-                        if (failedSources.isNotEmpty) ...[
-                          const SizedBox(height: 10),
-                          _InlineError(
+                          error: (e, _) => _InlineError(
                             text:
-                                'Не загрузились данные кассы: '
-                                '${failedSources.join(', ')}. Зависящие от '
-                                'них суммы, в том числе «В кассе», показаны '
-                                'прочерком — это НЕ ноль; список операций '
-                                'кассы ниже может быть неполным. '
-                                '${friendlyError(firstSourceError)}',
-                            onRetry: () {
-                              if (shiftAsync.hasError) {
-                                ref.invalidate(currentShiftProvider);
-                              }
-                              if (refundsAsync.hasError) {
-                                ref.invalidate(todayRefundsProvider);
-                              }
-                              if (withdrawalsAsync.hasError) {
-                                ref.invalidate(todayWithdrawalsProvider);
-                              }
-                              if (expensesAsync.hasError) {
-                                ref.invalidate(todayExpensesProvider);
-                              }
-                            },
+                                'Сводка кассы не загрузилась: '
+                                '${friendlyError(e)}. Суммы неизвестны — это '
+                                'НЕ ноль.',
+                            onRetry: () => _refreshAll(ref),
                           ),
-                        ],
-                        const SizedBox(height: 16),
-                        const _SectionTitle('Платежи за сегодня'),
-                        const SizedBox(height: 8),
-                        // «Платежей не было» — только когда список
-                        // действительно загружен. Пустота при сбое — не ноль:
-                        // при ошибке поверх прежней пустой выдачи `hasValue`
-                        // остаётся истинным, и строка противоречила ошибке
-                        // над ней.
-                        if (_loaded(payments) && items.isEmpty)
-                          const Padding(
-                            padding: EdgeInsets.symmetric(vertical: 28),
-                            child: Center(
-                              child: Text(
-                                'Сегодня платежей ещё не было',
-                                style: TextStyle(color: AppColors.sub),
-                              ),
-                            ),
-                          )
-                        else
-                          for (final p in items)
-                            _PaymentTile(
-                              payment: p,
-                              canRefund: user?.can('payments.refund') ?? false,
-                              onRefund: () => _refund(context, ref, p),
-                              canFiscalize:
-                                  user?.can('payments.create') ?? false,
-                              onAttachFiscal: () =>
-                                  _attachFiscal(context, ref, p),
-                            ),
-                        _CashOperations(
-                          withdrawals: withdrawals,
-                          expenses: expenses,
+                          data: (view) => _CashBody(
+                            view: view,
+                            availability: availability,
+                            names: names,
+                            wide: wide,
+                            canRefund: user?.can('payments.refund') ?? false,
+                            canFiscalize:
+                                (user?.can('payments.create') ?? false) ||
+                                (user?.can('kkm.manage') ?? false),
+                            canAdjust: user?.can('cash.adjust') ?? false,
+                            onRefund: (p, access) =>
+                                startCashRefund(context, ref, p, access),
+                            onAttachFiscal: (p) =>
+                                _attachFiscal(context, ref, p),
+                            onVoid: (op) => _void(context, ref, view, op),
+                          ),
                         ),
                       ],
                     ),
@@ -381,665 +343,1074 @@ class PaymentsScreen extends ConsumerWidget {
       ),
     );
   }
-
-  Future<void> _newPayment(BuildContext context, WidgetRef ref) async {
-    final created = await showDialog<Payment>(
-      context: context,
-      builder: (_) => const _NewPaymentDialog(),
-    );
-    if (created != null && context.mounted) {
-      ref.invalidate(todayPaymentsProvider);
-      await _showReceipt(context, created);
-    }
-  }
-
-  /// Открыть смену: спросить остаток на начало, создать смену.
-  ///
-  /// Начальный остаток предзаполняется фактом последней ЗАКРЫТОЙ смены за
-  /// сегодня — так наличные не «рвутся» между сменами. Кассир может исправить
-  /// значение, если деньги инкассировали между сменами.
-  Future<void> _openShift(BuildContext context, WidgetRef ref) async {
-    final stale =
-        ref.read(staleOpenShiftsProvider).valueOrNull ?? const <CashShift>[];
-    if (stale.isNotEmpty) {
-      // Кнопка в этом состоянии и так ведёт к закрытию, но защищаемся: смену
-      // поверх незакрытой открывать нельзя — сверка обеих развалится.
-      await _closeStaleShift(context, ref, stale.first);
-      return;
-    }
-    num? carriedOver;
-    try {
-      carriedOver = await ref
-          .read(cashRepositoryProvider)
-          .lastClosedCountedAmount();
-    } catch (_) {
-      // Подсказка необязательна: не смогли прочитать — просто не подставляем.
-      carriedOver = null;
-    }
-    if (!context.mounted) return;
-    final amount = await showDialog<num>(
-      context: context,
-      builder: (_) => _OpenShiftDialog(carriedOver: carriedOver),
-    );
-    if (amount == null) return;
-    try {
-      await ref.read(cashRepositoryProvider).openShift(amount);
-      if (context.mounted) {
-        ref.invalidate(currentShiftProvider);
-        _snack(context, 'Смена открыта');
-      }
-    } catch (e) {
-      if (context.mounted) _snack(context, friendlyError(e), error: true);
-    }
-  }
-
-  /// Текущая сводка кассы плюс перечень источников, которые НЕ ЗАГРУЗИЛИСЬ.
-  ///
-  /// Один вход для закрытия смены и для дневного отчёта — чтобы обе операции
-  /// считали ровно то же, что показано на экране.
-  ///
-  /// ЗАЧЕМ ВТОРОЕ ЗНАЧЕНИЕ. Раньше каждый источник брался как
-  /// `valueOrNull ?? const []`, то есть ошибка потока и ещё не доставленная
-  /// первая выдача были НЕОТЛИЧИМЫ от «движений не было». Это число уходило в
-  /// `expected_amount` и `difference` закрываемой смены — то есть ложная
-  /// недостача, записанная в базу навсегда и предъявленная кассиру. Теперь
-  /// недостающие источники названы, и закрытие смены на них отказывает.
-  static ({CashSummary summary, List<String> missing}) _currentSummary(
-    WidgetRef ref,
-  ) {
-    final payments = ref.read(todayPaymentsProvider);
-    final refunds = ref.read(todayRefundsProvider);
-    final withdrawals = ref.read(todayWithdrawalsProvider);
-    final expenses = ref.read(todayExpensesProvider);
-    final shift = ref.read(currentShiftProvider);
-
-    // `_loaded`, а не `hasValue`: упавший поток держит застывший прежний
-    // снимок, и закрытие смены считало бы по нему — при том что экран по
-    // этому же источнику показывает ошибку и прочерк.
-    final missing = <String>[
-      if (!_loaded(shift)) 'смена',
-      if (!_loaded(payments)) 'платежи',
-      if (!_loaded(refunds)) 'возвраты',
-      if (!_loaded(withdrawals)) 'изъятия',
-      if (!_loaded(expenses)) 'расходы',
-    ];
-
-    // Непрочитанное в сумму не идёт — так же, как на экране: отчёт и экран
-    // показывают одни и те же числа, а неполнота названа в [missing].
-    return (
-      summary: CashSummary.of(
-        shift: shift.valueOrNull,
-        payments: _loaded(payments) ? payments.requireValue : const <Payment>[],
-        refunds: _loaded(refunds) ? refunds.requireValue : const <Payment>[],
-        withdrawals: _loaded(withdrawals)
-            ? withdrawals.requireValue
-            : const <CashWithdrawal>[],
-        expenses: _loaded(expenses)
-            ? expenses.requireValue
-            : const <CashExpense>[],
-      ),
-      missing: missing,
-    );
-  }
-
-  /// Отказ закрыть смену по неполным данным — один текст до диалога и после.
-  static void _refuseIncompleteClose(
-    BuildContext context,
-    List<String> missing,
-  ) => _snack(
-    context,
-    'Не загрузились данные кассы: ${missing.join(', ')}. '
-    'Закрывать смену нельзя — ожидаемая сумма вышла бы неполной, а '
-    'разница записалась бы как недостача. Обновите экран.',
-    error: true,
-  );
-
-  /// Закрывает смену ПРОШЛОГО дня.
-  ///
-  /// Ожидаемая сумма считается по движениям ИМЕННО ЭТОЙ смены — строго по
-  /// `shift_id`, за дни от её открытия до сегодня, — а не по сегодняшним
-  /// данным экрана: те о ней не знают ничего. Порядок для кассира обычный:
-  /// пересчитать деньги в ящике (ночью они никуда не делись) и ввести факт.
-  /// Пересчитанная сумма станет подсказкой остатка на начало новой смены.
-  Future<void> _closeStaleShift(
-    BuildContext context,
-    WidgetRef ref,
-    CashShift shift,
-  ) async {
-    final today = DateTime.now();
-    final from = DateTime.tryParse(shift.day) ?? today;
-    final CashHistory history;
-    try {
-      history = await ref.read(
-        cashHistoryProvider(DateRange(from, today)).future,
-      );
-    } catch (e) {
-      if (context.mounted) _snack(context, friendlyError(e), error: true);
-      return;
-    }
-    // Отказ при неполных данных: разница пишется в документ смены навсегда,
-    // и недостача по неполной выборке стала бы претензией к кассиру.
-    if (!history.isComplete) {
-      if (context.mounted) {
-        _snack(
-          context,
-          'Прочитано не всё (${history.truncated.join(', ')}) — ожидаемую '
-          'сумму смены посчитать нельзя. Обратитесь к администратору.',
-          error: true,
-        );
-      }
-      return;
-    }
-    final summary = CashSummary.forShift(
-      shift: shift,
-      payments: history.payments,
-      refunds: history.refunds,
-      withdrawals: history.withdrawals,
-      expenses: history.expenses,
-    );
-    final gap = findFiscalGaps(history.payments, shiftId: shift.id);
-    if (!context.mounted) return;
-    final result = await showDialog<({num counted, String? reason})>(
-      context: context,
-      builder: (_) => _CloseShiftDialog(
-        expected: summary.inDrawer,
-        gap: gap,
-        title: 'Закрыть смену за ${_dmyIso(shift.day)}',
-      ),
-    );
-    if (result == null) return;
-    try {
-      await ref
-          .read(cashRepositoryProvider)
-          .closeShift(
-            shift.id,
-            result.counted,
-            expectedAmount: summary.inDrawer,
-            fiscalGapCount: gap.missingCount,
-            fiscalGapReason: result.reason,
-          );
-      if (context.mounted) {
-        final diff = result.counted - summary.inDrawer;
-        _snack(
-          context,
-          diff == 0
-              ? 'Смена за ${_dmyIso(shift.day)} закрыта. Касса сходится.'
-              : 'Смена за ${_dmyIso(shift.day)} закрыта. '
-                    '${diff > 0 ? 'Излишек' : 'Недостача'} '
-                    '${_som(diff.abs())}.',
-        );
-      }
-    } catch (e) {
-      if (context.mounted) _snack(context, friendlyError(e), error: true);
-    }
-  }
-
-  /// Закрыть смену: показать ожидаемую сумму, ввести факт, показать разницу.
-  ///
-  /// Ожидаемая сумма ПЕРЕСЧИТЫВАЕТСЯ непосредственно перед записью, а не берётся
-  /// снимком из момента открытия диалога: источники кассы теперь живые
-  /// (`.snapshots()`), и пока кассир пересчитывает деньги, коллега на другом
-  /// рабочем месте может провести платёж. Иначе в `expected_amount` и
-  /// `difference` попало бы устаревшее число — то есть ложная недостача,
-  /// сохранённая в базу навсегда.
-  Future<void> _closeShift(
-    BuildContext context,
-    WidgetRef ref,
-    CashShift shift,
-    num expected,
-  ) async {
-    // Отказ ещё ДО диалога: в окне закрытия «ожидается» стоит как точная
-    // сумма, и кассир пересчитывал бы ящик под число без непрочитанных
-    // возвратов или расходов — чтобы после пересчёта услышать отказ.
-    final before = _currentSummary(ref);
-    if (before.missing.isNotEmpty) {
-      _refuseIncompleteClose(context, before.missing);
-      return;
-    }
-    // Разрыв фискализации считаем ДО диалога, чтобы кассир увидел его прежде,
-    // чем начнёт пересчитывать деньги: привязать чеки ещё можно, а после
-    // закрытия смены разрыв останется в её документе навсегда.
-    final gap = findFiscalGaps(
-      ref.read(todayPaymentsProvider).valueOrNull ?? const <Payment>[],
-      shiftId: shift.id,
-    );
-    final result = await showDialog<({num counted, String? reason})>(
-      context: context,
-      builder: (_) => _CloseShiftDialog(expected: expected, gap: gap),
-    );
-    if (result == null) return;
-    final counted = result.counted;
-    final current = _currentSummary(ref);
-    // Отказ, а не предупреждение. Ожидаемая сумма и разница пишутся в документ
-    // смены необратимо, и недостача, посчитанная по неполным данным, станет
-    // претензией к кассиру, которую нечем будет оспорить.
-    if (current.missing.isNotEmpty) {
-      if (context.mounted) _refuseIncompleteClose(context, current.missing);
-      return;
-    }
-    final fresh = current.summary;
-    // Смену могли закрыть на другом рабочем месте, пока был открыт диалог.
-    if (!fresh.hasOpenShift) {
-      if (context.mounted) {
-        _snack(context, 'Смена уже закрыта', error: true);
-      }
-      return;
-    }
-    expected = fresh.inDrawer;
-    try {
-      await ref
-          .read(cashRepositoryProvider)
-          .closeShift(
-            shift.id,
-            counted,
-            expectedAmount: expected,
-            fiscalGapCount: gap.missingCount,
-            fiscalGapReason: result.reason,
-          );
-      if (context.mounted) {
-        ref.invalidate(currentShiftProvider);
-        final diff = counted - expected;
-        final msg = diff == 0
-            ? 'Смена закрыта. Касса сходится.'
-            : diff > 0
-            ? 'Смена закрыта. Излишек ${_som(diff)}.'
-            : 'Смена закрыта. Недостача ${_som(diff.abs())}.';
-        _snack(context, msg);
-      }
-    } catch (e) {
-      if (context.mounted) _snack(context, friendlyError(e), error: true);
-    }
-  }
-
-  /// Изъятие из кассы: сумма + причина.
-  Future<void> _withdraw(BuildContext context, WidgetRef ref) async {
-    final result = await showDialog<({num amount, String reason})>(
-      context: context,
-      builder: (_) => const _WithdrawDialog(),
-    );
-    if (result == null) return;
-    try {
-      await ref
-          .read(cashRepositoryProvider)
-          .withdraw(result.amount, result.reason);
-      if (context.mounted) {
-        ref.invalidate(todayWithdrawalsProvider);
-        _snack(context, 'Изъятие оформлено · ${_som(result.amount)}');
-      }
-    } catch (e) {
-      if (context.mounted) _snack(context, friendlyError(e), error: true);
-    }
-  }
-
-  /// Расход из кассы: сумма + категория (+ новая категория) + описание +
-  /// способ. Новая категория (если введена) сначала сохраняется в справочник.
-  Future<void> _addExpense(BuildContext context, WidgetRef ref) async {
-    final result =
-        await showDialog<
-          ({num amount, String category, String? description, String method})
-        >(context: context, builder: (_) => const _ExpenseDialog());
-    if (result == null) return;
-    try {
-      final repo = ref.read(expensesRepositoryProvider);
-      // Новая категория = отсутствует в объединении дефолтных и сохранённых
-      // (сравнение без учёта регистра). addCategory всё равно дедуплицирует,
-      // но лишнюю запись/аудит так не создаём.
-      final stored =
-          ref.read(expenseCategoriesProvider).valueOrNull ??
-          const <ExpenseCategory>[];
-      final known = <String>{
-        for (final n in kDefaultExpenseCategories) n.toLowerCase(),
-        for (final c in stored) c.name.toLowerCase(),
-      };
-      if (!known.contains(result.category.toLowerCase())) {
-        await repo.addCategory(result.category);
-        if (context.mounted) ref.invalidate(expenseCategoriesProvider);
-      }
-      await repo.addExpense(
-        amount: result.amount,
-        category: result.category,
-        description: result.description,
-        method: result.method,
-      );
-      if (context.mounted) {
-        ref.invalidate(todayExpensesProvider);
-        _snack(
-          context,
-          'Расход проведён · ${_som(result.amount)} · ${result.category}',
-        );
-      }
-    } catch (e) {
-      if (context.mounted) _snack(context, friendlyError(e), error: true);
-    }
-  }
-
-  /// Дневной отчёт кассы: выбор формата (Печать PDF / Excel) и выгрузка.
-  /// Данные берутся из уже загруженных провайдеров экрана (за сегодня).
-  Future<void> _exportCashReport(BuildContext context, WidgetRef ref) async {
-    // Платежи нужны только для разрыва фискализации — он считается по
-    // ОТКРЫТОЙ смене и сужается внутри findFiscalGaps. Денежные разбивки
-    // отчёта приходят из сводки, чтобы охват был один.
-    final payments =
-        ref.read(todayPaymentsProvider).valueOrNull ?? const <Payment>[];
-
-    // Тот же CashSummary, что и на экране — отчёт не может разойтись с тем,
-    // что кассир видит перед собой.
-    final current = _currentSummary(ref);
-    final summary = current.summary;
-
-    // Разбивки берутся ИЗ СВОДКИ, а не считаются здесь заново. Раньше они
-    // собирались по ВСЕМ платежам дня, а итоги рядом приходили из сводки,
-    // сужённой до открытой смены: строки отчёта не складывались в показанный
-    // остаток, и сверить кассу по такой бумаге было нельзя.
-    final incomeByMethod = <String, num>{
-      for (final m in kPayMethods) m: summary.incomeByMethod[m] ?? 0,
-    };
-    // Разрыв фискализации по ОТКРЫТОЙ смене. Если смены нет, разрыв не
-    // считаем: приписать платежи несуществующей смене нельзя, а показать
-    // «0 без чека» там, где проверка не проводилась, — значит соврать.
-    final openShift = ref.read(currentShiftProvider).valueOrNull;
-    final fiscalGap = openShift == null
-        ? const FiscalGap(missing: [], missingRefunds: [], checkedCount: 0)
-        : findFiscalGaps(payments, shiftId: openShift.id);
-
-    final expensesByCategory = summary.expensesByCategory;
-
-    final iso = PaymentsRepository.todayIso();
-    final dateLabel = _dmyIso(iso);
-
-    final format = await pickExportFormat(context);
-    if (format == null || !context.mounted) return;
-    try {
-      if (format == ExportFormat.printPdf) {
-        await printCashDayReport(
-          dateLabel: dateLabel,
-          incomeByMethod: incomeByMethod,
-          refunds: summary.refunds,
-          withdrawals: summary.withdrawals,
-          expensesByCategory: expensesByCategory,
-          inDrawer: summary.inDrawer,
-          grossIncome: summary.grossIncome,
-          opening: summary.opening,
-          cashIncome: summary.cashIncome,
-          cashRefunds: summary.cashRefunds,
-          cashExpenses: summary.cashExpenses,
-          hasOpenShift: summary.hasOpenShift,
-          // Неполнота едет В БУМАГУ: отчёт уходит из системы и сверяется уже
-          // без экрана с предупреждением.
-          missingSources: current.missing,
-          brand: ref.read(pdfBrandProvider),
-        );
-      } else {
-        // Excel: одна вкладка «Касса», две колонки (Показатель · Сумма).
-        // Числа передаём как num — в файле это числовые ячейки.
-        const headers = <String>['Показатель', 'Сумма, сом'];
-        final drawerLabel = summary.hasOpenShift
-            ? 'В кассе (наличные)'
-            : 'Наличные за день';
-        final rows = <List<Object?>>[
-          <Object?>['Приход (всего)', summary.grossIncome],
-          for (final m in kPayMethods)
-            <Object?>['  ${kPayMethodLabels[m]}', incomeByMethod[m] ?? 0],
-          <Object?>['Возвраты', summary.refunds],
-          <Object?>['Изъятия', summary.withdrawals],
-          <Object?>['Расходы (всего)', summary.expenses],
-          for (final e in expensesByCategory.entries)
-            <Object?>['  ${e.key}', e.value],
-          <Object?>['  в т.ч. наличными', summary.cashExpenses],
-          <Object?>['Остаток на начало смены', summary.opening],
-          <Object?>[drawerLabel, summary.inDrawer],
-          // Разрыв фискализации — в отчёт отдельной строкой: это то, что
-          // увидит проверка, и молчать о нём в дневном отчёте нельзя.
-          if (!fiscalGap.isClean) ...[
-            <Object?>['Без чека ККМ, шт', fiscalGap.missingCount],
-            <Object?>['Без чека ККМ, сумма', fiscalGap.missingAmount],
-          ],
-        ];
-        await exportRowsToXlsx(
-          fileName: 'Отчёт_кассы_$iso',
-          sheetName: 'Касса',
-          // Неполнота — В ЗАГОЛОВОК файла. Печатный бланк об этом
-          // предупреждает красным, а выгрузка молчала: таблицу откроют в
-          // Excel без экрана с плашкой и сверят кассу по заниженным числам.
-          title: current.missing.isEmpty
-              ? 'Отчёт кассы за $dateLabel'
-              : 'Отчёт кассы за $dateLabel — ДАННЫЕ НЕПОЛНЫЕ '
-                    '(не загрузились: ${current.missing.join(', ')}); '
-                    'сверять кассу по этому файлу нельзя',
-          headers: headers,
-          rows: rows,
-        );
-      }
-    } catch (e) {
-      if (context.mounted) _snack(context, friendlyError(e), error: true);
-    }
-  }
-
-  /// Привязать номер чека облачной ККМ к уже проведённому платежу.
-  ///
-  /// Отдельным действием, а не полем в форме оплаты: ККМ ломается, и требовать
-  /// номер В МОМЕНТ платежа значит останавливать кассу вместе с кассовым
-  /// аппаратом. Привязать можно ровно один раз — переписать номер не даст ни
-  /// репозиторий, ни правила Firestore.
-  Future<void> _attachFiscal(
-    BuildContext context,
-    WidgetRef ref,
-    Payment p,
-  ) async {
-    final number = await showDialog<String>(
-      context: context,
-      builder: (_) => _FiscalNumberDialog(payment: p),
-    );
-    if (number == null || number.isEmpty) return;
-    try {
-      await ref
-          .read(paymentsRepositoryProvider)
-          .attachFiscalNumber(p.id, number);
-      if (context.mounted) _snack(context, 'Чек № $number привязан');
-    } catch (e) {
-      if (context.mounted) _snack(context, friendlyError(e), error: true);
-    }
-  }
-
-  Future<void> _refund(BuildContext context, WidgetRef ref, Payment p) async {
-    final reasonCtrl = TextEditingController();
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Оформить возврат?'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              '${p.patientName} · ${_som(p.total)} · ${p.methodLabel}',
-              style: const TextStyle(color: AppColors.sub),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: reasonCtrl,
-              decoration: const InputDecoration(
-                labelText: 'Причина (необязательно)',
-                isDense: true,
-              ),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Отмена'),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(backgroundColor: AppColors.red),
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Возврат'),
-          ),
-        ],
-      ),
-    );
-    final reason = reasonCtrl.text;
-    reasonCtrl.dispose();
-    if (ok != true) return;
-    try {
-      await ref.read(paymentsRepositoryProvider).refund(p.id, reason: reason);
-      if (context.mounted) {
-        ref.invalidate(todayPaymentsProvider);
-        ref.invalidate(todayRefundsProvider);
-      }
-    } catch (e) {
-      if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(friendlyError(e)),
-            backgroundColor: AppColors.red,
-          ),
-        );
-      }
-    }
-  }
-
-  Future<void> _showReceipt(BuildContext context, Payment p) =>
-      showPaymentReceipt(context, p);
 }
 
-class _Report extends StatelessWidget {
-  const _Report({
-    required this.summary,
-    required this.expenses,
-    required this.payments,
-    required this.shiftKnown,
-    required this.refundsKnown,
-    required this.withdrawalsKnown,
-    required this.expensesKnown,
+/// Переподписка на все источники кассы (кнопка «Обновить» и «Повторить»).
+void _refreshAll(WidgetRef ref) {
+  ref.invalidate(cashRegisterProvider);
+  ref.invalidate(currentShiftProvider);
+  ref.invalidate(staleOpenShiftsProvider);
+  ref.invalidate(todayPaymentsProvider);
+  ref.invalidate(todayRefundsProvider);
+  ref.invalidate(todayRefundDocsProvider);
+  ref.invalidate(todayExpensesProvider);
+  ref.invalidate(todayWithdrawalsProvider);
+  ref.invalidate(todayAdjustmentsProvider);
+  ref.invalidate(todayInvoicesProvider);
+  ref.invalidate(expenseCategoriesProvider);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Действия
+// ─────────────────────────────────────────────────────────────────────────────
+
+Future<void> _newPayment(
+  BuildContext context,
+  WidgetRef ref, {
+  bool overrideMode = false,
+}) async {
+  final created = await showDialog<Payment>(
+    context: context,
+    builder: (_) => _NewPaymentDialog(overrideMode: overrideMode),
+  );
+  if (created != null && context.mounted) {
+    await showPaymentReceipt(context, created);
+  }
+}
+
+/// Открыть смену: остаток на начало предзаполнен пересчётом прошлой смены,
+/// при расхождении — причина.
+Future<void> _openShift(BuildContext context, WidgetRef ref) async {
+  final stale =
+      ref.read(staleOpenShiftsProvider).valueOrNull ?? const <CashShift>[];
+  if (stale.isNotEmpty) {
+    // Кнопка в этом состоянии и так недоступна, но защищаемся: смену поверх
+    // незакрытой открывать нельзя — сверка обеих развалится.
+    await _closeShift(context, ref, stale.first, stale: true);
+    return;
+  }
+  final register =
+      ref.read(cashAvailabilityProvider).register ??
+      ref.read(cashRegisterProvider).valueOrNull?.register;
+  final repo = ref.read(cashRegisterRepositoryProvider);
+  final shift = await showDialog<CashShift>(
+    context: context,
+    builder: (_) => CashOpenShiftDialog(
+      register: register,
+      onOpen: (opening, reason) =>
+          repo.openShift(opening: opening, reason: reason),
+    ),
+  );
+  if (shift != null && context.mounted) {
+    _snack(
+      context,
+      'Смена открыта · на начало ${cashMoney(shift.openingAmount)}',
+    );
+  }
+}
+
+/// Закрыть смену: отчёт с сервера → окно с полным отчётом и пересчётом →
+/// снимок → печать.
+Future<void> _closeShift(
+  BuildContext context,
+  WidgetRef ref,
+  CashShift shift, {
+  bool stale = false,
+}) async {
+  final repo = ref.read(cashRegisterRepositoryProvider);
+  final prepared = await _withProgress(
+    context,
+    'Собираем отчёт смены с сервера…',
+    () => repo.prepareClose(shift.id),
+  );
+  if (prepared == null || !context.mounted) return;
+  final result = await showDialog<ShiftCloseResult>(
+    context: context,
+    barrierDismissible: false,
+    builder: (_) => CashCloseShiftDialog(
+      shift: prepared.shift,
+      report: prepared.report,
+      title: stale ? 'Закрыть смену за ${_dmy(shift.day)}' : 'Закрыть смену',
+      notes: <String>[
+        if (stale)
+          'Эта смена осталась открытой с ${_dmy(shift.day)}. Пересчитайте '
+              'деньги в ящике — ночью они никуда не делись — и введите факт.',
+      ],
+      onReload: () async => (await repo.prepareClose(shift.id)).report,
+      onClose: (counted, reason, seen) => repo.closeShift(
+        shiftId: shift.id,
+        counted: counted,
+        differenceReason: reason,
+        expectedSeen: seen,
+      ),
+    ),
+  );
+  if (result == null || !context.mounted) return;
+  final names = cashStaffNames(ref, ref.read(authControllerProvider).user);
+  await showDialog<void>(
+    context: context,
+    builder: (_) => CashShiftClosedDialog(
+      result: result,
+      onPrint: () => _printClosedShift(context, ref, shift.id, names),
+    ),
+  );
+}
+
+/// Печать только что закрытой смены — из СНИМКА, перечитанного с сервера
+/// (с серверным временем закрытия и объяснением расхождения).
+Future<void> _printClosedShift(
+  BuildContext context,
+  WidgetRef ref,
+  String shiftId,
+  Map<String, String> names,
+) async {
+  ref.invalidate(shiftDetailsProvider(shiftId));
+  final d = await _withProgress(
+    context,
+    'Готовим отчёт смены к печати…',
+    () => ref.read(shiftDetailsProvider(shiftId).future),
+  );
+  if (d == null || !context.mounted) return;
+  try {
+    await printCashReport(
+      report: d.printable,
+      meta: shiftReportMeta(d, names),
+      brand: ref.read(pdfBrandProvider),
+    );
+  } catch (e) {
+    if (context.mounted) _snack(context, friendlyError(e), error: true);
+  }
+}
+
+Future<void> _deposit(BuildContext context, WidgetRef ref) async {
+  final done = await showDialog<Object?>(
+    context: context,
+    builder: (_) => CashDepositDialog(
+      onSubmit: (amount, reason) => ref
+          .read(cashAdjustmentsRepositoryProvider)
+          .deposit(amount: amount, reason: reason),
+    ),
+  );
+  if (done != null && context.mounted) _snack(context, 'Внесение проведено');
+}
+
+Future<void> _correction(BuildContext context, WidgetRef ref) async {
+  final done = await showDialog<Object?>(
+    context: context,
+    builder: (_) => CashCorrectionDialog(
+      onSubmit: (type, amount, method, reason) => ref
+          .read(cashAdjustmentsRepositoryProvider)
+          .correction(
+            type: type,
+            amount: amount,
+            method: method,
+            reason: reason,
+          ),
+    ),
+  );
+  if (done != null && context.mounted) {
+    _snack(context, 'Корректировка проведена');
+  }
+}
+
+Future<void> _withdraw(
+  BuildContext context,
+  WidgetRef ref,
+  CashAvailability a,
+) async {
+  final done = await showDialog<Object?>(
+    context: context,
+    builder: (_) => CashWithdrawDialog(
+      needsOverride: a.requiresOverrideReason,
+      onSubmit: (amount, reason, override) => ref
+          .read(cashRepositoryProvider)
+          .withdraw(amount, reason, overrideReason: override),
+    ),
+  );
+  if (done != null && context.mounted) _snack(context, 'Изъятие оформлено');
+}
+
+Future<void> _expense(
+  BuildContext context,
+  WidgetRef ref,
+  CashAvailability a,
+) async {
+  final done = await showDialog<Object?>(
+    context: context,
+    builder: (_) => CashExpenseDialog(
+      needsOverride: a.requiresOverrideReason,
+      onSubmit: (input) async {
+        final repo = ref.read(expensesRepositoryProvider);
+        // Новая статья — в справочник (сравнение без учёта регистра).
+        final stored =
+            ref.read(expenseCategoriesProvider).valueOrNull ??
+            const <ExpenseCategory>[];
+        final known = <String>{
+          for (final n in kDefaultExpenseCategories) n.toLowerCase(),
+          for (final c in stored) c.name.toLowerCase(),
+        };
+        if (!known.contains(input.category.toLowerCase())) {
+          await repo.addCategory(input.category);
+          ref.invalidate(expenseCategoriesProvider);
+        }
+        await repo.addExpense(
+          amount: input.amount,
+          category: input.category,
+          description: input.description,
+          method: input.method,
+          overrideReason: input.overrideReason,
+        );
+      },
+    ),
+  );
+  if (done != null && context.mounted) _snack(context, 'Расход проведён');
+}
+
+/// Сторно расхода или изъятия (право `cash.adjust`).
+Future<void> _void(
+  BuildContext context,
+  WidgetRef ref,
+  CashSummaryView view,
+  LedgerOperation op,
+) async {
+  final repo = ref.read(cashAdjustmentsRepositoryProvider);
+  Future<void> Function(String reason)? action;
+  String description = '';
+  if (op.collection == 'cash_expenses') {
+    final e = view.docs.expenses.where((x) => x.id == op.docId).firstOrNull;
+    if (e != null) {
+      description = 'Расход ${cashMoney(e.amount)} · ${e.category}';
+      action = (r) => repo.voidExpense(e, reason: r);
+    }
+  } else if (op.collection == 'cash_withdrawals') {
+    final w = view.docs.withdrawals.where((x) => x.id == op.docId).firstOrNull;
+    if (w != null) {
+      description =
+          'Изъятие ${cashMoney(w.amount)}${w.reason == null ? '' : ' · ${w.reason}'}';
+      action = (r) => repo.voidWithdrawal(w, reason: r);
+    }
+  }
+  if (action == null) return;
+  final done = await showDialog<Object?>(
+    context: context,
+    builder: (_) => CashVoidDialog(
+      title: op.collection == 'cash_expenses'
+          ? 'Сторно расхода'
+          : 'Сторно изъятия',
+      description: description,
+      onSubmit: action!,
+    ),
+  );
+  if (done != null && context.mounted) {
+    _snack(context, 'Сторно проведено — запись перечёркнута и выбыла из сумм');
+  }
+}
+
+/// Привязать номер чека ККМ к уже проведённому платежу (один раз).
+///
+/// Отдельным действием, а не полем в форме оплаты: ККМ ломается, и требовать
+/// номер В МОМЕНТ платежа значит останавливать кассу вместе с аппаратом.
+Future<void> _attachFiscal(
+  BuildContext context,
+  WidgetRef ref,
+  Payment p,
+) async {
+  final number = await showDialog<String>(
+    context: context,
+    builder: (_) => _FiscalNumberDialog(payment: p),
+  );
+  if (number == null || number.isEmpty) return;
+  try {
+    await ref.read(paymentsRepositoryProvider).attachFiscalNumber(p.id, number);
+    if (context.mounted) _snack(context, 'Чек № $number привязан');
+  } on WriteNotConfirmed {
+    // Номер в очереди и уйдёт сам: «не проводите повторно» из общего текста
+    // про платёж здесь сбивало бы с толку, а повторный ввод упёрся бы в «уже
+    // есть чек».
+    if (context.mounted) _snack(context, kFiscalQueuedMessage);
+  } catch (e) {
+    // Окно ввода уже закрыто: «нажмите «Позже»» здесь было бы не о чем —
+    // говорим, где номер привязать потом.
+    if (context.mounted) {
+      _snack(
+        context,
+        fiscalAttachErrorText(friendlyError(e), FiscalAttachPlace.cashList),
+        error: true,
+      );
+    }
+  }
+}
+
+/// Отчёт кассы: у открытой смены — промежуточный отчёт смены, без смены —
+/// движение за сегодня. Числа — из той же сводки, что на экране.
+Future<void> _exportReport(
+  BuildContext context,
+  WidgetRef ref,
+  Map<String, String> names,
+) async {
+  final view = ref.read(currentCashSummaryProvider).valueOrNull;
+  if (view == null) {
+    _snack(
+      context,
+      'Сводка кассы ещё не загрузилась — отчёт строить не из чего.',
+      error: true,
+    );
+    return;
+  }
+  final shift = view.shift;
+  final today = PaymentsRepository.todayIso();
+  final warnings = <String>[
+    ...completenessProblems(view.completeness),
+    if (view.fromCache) 'часть данных — из памяти устройства, без связи',
+  ];
+  final meta = shift == null
+      ? CashReportMeta(
+          title: 'Движение кассы за день',
+          periodLine: 'За ${_dmy(today)} · смена не открыта',
+          fileName: 'Касса_$today',
+          hasShift: false,
+          source: 'Операции за день без смены — это не остаток в ящике',
+          warnings: warnings,
+        )
+      : CashReportMeta(
+          title: 'Отчёт смены кассы (промежуточный)',
+          periodLine:
+              'Смена ${_dmy(shift.day)} · открыта ${_fmtDateTime(shift.openedAt)}'
+              ' · на ${_fmtDateTime(DateTime.now())}',
+          fileName: 'Смена_кассы_${shift.day}_промежуточный',
+          source: 'Смена открыта — числа на момент печати',
+          cashier: cashStaffName(shift.openedBy, names),
+          openingReason: shift.openingReason,
+          warnings: warnings,
+        );
+  final format = await pickExportFormat(context);
+  if (format == null || !context.mounted) return;
+  try {
+    if (format == ExportFormat.printPdf) {
+      await printCashReport(
+        report: view.report,
+        meta: meta,
+        brand: ref.read(pdfBrandProvider),
+      );
+    } else {
+      await exportCashReportXlsx(report: view.report, meta: meta);
+    }
+  } catch (e) {
+    if (context.mounted) _snack(context, friendlyError(e), error: true);
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Шапка кассы
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Состояние кассы словами и управление сменой.
+///
+/// Действия видны только тому, у кого есть право: открыть/закрыть смену,
+/// внести, изъять, провести расход — `payments.create`; корректировка —
+/// `cash.adjust`. При закрытой кассе денежные кнопки не показываются вовсе,
+/// а шапка говорит, что сейчас нельзя и что работает.
+class _CashHeader extends StatelessWidget {
+  const _CashHeader({
+    required this.availability,
+    required this.cashierName,
+    required this.canCreate,
+    required this.reach,
+    required this.canAdjust,
+    required this.blockedBy,
+    required this.onRetry,
+    required this.onOpen,
+    required this.onClose,
+    required this.onDeposit,
+    required this.onWithdraw,
+    required this.onExpense,
+    required this.onCorrection,
+    required this.onShiftCard,
   });
 
-  /// Единый расчёт кассы (приход, возвраты, изъятия, расходы, остаток в ящике).
-  final CashSummary summary;
+  final CashAvailability availability;
+  final String? cashierName;
+  final bool canCreate;
 
-  /// Прочитан ли каждый источник сводки. Непрочитанный вошёл в [summary]
-  /// пустым, поэтому его плитка — прочерк, а не «0 сом».
-  final bool shiftKnown;
-  final bool refundsKnown;
-  final bool withdrawalsKnown;
-  final bool expensesKnown;
-
-  /// Расходы за период — списком, для разбивки по статьям.
-  final List<CashExpense> expenses;
-
-  /// Платежи за период — для разбивки прихода по способам оплаты.
-  final List<Payment> payments;
-
-  /// Расходы по категориям (Σ по каждой), в порядке убывания суммы.
-  List<MapEntry<String, num>> _byCategory() {
-    // Из СВОДКИ, а не из всех расходов дня: при открытой смене итоги рядом
-    // сужены до неё, и разбивка по дню давала числа, не сходящиеся с итогом.
-    // Печатный отчёт так уже считал, экран — нет.
-    final entries = summary.expensesByCategory.entries.toList()
-      ..sort((a, b) => b.value.compareTo(a.value));
-    return entries;
-  }
+  /// Где у вошедшего действует исключение «без смены».
+  final CashOverrideReach reach;
+  final bool canAdjust;
+  final CashShift? blockedBy;
+  final VoidCallback onRetry;
+  final VoidCallback onOpen;
+  final VoidCallback onClose;
+  final VoidCallback onDeposit;
+  final VoidCallback onWithdraw;
+  final VoidCallback onExpense;
+  final VoidCallback onCorrection;
+  final VoidCallback? onShiftCard;
 
   @override
   Widget build(BuildContext context) {
-    // Разбивка по способам через methodBreakdown(): смешанный платёж отдаёт
-    // наличную часть в «Наличные», карточную — в «Карту» и т.д.
-    // Из той же сводки, что и «Собрано»: охват один (смена, если открыта).
-    num byMethod(String m) => summary.incomeByMethod[m] ?? 0;
+    final a = availability;
+    final t = cashHeaderText(
+      a,
+      now: DateTime.now(),
+      reach: reach,
+      cashierName: cashierName,
+    );
+    final (Color fg, Color bg, IconData icon) = switch (a.status) {
+      CashStatus.open => (
+        AppColors.green,
+        AppColors.greenBg,
+        Icons.lock_open_rounded,
+      ),
+      CashStatus.closed || CashStatus.closedWithOverride => (
+        AppColors.red,
+        AppColors.redBg,
+        Icons.lock_outline_rounded,
+      ),
+      CashStatus.unknown => (
+        AppColors.amber,
+        AppColors.amberBg,
+        Icons.help_outline_rounded,
+      ),
+      CashStatus.notUsed => (
+        AppColors.sub,
+        AppColors.line2,
+        Icons.info_outline,
+      ),
+    };
 
-    // Сумма по источнику, который не прочитан, — прочерк. Раньше здесь стоял
-    // «0 сом», а «В кассе» выходила завышенной на непрочитанные возвраты,
-    // изъятия и расходы — и выглядела точной суммой, по которой изымают.
-    String money(num v, bool known) => known ? _som(v) : '—';
-    // Остаток в ящике зависит от всего сразу: от смены (остаток на начало) и
-    // от каждого вычитаемого движения наличных.
+    final actions = <Widget>[
+      if (a.isOpen && canCreate) ...[
+        FilledButton.icon(
+          onPressed: onClose,
+          icon: const Icon(Icons.stop_circle_outlined, size: 18),
+          label: const Text('Закрыть смену'),
+        ),
+        OutlinedButton.icon(
+          onPressed: onDeposit,
+          icon: const Icon(Icons.south_west, size: 18),
+          label: const Text('Внесение'),
+        ),
+        OutlinedButton.icon(
+          onPressed: onWithdraw,
+          icon: const Icon(Icons.north_east, size: 18),
+          label: const Text('Изъять'),
+        ),
+        OutlinedButton.icon(
+          onPressed: onExpense,
+          icon: const Icon(Icons.shopping_cart_checkout, size: 18),
+          label: const Text('Расход'),
+        ),
+      ],
+      if (a.isOpen && canAdjust)
+        OutlinedButton.icon(
+          onPressed: onCorrection,
+          icon: const Icon(Icons.edit_note, size: 18),
+          label: const Text('Корректировка'),
+        ),
+      if (a.isOpen && onShiftCard != null)
+        TextButton.icon(
+          onPressed: onShiftCard,
+          icon: const Icon(Icons.article_outlined, size: 18),
+          label: const Text('Карточка смены'),
+        ),
+      if ((a.status == CashStatus.closed ||
+              a.status == CashStatus.closedWithOverride) &&
+          canCreate)
+        blockedBy == null
+            ? FilledButton.icon(
+                onPressed: onOpen,
+                icon: const Icon(Icons.play_arrow, size: 18),
+                label: const Text('Открыть смену'),
+              )
+            : Tooltip(
+                message: 'Сначала закройте смену за ${_dmy(blockedBy!.day)}',
+                child: const FilledButton(
+                  onPressed: null,
+                  child: Text('Открыть смену'),
+                ),
+              ),
+      // Исключение «без смены» — только у того, у кого есть cash.override
+      // И право проводить деньги (payments.create): каждая такая операция с
+      // причиной.
+      if (a.status == CashStatus.closedWithOverride && reach.money) ...[
+        OutlinedButton.icon(
+          onPressed: onWithdraw,
+          icon: const Icon(Icons.north_east, size: 18),
+          label: const Text('Изъятие без смены'),
+        ),
+        OutlinedButton.icon(
+          onPressed: onExpense,
+          icon: const Icon(Icons.shopping_cart_checkout, size: 18),
+          label: const Text('Расход без смены'),
+        ),
+      ],
+      if (a.status == CashStatus.unknown)
+        TextButton.icon(
+          onPressed: onRetry,
+          icon: const Icon(Icons.refresh, size: 18),
+          label: const Text('Повторить'),
+        ),
+    ];
+
+    return AppCard(
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Container(
+                padding: const EdgeInsets.all(8),
+                decoration: BoxDecoration(
+                  color: bg,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Icon(icon, color: fg),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      t.title,
+                      style: TextStyle(
+                        fontWeight: FontWeight.w800,
+                        fontSize: 16,
+                        color: fg,
+                      ),
+                    ),
+                    if (t.subtitle != null && t.subtitle!.isNotEmpty) ...[
+                      const SizedBox(height: 2),
+                      Text(
+                        t.subtitle!,
+                        style: const TextStyle(
+                          fontSize: 13,
+                          color: AppColors.ink,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                    for (final l in t.lines) ...[
+                      const SizedBox(height: 4),
+                      Text(
+                        l,
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          color: AppColors.sub,
+                        ),
+                      ),
+                    ],
+                    if (blockedBy != null && !a.isOpen) ...[
+                      const SizedBox(height: 4),
+                      // «Откроете» — только тому, у кого есть кнопка смены:
+                      // главному бухгалтеру обещание было бы пустым.
+                      Text(
+                        canCreate
+                            ? 'Новую смену откроете после закрытия смены за '
+                                  '${_dmy(blockedBy!.day)} — она выше.'
+                            : 'Новую смену откроют после закрытия смены за '
+                                  '${_dmy(blockedBy!.day)} — она выше.',
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          color: AppColors.red,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ],
+          ),
+          if (t.warning != null) ...[
+            const SizedBox(height: 10),
+            CashNote(text: t.warning!, tone: CashTone.warning),
+          ],
+          if (actions.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            Wrap(spacing: 8, runSpacing: 8, children: actions),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+/// Незакрытая смена вне замка кассы («сирота»).
+///
+/// Красная, потому что это не настройка, а несведённые деньги: пока смена
+/// висит, ни недостачи, ни излишка за те дни никто не знает.
+class _StaleShiftCard extends StatelessWidget {
+  const _StaleShiftCard({
+    required this.shift,
+    required this.canManage,
+    required this.onClose,
+  });
+
+  final CashShift shift;
+  final bool canManage;
+  final VoidCallback onClose;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.only(bottom: 12),
+    child: Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: AppColors.redBg,
+        borderRadius: BorderRadius.circular(AppColors.rField),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.warning_amber_rounded, color: AppColors.red),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Смена за ${_dmy(shift.day)} не закрыта',
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w800,
+                    color: AppColors.red,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  'открыта ${_fmtDateTime(shift.openedAt)} · на начало '
+                  '${cashMoney(shift.openingAmount)}. Деньги этой смены не '
+                  'сверены. '
+                  '${canManage ? 'Пересчитайте кассу и закройте её — после этого можно открыть новую смену.' : 'Закрыть её и открыть новую может сотрудник кассы (право проводить оплату).'}',
+                  style: const TextStyle(fontSize: 12.5, color: AppColors.red),
+                ),
+              ],
+            ),
+          ),
+          if (canManage) ...[
+            const SizedBox(width: 10),
+            FilledButton(
+              onPressed: onClose,
+              style: FilledButton.styleFrom(backgroundColor: AppColors.red),
+              child: const Text('Закрыть'),
+            ),
+          ],
+        ],
+      ),
+    ),
+  );
+}
+
+/// Ошибка части экрана — на месте этой части, а не вместо всего экрана.
+class _InlineError extends StatelessWidget {
+  const _InlineError({required this.text, required this.onRetry});
+
+  final String text;
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    padding: const EdgeInsets.all(14),
+    decoration: BoxDecoration(
+      color: AppColors.redBg,
+      borderRadius: BorderRadius.circular(AppColors.rField),
+    ),
+    child: Row(
+      children: [
+        Expanded(
+          child: Text(
+            text,
+            style: const TextStyle(fontSize: 12.5, color: AppColors.red),
+          ),
+        ),
+        TextButton(onPressed: onRetry, child: const Text('Повторить')),
+      ],
+    ),
+  );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Сводка, платежи, операции
+// ─────────────────────────────────────────────────────────────────────────────
+
+class _CashBody extends StatelessWidget {
+  const _CashBody({
+    required this.view,
+    required this.availability,
+    required this.names,
+    required this.wide,
+    required this.canRefund,
+    required this.canFiscalize,
+    required this.canAdjust,
+    required this.onRefund,
+    required this.onAttachFiscal,
+    required this.onVoid,
+  });
+
+  final CashSummaryView view;
+  final CashAvailability availability;
+  final Map<String, String> names;
+  final bool wide;
+  final bool canRefund;
+  final bool canFiscalize;
+  final bool canAdjust;
+  final void Function(Payment p, RefundAccess access) onRefund;
+  final void Function(Payment p) onAttachFiscal;
+  final void Function(LedgerOperation op) onVoid;
+
+  @override
+  Widget build(BuildContext context) {
+    final s = view.summary;
+    final r = view.report;
+    final shift = view.shift;
+    final c = view.completeness;
+    bool known(String section) => !c.isFailed(section);
     final drawerKnown =
-        shiftKnown && refundsKnown && withdrawalsKnown && expensesKnown;
+        known(kSecPayments) &&
+        known(kSecRefunds) &&
+        known(kSecExpenses) &&
+        known(kSecWithdrawals) &&
+        known(kSecAdjustments);
+    String money(num v, bool k) => k ? cashMoney(v) : '—';
+
+    final ops = cashScreenOperations(shift: shift, docs: view.docs);
+    final cashOps = <LedgerOperation>[
+      for (final op in ops.current)
+        if (!op.isIncome) op,
+    ];
+    final outsideOps = <LedgerOperation>[
+      for (final op in ops.outside)
+        if (!op.isIncome) op,
+    ];
+
+    // Платежи: открытой смены — и отдельно сегодняшние вне смены, чтобы
+    // ничего не пропадало молча.
+    final payments = List<Payment>.of(view.docs.payments)
+      ..sort((a, b) {
+        final x = a.createdAt, y = b.createdAt;
+        if (x == null && y == null) return 0;
+        if (x == null) return -1;
+        if (y == null) return 1;
+        return y.compareTo(x);
+      });
+    final inShift = <Payment>[];
+    final outside = <Payment>[];
+    for (final p in payments) {
+      if (shift == null ||
+          belongsToShift(shift, shiftId: p.shiftId, at: p.createdAt)) {
+        inShift.add(p);
+      } else if (p.day == PaymentsRepository.todayIso()) {
+        outside.add(p);
+      }
+    }
+    // Возврат — по одному правилу с карточкой смены и историей
+    // (`refundAccess`). Здесь неактивную кнопку не показываем вовсе: шапка
+    // кассы уже говорит, что при закрытой кассе возвраты недоступны.
+    RefundAccess refundOf(Payment p) =>
+        refundAccess(payment: p, canRefund: canRefund, cash: availability);
+
+    final kpis = LayoutBuilder(
+      builder: (context, box) {
+        final drawer = KpiCard(
+          icon: Icons.account_balance_wallet_outlined,
+          value: money(r.expectedCash, drawerKnown),
+          label: shift != null
+              ? 'В кассе (наличные, ожидается)'
+              : 'Наличные за день (без остатка)',
+          accent: true,
+        );
+        final rest = <Widget>[
+          KpiCard(
+            icon: Icons.payments_outlined,
+            value: money(r.income.total, known(kSecPayments)),
+            label: shift != null ? 'Поступило за смену' : 'Поступило сегодня',
+          ),
+          KpiCard(
+            icon: Icons.undo_outlined,
+            value: money(r.refunds.total, known(kSecRefunds)),
+            label: 'Возвраты',
+          ),
+          KpiCard(
+            icon: Icons.shopping_cart_checkout,
+            value: money(r.expenses.total, known(kSecExpenses)),
+            label: 'Расходы',
+          ),
+          KpiCard(
+            icon: Icons.north_east,
+            value: money(r.withdrawals.total, known(kSecWithdrawals)),
+            label: 'Изъято',
+          ),
+        ];
+        return KpiGrid(cards: [drawer, ...rest]);
+      },
+    );
+
+    final pills = Wrap(
+      spacing: 8,
+      runSpacing: 8,
+      children: [
+        Pill(
+          label:
+              'Чеков: '
+              '${cashCountText(r.income.count, c, const <String>[kSecPayments]) ?? '—'}',
+        ),
+        for (final m in kPayMethods)
+          Pill(
+            label:
+                '${kPayMethodLabels[m]}: ${money(r.income.amounts.of(m), known(kSecPayments))}',
+            color: AppColors.tealDark,
+            bg: AppColors.tealBg,
+          ),
+        if (r.income.other.abs() > 0.005)
+          Pill(
+            label: '$kPayUnknownLabel: ${cashMoney(r.income.other)}',
+            color: AppColors.amber,
+            bg: AppColors.amberBg,
+          ),
+        if (r.refunds.total > 0)
+          Pill(
+            label:
+                'Возвраты наличными: ${cashMoney(r.refunds.cash)} · '
+                'безналичными: ${cashMoney(r.refunds.card + r.refunds.transfer)}',
+            color: AppColors.red,
+            bg: AppColors.redBg,
+          ),
+        if (r.deposits.total > 0)
+          Pill(label: 'Внесено: ${cashMoney(r.deposits.total)}'),
+        if (r.adjustmentsIn > 0 || r.adjustmentsOut > 0)
+          Pill(
+            label:
+                'Корректировки: +${cashMoney(r.adjustmentsIn)} / '
+                '−${cashMoney(r.adjustmentsOut)}',
+            color: AppColors.blue,
+            bg: AppColors.blueBg,
+          ),
+        if (r.debtIssued > 0)
+          Pill(label: 'Выдано в долг: ${cashMoney(r.debtIssued)}'),
+        if (r.debtCollected > 0)
+          Pill(label: 'Погашено долгов: ${cashMoney(r.debtCollected)}'),
+        if (s.expenses > 0)
+          for (final e in s.expensesByCategory.entries)
+            Pill(
+              label: '${e.key}: ${cashMoney(e.value)}',
+              color: AppColors.red,
+              bg: AppColors.redBg,
+            ),
+      ],
+    );
+
+    final notes = <Widget>[
+      if (!view.isComplete)
+        CashNote(
+          tone: CashTone.error,
+          text:
+              'Данные кассы неполные: '
+              '${completenessProblems(view.completeness).join('; ')}. '
+              'Суммы по незагрузившимся разделам, в том числе «В кассе», '
+              'показаны прочерком — это НЕ ноль; списки ниже могут быть '
+              'неполными.',
+        ),
+      if (view.fromCache)
+        const CashNote(
+          tone: CashTone.warning,
+          text:
+              'Нет связи с сервером — показано то, что сохранено на этом '
+              'устройстве. Операции коллег могут быть не видны.',
+        ),
+      if (shift == null)
+        const CashNote(
+          text:
+              'Смена не открыта: «Наличные за день» — только движение денег '
+              'за сегодня, а не остаток в ящике.',
+        ),
+      if (shift != null && fiscalGapNote(r.fiscalGapCount) != null)
+        CashNote(
+          text: fiscalGapNote(r.fiscalGapCount)!,
+          icon: Icons.receipt_long_outlined,
+        ),
+      if (shift != null && s.unassignedCount > 0)
+        CashNote(
+          tone: CashTone.warning,
+          text:
+              '${s.unassignedCount} ${ruPlural(s.unassignedCount, 'операция', 'операции', 'операций')} '
+              'за сегодня не относятся к открытой смене (проведены до её '
+              'открытия или как исключение «без смены»); наличными '
+              '${cashMoney(s.unassignedCash)}. В «В кассе» они не входят.',
+        ),
+    ];
+
+    final paymentsBlock = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _SectionTitle(
+          cashListTitle(
+            shift != null ? 'Платежи смены' : 'Платежи за сегодня',
+            inShift.length,
+            c,
+            const <String>[kSecPayments],
+          ),
+        ),
+        const SizedBox(height: 8),
+        if (inShift.isEmpty)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 20),
+            child: Center(
+              child: Text(
+                !known(kSecPayments)
+                    ? 'Платежи не загрузились — есть ли они, неизвестно'
+                    : c.isPartial(kSecPayments)
+                    ? 'Среди загруженных платежей нет — но загружено не всё'
+                    : (shift != null
+                          ? 'В этой смене платежей ещё не было'
+                          : 'Сегодня платежей ещё не было'),
+                style: const TextStyle(color: AppColors.sub),
+              ),
+            ),
+          )
+        else
+          for (final p in inShift)
+            _PaymentTile(
+              payment: p,
+              canRefund: refundOf(p).enabled,
+              onRefund: () => onRefund(p, refundOf(p)),
+              canFiscalize: canFiscalize,
+              onAttachFiscal: () => onAttachFiscal(p),
+            ),
+        if (outside.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          _SectionTitle(
+            cashListTitle(
+              'Сегодня вне смены',
+              outside.length,
+              c,
+              const <String>[kSecPayments],
+            ),
+          ),
+          const SizedBox(height: 4),
+          const Text(
+            'Проведены до открытия смены или как исключение — в «В кассе» не '
+            'входят.',
+            style: TextStyle(fontSize: 12, color: AppColors.sub),
+          ),
+          const SizedBox(height: 8),
+          for (final p in outside)
+            _PaymentTile(
+              payment: p,
+              canRefund: refundOf(p).enabled,
+              onRefund: () => onRefund(p, refundOf(p)),
+              canFiscalize: canFiscalize,
+              onAttachFiscal: () => onAttachFiscal(p),
+            ),
+        ],
+      ],
+    );
+
+    final opsBlock = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _SectionTitle(
+          cashListTitle('Операции кассы', cashOps.length, c, kCashOpsSections),
+        ),
+        const SizedBox(height: 4),
+        const Text(
+          'Возвраты, расходы, изъятия, внесения, корректировки и счета в '
+          'долг. Погашенное — перечёркнуто и в суммы не входит.',
+          style: TextStyle(fontSize: 12, color: AppColors.sub),
+        ),
+        const SizedBox(height: 8),
+        if (cashOps.isEmpty)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 16),
+            child: Text(
+              // «Не было» — только если все разделы операций загружены:
+              // при сбое расходов или изъятий это не факт, а незнание.
+              cashOpsEmptyText(c, kCashOpsSections),
+              style: const TextStyle(color: AppColors.sub),
+            ),
+          )
+        else
+          for (final op in cashOps)
+            CashOperationTile(
+              op: op,
+              names: names,
+              action:
+                  canAdjust &&
+                      !op.voided &&
+                      (op.collection == 'cash_expenses' ||
+                          op.collection == 'cash_withdrawals')
+                  ? TextButton(
+                      onPressed: () => onVoid(op),
+                      style: TextButton.styleFrom(
+                        foregroundColor: AppColors.red,
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                      ),
+                      child: const Text('Сторно'),
+                    )
+                  : null,
+            ),
+        // Платежи вне смены показаны в своём списке; здесь — остальные
+        // операции вне смены, чтобы и они не пропадали молча.
+        if (outsideOps.isNotEmpty)
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton.icon(
+              onPressed: () => showCashOperationsSheet(
+                context,
+                title: 'Операции кассы сегодня вне смены',
+                operations: outsideOps,
+                names: names,
+              ),
+              icon: const Icon(Icons.list_alt, size: 18),
+              label: Text(
+                'Вне смены сегодня: '
+                '${cashCountText(outsideOps.length, c, kCashOpsSections) ?? outsideOps.length} — '
+                'показать',
+              ),
+            ),
+          ),
+      ],
+    );
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // Сетка вместо ряда из пяти: на телефоне ряд сжимал карточки до ~64 px,
-        // и главную цифру смены было не прочесть.
-        LayoutBuilder(
-          builder: (context, c) {
-            final drawer = KpiCard(
-              icon: Icons.account_balance_wallet_outlined,
-              value: money(summary.inDrawer, drawerKnown),
-              // Без открытой смены остаток на начало неизвестен, поэтому это
-              // не «в кассе», а движение наличных за день — подписываем
-              // честно, чтобы цифру не читали как содержимое ящика. Смена не
-              // прочитана — открыта ли она, неизвестно; значение и так
-              // прочерк, а подпись — та, ради которой кассир сюда смотрит.
-              label: summary.hasOpenShift || !shiftKnown
-                  ? 'В кассе (наличные)'
-                  : 'Наличные за день',
-            );
-            final rest = <Widget>[
-              KpiCard(
-                icon: Icons.payments_outlined,
-                value: _som(summary.grossIncome),
-                label: 'Собрано сегодня',
-                accent: true,
-              ),
-              KpiCard(
-                icon: Icons.undo_outlined,
-                value: money(summary.refunds, refundsKnown),
-                label: 'Возвраты',
-              ),
-              KpiCard(
-                icon: Icons.north_east,
-                value: money(summary.withdrawals, withdrawalsKnown),
-                label: 'Изъято',
-              ),
-              KpiCard(
-                icon: Icons.shopping_cart_checkout,
-                value: money(summary.expenses, expensesKnown),
-                label: 'Расходы',
-              ),
-            ];
-            // На узком экране плитки идут в три ряда, и последняя оказывается
-            // ниже края экрана. «В кассе» — то, ради чего кассир смотрит на
-            // этот блок перед изъятием и закрытием смены, поэтому она первой.
-            final narrow = c.maxWidth < 600;
-            return KpiGrid(
-              cards: narrow ? [drawer, ...rest] : [...rest, drawer],
-            );
-          },
-        ),
+        kpis,
         const SizedBox(height: 10),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: [
-            Pill(label: 'Платежей: ${summary.paymentsCount}'),
-            for (final m in kPayMethods)
-              Pill(
-                label: '${kPayMethodLabels[m]}: ${_som(byMethod(m))}',
-                color: AppColors.tealDark,
-                bg: AppColors.tealBg,
-              ),
-          ],
-        ),
-        // Разбивка расходов по категориям (только когда расходы были).
-        if (summary.expenses > 0) ...[
-          const SizedBox(height: 8),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
+        pills,
+        for (final n in notes) ...[const SizedBox(height: 10), n],
+        const SizedBox(height: 18),
+        if (wide)
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              for (final e in _byCategory())
-                Pill(
-                  label: '${e.key}: ${_som(e.value)}',
-                  color: AppColors.red,
-                  bg: AppColors.redBg,
-                ),
+              Expanded(flex: 6, child: paymentsBlock),
+              const SizedBox(width: 16),
+              Expanded(flex: 5, child: opsBlock),
             ],
-          ),
+          )
+        else ...[
+          paymentsBlock,
+          const SizedBox(height: 16),
+          opsBlock,
         ],
       ],
     );
   }
+}
+
+class _SectionTitle extends StatelessWidget {
+  const _SectionTitle(this.text);
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => Text(
+    text,
+    style: const TextStyle(
+      fontWeight: FontWeight.w700,
+      fontSize: 15,
+      color: AppColors.ink,
+    ),
+  );
 }
 
 class _PaymentTile extends StatelessWidget {
@@ -1055,7 +1426,7 @@ class _PaymentTile extends StatelessWidget {
   final bool canRefund;
   final VoidCallback onRefund;
 
-  /// Кассир может привязать номер чека ККМ (право `payments.create`).
+  /// Может привязать номер чека ККМ (`payments.create` или `kkm.manage`).
   final bool canFiscalize;
   final VoidCallback onAttachFiscal;
 
@@ -1092,7 +1463,13 @@ class _PaymentTile extends StatelessWidget {
         DetailRow('Итого', _som(p.total), strong: true),
         DetailRow('Способ оплаты', p.methodLabel),
         DetailRow('Статус', p.statusLabel),
-        // Отсутствие чека показываем явной строкой, а не пустотой: пустое поле
+        if (p.refundedTotal > 0)
+          DetailRow(
+            'Возвращено',
+            '${_som(p.refundedTotal)} из ${_som(p.total)}',
+            strong: true,
+          ),
+        // Отсутствие чека — явной строкой, а не пустотой: пустое поле
         // читается как «неважно», а это разрыв, который увидит проверка.
         if (paymentNeedsFiscal(p))
           DetailRow(
@@ -1102,18 +1479,19 @@ class _PaymentTile extends StatelessWidget {
           )
         else
           const DetailRow('Чек ККМ', 'не требуется (не через кассу)'),
-        if (p.isRefunded)
+        if (p.isLegacyRefund)
           DetailRow('Чек возврата', p.fiscalRefundNumber ?? 'не привязан'),
+        if (p.isOverride)
+          DetailRow('Без смены (исключение)', p.overrideReason!, strong: true),
         if (p.note != null) DetailRow('Комментарий', p.note!),
-        DetailRow('День', p.day),
-        if (p.isRefunded) ...[
-          const DetailRow.section('Возврат'),
+        DetailRow('День', _dmy(p.day)),
+        if (p.isLegacyRefund) ...[
+          const DetailRow.section('Возврат (старая схема)'),
           if (p.refundReason != null) DetailRow('Причина', p.refundReason!),
           if (p.refundedAt != null)
             DetailRow('Оформлен', _fmtDateTime(p.refundedAt)),
         ],
         const DetailRow.section('Служебное'),
-        if (p.createdBy != null) DetailRow('Кем проведён', p.createdBy!),
         if (p.createdAt != null) DetailRow('Создан', _fmtDateTime(p.createdAt)),
       ],
     );
@@ -1122,6 +1500,7 @@ class _PaymentTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = payment;
+    final refundLabel = refundProgressLabel(p);
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
       child: AppCard(
@@ -1163,28 +1542,50 @@ class _PaymentTile extends StatelessWidget {
                     ),
                   ),
                   const SizedBox(height: 6),
-                  Row(
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 4,
                     children: [
                       StatusBadge(
-                        p.statusLabel,
-                        kind: p.isRefunded
+                        p.isFullyRefunded
+                            ? 'Возвращён'
+                            : p.isPartiallyRefunded
+                            ? 'Частичный возврат'
+                            : p.statusLabel,
+                        kind: p.isFullyRefunded
                             ? BadgeKind.danger
+                            : p.isPartiallyRefunded
+                            ? BadgeKind.warning
                             : BadgeKind.success,
                       ),
-                      const SizedBox(width: 6),
                       Pill(label: p.methodLabel),
-                      if (_needsFiscal) ...[
-                        const SizedBox(width: 6),
+                      if (p.isDebtPayment) const Pill(label: 'оплата долга'),
+                      if (p.isOverride)
+                        const Pill(
+                          label: 'без смены',
+                          color: AppColors.amber,
+                          bg: AppColors.amberBg,
+                        ),
+                      if (_needsFiscal)
                         const StatusBadge(
                           'без чека ККМ',
                           kind: BadgeKind.warning,
-                        ),
-                      ] else if (p.fiscalNumber != null) ...[
-                        const SizedBox(width: 6),
+                        )
+                      else if (p.fiscalNumber != null)
                         Pill(label: 'чек ${p.fiscalNumber}'),
-                      ],
                     ],
                   ),
+                  if (refundLabel != null && !p.isFullyRefunded) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      refundLabel,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                        color: AppColors.amber,
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -1196,12 +1597,22 @@ class _PaymentTile extends StatelessWidget {
                   _som(p.total),
                   style: TextStyle(
                     fontWeight: FontWeight.w700,
-                    color: p.isRefunded ? AppColors.muted : AppColors.ink,
-                    decoration: p.isRefunded
+                    color: p.isFullyRefunded ? AppColors.muted : AppColors.ink,
+                    // Полностью возвращённый — перечёркнут: виден, но
+                    // деньгами смены не является.
+                    decoration: p.isFullyRefunded
                         ? TextDecoration.lineThrough
                         : null,
                   ),
                 ),
+                if (p.isPartiallyRefunded)
+                  Text(
+                    'осталось ${_som(p.retainedAmount)}',
+                    style: const TextStyle(
+                      fontSize: 11.5,
+                      color: AppColors.sub,
+                    ),
+                  ),
                 if (canFiscalize && _needsFiscal)
                   TextButton(
                     onPressed: onAttachFiscal,
@@ -1211,7 +1622,7 @@ class _PaymentTile extends StatelessWidget {
                     ),
                     child: const Text('Чек ККМ'),
                   ),
-                if (canRefund && !p.isRefunded)
+                if (canRefund)
                   TextButton(
                     onPressed: onRefund,
                     style: TextButton.styleFrom(
@@ -1230,7 +1641,6 @@ class _PaymentTile extends StatelessWidget {
   }
 }
 
-/// Сумма в том виде, в каком её ждёт поле ввода: целые — без хвоста «.0».
 /// Подписи чипов «весь итог одним способом» в окне «Новый платёж».
 const Map<String, String> _kPayAllLabels = <String, String>{
   kPayCash: 'Всё наличными',
@@ -1238,6 +1648,7 @@ const Map<String, String> _kPayAllLabels = <String, String>{
   kPayTransfer: 'Всё переводом',
 };
 
+/// Сумма в том виде, в каком её ждёт поле ввода: целые — без хвоста «.0».
 String _moneyText(num v) =>
     v == v.truncateToDouble() ? v.toInt().toString() : v.toString();
 
@@ -1374,8 +1785,7 @@ class _FiscalNumberDialogState extends State<_FiscalNumberDialog> {
     super.dispose();
   }
 
-  // Одна точка отправки для кнопки и Enter. Раньше Enter в поле не делал
-  // ничего, и кассир после набора номера тянулся к мышке за «Привязать».
+  // Одна точка отправки для кнопки и Enter.
   void _submit() {
     if (!_formKey.currentState!.validate()) return;
     Navigator.pop(context, _number.text.trim());
@@ -1439,988 +1849,14 @@ class _FiscalNumberDialogState extends State<_FiscalNumberDialog> {
   }
 }
 
-class _SectionTitle extends StatelessWidget {
-  const _SectionTitle(this.text);
-  final String text;
-
-  @override
-  Widget build(BuildContext context) => Text(
-    text,
-    style: const TextStyle(
-      fontWeight: FontWeight.w700,
-      fontSize: 15,
-      color: AppColors.ink,
-    ),
-  );
-}
-
-/// Строка статуса смены + управление кассой (открыть / изъять / закрыть).
-/// Действия видны только при праве `payments.create` ([canManage]).
-/// Незакрытая смена прошлого дня.
-///
-/// Красная, потому что это не настройка, а несведённые деньги: пока смена
-/// висит, ни недостачи, ни излишка за тот день никто не знает.
-class _StaleShiftCard extends StatelessWidget {
-  const _StaleShiftCard({
-    required this.shift,
-    required this.canManage,
-    required this.onClose,
-  });
-
-  final CashShift shift;
-  final bool canManage;
-  final VoidCallback onClose;
-
-  @override
-  Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.only(bottom: 12),
-    child: Container(
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: AppColors.redBg,
-        borderRadius: BorderRadius.circular(AppColors.rField),
-      ),
-      child: Row(
-        children: [
-          const Icon(Icons.warning_amber_rounded, color: AppColors.red),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'Смена за ${_dmyShort(shift.day)} не закрыта',
-                  style: const TextStyle(
-                    fontWeight: FontWeight.w800,
-                    color: AppColors.red,
-                  ),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  'открыта ${_fmtTime(shift.openedAt)} · старт '
-                  '${_som(shift.openingAmount)}. Деньги этой смены не '
-                  'сверены. Пересчитайте кассу и закройте её — после этого '
-                  'можно открыть смену на сегодня.',
-                  style: const TextStyle(fontSize: 12.5, color: AppColors.red),
-                ),
-              ],
-            ),
-          ),
-          if (canManage) ...[
-            const SizedBox(width: 10),
-            FilledButton(
-              onPressed: onClose,
-              style: FilledButton.styleFrom(backgroundColor: AppColors.red),
-              child: const Text('Закрыть'),
-            ),
-          ],
-        ],
-      ),
-    ),
-  );
-}
-
-/// Ошибка части экрана — на месте этой части, а не вместо всего экрана.
-class _InlineError extends StatelessWidget {
-  const _InlineError({required this.text, required this.onRetry});
-
-  final String text;
-  final VoidCallback onRetry;
-
-  @override
-  Widget build(BuildContext context) => Container(
-    padding: const EdgeInsets.all(14),
-    decoration: BoxDecoration(
-      color: AppColors.redBg,
-      borderRadius: BorderRadius.circular(AppColors.rField),
-    ),
-    child: Row(
-      children: [
-        Expanded(
-          child: Text(
-            text,
-            style: const TextStyle(fontSize: 12.5, color: AppColors.red),
-          ),
-        ),
-        TextButton(onPressed: onRetry, child: const Text('Повторить')),
-      ],
-    ),
-  );
-}
-
-/// `2026-11-16` → `16.11`.
-String _dmyShort(String iso) {
-  final p = iso.split('-');
-  return p.length == 3 ? '${p[2]}.${p[1]}' : iso;
-}
-
-class _ShiftBar extends StatelessWidget {
-  const _ShiftBar({
-    required this.shift,
-    required this.shiftKnown,
-    required this.shiftFailed,
-    required this.onRetryShift,
-    required this.canManage,
-    required this.onOpen,
-    required this.onWithdraw,
-    required this.onExpense,
-    required this.onClose,
-    this.blockedBy,
-  });
-
-  final CashShift? shift;
-
-  /// Смена прочитана и поток не в ошибке. Без этого `shift == null` значит
-  /// не «смена не открыта», а «неизвестно».
-  final bool shiftKnown;
-
-  /// Поток смены упал (иначе — ещё не пришла первая выдача).
-  final bool shiftFailed;
-  final VoidCallback onRetryShift;
-  final bool canManage;
-
-  /// Незакрытая смена прошлого дня, из-за которой новую открыть нельзя.
-  final CashShift? blockedBy;
-  final VoidCallback onOpen;
-  final VoidCallback onWithdraw;
-  final VoidCallback onExpense;
-  final VoidCallback onClose;
-
-  @override
-  Widget build(BuildContext context) {
-    final s = shift;
-    if (s == null && !shiftKnown) {
-      // Смена не прочитана. Раньше сбой потока (и первые мгновения загрузки)
-      // выглядел как «Смена не открыта» с кнопкой «Открыть смену» — при
-      // открытой смене это неправда, и кассир шёл открывать её заново.
-      // Кнопку открытия здесь не даём: открыта ли смена, неизвестно.
-      return AppCard(
-        padding: const EdgeInsets.all(14),
-        child: Row(
-          children: [
-            Icon(
-              shiftFailed ? Icons.cloud_off_outlined : Icons.hourglass_empty,
-              color: shiftFailed ? AppColors.red : AppColors.muted,
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Text(
-                shiftFailed
-                    ? 'Смена не загрузилась — открыта ли она, неизвестно.'
-                    : 'Загружаем смену…',
-                style: TextStyle(
-                  fontSize: 12.5,
-                  color: shiftFailed ? AppColors.red : AppColors.sub,
-                ),
-              ),
-            ),
-            if (shiftFailed)
-              TextButton(
-                onPressed: onRetryShift,
-                child: const Text('Повторить'),
-              ),
-          ],
-        ),
-      );
-    }
-    if (s == null) {
-      // Смена не открыта.
-      return AppCard(
-        padding: const EdgeInsets.all(14),
-        child: Row(
-          children: [
-            const Icon(Icons.lock_clock_outlined, color: AppColors.muted),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  if (blockedBy != null) ...[
-                    const Text(
-                      'Смена на сегодня не открыта',
-                      style: TextStyle(
-                        fontWeight: FontWeight.w700,
-                        color: AppColors.ink,
-                      ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      'Сначала закройте смену за '
-                      '${_dmyShort(blockedBy!.day)} — она выше.',
-                      style: const TextStyle(
-                        fontSize: 12.5,
-                        color: AppColors.red,
-                      ),
-                    ),
-                  ] else ...const [
-                    Text(
-                      'Смена не открыта',
-                      style: TextStyle(
-                        fontWeight: FontWeight.w700,
-                        color: AppColors.ink,
-                      ),
-                    ),
-                    SizedBox(height: 2),
-                    Text(
-                      'Откройте смену, чтобы вести кассу за день.',
-                      style: TextStyle(fontSize: 12.5, color: AppColors.sub),
-                    ),
-                  ],
-                ],
-              ),
-            ),
-            if (canManage) ...[
-              const SizedBox(width: 10),
-              // Пока висит незакрытая смена прошлого дня, «Открыть смену»
-              // недоступна, и причина написана на кнопке — неактивная кнопка
-              // без объяснения выглядит поломкой.
-              if (blockedBy == null)
-                FilledButton.icon(
-                  onPressed: onOpen,
-                  icon: const Icon(Icons.play_arrow, size: 18),
-                  label: const Text('Открыть смену'),
-                )
-              else
-                Tooltip(
-                  message:
-                      'Сначала закройте смену за ${_dmyShort(blockedBy!.day)}',
-                  child: const FilledButton(
-                    onPressed: null,
-                    child: Text('Открыть смену'),
-                  ),
-                ),
-            ],
-          ],
-        ),
-      );
-    }
-    // Смена открыта.
-    return AppCard(
-      padding: const EdgeInsets.all(14),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              const StatusBadge('Смена открыта', kind: BadgeKind.success),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  'с ${_fmtTime(s.openedAt)} · старт ${_som(s.openingAmount)}',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 12.5, color: AppColors.sub),
-                ),
-              ),
-            ],
-          ),
-          if (canManage) ...[
-            const SizedBox(height: 12),
-            Row(
-              children: [
-                Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: onWithdraw,
-                    icon: const Icon(Icons.north_east, size: 18),
-                    label: const Text('Изъять'),
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: onExpense,
-                    icon: const Icon(Icons.shopping_cart_checkout, size: 18),
-                    label: const Text('Расход'),
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 10),
-            Row(
-              children: [
-                Expanded(
-                  child: FilledButton.icon(
-                    onPressed: onClose,
-                    icon: const Icon(Icons.stop, size: 18),
-                    label: const Text('Закрыть смену'),
-                  ),
-                ),
-              ],
-            ),
-          ],
-        ],
-      ),
-    );
-  }
-}
-
-/// Диалог открытия смены: остаток на начало (KGS «сом»). Возвращает [num].
-class _OpenShiftDialog extends StatefulWidget {
-  const _OpenShiftDialog({this.carriedOver});
-
-  /// Фактический остаток последней закрытой смены за сегодня — подставляется в
-  /// поле как начальный остаток (null, если закрытых смен ещё не было).
-  final num? carriedOver;
-
-  @override
-  State<_OpenShiftDialog> createState() => _OpenShiftDialogState();
-}
-
-class _OpenShiftDialogState extends State<_OpenShiftDialog> {
-  final _formKey = GlobalKey<FormState>();
-  late final TextEditingController _amount = TextEditingController(
-    text: widget.carriedOver == null ? '' : '${widget.carriedOver}',
-  );
-
-  @override
-  void dispose() {
-    _amount.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final carried = widget.carriedOver;
-    return AlertDialog(
-      title: const Text('Открыть смену'),
-      content: SizedBox(
-        width: 320,
-        child: Form(
-          key: _formKey,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              TextFormField(
-                controller: _amount,
-                autofocus: true,
-                keyboardType: const TextInputType.numberWithOptions(
-                  decimal: true,
-                ),
-                inputFormatters: money(),
-                decoration: const InputDecoration(
-                  labelText: 'Сумма на начало, сом',
-                  isDense: true,
-                ),
-                validator: (v) {
-                  final n = num.tryParse((v ?? '').trim().replaceAll(',', '.'));
-                  if (n == null || n < 0) return 'Введите сумму';
-                  return null;
-                },
-              ),
-              if (carried != null) ...[
-                const SizedBox(height: 8),
-                Text(
-                  'Перенесено из прошлой смены: ${_som(carried)}',
-                  style: const TextStyle(fontSize: 12, color: AppColors.sub),
-                ),
-              ],
-            ],
-          ),
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(context),
-          child: const Text('Отмена'),
-        ),
-        FilledButton(
-          onPressed: () {
-            if (!_formKey.currentState!.validate()) return;
-            final n = num.parse(_amount.text.trim().replaceAll(',', '.'));
-            Navigator.pop(context, n);
-          },
-          child: const Text('Открыть'),
-        ),
-      ],
-    );
-  }
-}
-
-/// Диалог закрытия смены: показывает ожидаемую сумму, принимает факт и
-/// показывает разницу «вживую». Возвращает пересчитанную сумму ([num]).
-class _CloseShiftDialog extends StatefulWidget {
-  const _CloseShiftDialog({
-    required this.expected,
-    required this.gap,
-    this.title = 'Закрыть смену',
-  });
-
-  final num expected;
-
-  /// «Закрыть смену за 16.11» — у смены прошлого дня день назван, чтобы
-  /// кассир понимал, ЧЬИ деньги он сейчас пересчитывает.
-  final String title;
-
-  /// Платежи смены без номера чека ККМ. Пустой разрыв — обычное закрытие.
-  final FiscalGap gap;
-
-  @override
-  State<_CloseShiftDialog> createState() => _CloseShiftDialogState();
-}
-
-class _CloseShiftDialogState extends State<_CloseShiftDialog> {
-  final _formKey = GlobalKey<FormState>();
-  final _counted = TextEditingController();
-  final _gapReason = TextEditingController();
-  num? _countedVal;
-
-  @override
-  void initState() {
-    super.initState();
-    _counted.addListener(() {
-      setState(() {
-        _countedVal = num.tryParse(_counted.text.trim().replaceAll(',', '.'));
-      });
-    });
-  }
-
-  @override
-  void dispose() {
-    _counted.dispose();
-    _gapReason.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final counted = _countedVal;
-    final diff = counted == null ? null : counted - widget.expected;
-    return AlertDialog(
-      title: Text(widget.title),
-      content: SizedBox(
-        width: 340,
-        child: Form(
-          key: _formKey,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
-                children: [
-                  const Expanded(
-                    child: Text(
-                      'Ожидается в кассе',
-                      style: TextStyle(color: AppColors.sub),
-                    ),
-                  ),
-                  Text(
-                    _som(widget.expected),
-                    style: const TextStyle(
-                      fontWeight: FontWeight.w700,
-                      color: AppColors.ink,
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 12),
-              TextFormField(
-                controller: _counted,
-                autofocus: true,
-                keyboardType: const TextInputType.numberWithOptions(
-                  decimal: true,
-                ),
-                inputFormatters: money(),
-                decoration: const InputDecoration(
-                  labelText: 'Пересчитано по факту, сом',
-                  isDense: true,
-                ),
-                validator: (v) {
-                  final n = num.tryParse((v ?? '').trim().replaceAll(',', '.'));
-                  if (n == null || n < 0) return 'Введите сумму';
-                  return null;
-                },
-              ),
-              if (!widget.gap.isClean) ...[
-                const SizedBox(height: 12),
-                Container(
-                  padding: const EdgeInsets.all(10),
-                  decoration: BoxDecoration(
-                    color: AppColors.amberBg,
-                    borderRadius: BorderRadius.circular(AppColors.rField),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Text(
-                        'Без чека ККМ: ${widget.gap.missingCount} '
-                        'на ${_som(widget.gap.missingAmount)}',
-                        style: const TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w700,
-                          color: AppColors.amber,
-                        ),
-                      ),
-                      const SizedBox(height: 4),
-                      const Text(
-                        'Смену можно закрыть, но причина останется в её '
-                        'журнале. Если чеки пробиты — закройте диалог и '
-                        'привяжите номера к платежам.',
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          color: AppColors.amber,
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-                      TextFormField(
-                        controller: _gapReason,
-                        maxLength: 160,
-                        decoration: const InputDecoration(
-                          labelText: 'Причина',
-                          hintText: 'ККМ не работала с 14:00',
-                          isDense: true,
-                          counterText: '',
-                        ),
-                        validator: (v) => isValidFiscalGapReason(v)
-                            ? null
-                            : 'Опишите причину подробнее',
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-              if (diff != null) ...[
-                const SizedBox(height: 12),
-                Row(
-                  children: [
-                    const Expanded(
-                      child: Text(
-                        'Разница',
-                        style: TextStyle(color: AppColors.sub),
-                      ),
-                    ),
-                    Text(
-                      diff == 0
-                          ? _som(0)
-                          : diff > 0
-                          ? '+${_som(diff)}'
-                          : '−${_som(diff.abs())}',
-                      style: TextStyle(
-                        fontWeight: FontWeight.w700,
-                        color: diff == 0 ? AppColors.green : AppColors.red,
-                      ),
-                    ),
-                  ],
-                ),
-              ],
-            ],
-          ),
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(context),
-          child: const Text('Отмена'),
-        ),
-        FilledButton(
-          onPressed: () {
-            if (!_formKey.currentState!.validate()) return;
-            final n = num.parse(_counted.text.trim().replaceAll(',', '.'));
-            Navigator.pop(context, (
-              counted: n,
-              reason: widget.gap.isClean ? null : _gapReason.text.trim(),
-            ));
-          },
-          child: const Text('Закрыть смену'),
-        ),
-      ],
-    );
-  }
-}
-
-/// Диалог изъятия из кассы: сумма (обязательно) + причина (обязательно).
-/// Возвращает запись `(amount, reason)`.
-class _WithdrawDialog extends StatefulWidget {
-  const _WithdrawDialog();
-
-  @override
-  State<_WithdrawDialog> createState() => _WithdrawDialogState();
-}
-
-class _WithdrawDialogState extends State<_WithdrawDialog> {
-  final _formKey = GlobalKey<FormState>();
-  final _amount = TextEditingController();
-  final _reason = TextEditingController();
-
-  @override
-  void dispose() {
-    _amount.dispose();
-    _reason.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return AlertDialog(
-      title: const Text('Изъятие из кассы'),
-      content: SizedBox(
-        width: 340,
-        child: Form(
-          key: _formKey,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextFormField(
-                controller: _amount,
-                autofocus: true,
-                keyboardType: const TextInputType.numberWithOptions(
-                  decimal: true,
-                ),
-                inputFormatters: money(),
-                decoration: const InputDecoration(
-                  labelText: 'Сумма, сом',
-                  isDense: true,
-                ),
-                validator: (v) {
-                  final n = num.tryParse((v ?? '').trim().replaceAll(',', '.'));
-                  if (n == null || n <= 0) return 'Введите сумму';
-                  return null;
-                },
-              ),
-              const SizedBox(height: 12),
-              TextFormField(
-                controller: _reason,
-                textCapitalization: TextCapitalization.sentences,
-                decoration: const InputDecoration(
-                  labelText: 'Причина',
-                  isDense: true,
-                ),
-                validator: (v) =>
-                    (v == null || v.trim().isEmpty) ? 'Укажите причину' : null,
-              ),
-            ],
-          ),
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(context),
-          child: const Text('Отмена'),
-        ),
-        FilledButton(
-          style: FilledButton.styleFrom(backgroundColor: AppColors.red),
-          onPressed: () {
-            if (!_formKey.currentState!.validate()) return;
-            final n = num.parse(_amount.text.trim().replaceAll(',', '.'));
-            Navigator.pop(context, (amount: n, reason: _reason.text.trim()));
-          },
-          child: const Text('Изъять'),
-        ),
-      ],
-    );
-  }
-}
-
-/// Сентинел выпадашки категорий: «+ Новая категория» (раскрывает поле ввода).
-const String _kNewCategory = '__new_category__';
-
-/// Диалог расхода из кассы: сумма + категория (с возможностью создать новую) +
-/// описание + способ. Нужен `ref` для справочника категорий, поэтому
-/// [ConsumerStatefulWidget]. Возвращает запись
-/// `(amount, category, description?, method)` (или null при отмене).
-class _ExpenseDialog extends ConsumerStatefulWidget {
-  const _ExpenseDialog();
-
-  @override
-  ConsumerState<_ExpenseDialog> createState() => _ExpenseDialogState();
-}
-
-class _ExpenseDialogState extends ConsumerState<_ExpenseDialog> {
-  final _formKey = GlobalKey<FormState>();
-  final _amount = TextEditingController();
-  final _newCategory = TextEditingController();
-  final _description = TextEditingController();
-  String? _category;
-  String _method = kPayCash;
-
-  @override
-  void dispose() {
-    _amount.dispose();
-    _newCategory.dispose();
-    _description.dispose();
-    super.dispose();
-  }
-
-  /// Объединение дефолтных и сохранённых категорий: дефолтные в исходном
-  /// порядке, затем сохранённые, которых ещё нет (без учёта регистра).
-  List<String> _categoryOptions(List<ExpenseCategory> stored) {
-    final options = <String>[...kDefaultExpenseCategories];
-    final lower = {for (final o in options) o.toLowerCase()};
-    for (final c in stored) {
-      final name = c.name.trim();
-      if (name.isEmpty) continue;
-      if (lower.add(name.toLowerCase())) options.add(name);
-    }
-    return options;
-  }
-
-  void _submit() {
-    if (!_formKey.currentState!.validate()) return;
-    final amount = num.parse(_amount.text.trim().replaceAll(',', '.'));
-    final category = _category == _kNewCategory
-        ? _newCategory.text.trim()
-        : _category!;
-    final desc = _description.text.trim();
-    Navigator.pop(context, (
-      amount: amount,
-      category: category,
-      description: desc.isEmpty ? null : desc,
-      method: _method,
-    ));
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final stored =
-        ref.watch(expenseCategoriesProvider).valueOrNull ??
-        const <ExpenseCategory>[];
-    final options = _categoryOptions(stored);
-    final isNew = _category == _kNewCategory;
-
-    return AlertDialog(
-      title: const Text('Расход из кассы'),
-      content: SizedBox(
-        width: 360,
-        child: Form(
-          key: _formKey,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              TextFormField(
-                controller: _amount,
-                autofocus: true,
-                keyboardType: const TextInputType.numberWithOptions(
-                  decimal: true,
-                ),
-                inputFormatters: money(),
-                decoration: const InputDecoration(
-                  labelText: 'Сумма, сом',
-                  isDense: true,
-                ),
-                validator: validatePositiveNum,
-              ),
-              const SizedBox(height: 12),
-              DropdownButtonFormField<String>(
-                initialValue: _category,
-                isExpanded: true,
-                decoration: const InputDecoration(
-                  labelText: 'Категория',
-                  isDense: true,
-                ),
-                items: [
-                  for (final c in options)
-                    DropdownMenuItem<String>(value: c, child: Text(c)),
-                  const DropdownMenuItem<String>(
-                    value: _kNewCategory,
-                    child: Text('+ Новая категория'),
-                  ),
-                ],
-                onChanged: (v) => setState(() => _category = v),
-                validator: (v) => v == null ? 'Выберите категорию' : null,
-              ),
-              if (isNew) ...[
-                const SizedBox(height: 12),
-                TextFormField(
-                  controller: _newCategory,
-                  autofocus: true,
-                  textCapitalization: TextCapitalization.sentences,
-                  decoration: const InputDecoration(
-                    labelText: 'Название категории',
-                    isDense: true,
-                  ),
-                  validator: (v) => (v == null || v.trim().isEmpty)
-                      ? 'Введите название'
-                      : null,
-                ),
-              ],
-              const SizedBox(height: 12),
-              TextFormField(
-                controller: _description,
-                textCapitalization: TextCapitalization.sentences,
-                minLines: 1,
-                maxLines: 3,
-                decoration: const InputDecoration(
-                  labelText: 'Описание (необязательно)',
-                  isDense: true,
-                ),
-              ),
-              const SizedBox(height: 12),
-              DropdownButtonFormField<String>(
-                initialValue: _method,
-                isExpanded: true,
-                decoration: const InputDecoration(
-                  labelText: 'Способ',
-                  isDense: true,
-                ),
-                items: [
-                  for (final m in kPayMethods)
-                    DropdownMenuItem<String>(
-                      value: m,
-                      child: Text(kPayMethodLabels[m] ?? m),
-                    ),
-                ],
-                onChanged: (v) => setState(() => _method = v ?? kPayCash),
-              ),
-            ],
-          ),
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(context),
-          child: const Text('Отмена'),
-        ),
-        FilledButton(
-          style: FilledButton.styleFrom(backgroundColor: AppColors.red),
-          onPressed: _submit,
-          child: const Text('Провести расход'),
-        ),
-      ],
-    );
-  }
-}
-
-/// Секция «Операции кассы»: изъятия и расходы за день единым списком, свежие
-/// сверху. Скрывается целиком, если за день не было ни изъятий, ни расходов.
-class _CashOperations extends StatelessWidget {
-  const _CashOperations({required this.withdrawals, required this.expenses});
-
-  final List<CashWithdrawal> withdrawals;
-  final List<CashExpense> expenses;
-
-  @override
-  Widget build(BuildContext context) {
-    if (withdrawals.isEmpty && expenses.isEmpty) {
-      return const SizedBox.shrink();
-    }
-    // Единый список операций: изъятия + расходы, сортировка по времени (свежие
-    // сверху); записи без времени — в конец.
-    final ops =
-        <({DateTime? at, bool isExpense, String? subtitle, num amount})>[
-          for (final w in withdrawals)
-            (
-              at: w.createdAt,
-              isExpense: false,
-              subtitle: w.reason,
-              amount: w.amount,
-            ),
-          for (final e in expenses)
-            (
-              at: e.createdAt,
-              isExpense: true,
-              subtitle: [
-                e.category,
-                if (e.description != null && e.description!.isNotEmpty)
-                  e.description!,
-              ].join(' · '),
-              amount: e.amount,
-            ),
-        ]..sort((a, b) {
-          final ax = a.at;
-          final bx = b.at;
-          if (ax == null && bx == null) return 0;
-          if (ax == null) return 1;
-          if (bx == null) return -1;
-          return bx.compareTo(ax);
-        });
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        const SizedBox(height: 16),
-        const _SectionTitle('Операции кассы'),
-        const SizedBox(height: 8),
-        for (final op in ops)
-          _CashOpTile(
-            time: _fmtTime(op.at),
-            isExpense: op.isExpense,
-            subtitle: op.subtitle,
-            amount: op.amount,
-          ),
-      ],
-    );
-  }
-}
-
-/// Компактная плитка одной операции кассы (изъятие / расход): время · тип ·
-/// описание/категория · −сумма.
-class _CashOpTile extends StatelessWidget {
-  const _CashOpTile({
-    required this.time,
-    required this.isExpense,
-    required this.subtitle,
-    required this.amount,
-  });
-
-  final String time;
-  final bool isExpense;
-  final String? subtitle;
-  final num amount;
-
-  @override
-  Widget build(BuildContext context) {
-    final sub = subtitle;
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 10),
-      child: AppCard(
-        padding: const EdgeInsets.all(12),
-        child: Row(
-          children: [
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Pill(
-                        label: isExpense ? 'Расход' : 'Изъятие',
-                        color: isExpense ? AppColors.red : AppColors.amber,
-                        bg: isExpense ? AppColors.redBg : AppColors.amberBg,
-                      ),
-                      const SizedBox(width: 8),
-                      Text(
-                        time,
-                        style: const TextStyle(
-                          fontSize: 12.5,
-                          color: AppColors.sub,
-                        ),
-                      ),
-                    ],
-                  ),
-                  if (sub != null && sub.isNotEmpty) ...[
-                    const SizedBox(height: 4),
-                    Text(
-                      sub,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: 12.5,
-                        color: AppColors.sub,
-                      ),
-                    ),
-                  ],
-                ],
-              ),
-            ),
-            const SizedBox(width: 10),
-            Text(
-              '−${_som(amount)}',
-              style: const TextStyle(
-                fontWeight: FontWeight.w700,
-                color: AppColors.red,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
 /// Диалог проведения платежа. Возвращает созданный [Payment] (или null).
 class _NewPaymentDialog extends ConsumerStatefulWidget {
-  const _NewPaymentDialog();
+  const _NewPaymentDialog({this.overrideMode = false});
+
+  /// Касса закрыта, у сотрудника есть `cash.override`: платёж (и счёт в
+  /// долг) пройдёт только как исключение «без смены» с причиной от 10
+  /// символов — она попадёт в документ, отчёты и журнал.
+  final bool overrideMode;
 
   @override
   ConsumerState<_NewPaymentDialog> createState() => _NewPaymentDialogState();
@@ -2453,6 +1889,20 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
   /// а повторное нажатие спишет с пациента дважды. Это единственная надёжная
   /// защита — идемпотентности у платежа нет, ключа для неё тоже.
   bool _queuedOffline = false;
+
+  /// Идентификатор ПОПЫТКИ платежа — один на окно. Повтор после сбоя связи
+  /// (или двойное нажатие, проскочившее мимо `_saving`) уходит с тем же id:
+  /// слой данных вернёт уже проведённый платёж, а правила не пустят второй
+  /// документ с этим id. Раньше ключа идемпотентности не было вовсе.
+  late final String _paymentId = ref
+      .read(paymentsRepositoryProvider)
+      .newPaymentId();
+
+  /// Причина исключения «без смены» (только в [_NewPaymentDialog.overrideMode]).
+  final _overrideReason = TextEditingController();
+
+  String? get _overrideError =>
+      widget.overrideMode ? overrideReasonError(_overrideReason.text) : null;
 
   // ── Инлайн-поиск карты по мере ввода ФИО ──────────────────────────────────
   Timer? _searchDebounce;
@@ -2546,6 +1996,7 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
       _items.isNotEmpty &&
       _total > 0 &&
       _discountError == null &&
+      _overrideError == null &&
       _splitEntries.isNotEmpty &&
       sameMoney(_distributed, _total);
 
@@ -2565,6 +2016,7 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
     _searchDebounce?.cancel();
     _name.dispose();
     _note.dispose();
+    _overrideReason.dispose();
     _cash.dispose();
     _card.dispose();
     _transfer.dispose();
@@ -2839,6 +2291,28 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
     setState(() {});
   }
 
+  /// Строки чека или счёта с выбранным «Кто оказал услуги».
+  ///
+  /// Исполнитель проставляется всем позициям: это вход расчёта выработки, и
+  /// без него услуга попадает в «выручку без исполнителя». Общая для
+  /// «Провести» и «В долг»: раньше её делал только [_save], и выбор
+  /// специалиста перед «В долг» молча отбрасывался.
+  List<PaymentItem> _itemsWithPerformer() {
+    final specialists =
+        ref.read(specialistsProvider).valueOrNull ?? const <StaffMember>[];
+    final performerName = _performerId == null
+        ? null
+        : specialists
+              .where((sp) => sp.uid == _performerId)
+              .map((sp) => sp.fullName)
+              .firstOrNull;
+    return withPerformer(
+      _items,
+      performerId: _performerId,
+      performerName: performerName,
+    );
+  }
+
   /// Выставить счёт вместо оплаты — услуга оказана, деньги придут позже.
   ///
   /// В кассу при этом НЕ попадает ничего: счёт не выручка, пока по нему не
@@ -2865,13 +2339,22 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
             patientId: _patientId,
             patientName: _name.text,
             mrn: _mrn,
-            items: _items,
+            // Исполнитель — в строки счёта, как и в строки чека. Раньше здесь
+            // стоял комментарий «исполнитель попадёт в учёт при оплате
+            // счёта», но окно оплаты долга исполнителя не спрашивает и
+            // взять его было неоткуда: выбранный в «Кто оказал услуги»
+            // специалист молча терялся, и все оплаты долга уходили в «Без
+            // исполнителя» — врачу не начислялся процент. Выработкой счёт
+            // по-прежнему не считается: она — по ПРОВЕДЁННЫМ платежам, а
+            // платёж по счёту раскладывается по его строкам вместе с их
+            // исполнителями (invoicePaymentItems).
+            items: _itemsWithPerformer(),
             discountReason: _discountReason.text,
             note: _note.text,
+            overrideReason: widget.overrideMode
+                ? _overrideReason.text.trim()
+                : null,
           );
-      // Счёт исполнителя не несёт намеренно: выработка считается по
-      // ПРОВЕДЁННЫМ платежам, а счёт — ещё не деньги. Исполнитель попадёт в
-      // учёт при фактической оплате счёта.
       ref.invalidate(debtsProvider);
       if (mounted) {
         Navigator.of(context).pop();
@@ -2930,26 +2413,7 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
     }
     setState(() => _saving = true);
     try {
-      final specialists =
-          ref.read(specialistsProvider).valueOrNull ?? const <StaffMember>[];
-      final performerName = _performerId == null
-          ? null
-          : specialists
-                .where((sp) => sp.uid == _performerId)
-                .map((sp) => sp.fullName)
-                .firstOrNull;
-      // Исполнитель проставляется всем позициям чека: это вход расчёта
-      // выработки, и без него услуга попадает в «выручку без исполнителя».
-      final items = _performerId == null
-          ? _items
-          : _items
-                .map(
-                  (i) => i.copyWith(
-                    performerId: _performerId,
-                    performerName: performerName,
-                  ),
-                )
-                .toList();
+      final items = _itemsWithPerformer();
 
       // Контроллер способа — до ожидания: окно могут закрыть, пока идёт
       // проведение, и ref после этого читать уже нельзя.
@@ -2965,6 +2429,10 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
             method: method,
             splits: splits,
             note: _note.text,
+            paymentId: _paymentId,
+            overrideReason: widget.overrideMode
+                ? _overrideReason.text.trim()
+                : null,
           );
       // Запоминаем способ только для оплаты одним способом и только после
       // проведения: смешанная разбивка — частный случай, а не привычка кассы.
@@ -3015,7 +2483,9 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
     // и кнопка отказала бы уже после того, как кассир собрал чек.
     final debtsOn = ref.watch(moduleOnProvider(kModDebts));
     return AlertDialog(
-      title: const Text('Новый платёж'),
+      title: Text(
+        widget.overrideMode ? 'Платёж без смены (исключение)' : 'Новый платёж',
+      ),
       content: SizedBox(
         width: 460,
         child: SingleChildScrollView(
@@ -3288,6 +2758,13 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
                   isDense: true,
                 ),
               ),
+              if (widget.overrideMode) ...[
+                const SizedBox(height: 14),
+                CashOverrideField(
+                  controller: _overrideReason,
+                  onChanged: () => setState(() {}),
+                ),
+              ],
             ],
           ),
         ),
@@ -3302,7 +2779,11 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
         // принимается ровно в этот момент, с уже собранным составом услуг.
         if (_items.isNotEmpty && debtsOn)
           OutlinedButton(
-            onPressed: (_saving || _queuedOffline || _discountError != null)
+            onPressed:
+                (_saving ||
+                    _queuedOffline ||
+                    _discountError != null ||
+                    _overrideError != null)
                 ? null
                 : _invoice,
             child: const Text('В долг'),

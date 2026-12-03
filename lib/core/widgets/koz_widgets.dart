@@ -291,12 +291,25 @@ class GradientButton extends StatelessWidget {
                             Icon(icon, size: 18, color: Colors.white),
                             const SizedBox(width: 8),
                           ],
-                          Text(
-                            label,
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontWeight: FontWeight.w700,
-                              fontSize: 14,
+                          // Flexible + многоточие: длинная подпись на узком
+                          // экране обрезается внутри кнопки. Раньше Text
+                          // стоял в Row без Flexible, и на телефоне 375 px
+                          // подпись «Касса закрыта — откройте смену в
+                          // Кассе.» уходила за край кнопки (переполнение
+                          // RenderFlex на 11–19 px). Кнопка ставится в
+                          // ограниченную по ширине колонку/ячейку, как во
+                          // всех формах приложения.
+                          Flexible(
+                            child: Text(
+                              label,
+                              maxLines: 1,
+                              softWrap: false,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.w700,
+                                fontSize: 14,
+                              ),
                             ),
                           ),
                         ],

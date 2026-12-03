@@ -123,12 +123,26 @@ const kAppDestinations = <AppDestination>[
     permissions: ['visits.read'],
   ),
   // Выработка и процент — начисление специалистам от того, что они принесли.
+  //
+  // Право payroll.manage, а не dashboard.view: раньше пункт открывался по
+  // праву дашборда, и директор через «просмотр» фактически проводил выплаты,
+  // а главный бухгалтер, который их и ведёт, раздела не видел вовсе (у него
+  // нет дашборда). Правила выплат переведены на payroll.manage тогда же.
   AppDestination(
     Icons.badge_outlined,
     Icons.badge,
     'Выработка',
     '/payroll',
-    permissions: ['dashboard.view'],
+    permissions: ['payroll.manage'],
+  ),
+  // Финансы и аналитика — показатели, графики, смены, ККМ и бухгалтерские
+  // отчёты за общий период. Группа «Управление»: рядом с «Отчётами».
+  AppDestination(
+    Icons.account_balance_outlined,
+    Icons.account_balance,
+    'Финансы',
+    '/finance',
+    permissions: ['finance.view'],
   ),
   // Отчёты — сводка за произвольный период (директорский экран).
   AppDestination(
@@ -137,6 +151,17 @@ const kAppDestinations = <AppDestination>[
     'Отчёты',
     '/reports',
     permissions: ['reports.view'],
+  ),
+  // ККМ — фискальные смены и Z-отчёты. Отдельным пунктом для кассира: у
+  // него kkm.manage без finance.view, и до «Финансов» он не доберётся.
+  // После «Отчётов», чтобы не стать домом кассиру и ресепшену (их дом —
+  // Регистратура, первый пункт по порядку).
+  AppDestination(
+    Icons.receipt_long_outlined,
+    Icons.receipt_long,
+    'ККМ',
+    '/kkm',
+    permissions: ['kkm.manage'],
   ),
   // Назначения — рабочий список исследований (назначено → оплачено → в работе).
   AppDestination(
@@ -259,6 +284,8 @@ const Map<String, String> kRouteModule = <String, String>{
   '/cash-history': kModPayments,
   '/debts': kModDebts,
   '/payroll': kModPayroll,
+  '/finance': kModFinance,
+  '/kkm': kModPayments,
   '/reports': kModReports,
   '/orders': kModOrders,
   '/followup': kModFollowup,

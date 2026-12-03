@@ -82,6 +82,9 @@ class Visit {
     this.doneAt,
     this.closedAt,
     this.cancelReason,
+    this.registerId,
+    this.paymentId,
+    this.overrideReason,
   });
 
   final String id;
@@ -145,6 +148,23 @@ class Visit {
 
   /// Причина отмены (обязательна при [kVisitCancelled], см. репозиторий).
   final String? cancelReason;
+
+  /// Касса, при открытой смене которой записан платный приём
+  /// (`register_id`). Правила требуют её у платного приёма клиники с
+  /// «Кассой»: иначе пациента записывали на услугу, оплатить которую
+  /// некому, и он стоял у закрытой кассы. `null` у бесплатных приёмов, у
+  /// клиник без кассы и у приёмов, записанных до появления касс.
+  final String? registerId;
+
+  /// Платёж, которым оплачен приём (`payment_id`). Ставится ТОЛЬКО тем же
+  /// пакетом, что и платёж: раньше приём становился «оплаченным» без денег
+  /// (правом регистратуры), и «оплаченные услуги» по статусу были вымыслом.
+  final String? paymentId;
+
+  /// Причина записи платного приёма при ЗАКРЫТОЙ кассе (исключение по праву
+  /// `cash.override`). Правило причину не требует, но без неё исключение в
+  /// журнале и в карточке приёма не объяснить.
+  final String? overrideReason;
 
   /// Специалист, к которому направлен приём (`staff/{uid}`), и его ФИО
   /// денормализацией — чтобы список и отчёты рисовались без чтения профиля.
@@ -249,6 +269,9 @@ class Visit {
       doneAt: readTs(map['done_at']),
       closedAt: readTs(map['closed_at']),
       cancelReason: str(map['cancel_reason']),
+      registerId: str(map['register_id']),
+      paymentId: str(map['payment_id']),
+      overrideReason: str(map['override_reason']),
     );
   }
 

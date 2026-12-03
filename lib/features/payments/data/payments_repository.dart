@@ -1,22 +1,41 @@
 import 'dart:async';
-import '../../../core/utils/error_reporter.dart';
+
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../../core/utils/server_ack.dart';
 import '../../../core/auth/clinic_scope.dart';
 import '../../../core/auth/clinic_types.dart';
-import '../../../core/utils/date_range.dart';
-import '../../../core/utils/formatters.dart';
-import '../../audit/data/audit_repository.dart';
-import '../domain/fiscal.dart';
-import '../domain/payment.dart';
-import 'open_shift.dart';
 import '../../../core/constants/period_scan.dart';
+import '../../../core/utils/date_range.dart';
+import '../../../core/utils/error_reporter.dart';
+import '../../../core/utils/formatters.dart';
+import '../../../core/utils/server_ack.dart';
+import '../../audit/data/audit_repository.dart';
+import '../../finance/domain/payment_refund.dart';
+import '../application/rejected_write.dart';
+import '../domain/fiscal.dart';
+import '../domain/invoice.dart';
+import '../domain/payment.dart';
+import 'cash_docs.dart';
+import 'cash_register_repository.dart';
+import 'refunds_repository.dart';
+
+// Экраны импортируют ошибку кассы и текст «смена не открыта» отсюда, как и
+// раньше; живут они теперь рядом с построителями документов (cash_docs.dart),
+// чтобы те могли бросать их без цикла импортов.
+export 'cash_docs.dart' show PaymentException, kNoShiftMessage;
+
+/// Отказ платежу, переданному и с приёмом, и со счётом
+/// ([PaymentsRepository.create]).
+const String kPaymentVisitAndInvoiceMessage =
+    'Платёж относится либо к приёму, либо к счёту — не к обоим сразу.';
 
 final paymentsRepositoryProvider = Provider<PaymentsRepository>(
-  (ref) => PaymentsRepository(FirebaseFirestore.instance),
+  (ref) => PaymentsRepository(
+    FirebaseFirestore.instance,
+    registers: ref.watch(cashRegisterRepositoryProvider),
+  ),
 );
 
 /// Платежи, СОЗДАННЫЕ сегодня (свежие сверху) — приход в кассу за день + список.
@@ -26,42 +45,89 @@ final todayPaymentsProvider = StreamProvider<List<Payment>>(
   (ref) => ref.watch(paymentsRepositoryProvider).watchToday(),
 );
 
-/// Возвраты, оформленные СЕГОДНЯ (по `refund_day`) — расход из кассы за день.
-/// Отдельно от [todayPaymentsProvider], т.к. платёж могли создать вчера, а
-/// вернуть сегодня — деньги ушли из сегодняшней кассы.
+/// Платежи, ВОЗВРАЩЁННЫЕ ЦЕЛИКОМ сегодня (по `refund_day`).
+///
+/// Это возвраты СТАРОЙ схемы и полные возвраты новой — только второе
+/// значение для старых экранов. Частичные возвраты здесь НЕ видны (у них нет
+/// `refund_day` на платеже): их источник — `todayRefundDocsProvider`
+/// (документы `payment_refunds`). Сводке кассы нужны оба списка, а
+/// двойного учёта нет — см. `refundEventsOf`.
 final todayRefundsProvider = StreamProvider<List<Payment>>(
   (ref) => ref.watch(paymentsRepositoryProvider).watchRefundsToday(),
 );
 
 /// Касса «Цадмир» в **Firestore** (коллекция `payments`) — без бэкенда, клиент
-/// пишет/читает напрямую. Ключи snake_case. Валюта — KGS «сом». Возврат — это
-/// смена статуса на [kPayRefunded] (учёт append-only, дневной отчёт сходится).
+/// пишет/читает напрямую. Ключи snake_case. Валюта — KGS «сом».
+///
+/// Платёж проводится только в открытую смену кассы (замок
+/// `cash_registers.open_shift_id`) или как исключение по праву
+/// `cash.override` с причиной — это проверяют правила, клиент лишь даёт
+/// понятную ошибку раньше. Связанные записи уходят ОДНИМ пакетом: платёж +
+/// отметка приёма, платёж + правка счёта (`paid_amount`, при полной оплате —
+/// закрытие).
 class PaymentsRepository {
-  PaymentsRepository(this._db);
+  PaymentsRepository(this._db, {CashRegisterRepository? registers})
+    : _registers = registers ?? CashRegisterRepository(_db);
 
   final FirebaseFirestore _db;
+  final CashRegisterRepository _registers;
 
   CollectionReference<Map<String, dynamic>> get _col =>
       _db.collection('payments');
 
   /// Сегодняшний день `YYYY-MM-DD` (для дешёвого запроса «за сегодня»).
-  static String todayIso() {
-    final n = DateTime.now();
-    return '${n.year.toString().padLeft(4, '0')}-'
-        '${n.month.toString().padLeft(2, '0')}-'
-        '${n.day.toString().padLeft(2, '0')}';
+  static String todayIso() => localTodayIso();
+
+  static String _clinic() {
+    final c = ClinicScope.current;
+    if (c == null || c.isEmpty) {
+      throw const PaymentException('Клиника не выбрана — войдите заново.');
+    }
+    return c;
   }
 
-  /// Проводит платёж. [items] не должен быть пустым (проверяет форма). `total`
-  /// считается на сервере из строк — клиентское значение не принимаем.
+  /// Идентификатор ПОПЫТКИ оплаты.
   ///
-  /// [splits] — необязательная разбивка суммы по способам оплаты (ключи
-  /// [kPayCash]/[kPayCard]/[kPayTransfer], нулевые записи игнорируются). Когда
-  /// заданы ≥2 ненулевых способа — сумма разбивки обязана совпасть с итогом
-  /// (иначе бросается понятная ошибка), платёж помечается [kPayMixed] и `splits`
-  /// сохраняется. Если [splits] пуст/`null` или сводится к одному способу —
-  /// поведение прежнее (одиночный [method] без `splits`), поэтому существующие
-  /// вызовы (регистратура и др.) не ломаются.
+  /// Экран берёт его один раз, когда кассир нажал «Провести», и передаёт в
+  /// [create] при каждом повторе той же попытки. Повтор после сбоя связи
+  /// тогда не создаёт второй платёж: документ с этим id либо уже есть (и
+  /// возвращается как проведённый), либо ещё нет (и пишется впервые).
+  String newPaymentId() => _col.doc().id;
+
+  /// Проводит платёж.
+  ///
+  /// [items] не должен быть пустым. `total` считается из строк.
+  ///
+  /// [splits] — необязательная разбивка по способам (ключи
+  /// [kPayCash]/[kPayCard]/[kPayTransfer], нулевые игнорируются). Два и
+  /// больше ненулевых способа — платёж [kPayMixed] (сумма обязана сойтись с
+  /// итогом); один — обычный одиночный платёж.
+  ///
+  /// [visitId] — оплата приёма: платёж и отметка «оплачен» с `payment_id`
+  /// уходят ОДНИМ пакетом. Приём, уже оплаченный другим платежом, — понятная
+  /// ошибка, а не второй платёж.
+  ///
+  /// [invoiceId] — оплата долга: тем же пакетом `paid_amount` счёта растёт
+  /// ровно на итог платежа, а если дошёл до суммы счёта — счёт переводится
+  /// в «оплачен» с `settle_payment_id` (решение D-3). Счёт читается С
+  /// СЕРВЕРА: правило сверяет `paid_amount` с прежним значением, и без связи
+  /// оплата по счёту не проводится — с честным объяснением.
+  ///
+  /// [visitId] и [invoiceId] вместе — отказ [kPaymentVisitAndInvoiceMessage]
+  /// до любого чтения и записи: такой пакет отвергают правила.
+  ///
+  /// [paymentId] — id попытки из [newPaymentId] (идемпотентность повтора).
+  ///
+  /// [overrideReason] — исключение «без смены» (право `cash.override`,
+  /// причина от 10 символов). При открытой смене не используется.
+  ///
+  /// Без связи запись встаёт в очередь: бросается [WriteNotConfirmed], и
+  /// повторять оплату нельзя — отметка приёма уйдёт тем же пакетом.
+  ///
+  /// [onRejectedLater] — вызывается, если запись из очереди сервер ПОЗЖЕ
+  /// отклонил (смену закрыли на другом месте, приём оплатили там же): экран
+  /// снимает свою отметку «в очереди» и говорит кассиру, что делать. След в
+  /// журналах ошибок и действий пишется независимо от него.
   Future<Payment> create({
     String? patientId,
     required String patientName,
@@ -74,7 +140,21 @@ class PaymentsRepository {
     String? fiscalNumber,
     String? discountReason,
     String? invoiceId,
+    String? paymentId,
+    String? overrideReason,
+    void Function(Object error)? onRejectedLater,
   }) async {
+    // Платёж со ссылкой и на приём, и на счёт правила отвергают (RV-1): у
+    // них разные пакеты (отметка «оплачен» у приёма, paid_amount у счёта), и
+    // смешанный пакет вёл бы деньги мимо одной из сверок. Сервер ответил бы
+    // голым «Недостаточно прав» — говорим причину сразу, до любого чтения и
+    // записи (и до проверки строк: она тоже не о том).
+    if (blankToNull(visitId) != null && blankToNull(invoiceId) != null) {
+      throw const PaymentException(kPaymentVisitAndInvoiceMessage);
+    }
+    if (items.isEmpty) {
+      throw const PaymentException('В чеке нет ни одной услуги.');
+    }
     // Те же правила независимо проверяет firestore.rules: клиент даёт понятную
     // ошибку, граница — гарантию.
     final discountError = validateDiscounts(
@@ -83,165 +163,357 @@ class PaymentsRepository {
     );
     if (discountError != null) throw PaymentException(discountError);
 
-    final total = items.fold<num>(0, (acc, i) => acc + i.subtotal);
+    final clinic = _clinic();
     final uid = FirebaseAuth.instance.currentUser?.uid;
-    final name = patientName.trim().isEmpty ? 'Без карты' : patientName.trim();
+    final ref = _col.doc(blankToNull(paymentId));
+    final vid = blankToNull(visitId);
+    final iid = blankToNull(invoiceId);
+    final total = items.fold<num>(0, (acc, i) => acc + i.subtotal);
+    // Нормализация до записи: ошибка разбивки — до любых сетевых чтений.
+    final choice = normalizePaymentMethod(
+      method: method,
+      splits: splits,
+      total: total,
+    );
 
-    // Нормализуем разбивку: только ненулевые способы.
-    final nonZero = <String, num>{
-      if (splits != null)
-        for (final e in splits.entries)
-          if (e.value != 0) e.key: e.value,
-    };
-    var effectiveMethod = method;
-    Map<String, num>? storedSplits;
-    if (nonZero.length > 1) {
-      final sum = nonZero.values.fold<num>(0, (a, b) => a + b);
-      if (!sameMoney(sum, total)) {
-        throw PaymentException(
-          'Сумма по способам оплаты (${formatMoney(sum.toString())}) '
-          'не совпадает с итогом (${formatMoney(total.toString())}).',
-        );
-      }
-      effectiveMethod = kPayMixed;
-      storedSplits = nonZero;
-    } else if (nonZero.length == 1) {
-      // Свёлся к одному способу — сохраняем как обычный одиночный платёж.
-      effectiveMethod = nonZero.keys.first;
+    // Повтор той же попытки: платёж уже проведён — возвращаем его, второй не
+    // создаём. Без связи проверить нельзя — тогда запись ниже встанет в
+    // очередь, а правила не пустят второй документ с тем же id.
+    if (paymentId != null) {
+      final done = await _existing(ref);
+      if (done != null) return done;
     }
 
-    // Платёж штампуется сменой, в которую он попал: за день с двумя сменами
-    // без этого вторая сверка подхватывала бы выручку первой.
-    final discountTotal = items.fold<num>(0, (acc, i) => acc + i.discount);
-    final day = todayIso();
-    // Смена читается ДО записи, и за это время её могут закрыть: правила
-    // требуют, чтобы `shift_id` указывал на ОТКРЫТУЮ смену, иначе отказ.
-    // Кассир, принимающий деньги ровно в пересменку, получал при этом
-    // «недостаточно прав» — прав у него достаточно, просто смена уже другая.
-    // Поэтому ниже один повтор с перечитанной сменой (см. _shiftRaceRetry).
-    var shiftId = await openShiftId(
-      _db,
-      clinicId: ClinicScope.current,
-      day: day,
-    );
-    // Деньги принимаются ТОЛЬКО в открытой смене.
-    //
-    // Платёж без смены не принадлежит ни одной сверке: в сводке открытой
-    // смены такие записи засчитываются по старым правилам совместимости, и
-    // при двух сменах за день одни и те же деньги могли попасть в ожидание
-    // обеих. Как в любой кассе: нет смены — нет операций с деньгами.
-    if (shiftId == null) throw const PaymentException(kNoShiftMessage);
+    if (vid != null) await _checkVisitPayable(vid, ref.id);
 
-    Map<String, dynamic> payload() => <String, dynamic>{
-      'clinic_id': ClinicScope.current,
-      if (patientId != null && patientId.isNotEmpty) 'patient_id': patientId,
-      'patient_name': name,
-      if (mrn != null && mrn.isNotEmpty) 'mrn': mrn,
-      if (visitId != null && visitId.isNotEmpty) 'visit_id': visitId,
-      'items': items.map((i) => i.toMap()).toList(),
-      'total': total,
-      'method': effectiveMethod,
-      'splits': ?storedSplits,
-      'status': kPayPaid,
-      if (note != null && note.trim().isNotEmpty) 'note': note.trim(),
-      // Номер чека ККМ. Пустой не пишем: отсутствие поля означает «чек не
-      // привязан», и это должно отличаться от привязанной пустой строки.
-      'fiscal_number': ?_trimmedOrNull(fiscalNumber),
-      // Итог до скидок и основание — чтобы отчёт и аудит видели не только
-      // конечную сумму, но и то, сколько отдали и почему.
-      'gross_total': items.fold<num>(0, (acc, i) => acc + i.gross),
-      'discount_reason': ?_trimmedOrNull(discountReason),
-      'invoice_id': ?_trimmedOrNull(invoiceId),
-      'day': day,
-      'shift_id': ?shiftId,
-      'created_by': uid,
-      'created_at': FieldValue.serverTimestamp(),
-    };
-
-    DocumentReference<Map<String, dynamic>> ref;
-    try {
-      // addConfirmed, а не `await add()`: Future от add() завершается по
-      // подтверждению СЕРВЕРА и без связи не завершается вообще, то есть касса
-      // зависала бы с индикатором навсегда, так и не показав предупреждение
-      // «не проводите повторно».
-      ref = await addConfirmed(
-        _col,
-        payload(),
-        what: 'платёж',
-        onRejected: (e) => unawaited(
-          reportError(e, module: 'payments', operation: 'create_rejected'),
-        ),
+    InvoiceBalance? balance;
+    InvoicePaymentUpdate? invoiceUpdate;
+    if (iid != null) {
+      balance = await _invoiceBalance(iid);
+      final error = validateInvoicePayment(balance: balance, amount: total);
+      if (error != null) throw PaymentException(error);
+      if (!balance.invoice.isOpen) {
+        // Правила принимают оплату только по ОТКРЫТОМУ счёту. Возврат по
+        // платежу со счётом теперь сам переоткрывает счёт (решение D-3), так
+        // что «оплачен, но долг вернулся» бывает только у счёта старой схемы,
+        // по которому вернули деньги до обновления. Обычный платёж без счёта
+        // здесь — не выход: услуга попала бы в «Начислено» второй раз.
+        throw const PaymentException(kLegacyReopenedInvoiceMessage);
+      }
+      invoiceUpdate = buildInvoicePaymentUpdate(
+        invoice: balance.invoice,
+        paymentId: ref.id,
+        amount: total,
+        by: uid,
+        serverTime: FieldValue.serverTimestamp(),
       );
+    }
+    final settles = invoiceUpdate?.settles ?? false;
+
+    var lock = await _registers.lockForMoney(overrideReason: overrideReason);
+
+    WriteBatch batchFor(CashLock lock) {
+      final st = FieldValue.serverTimestamp();
+      final batch = _db.batch()
+        ..set(
+          ref,
+          buildPaymentDoc(
+            clinicId: clinic,
+            patientId: patientId,
+            patientName: patientName,
+            mrn: mrn,
+            visitId: vid,
+            invoiceId: iid,
+            items: items,
+            method: choice.method,
+            splits: choice.splits,
+            note: note,
+            fiscalNumber: fiscalNumber,
+            discountReason: discountReason,
+            day: todayIso(),
+            lock: lock,
+            createdBy: uid,
+            serverTime: st,
+          ),
+        );
+      if (vid != null) {
+        batch.update(
+          _db.collection('visits').doc(vid),
+          buildVisitPaidUpdate(paymentId: ref.id, by: uid, serverTime: st),
+        );
+      }
+      if (iid != null && invoiceUpdate != null) {
+        // Платёж по счёту ВСЕГДА правит счёт (paid_amount): правило платежа
+        // требует, чтобы счёт после пакета указывал на него.
+        batch.update(_db.collection('invoices').doc(iid), invoiceUpdate.fields);
+      }
+      return batch;
+    }
+
+    final name = patientName.trim().isEmpty ? 'Без карты' : patientName.trim();
+    final methodLabel = kPayMethodLabels[choice.method] ?? choice.method;
+
+    // Пакет ушёл в очередь без связи, а сервер ПОЗЖЕ его отклонил (смену
+    // закрыли на другом месте, приём оплатили там же). Раньше отказ уходил
+    // только в журнал ошибок — без суммы и ФИО, — а в журнале действий
+    // оставалось «Проведён платёж (без связи…)»: платёж исчезал, приём снова
+    // «ждал оплаты», деньги лежали в ящике без документа, и пациента могли
+    // списать второй раз. Теперь — в оба журнала, с суммой и тем, что делать.
+    // Клиника — та, в которой писали (отказ приходит позже, когда сотрудник
+    // мог выйти или переключить клинику).
+    void Function(Object error) rejected(CashLock lock) {
+      final log = rejectedMoneyWrite(
+        operation: 'create_rejected',
+        entity: 'payment',
+        clinicId: clinic,
+        summary: rejectedPaymentSummary(
+          patientName: name,
+          total: total,
+          methodLabel: methodLabel,
+          visit: vid != null,
+          invoice: iid != null,
+          overrideReason: lock.overrideReason,
+        ),
+        changes: <String, dynamic>{
+          'payment_id': ref.id,
+          'amount': total,
+          'method': choice.method,
+          'visit_id': ?vid,
+          'invoice_id': ?iid,
+          'shift_id': ?lock.shiftId,
+          if (lock.isOverride) 'override_reason': lock.overrideReason,
+        },
+      );
+      return (Object error) {
+        log(error);
+        onRejectedLater?.call(error);
+      };
+    }
+
+    Future<void> commit(CashLock lock) => awaitWriteConfirmed(
+      batchFor(lock).commit(),
+      'платёж',
+      kServerAckTimeout,
+      rejected(lock),
+    );
+
+    try {
+      await commit(lock);
     } on WriteNotConfirmed {
-      // Платёж в очереди и уйдёт сам — запись журнала должна уйти следом.
-      // Раньше исключение пролетало мимо logAudit, и операция, которую
-      // система обещала провести, не оставляла в журнале ни следа.
+      // Платёж (и отметка приёма в том же пакете) в очереди и уйдёт сам —
+      // запись журнала должна уйти следом. Раньше исключение пролетало мимо
+      // logAudit, и операция не оставляла в журнале ни следа.
       unawaited(
         logAudit(
           module: 'payments',
           entity: 'payment',
-          action: 'create',
+          entityId: ref.id,
+          action: lock.isOverride ? 'override' : 'create',
           summary:
               'Проведён платёж (без связи, ожидает отправки): $name · '
-              '${formatMoney(total.toString())}',
+              '${formatMoney(total.toString())}'
+              '${lock.isOverride ? ' · без смены: ${lock.overrideReason}' : ''}',
         ),
       );
       rethrow;
     } on FirebaseException catch (e) {
       if (e.code != 'permission-denied') rethrow;
       // Клиника в режиме «только просмотр» или приостановлена: отказ — из-за
-      // оплаты платформы, а не из-за смены. Перечитывать смену и повторять
-      // бессмысленно, а сообщение должно назвать настоящую причину
-      // (friendlyError знает уровень доступа клиники).
+      // оплаты платформы, а не из-за смены. Сообщение должно назвать
+      // настоящую причину (friendlyError знает уровень доступа клиники).
       final level = ClinicScope.accessLevel;
       if (level == ClinicAccessLevel.readOnly ||
           level == ClinicAccessLevel.suspended) {
         rethrow;
       }
-      // Единственная штатная причина отказа здесь — смена закрылась между
-      // чтением и записью. Перечитываем С СЕРВЕРА (кэш показал бы прежнюю,
-      // уже закрытую) и повторяем ОДИН раз: платёж принадлежит той смене,
-      // которая открыта сейчас. Если смены нет вовсе, он пишется без неё —
-      // правила это разрешают, а сводка относит такие записи к текущему
-      // срезу.
-      final fresh = await openShiftId(
-        _db,
-        clinicId: ClinicScope.current,
-        day: day,
+      // Повторная оплата приёма с другого места: платёж отклонён целиком,
+      // потому что приём уже оплачен — скажем это прямо.
+      if (vid != null) await _checkVisitPayable(vid, ref.id, fromServer: true);
+      // По счёту только что приняли оплату (или оформили возврат) на другом
+      // рабочем месте: paid_amount на сервере уже не тот, от которого
+      // считали, — правило отклонило пакет. Повторять тем же пакетом нельзя.
+      if (iid != null && balance != null) {
+        await _checkInvoiceUnchanged(iid, balance.invoice);
+      }
+      // Штатная причина — смена закрылась между чтением и записью. Касса
+      // перечитывается С СЕРВЕРА (кэш показал бы прежнюю), и повтор — ОДИН:
+      // платёж принадлежит той смене, которая открыта сейчас.
+      final fresh = await _registers.lockForMoney(
+        overrideReason: overrideReason,
         fromServer: true,
       );
-      if (fresh == shiftId) rethrow;
-      // Смену закрыли, а новую ещё не открыли — платёж принимать некуда.
-      if (fresh == null) throw const PaymentException(kNoShiftMessage);
-      shiftId = fresh;
-      ref = await addConfirmed(
-        _col,
-        payload(),
-        what: 'платёж',
-        onRejected: (e) => unawaited(
-          reportError(e, module: 'payments', operation: 'create_rejected'),
+      if (fresh.shiftId == lock.shiftId &&
+          fresh.isOverride == lock.isOverride) {
+        rethrow;
+      }
+      lock = fresh;
+      await commit(lock);
+    }
+
+    final discountTotal = items.fold<num>(0, (acc, i) => acc + i.discount);
+    unawaited(
+      logAudit(
+        module: 'payments',
+        entity: 'payment',
+        entityId: ref.id,
+        action: lock.isOverride ? 'override' : 'create',
+        summary:
+            '${lock.isOverride ? 'Платёж без смены (исключение)' : 'Проведён платёж'}'
+            ': $name · ${formatMoney(total.toString())} · '
+            '${kPayMethodLabels[choice.method] ?? choice.method}'
+            '${lock.isOverride ? ' · причина: ${lock.overrideReason}' : ''}',
+        // Скидка попадает в журнал отдельной записью: сумма чека сама по себе
+        // не показывает, что часть денег не взяли и по какому основанию.
+        changes: <String, dynamic>{
+          if (discountTotal > 0) 'discount': discountTotal,
+          if (discountTotal > 0) 'discount_reason': discountReason?.trim(),
+          if (lock.isOverride) 'override_reason': lock.overrideReason,
+          'visit_id': ?vid,
+          'invoice_id': ?iid,
+        },
+      ),
+    );
+    if (vid != null) {
+      unawaited(
+        logAudit(
+          module: 'visits',
+          entity: 'visit',
+          entityId: vid,
+          action: 'mark_paid',
+          summary: 'Приём оплачен · ${formatMoney(total.toString())}',
+          changes: <String, dynamic>{'status': 'paid', 'payment_id': ref.id},
         ),
       );
     }
-    await logAudit(
-      module: 'payments',
-      entity: 'payment',
-      entityId: ref.id,
-      action: 'create',
-      summary:
-          'Проведён платёж: $name · ${formatMoney(total.toString())} · '
-          '${kPayMethodLabels[effectiveMethod] ?? effectiveMethod}',
-      // Скидка попадает в журнал отдельной записью: сумма чека сама по себе
-      // не показывает, что часть денег не взяли и по какому основанию.
-      changes: discountTotal > 0
-          ? <String, dynamic>{
-              'discount': discountTotal,
-              'discount_reason': discountReason?.trim(),
-            }
-          : null,
-    );
+    if (iid != null && settles) {
+      unawaited(
+        logAudit(
+          module: 'payments',
+          entity: 'invoice',
+          entityId: iid,
+          action: 'status_change',
+          summary: 'Счёт оплачен полностью',
+          changes: <String, dynamic>{
+            'settle_payment_id': ref.id,
+            'paid_amount': invoiceUpdate?.paidAfter,
+          },
+        ),
+      );
+    }
     final doc = await ref.get();
-    return Payment.fromMap({...?doc.data(), 'id': doc.id});
+    final data = doc.data();
+    if (data == null) {
+      throw const PaymentException(
+        'Платёж проведён, но прочитать его не удалось — обновите список.',
+      );
+    }
+    return Payment.fromMap(<String, dynamic>{...data, 'id': doc.id});
+  }
+
+  /// Уже проведённый платёж с этим id (повтор попытки) или `null`.
+  Future<Payment?> _existing(
+    DocumentReference<Map<String, dynamic>> ref,
+  ) async {
+    try {
+      final snap = await ref.get();
+      final data = snap.data();
+      if (data == null) return null;
+      return Payment.fromMap(<String, dynamic>{...data, 'id': snap.id});
+    } on FirebaseException catch (e) {
+      // Без связи документ, которого нет в кэше, не прочитать: решать будут
+      // правила (второй документ с тем же id они не создадут).
+      if (e.code == 'unavailable') return null;
+      rethrow;
+    }
+  }
+
+  /// Можно ли оплатить приём [visitId] платежом [paymentId].
+  ///
+  /// Повторная оплата уже оплаченного приёма — ошибка СЛОВАМИ. Правила и так
+  /// отклонят второй платёж целиком (`payment_id` приёма указывает на
+  /// первый), но кассир должен понять, что деньги уже взяты, а не читать
+  /// «недостаточно прав».
+  Future<void> _checkVisitPayable(
+    String visitId,
+    String paymentId, {
+    bool fromServer = false,
+  }) async {
+    final DocumentSnapshot<Map<String, dynamic>> snap;
+    try {
+      snap = await _db
+          .collection('visits')
+          .doc(visitId)
+          .get(fromServer ? const GetOptions(source: Source.server) : null);
+    } on FirebaseException catch (e) {
+      if (e.code == 'unavailable') return;
+      rethrow;
+    }
+    final data = snap.data();
+    if (data == null) throw const PaymentException('Приём не найден.');
+    final block = visitPaymentBlock(
+      status: data['status']?.toString(),
+      paidBy: data['payment_id']?.toString(),
+      paymentId: paymentId,
+    );
+    if (block != null) throw PaymentException(block);
+  }
+
+  /// Остаток по счёту перед приёмом оплаты: счёт и все его платежи — С
+  /// СЕРВЕРА.
+  ///
+  /// Правило счёта сверяет `paid_amount == прежний + итог платежа`: по копии
+  /// из кэша (без оплаты, принятой минуту назад на другом месте) пакет был
+  /// бы отклонён — а если бы ушёл в очередь без связи, отклонён ПОЗЖЕ, когда
+  /// деньги уже в ящике. Поэтому без связи оплата по счёту не проводится.
+  Future<InvoiceBalance> _invoiceBalance(String invoiceId) async {
+    const server = GetOptions(source: Source.server);
+    try {
+      final doc = await _db.collection('invoices').doc(invoiceId).get(server);
+      final data = doc.data();
+      if (data == null) throw const PaymentException('Счёт не найден.');
+      final invoice = Invoice.fromMap(<String, dynamic>{...data, 'id': doc.id});
+      final snap = await _col
+          .where('clinic_id', isEqualTo: ClinicScope.current)
+          .where('invoice_id', isEqualTo: invoiceId)
+          .get(server);
+      final payments = snap.docs
+          .map(
+            (d) => Payment.fromMap(<String, dynamic>{...d.data(), 'id': d.id}),
+          )
+          .toList();
+      return balancesOf(<Invoice>[invoice], payments).single;
+    } on FirebaseException catch (e) {
+      if (e.code == 'unavailable') {
+        throw const PaymentException(kInvoiceOfflineMessage);
+      }
+      rethrow;
+    }
+  }
+
+  /// После отказа правил: изменился ли счёт на сервере с момента чтения.
+  /// Изменился — понятная ошибка словами; нет (или проверить нельзя) —
+  /// разбор отказа продолжается.
+  Future<void> _checkInvoiceUnchanged(String invoiceId, Invoice was) async {
+    final DocumentSnapshot<Map<String, dynamic>> snap;
+    try {
+      snap = await _db
+          .collection('invoices')
+          .doc(invoiceId)
+          .get(const GetOptions(source: Source.server));
+    } on FirebaseException catch (e) {
+      if (e.code == 'unavailable') return;
+      rethrow;
+    }
+    final data = snap.data();
+    if (data == null) return;
+    final now = Invoice.fromMap(<String, dynamic>{...data, 'id': snap.id});
+    if (now.status != was.status || now.paidAmount != was.paidAmount) {
+      throw const PaymentException(
+        'По этому счёту только что приняли оплату или оформили возврат на '
+        'другом рабочем месте — оплата не проведена. Обновите список долгов '
+        'и проверьте остаток.',
+      );
+    }
   }
 
   /// Запрос «платежи за сегодня» (свежие сверху). Требует составной индекс
@@ -279,13 +551,33 @@ class PaymentsRepository {
   /// Живая подписка на платежи за сегодня — тот же запрос, что [listToday].
   Stream<List<Payment>> watchToday() => _todayQuery().snapshots().map(_parse);
 
-  /// Возвраты, оформленные СЕГОДНЯ (по полю `refund_day`).
+  /// Платежи, возвращённые ЦЕЛИКОМ сегодня (по полю `refund_day`).
   Future<List<Payment>> refundsToday() async =>
       _parseRefunds(await _refundsTodayQuery().get());
 
-  /// Живая подписка на сегодняшние возвраты.
+  /// Живая подписка на сегодняшние полные возвраты.
   Stream<List<Payment>> watchRefundsToday() =>
       _refundsTodayQuery().snapshots().map(_parseRefunds);
+
+  /// Платёж по id (с сервера, если [fromServer]); `null` — нет документа.
+  Future<Payment?> byId(String id, {bool fromServer = false}) async {
+    final snap = await _col
+        .doc(id)
+        .get(fromServer ? const GetOptions(source: Source.server) : null);
+    final data = snap.data();
+    return data == null
+        ? null
+        : Payment.fromMap(<String, dynamic>{...data, 'id': snap.id});
+  }
+
+  /// Платежи смены по ссылке `shift_id` (два равенства — индекс не нужен).
+  Future<List<Payment>> forShift(String shiftId) async {
+    final snap = await _col
+        .where('clinic_id', isEqualTo: ClinicScope.current)
+        .where('shift_id', isEqualTo: shiftId)
+        .get();
+    return _parse(snap);
+  }
 
   /// Платежи, СОЗДАННЫЕ в периоде [range] (обе границы включительно).
   ///
@@ -295,11 +587,7 @@ class PaymentsRepository {
   ///
   /// ИНДЕКСУ ВАЖНЫ НАПРАВЛЕНИЯ. Здесь оба `orderBy` идут DESC, поэтому нужен
   /// индекс `(clinic_id ASC, day DESC, created_at DESC)` — объявленный ранее
-  /// `(clinic_id, day ASC, created_at DESC)` этот запрос НЕ обслуживает:
-  /// Firestore применяет индекс, только если направления совпадают целиком
-  /// либо обращены целиком. Комментарий на этом месте годами утверждал, что
-  /// «новых индексов не требуется», и отчёт за период с выработкой не
-  /// открылись бы в проде вовсе.
+  /// `(clinic_id, day ASC, created_at DESC)` этот запрос НЕ обслуживает.
   Future<List<Payment>> listForPeriod(
     DateRange range, {
     int limit = kPeriodScanCeiling,
@@ -316,9 +604,10 @@ class PaymentsRepository {
     return _parse(snap);
   }
 
-  /// Возвраты, ОФОРМЛЕННЫЕ в периоде (по `refund_day`). Отдельная выборка:
-  /// платёж могли провести в прошлом месяце, а вернуть в этом — деньги ушли из
-  /// кассы текущего периода.
+  /// Платежи, ВОЗВРАЩЁННЫЕ ЦЕЛИКОМ в периоде (по `refund_day`).
+  ///
+  /// Частичных возвратов здесь нет — они в документах `payment_refunds`
+  /// (`RefundsRepository.listForPeriod`). Сводке нужны оба источника.
   Future<List<Payment>> refundsForPeriod(
     DateRange range, {
     int limit = kPeriodScanCeiling,
@@ -334,68 +623,35 @@ class PaymentsRepository {
     return _parseRefunds(snap);
   }
 
-  /// Оформляет возврат: переводит платёж в [kPayRefunded] со временем, днём
-  /// возврата (`refund_day` — для дневного отчёта) и причиной. Не удаляет
-  /// запись (учёт append-only). Двойной возврат отсекается правилами
-  /// (update разрешён только из статуса `paid`).
+  /// Совместимый вход для экрана прежнего вида: ПОЛНЫЙ возврат остатка
+  /// платежа — новой схемой (документ `payment_refunds` + правка платежа
+  /// одним пакетом).
+  ///
+  /// Старый путь (`paid → refunded` без документа) правила больше не
+  /// пропускают. Возврат идёт теми же способами, которыми платили
+  /// (`refundableByMethod`); причина обязательна (от 3 символов). Частичный
+  /// возврат, исключение «без смены» и выбор способа —
+  /// `RefundsRepository.refund`.
   Future<void> refund(
     String id, {
     String? reason,
     String? fiscalRefundNumber,
   }) async {
-    final r = reason?.trim();
-    final hasReason = r != null && r.isNotEmpty;
-    // Смена, из ящика которой отдают деньги. Без неё возврат относился к смене
-    // ПЛАТЕЖА и выпадал из сверки той, в которой наличные реально ушли.
-    final refundShift = await openShiftId(
-      _db,
-      clinicId: ClinicScope.current,
-      day: todayIso(),
-    );
-    // При отсутствии связи запись в очереди и уйдёт сама — запись журнала
-    // ставится в ту же очередь. Раньше WriteNotConfirmed пролетал мимо
-    // logAudit, и денежная операция не оставляла в журнале ни следа.
-    try {
-      await updateConfirmed(
-        _col.doc(id),
-        <String, dynamic>{
-          'refund_shift_id': ?refundShift,
-          'status': kPayRefunded,
-          'refunded_at': FieldValue.serverTimestamp(),
-          'refunded_by': FirebaseAuth.instance.currentUser?.uid,
-          'refund_day': todayIso(),
-          if (hasReason) 'refund_reason': r,
-          // Возврат на ККМ — отдельная операция со своим чеком.
-          'fiscal_refund_number': ?_trimmedOrNull(fiscalRefundNumber),
-        },
-        what: 'возврат',
-        onRejected: (e) => unawaited(
-          reportError(e, module: 'payments', operation: 'refund_rejected'),
-        ),
+    final refunds = RefundsRepository(_db, registers: _registers);
+    final payment = await refunds.freshPayment(id);
+    final previous = await refunds.forPayment(id, fromServer: true);
+    final rest = refundableByMethod(payment, previous);
+    if (rest == null) {
+      throw const PaymentException(
+        'Не удалось сверить прежние возвраты по платежу — разбивка остатка '
+        'по способам неизвестна. Оформите возврат с выбором способа.',
       );
-    } on WriteNotConfirmed {
-      unawaited(
-        logAudit(
-          module: 'payments',
-          entity: 'payment',
-          entityId: id,
-          action: 'refund',
-          summary: 'Оформлен возврат (без связи, ожидает отправки)',
-        ),
-      );
-      rethrow;
     }
-    // Возврат — те же деньги, только в другую сторону: неподтверждённый
-    // возврат так же нельзя выдавать за состоявшийся.
-    await logAudit(
-      module: 'payments',
-      entity: 'payment',
-      entityId: id,
-      action: 'refund',
-      summary: hasReason
-          ? 'Оформлен возврат платежа: $r'
-          : 'Оформлен возврат платежа',
-      changes: hasReason ? <String, dynamic>{'refund_reason': r} : null,
+    await refunds.refund(
+      payment: payment,
+      amounts: rest,
+      reason: reason ?? '',
+      fiscalNumber: fiscalRefundNumber,
     );
   }
 
@@ -421,7 +677,8 @@ class PaymentsRepository {
         'проверьте, не попал ли в поле лишний текст.',
       );
     }
-    final snap = await _col.doc(id).get();
+    final ref = _col.doc(id);
+    final snap = await _fiscalTarget(ref);
     if (!snap.exists) {
       throw const PaymentException('Платёж не найден.');
     }
@@ -432,29 +689,97 @@ class PaymentsRepository {
         'если он ошибочный, оформите возврат и проведите платёж заново.',
       );
     }
-    await _col.doc(id).update(<String, dynamic>{
-      'fiscal_number': n,
-      'fiscal_attached_by': FirebaseAuth.instance.currentUser?.uid,
-      'fiscal_attached_at': FieldValue.serverTimestamp(),
-    });
-    await logAudit(
-      module: 'payments',
-      entity: 'payment',
-      entityId: id,
-      action: 'fiscalize',
+    await _attachFiscal(
+      ref,
+      field: 'fiscal_number',
+      number: n,
+      what: 'номер чека',
       summary: 'Привязан чек ККМ № $n',
-      changes: <String, dynamic>{'fiscal_number': n},
     );
   }
 
-  /// Привязывает номер чека ВОЗВРАТА к уже возвращённому платежу.
+  /// Платёж перед привязкой номера чека — С СЕРВЕРА, как у
+  /// `KkmRepository.attachFiscalNumber`.
+  ///
+  /// Раньше чтение шло из кэша, а запись — прямым `update()` без таймаута:
+  /// без связи этот Future не завершается никогда, и окно «Чек» крутилось
+  /// вечно — обе кнопки неактивны, ни слова о связи, а в регистратуре вся
+  /// очередь без «Оплатить», пока окно не закроют щелчком мимо. Теперь без
+  /// связи отказ приходит сразу и словами.
+  Future<DocumentSnapshot<Map<String, dynamic>>> _fiscalTarget(
+    DocumentReference<Map<String, dynamic>> ref,
+  ) async {
+    try {
+      return await ref.get(const GetOptions(source: Source.server));
+    } on FirebaseException catch (e) {
+      if (e.code == 'unavailable') {
+        throw const PaymentException(kFiscalOfflineMessage);
+      }
+      rethrow;
+    }
+  }
+
+  /// Запись номера чека с ожиданием сервера (как у остальных записей кассы).
+  ///
+  /// Связь пропала между чтением и записью — [WriteNotConfirmed]: номер уже
+  /// в очереди и уйдёт сам; экран говорит «повторно не вводите», а журнал
+  /// получает запись с пометкой «ожидает отправки». Отказ сервера после
+  /// этого — в журнал ошибок.
+  Future<void> _attachFiscal(
+    DocumentReference<Map<String, dynamic>> ref, {
+    required String field,
+    required String number,
+    required String what,
+    required String summary,
+  }) async {
+    try {
+      await updateConfirmed(
+        ref,
+        <String, dynamic>{
+          field: number,
+          'fiscal_attached_by': FirebaseAuth.instance.currentUser?.uid,
+          'fiscal_attached_at': FieldValue.serverTimestamp(),
+        },
+        what: what,
+        onRejected: (e) => unawaited(
+          reportError(e, module: 'payments', operation: 'fiscalize_rejected'),
+        ),
+      );
+    } on WriteNotConfirmed {
+      unawaited(
+        logAudit(
+          module: 'payments',
+          entity: 'payment',
+          entityId: ref.id,
+          action: 'fiscalize',
+          summary: '$summary (без связи, ожидает отправки)',
+          changes: <String, dynamic>{field: number},
+        ),
+      );
+      rethrow;
+    }
+    await logAudit(
+      module: 'payments',
+      entity: 'payment',
+      entityId: ref.id,
+      action: 'fiscalize',
+      summary: summary,
+      changes: <String, dynamic>{field: number},
+    );
+  }
+
+  /// Привязывает номер чека ВОЗВРАТА к платежу, возвращённому ЦЕЛИКОМ.
   /// Правила те же, что и у [attachFiscalNumber]: один раз и без перезаписи.
+  ///
+  /// Чек частичного возврата привязывается к документу возврата —
+  /// `RefundsRepository.attachFiscalNumber`.
   Future<void> attachFiscalRefundNumber(String id, String number) async {
     final n = number.trim();
     if (n.isEmpty) {
       throw const PaymentException('Введите номер чека возврата.');
     }
-    final snap = await _col.doc(id).get();
+    final ref = _col.doc(id);
+    final snap = await _fiscalTarget(ref);
     if (!snap.exists) {
       throw const PaymentException('Платёж не найден.');
     }
@@ -468,41 +793,12 @@ class PaymentsRepository {
     if (existing.isNotEmpty) {
       throw PaymentException('У возврата уже есть чек № $existing.');
     }
-    await _col.doc(id).update(<String, dynamic>{
-      'fiscal_refund_number': n,
-      'fiscal_attached_by': FirebaseAuth.instance.currentUser?.uid,
-      'fiscal_attached_at': FieldValue.serverTimestamp(),
-    });
-    await logAudit(
-      module: 'payments',
-      entity: 'payment',
-      entityId: id,
-      action: 'fiscalize',
+    await _attachFiscal(
+      ref,
+      field: 'fiscal_refund_number',
+      number: n,
+      what: 'номер чека возврата',
       summary: 'Привязан чек возврата № $n',
-      changes: <String, dynamic>{'fiscal_refund_number': n},
     );
   }
-
-  /// Пустая строка — это «не заполнено», а не значение.
-  static String? _trimmedOrNull(String? v) {
-    final t = v?.trim();
-    return (t == null || t.isEmpty) ? null : t;
-  }
-}
-
-/// Ошибка проведения платежа с уже готовым для показа русским текстом
-/// (`toString()` возвращает сообщение как есть, поэтому [friendlyError] отдаёт
-/// его без технических префиксов).
-/// Текст отказа при попытке провести деньги без открытой смены.
-const String kNoShiftMessage =
-    'Смена не открыта — откройте смену в кассе, чтобы принимать и выдавать '
-    'деньги.';
-
-class PaymentException implements Exception {
-  const PaymentException(this.message);
-
-  final String message;
-
-  @override
-  String toString() => message;
 }

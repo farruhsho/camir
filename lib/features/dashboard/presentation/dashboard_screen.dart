@@ -1,29 +1,38 @@
 import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-
-import '../../../core/auth/module_access.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../../core/auth/clinic_types.dart';
+import '../../../core/auth/module_access.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/formatters.dart';
+import '../../../core/widgets/app_shell.dart' show allowedDestinations;
 import '../../../core/widgets/async_value_widget.dart';
 import '../../../core/widgets/koz_widgets.dart';
 import '../../auth/application/auth_controller.dart';
+import '../../clinics/data/clinics_repository.dart';
+import '../../finance/domain/finance_ledger.dart';
 import '../../payments/domain/payment.dart';
 import '../../visits/domain/visit.dart';
 import '../data/dashboard_repository.dart';
 
 String _som(num v) => formatMoney(v.toString());
 
-/// Короткая подпись дня недели (Пн…Вс) для оси графика выручки.
+/// Сумма или прочерк: `null` — показатель не посчитан (раздел не
+/// загрузился), и это НЕ ноль.
+String _somOr(num? v) => v == null ? '—' : _som(v);
+
+/// Короткая подпись дня недели (Пн…Вс) для оси графика.
 String _weekday(DateTime d) =>
     const ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'][(d.weekday - 1) % 7];
 
-/// Директорский дашборд «Цадмир»: сводка бизнеса за сегодня (выручка, касса,
-/// поток пациентов, лаборатория, склад) + график выручки за 7 дней.
+/// Директорский дашборд «Цадмир»: сводка за сегодня (деньги, касса, поток
+/// пациентов, лаборатория, склад) + график поступлений за 7 дней.
 /// Доступ по праву `dashboard.view` (директор/супер-админ).
+///
+/// Деньги — из единого расчёта ([DashboardMoney] поверх `FinanceLedger`):
+/// те же числа, что в «Финансах» и в кассе. Своих сумм экран не считает.
 class DashboardScreen extends ConsumerWidget {
   const DashboardScreen({super.key});
 
@@ -47,6 +56,12 @@ class DashboardScreen extends ConsumerWidget {
     }
 
     final data = ref.watch(dashboardProvider);
+    // «Подробнее» ведёт в «Финансы» — только если раздел виден в меню.
+    final modules = ref.watch(currentClinicProvider).valueOrNull?.modules;
+    final financeReachable = allowedDestinations(
+      user,
+      modules,
+    ).any((d) => d.route == '/finance');
 
     return Scaffold(
       backgroundColor: AppColors.bg,
@@ -64,52 +79,65 @@ class DashboardScreen extends ConsumerWidget {
         child: AsyncValueWidget<DashboardData>(
           value: data,
           onRetry: () => ref.invalidate(dashboardProvider),
-          builder: (d) => ListView(
-            padding: const EdgeInsets.fromLTRB(16, 16, 16, 32),
-            children: [
-              Center(
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 1120),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      if (d.failedSections.isNotEmpty) ...[
-                        _FailedBanner(sections: d.failedSections),
-                        const SizedBox(height: 12),
+          builder: (d) {
+            final money = d.money.money;
+            return ListView(
+              padding: const EdgeInsets.fromLTRB(16, 16, 16, 32),
+              children: [
+                Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 1120),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        if (d.failedSections.isNotEmpty) ...[
+                          _FailedBanner(sections: d.failedSections),
+                          const SizedBox(height: 12),
+                        ],
+                        if (money != null && money.warnings.isNotEmpty) ...[
+                          _MoneyWarnings(lines: money.warnings),
+                          const SizedBox(height: 12),
+                        ],
+                        if (!d.off(kModPayments) && money == null) ...[
+                          _MoneyUnavailable(result: d.money),
+                          const SizedBox(height: 12),
+                        ],
+                        KpiGrid(cards: _kpiCards(d)),
+                        // Карточки выключенных модулей не рисуются вовсе:
+                        // их данные не запрашивались (см. offModules), и
+                        // пустой график или «Сегодня приёмов ещё не было»
+                        // утверждали бы то, чего никто не проверял.
+                        if (money != null) ...[
+                          const SizedBox(height: 16),
+                          _RevenueChartCard(
+                            money: money,
+                            onMore: financeReachable
+                                ? () => context.go('/finance')
+                                : null,
+                          ),
+                          const SizedBox(height: 16),
+                          _MethodsCard(money: money),
+                        ],
+                        if (!d.off(kModReception)) ...[
+                          const SizedBox(height: 16),
+                          _VisitsCard(data: d),
+                        ],
+                        if (!d.off(kModInventory)) ...[
+                          const SizedBox(height: 16),
+                          _InventoryCard(
+                            low: d.inventoryLowCount,
+                            expiring: d.inventoryExpiryCount,
+                            failed: d.failed(DashboardRepository.sInventory),
+                            onTap: () => context.go('/inventory'),
+                          ),
+                        ],
                       ],
-                      KpiGrid(cards: _kpiCards(d)),
-                      // Карточки выключенных модулей не рисуются вовсе:
-                      // их данные не запрашивались (см. offModules), и
-                      // пустой график или «Сегодня приёмов ещё не было»
-                      // утверждали бы то, чего никто не проверял.
-                      if (!d.off(kModPayments)) ...[
-                        const SizedBox(height: 16),
-                        _RevenueChartCard(
-                          days: d.last7,
-                          failed: d.failed(DashboardRepository.sRevenue),
-                        ),
-                        const SizedBox(height: 16),
-                        _MethodsCard(data: d),
-                      ],
-                      if (!d.off(kModReception)) ...[
-                        const SizedBox(height: 16),
-                        _VisitsCard(data: d),
-                      ],
-                      if (!d.off(kModInventory)) ...[
-                        const SizedBox(height: 16),
-                        _InventoryCard(
-                          low: d.inventoryLowCount,
-                          expiring: d.inventoryExpiryCount,
-                          failed: d.failed(DashboardRepository.sInventory),
-                          onTap: () => context.go('/inventory'),
-                        ),
-                      ],
-                    ],
+                    ),
                   ),
                 ),
-              ),
-            ],
-          ),
+              ],
+            );
+          },
         ),
       ),
     );
@@ -135,53 +163,66 @@ List<Widget> _kpiCards(DashboardData data) {
   // «сегодня никто не приходил». Прочерк такого вывода не позволяет.
   String count(int? v) => v == null ? '—' : formatInt(v);
 
-  // Значение раздела, который не загрузился.
-  String money(num v, String section) => data.failed(section) ? '—' : _som(v);
-
-  // Плитки выключенного модуля не показываются: ни «0 сом», ни прочерк —
-  // клиника эту функцию не подключала, данных по ней нет и быть не может.
-  final paymentsOn = !data.off(kModPayments);
-
+  final m = data.money.money;
   return <Widget>[
-    if (paymentsOn) ...[
+    // Денежные плитки — только когда деньги посчитаны. Почему их нет (касса
+    // не ведётся, нет доступа, не загрузилось), говорит плашка над сеткой:
+    // четыре прочерка без слов читались бы как «ещё грузится».
+    if (m != null) ...[
       KpiCard(
         icon: Icons.payments_outlined,
-        // ПРИХОД, а не «оплаченное»: та же величина, что «Приход» в отчёте за
-        // период. С экраном кассы совпадает, пока смена за день одна: касса
-        // при открытой смене показывает смену, а дашборд — весь день. Раньше здесь
-        // показывалась сумма только неотменённых платежей, а «Чистая выручка»
-        // ниже считалась от ВАЛОВОГО прихода минус возвраты — две разные базы
-        // рядом. Директор видел «3 000», кассир за тот же день «8 000», и
-        // сверить их было нельзя.
-        value: money(data.grossToday, DashboardRepository.sRevenue),
-        label: 'Приход сегодня',
+        // ПОСТУПИЛО — все платежи дня, как «Поступило» в «Финансах» и
+        // «Приход» в кассе. Возвраты — отдельной строкой ниже, не вычтены
+        // здесь: иначе возврат считался бы дважды (так уже было).
+        value: _somOr(m.receivedToday),
+        // Пометки — в подписи, а не в плашке-тренде: плитка на телефоне
+        // 130 px, и плашка длиннее «∑ 120» переполняла её строку (так было с
+        // «продаж нет» и «смена не открыта»). Подпись ужимается под ширину.
+        label: m.partialToday(LedgerMetric.received)
+            ? 'Поступило сегодня (не меньше)'
+            : 'Поступило сегодня',
         accent: true,
       ),
-      // Эти три показателя тоже считаются из выручки и кассы. Плашка внизу
-      // обещает дословно: «показатели по этим разделам помечены прочерком —
-      // это НЕ ноль», а прочерк стоял только у прихода: остальные печатали
-      // число по непрочитанным данным и тем самым обесценивали саму плашку.
-      // Остаток в кассе считается и из платежей с возвратами дня (CashSummary),
-      // а не только из смены и изъятий: при упавшей выручке он выходил
-      // заниженным ровно на непрочитанный приход, хотя касса «загрузилась».
-      KpiCard(
-        icon: Icons.account_balance_wallet_outlined,
-        value: data.failed(DashboardRepository.sRevenue)
-            ? '—'
-            : money(data.inDrawer, DashboardRepository.sCash),
-        label: data.hasOpenShift ? 'В кассе (наличные)' : 'Наличные за день',
-      ),
+      // «В кассе» — остаток открытой смены той же формулой, что у кассира.
+      // Без открытой смены остатка не существует: показываем движение
+      // наличных за день и говорим, что смена не открыта. Но только если
+      // это ИЗВЕСТНО: при сбое чтения кассы — «состояние неизвестно», а не
+      // «смена не открыта» и не движение за день на месте остатка.
+      // Слова — в подписи (она ужимается под ширину плитки), а не в
+      // плашке-тренде: длинная плашка переполняла строку на телефоне.
+      switch (m.cashState) {
+        CashState.open => KpiCard(
+          icon: Icons.account_balance_wallet_outlined,
+          value: _somOr(m.cashOnHand),
+          label: m.cashOnHand == null
+              ? 'В кассе: не посчитан'
+              : 'В кассе (наличные)',
+        ),
+        CashState.unknown => const KpiCard(
+          icon: Icons.account_balance_wallet_outlined,
+          value: '—',
+          label: 'Касса: состояние неизвестно',
+        ),
+        CashState.closed => KpiCard(
+          icon: Icons.account_balance_wallet_outlined,
+          value: _somOr(m.cashMovementToday),
+          label: 'Наличные за день · смена не открыта',
+        ),
+      },
       KpiCard(
         icon: Icons.receipt_long_outlined,
-        value: data.failed(DashboardRepository.sRevenue)
-            ? '—'
-            : formatInt(data.paymentsCountToday),
+        value: count(m.paymentsCountToday),
         label: 'Платежей',
       ),
       KpiCard(
         icon: Icons.calculate_outlined,
-        value: money(data.averageCheck, DashboardRepository.sRevenue),
-        label: 'Средний чек',
+        // Средний чек без чеков не «0», а «нет чеков» — делить было не на что.
+        value: _somOr(m.averageCheckToday),
+        label:
+            (m.averageCheckToday == null &&
+                !m.failedToday(LedgerMetric.averageCheck))
+            ? 'Средний чек · продаж нет'
+            : 'Средний чек',
       ),
     ],
     KpiCard(
@@ -213,41 +254,124 @@ List<Widget> _kpiCards(DashboardData data) {
   ];
 }
 
-/// Карточка «Выручка за 7 дней» — столбчатый график (fl_chart). Сегодняшний
-/// столбец выделен тёмным тоном.
-class _RevenueChartCard extends StatelessWidget {
-  const _RevenueChartCard({required this.days, required this.failed});
+/// Почему денежных плиток нет: нет доступа или не загрузилось — словами.
+class _MoneyUnavailable extends StatelessWidget {
+  const _MoneyUnavailable({required this.result});
 
-  final List<DayRevenue> days;
-
-  /// Платежи не прочитались. Скелет графика при этом заполнен нулями, и семь
-  /// пустых дней читались бы как «неделя без выручки» — поэтому вместо
-  /// столбцов пишем, что данных нет.
-  final bool failed;
+  final DashboardMoneyResult result;
 
   @override
   Widget build(BuildContext context) {
+    final denied = result.denied;
+    final text = denied ?? result.problem ?? kDashboardMoneyFailed;
+    final isDenied = denied != null;
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: isDenied ? AppColors.line2 : AppColors.redBg,
+        borderRadius: BorderRadius.circular(AppColors.rField),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(
+            isDenied ? Icons.lock_outline : Icons.cloud_off_outlined,
+            size: 18,
+            color: isDenied ? AppColors.sub : AppColors.red,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              text,
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+                color: isDenied ? AppColors.sub : AppColors.red,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Неполнота денежных данных — фразами единого расчёта (те же, что в
+/// «Финансах»): какой раздел не загрузился или прочитан не целиком.
+class _MoneyWarnings extends StatelessWidget {
+  const _MoneyWarnings({required this.lines});
+
+  final List<String> lines;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    padding: const EdgeInsets.all(12),
+    decoration: BoxDecoration(
+      color: AppColors.amberBg,
+      borderRadius: BorderRadius.circular(AppColors.rField),
+    ),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (final l in lines)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 2),
+            child: Text(
+              l,
+              style: const TextStyle(fontSize: 12.5, color: AppColors.amber),
+            ),
+          ),
+      ],
+    ),
+  );
+}
+
+/// Карточка «Поступления за 7 дней» — столбчатый график (fl_chart) по
+/// разрезу «по дням» единого расчёта. Сегодняшний столбец выделен тёмным.
+class _RevenueChartCard extends StatelessWidget {
+  const _RevenueChartCard({required this.money, this.onMore});
+
+  final DashboardMoney money;
+
+  /// Переход в «Финансы» за расшифровкой; `null` — раздел недоступен.
+  final VoidCallback? onMore;
+
+  @override
+  Widget build(BuildContext context) {
+    final days = money.days;
+    // Платежи не прочитались — столбцы были бы нулями, и семь пустых дней
+    // читались бы как «неделя без поступлений». Пишем, что данных нет.
+    final failed = days.isEmpty || days.any((b) => b.received == null);
+    final title = Row(
+      children: [
+        const Expanded(child: _CardTitle('Поступления за 7 дней')),
+        if (onMore != null)
+          TextButton(
+            onPressed: onMore,
+            child: const Text('Подробнее в «Финансах»'),
+          ),
+      ],
+    );
     if (failed) {
-      return const AppCard(
+      return AppCard(
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            _CardTitle('Выручка за 7 дней'),
-            SizedBox(height: 12),
-            _NotLoadedText(),
-          ],
+          children: [title, const SizedBox(height: 12), const _NotLoadedText()],
         ),
       );
     }
 
-    final maxRev = days.fold<num>(0, (m, d) => d.revenue > m ? d.revenue : m);
+    final maxRev = days.fold<num>(
+      0,
+      (m, d) => (d.received ?? 0) > m ? d.received! : m,
+    );
     final maxY = maxRev <= 0 ? 1.0 : maxRev.toDouble() * 1.25;
 
     return AppCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const _CardTitle('Выручка за 7 дней'),
+          title,
           const SizedBox(height: 16),
           SizedBox(
             height: 220,
@@ -260,14 +384,19 @@ class _RevenueChartCard extends StatelessWidget {
                 barTouchData: BarTouchData(
                   touchTooltipData: BarTouchTooltipData(
                     getTooltipColor: (_) => AppColors.tealDark,
-                    getTooltipItem: (group, _, rod, _) => BarTooltipItem(
-                      _som(rod.toY),
-                      const TextStyle(
-                        color: Colors.white,
-                        fontWeight: FontWeight.w700,
-                        fontSize: 12,
-                      ),
-                    ),
+                    getTooltipItem: (group, _, rod, _) {
+                      final b = days[group.x];
+                      final refunds = b.refunds ?? 0;
+                      return BarTooltipItem(
+                        '${b.label}\nпоступило ${_som(rod.toY)}'
+                        '${refunds > 0 ? '\nвозвраты −${_som(refunds)}' : ''}',
+                        const TextStyle(
+                          color: Colors.white,
+                          fontWeight: FontWeight.w700,
+                          fontSize: 12,
+                        ),
+                      );
+                    },
                   ),
                 ),
                 titlesData: FlTitlesData(
@@ -289,10 +418,11 @@ class _RevenueChartCard extends StatelessWidget {
                         if (i < 0 || i >= days.length) {
                           return const SizedBox.shrink();
                         }
+                        final date = DateTime.tryParse(days[i].key);
                         return Padding(
                           padding: const EdgeInsets.only(top: 6),
                           child: Text(
-                            _weekday(days[i].date),
+                            date == null ? days[i].key : _weekday(date),
                             style: const TextStyle(
                               fontSize: 11.5,
                               color: AppColors.sub,
@@ -310,7 +440,7 @@ class _RevenueChartCard extends StatelessWidget {
                       x: i,
                       barRods: [
                         BarChartRodData(
-                          toY: days[i].revenue.toDouble(),
+                          toY: (days[i].received ?? 0).toDouble(),
                           width: 18,
                           color: i == days.length - 1
                               ? AppColors.tealDark
@@ -331,18 +461,19 @@ class _RevenueChartCard extends StatelessWidget {
   }
 }
 
-/// «Способы оплаты сегодня»: Pill на каждый способ + строка возвратов/чистой
-/// выручки, если сегодня были возвраты.
+/// «Способы оплаты сегодня»: по способам из единого расчёта + строка
+/// возвратов и чистых поступлений, если сегодня были возвраты.
 class _MethodsCard extends StatelessWidget {
-  const _MethodsCard({required this.data});
+  const _MethodsCard({required this.money});
 
-  final DashboardData data;
+  final DashboardMoney money;
 
   @override
   Widget build(BuildContext context) {
-    // Разбивка по способам заполнена нулями заранее, и при упавшем запросе
-    // плашки печатали «Наличные: 0 сом» — ровно тот ноль, которого не было.
-    if (data.failed(DashboardRepository.sRevenue)) {
+    final by = money.receivedByMethodToday;
+    // Платежи не прочитались: плашки «Наличные: 0 сом» напечатали бы ровно
+    // тот ноль, которого не было.
+    if (by == null) {
       return const AppCard(
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -354,6 +485,8 @@ class _MethodsCard extends StatelessWidget {
         ),
       );
     }
+    final refunds = money.refundsToday;
+    final net = money.netToday;
     return AppCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -366,21 +499,30 @@ class _MethodsCard extends StatelessWidget {
             children: [
               for (final m in kPayMethods)
                 Pill(
-                  label:
-                      '${kPayMethodLabels[m]}: ${_som(data.methodTotals[m] ?? 0)}',
+                  label: '${kPayMethodLabels[m]}: ${_som(by.of(m))}',
                   color: AppColors.tealDark,
                   bg: AppColors.tealBg,
                 ),
+              // Сумма без распознанного способа — отдельной плашкой, а не
+              // растворённой в «наличных».
+              if (by.other != 0)
+                Pill(
+                  label: '$kPayUnknownLabel: ${_som(by.other)}',
+                  color: AppColors.amber,
+                  bg: AppColors.amberBg,
+                ),
             ],
           ),
-          if (data.refundsToday > 0) ...[
-            const SizedBox(height: 12),
-            Text(
-              'Возвраты: −${_som(data.refundsToday)}  ·  '
-              'Чистая выручка: ${_som(data.netToday)}',
-              style: const TextStyle(fontSize: 12.5, color: AppColors.sub),
-            ),
-          ],
+          const SizedBox(height: 12),
+          Text(
+            refunds == null
+                ? 'Возвраты не загрузились — чистые поступления неизвестны.'
+                : refunds > 0
+                ? 'Возвраты: −${_som(refunds)}  ·  '
+                      'Чистые поступления: ${_somOr(net)}'
+                : 'Возвратов сегодня нет.',
+            style: const TextStyle(fontSize: 12.5, color: AppColors.sub),
+          ),
         ],
       ),
     );
@@ -541,19 +683,17 @@ class _NotLoadedText extends StatelessWidget {
   );
 }
 
-/// Полоса «часть данных не загрузилась».
+/// Полоса «часть данных не загрузилась» (кроме денег — их полноту говорит
+/// единый расчёт отдельной плашкой).
 ///
 /// Прочерки вместо цифр сами по себе непонятны — их принимают за «ещё
-/// грузится» и ждут. Здесь сказано прямо, чего не хватает и что делать: иначе
-/// директор сверяет выручку по экрану, на котором её просто не прочитали.
+/// грузится» и ждут. Здесь сказано прямо, чего не хватает и что делать.
 class _FailedBanner extends StatelessWidget {
   const _FailedBanner({required this.sections});
 
   final Set<String> sections;
 
   static const Map<String, String> _labels = <String, String>{
-    DashboardRepository.sRevenue: 'выручка и возвраты',
-    DashboardRepository.sCash: 'касса',
     DashboardRepository.sVisits: 'приёмы',
     DashboardRepository.sInventory: 'склад',
     DashboardRepository.sCounts: 'счётчики пациентов и исследований',

@@ -138,6 +138,53 @@ void main() {
       );
     });
 
+    test('/finance — право finance.view и модуль «Финансы»', () {
+      expect(kRouteModule['/finance'], kModFinance);
+      expect(
+        shellRouteAllowed('/finance', user(['payments.read']), all),
+        isFalse,
+      );
+      expect(
+        shellRouteAllowed('/finance', user(['finance.view']), all),
+        isTrue,
+      );
+      expect(
+        shellRouteAllowed(
+          '/finance',
+          user(['finance.view']),
+          all.difference({kModFinance}),
+        ),
+        isFalse,
+      );
+    });
+
+    test('/kkm — право kkm.manage и модуль «Касса»', () {
+      expect(kRouteModule['/kkm'], kModPayments);
+      expect(shellRouteAllowed('/kkm', user(['payments.read']), all), isFalse);
+      expect(shellRouteAllowed('/kkm', user(['kkm.manage']), all), isTrue);
+      expect(
+        shellRouteAllowed(
+          '/kkm',
+          user(['kkm.manage']),
+          all.difference({kModPayments}),
+        ),
+        isFalse,
+      );
+    });
+
+    test('«Выработка» — по payroll.manage, а не по праву дашборда', () {
+      // Раньше пункт открывался по dashboard.view, и «просмотр» директора
+      // на деле означал проведение выплат.
+      expect(
+        shellRouteAllowed('/payroll', user(['dashboard.view']), all),
+        isFalse,
+      );
+      expect(
+        shellRouteAllowed('/payroll', user(['payroll.manage']), all),
+        isTrue,
+      );
+    });
+
     test('/my-signature — любому вошедшему при любых модулях', () {
       expect(shellRouteAllowed('/my-signature', user([]), <String>{}), isTrue);
       expect(shellRouteAllowed('/my-signature', null, null), isTrue);
@@ -251,6 +298,35 @@ void main() {
       expect(authenticatedRedirect('/followup', superUser, eye), isNotNull);
       expect(authenticatedRedirect('/notices', superUser, eye), isNotNull);
       expect(authenticatedRedirect('/reception', superUser, eye), isNull);
+    });
+
+    test('главный бухгалтер — домой в «Финансы»; без модуля — в «Отчёты», '
+        'без петли', () {
+      final accountant = roleUser(roleChiefAccountant);
+      final all = clinic(kAllModules.toSet());
+      expect(homeFor(accountant, all.modules), '/finance');
+      expect(authenticatedRedirect('/login', accountant, all), '/finance');
+      final noFinance = clinic(kAllModules.toSet().difference({kModFinance}));
+      expect(homeFor(accountant, noFinance.modules), '/reports');
+      expect(
+        authenticatedRedirect('/finance', accountant, noFinance),
+        '/reports',
+      );
+      expect(authenticatedRedirect('/reports', accountant, noFinance), isNull);
+    });
+
+    test('кассир и ресепшен по-прежнему начинают с Регистратуры', () {
+      final all = clinic(kAllModules.toSet());
+      expect(homeFor(roleUser(roleCashier), all.modules), '/reception');
+      expect(homeFor(roleUser(roleReception), all.modules), '/reception');
+      // ККМ кассиру виден отдельным пунктом.
+      expect(
+        allowedDestinations(
+          roleUser(roleCashier),
+          all.modules,
+        ).map((d) => d.route),
+        contains('/kkm'),
+      );
     });
 
     test('ни одного раздела — «Моя подпись», а не закрытая Регистратура', () {

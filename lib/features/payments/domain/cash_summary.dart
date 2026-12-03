@@ -1,10 +1,14 @@
+import '../../finance/domain/cash_adjustment.dart';
+import '../../finance/domain/payment_refund.dart';
+import '../../finance/domain/shift_report.dart';
 import 'cash_expense.dart';
 import 'cash_shift.dart';
 import 'cash_withdrawal.dart';
+import 'invoice.dart';
 import 'payment.dart';
 
-/// Единый расчёт кассовых итогов — ОДИН источник правды для экрана кассы,
-/// дневного отчёта (PDF/Excel), сверки смены и дашборда.
+/// Кассовые итоги экрана кассы, дневного отчёта (PDF/Excel), сверки смены и
+/// дашборда — тонкая обёртка над [ShiftReport].
 ///
 /// Появился, чтобы убрать два расхождения, из-за которых директор и кассир
 /// видели разные цифры:
@@ -23,207 +27,352 @@ import 'payment.dart';
 /// возвраты, расходы) считается по всем способам — это разные вопросы, и они
 /// разведены по разным полям.
 ///
+/// ## Одна формула
+///
+/// Сами числа считает [ShiftReport.fromScoped] — та же функция, которой
+/// пишется снимок закрытой смены и считает «Финансы». Раньше формула
+/// ожидаемого остатка жила здесь, а снимка не было вовсе; теперь экран кассы
+/// не может разойтись с тем, что сохранится при закрытии.
+///
 /// ## Привязка к смене
 ///
-/// Когда смена открыта, в расчёт берутся только операции ЭТОЙ смены
-/// (`shift_id`). Иначе за один день две смены смешивались бы в один итог, а
-/// после закрытия первой остаток «схлопывался». Записи без `shift_id` —
-/// созданные до появления поля либо оформленные вне смены — относятся к текущей
-/// открытой смене, чтобы исторические данные не выпали из отчёта.
+/// Когда смена открыта, в расчёт берутся только операции ЭТОЙ смены — по
+/// общему правилу [belongsToShift]. Раньше `of` и [CashSummary.forShift]
+/// относили записи без ссылки на смену по-разному (аудит, расхождения G/H):
+/// ожидаемый остаток одной и той же смены зависел от того, каким путём её
+/// закрывали. Записи без ссылки, не попавшие в окно смены, больше не
+/// приписываются ей молча — их число и наличный итог лежат в
+/// [unassignedCount]/[unassignedCash], чтобы экран мог сказать это словами.
 ///
 /// Класс намеренно чистый (никакого Firestore и Riverpod) и покрыт тестами.
 class CashSummary {
   const CashSummary({
+    required this.report,
     required this.hasOpenShift,
-    required this.opening,
-    required this.grossIncome,
-    required this.cashIncome,
-    required this.refunds,
-    required this.cashRefunds,
-    required this.withdrawals,
-    required this.expenses,
-    required this.cashExpenses,
-    required this.paymentsCount,
-    this.incomeByMethod = const <String, num>{},
     this.expensesByCategory = const <String, num>{},
+    this.directSales = 0,
+    this.directSalesCount = 0,
+    this.unassignedCount = 0,
+    this.unassignedCash = 0,
   });
+
+  /// Итоги в форме снимка смены (без пересчитанной суммы).
+  final ShiftReport report;
 
   /// Есть ли открытая смена. Без неё [opening] равен нулю, а [inDrawer]
   /// показывает лишь движение наличных за день, а не остаток в ящике.
   final bool hasOpenShift;
 
+  /// Расходы по статьям — в том же охвате, что и [expenses] (без погашенных).
+  final Map<String, num> expensesByCategory;
+
+  /// Прямые продажи (платежи без счёта) и их число — основа среднего чека.
+  final num directSales;
+  final int directSalesCount;
+
+  /// Записи без ссылки на смену, НЕ вошедшие в расчёт смены (созданы до или
+  /// после её окна). Ноль в дневном срезе без смены — там берётся всё.
+  final int unassignedCount;
+
+  /// Наличный итог таких записей со знаком (+ в ящик, − из ящика) — сколько
+  /// разошлось бы с пересчётом, если бы они всё-таки были из этого ящика.
+  final num unassignedCash;
+
   /// Остаток наличных на начало смены.
-  final num opening;
+  num get opening => report.opening;
 
   /// Приход за период — ВСЕ способы оплаты (выручка).
-  final num grossIncome;
+  num get grossIncome => report.income.total;
 
   /// Приход наличными — только он попадает в ящик.
-  final num cashIncome;
+  num get cashIncome => report.income.cash;
 
   /// Возвраты, оформленные за период (все способы).
-  final num refunds;
+  num get refunds => report.refunds.total;
 
   /// Наличная часть возвратов — только она вынимается из ящика.
-  final num cashRefunds;
+  num get cashRefunds => report.refunds.cash;
 
   /// Изъятия из кассы (инкассация, размен) — всегда наличные.
-  final num withdrawals;
+  num get withdrawals => report.withdrawals.total;
 
   /// Расходы по статьям (все способы) — влияют на прибыль.
-  final num expenses;
+  num get expenses => report.expenses.total;
 
   /// Расходы, оплаченные наличными — только они вынимаются из ящика.
-  final num cashExpenses;
+  num get cashExpenses => report.expenses.cash;
+
+  /// Внесения наличных в ящик (размен).
+  num get deposits => report.deposits.total;
+
+  /// Наличные корректировки смены: в ящик и из ящика.
+  num get adjustmentsIn => report.adjustmentsIn;
+  num get adjustmentsOut => report.adjustmentsOut;
 
   /// Количество платежей, попавших в расчёт.
-  final int paymentsCount;
+  int get paymentsCount => report.income.count;
 
-  /// Деньги в денежном ящике: остаток на начало + наличный приход − наличные
-  /// возвраты − изъятия − наличные расходы. Именно эту сумму кассир
-  /// пересчитывает при закрытии смены.
-  num get inDrawer =>
-      opening + cashIncome - cashRefunds - withdrawals - cashExpenses;
+  /// Деньги в денежном ящике — [expectedCashOf]: остаток на начало +
+  /// наличный приход − наличные возвраты − изъятия − наличные расходы +
+  /// внесения ± корректировки. Именно эту сумму кассир пересчитывает при
+  /// закрытии смены.
+  num get inDrawer => report.expectedCash;
 
   /// Итог по деньгам за период: выручка − возвраты − расходы. Изъятия сюда не
   /// входят — это перемещение денег, а не затрата.
   num get net => grossIncome - refunds - expenses;
 
   /// Приход по способам оплаты — в ТОМ ЖЕ охвате, что и [grossIncome].
-  final Map<String, num> incomeByMethod;
+  /// Сумма под нераспознанным способом — ключ [kPayUnknownMethod], чтобы
+  /// разбивка складывалась в приход.
+  Map<String, num> get incomeByMethod => report.income.amounts.toBreakdown();
 
-  /// Расходы по статьям — в том же охвате, что и [expenses].
-  final Map<String, num> expensesByCategory;
+  /// Возвраты по способам — в том же охвате, что и [refunds].
+  Map<String, num> get refundsByMethod => report.refunds.amounts.toBreakdown();
 
-  /// Средний чек (0, когда платежей не было).
-  num get averageCheck => paymentsCount == 0 ? 0 : grossIncome / paymentsCount;
-
-  /// Относится ли документ со сменой [docShiftId] к текущему расчёту.
+  /// Средний чек по определению PLAN.md §3: прямые продажи (без оплат
+  /// долга) / их число. `null` — чеков не было: «средний чек 0» читался бы
+  /// как продажи по нулевой цене.
   ///
-  /// Смены нет → берём всё (дневной срез). Смена есть → берём её операции плюс
-  /// записи без `shift_id` (легаси и операции вне смены).
-  static bool belongsTo(String? docShiftId, String? openShiftId) =>
-      openShiftId == null || docShiftId == null || docShiftId == openShiftId;
+  /// Оплата долга исключена: каждый взнос по счёту был отдельным «чеком» и
+  /// занижал средний чек тем сильнее, чем чаще пациенты платили частями.
+  num? get averageCheckOrNull =>
+      directSalesCount == 0 ? null : directSales / directSalesCount;
 
-  /// Сводка ОДНОЙ конкретной смены — для закрытия смены прошлого дня.
-  ///
-  /// Строго по `shift_id`: записи без смены сюда НЕ относятся. В обычной
-  /// сводке они приписываются текущему срезу (так устроена совместимость со
-  /// старыми данными), но для смены, которая висит открытой с прошлой недели,
-  /// это означало бы посчитать в её ожидании чужие деньги.
+  /// То же, что [averageCheckOrNull], но 0 без чеков — для экранов, ещё не
+  /// переведённых на `null`. Новому коду — [averageCheckOrNull].
+  num get averageCheck => averageCheckOrNull ?? 0;
+
+  /// Сводка ОДНОЙ конкретной смены — для закрытия смены прошлого дня и
+  /// истории. Правило отнесения то же, что у [CashSummary.of] с открытой
+  /// сменой ([belongsToShift]); статус смены здесь не важен.
   factory CashSummary.forShift({
     required CashShift shift,
     required List<Payment> payments,
     required List<Payment> refunds,
     required List<CashWithdrawal> withdrawals,
     required List<CashExpense> expenses,
-  }) => CashSummary.of(
+    List<PaymentRefund> refundDocs = const <PaymentRefund>[],
+    List<CashAdjustment> adjustments = const <CashAdjustment>[],
+    List<Invoice> invoices = const <Invoice>[],
+  }) => _scoped(
     shift: shift,
-    payments: [
-      for (final p in payments)
-        if (p.shiftId == shift.id) p,
-    ],
-    refunds: [
-      for (final p in refunds)
-        if ((p.refundShiftId ?? p.shiftId) == shift.id) p,
-    ],
-    withdrawals: [
-      for (final w in withdrawals)
-        if (w.shiftId == shift.id) w,
-    ],
-    expenses: [
-      for (final e in expenses)
-        if (e.shiftId == shift.id) e,
-    ],
+    hasOpenShift: shift.isOpen,
+    payments: payments,
+    refunds: refunds,
+    withdrawals: withdrawals,
+    expenses: expenses,
+    refundDocs: refundDocs,
+    adjustments: adjustments,
+    invoices: invoices,
   );
 
   /// Собирает сводку из уже загруженных списков.
   ///
   /// [payments] — платежи, созданные за период; [refunds] — платежи,
-  /// возвращённые за период (это РАЗНЫЕ выборки: платёж могли провести вчера, а
-  /// вернуть сегодня — деньги уходят из сегодняшнего ящика).
+  /// возвращённые за период по СТАРОЙ схеме и полностью возвращённые по новой
+  /// (выборка по `refund_day`); [refundDocs] — документы `payment_refunds`
+  /// за период. Возвраты новой схемы берутся только из [refundDocs] — см.
+  /// [refundEventsOf]; поэтому экран, читающий новые возвраты, обязан
+  /// передать их сюда.
+  ///
+  /// Открытая [shift] — расчёт по её операциям; иначе — дневной срез по
+  /// всему переданному (остаток на начало 0).
   factory CashSummary.of({
     CashShift? shift,
     required List<Payment> payments,
     required List<Payment> refunds,
     required List<CashWithdrawal> withdrawals,
     required List<CashExpense> expenses,
+    List<PaymentRefund> refundDocs = const <PaymentRefund>[],
+    List<CashAdjustment> adjustments = const <CashAdjustment>[],
+    List<Invoice> invoices = const <Invoice>[],
   }) {
-    final openShift = (shift != null && shift.isOpen) ? shift : null;
-    final shiftId = openShift?.id;
-
-    final myPayments = payments
-        .where((p) => belongsTo(p.shiftId, shiftId))
-        .toList();
-    // Возврат относится к смене, в которой ВЕРНУЛИ деньги, а не к смене
-    // платежа. Раньше фильтр брал `p.shiftId` — смену создания платежа, — и
-    // возврат вчерашнего чека выпадал из сегодняшней сверки: наличные ушли из
-    // ящика, а ожидаемая сумма их не учитывала, и кассиру писали недостачу.
-    //
-    // У старых возвратов поля нет (`null`): `belongsTo` относит их к текущему
-    // срезу. Это честнее прежнего — деньги по ним ушли в день возврата, а
-    // выборка возвратов и так идёт по `refund_day`.
-    final myRefunds = refunds
-        .where((p) => belongsTo(p.refundShiftId, shiftId))
-        .toList();
-    final myWithdrawals = withdrawals.where(
-      (w) => belongsTo(w.shiftId, shiftId),
+    final open = (shift != null && shift.isOpen) ? shift : null;
+    if (open != null) {
+      return _scoped(
+        shift: open,
+        hasOpenShift: true,
+        payments: payments,
+        refunds: refunds,
+        withdrawals: withdrawals,
+        expenses: expenses,
+        refundDocs: refundDocs,
+        adjustments: adjustments,
+        invoices: invoices,
+      );
+    }
+    final events = refundEventsOf(
+      refunds: refundDocs,
+      refundedPayments: refunds,
     );
-    final myExpenses = expenses.where((e) => belongsTo(e.shiftId, shiftId));
-
-    return CashSummary(
-      hasOpenShift: openShift != null,
-      opening: openShift?.openingAmount ?? 0,
-      grossIncome: myPayments.fold<num>(0, (s, p) => s + p.total),
-      cashIncome: myPayments.fold<num>(0, (s, p) => s + p.cashAmount),
-      refunds: myRefunds.fold<num>(0, (s, p) => s + p.total),
-      cashRefunds: myRefunds.fold<num>(0, (s, p) => s + p.cashAmount),
-      withdrawals: myWithdrawals.fold<num>(0, (s, w) => s + w.amount),
-      expenses: myExpenses.fold<num>(0, (s, e) => s + e.amount),
-      cashExpenses: myExpenses
-          .where((e) => e.isCash)
-          .fold<num>(0, (s, e) => s + e.amount),
-      paymentsCount: myPayments.length,
-      // Разбивки считаются ЗДЕСЬ, из того же сужения по смене, что и итоги.
-      // Раньше экран и печатный отчёт собирали их сами по ВСЕМ платежам дня,
-      // а итоги рядом приходили из сводки, сужённой до открытой смены. Две
-      // разные выборки стояли в одной таблице со знаками «−» и выделенным
-      // итогом: строки не складывались в показанный остаток, и сверить кассу
-      // по такому отчёту было нельзя.
-      incomeByMethod: _byMethod(myPayments),
-      expensesByCategory: _byCategory(myExpenses.toList()),
+    return _build(
+      report: ShiftReport.fromScoped(
+        opening: 0,
+        payments: payments,
+        refunds: events,
+        expenses: expenses,
+        withdrawals: withdrawals,
+        adjustments: adjustments,
+        invoices: invoices,
+      ),
+      hasOpenShift: false,
+      payments: payments,
+      expenses: expenses,
     );
   }
 
-  /// Приход по способам оплаты. Смешанный платёж разносится по частям, иначе
-  /// сумма разбивки не совпала бы с приходом.
-  static Map<String, num> _byMethod(List<Payment> payments) {
-    final out = <String, num>{};
+  static CashSummary _scoped({
+    required CashShift shift,
+    required bool hasOpenShift,
+    required List<Payment> payments,
+    required List<Payment> refunds,
+    required List<CashWithdrawal> withdrawals,
+    required List<CashExpense> expenses,
+    required List<PaymentRefund> refundDocs,
+    required List<CashAdjustment> adjustments,
+    required List<Invoice> invoices,
+  }) {
+    bool mine(String? id, DateTime? at) =>
+        belongsToShift(shift, shiftId: id, at: at);
+    final events = refundEventsOf(
+      refunds: refundDocs,
+      refundedPayments: refunds,
+    );
+
+    final myPayments = <Payment>[];
+    final myEvents = <RefundEvent>[];
+    final myExpenses = <CashExpense>[];
+    final myWithdrawals = <CashWithdrawal>[];
+    final myAdjustments = <CashAdjustment>[];
+    var orphans = 0;
+    num orphanCash = 0;
+
     for (final p in payments) {
-      for (final m in kPayMethods) {
-        final part = p.methodBreakdown()[m] ?? 0;
-        if (part != 0) out[m] = (out[m] ?? 0) + part;
+      if (mine(p.shiftId, p.createdAt)) {
+        myPayments.add(p);
+      } else if (p.shiftId == null) {
+        orphans++;
+        orphanCash += p.amounts.cash;
       }
     }
-    return out;
+    for (final r in events) {
+      if (mine(r.shiftId, r.at)) {
+        myEvents.add(r);
+      } else if (r.shiftId == null) {
+        orphans++;
+        orphanCash -= r.amounts.cash;
+      }
+    }
+    for (final e in expenses) {
+      if (mine(e.shiftId, e.createdAt)) {
+        myExpenses.add(e);
+      } else if (e.shiftId == null && e.counts) {
+        orphans++;
+        orphanCash -= e.amounts.cash;
+      }
+    }
+    for (final w in withdrawals) {
+      if (mine(w.shiftId, w.createdAt)) {
+        myWithdrawals.add(w);
+      } else if (w.shiftId == null && w.counts) {
+        orphans++;
+        orphanCash -= w.amount;
+      }
+    }
+    for (final a in adjustments) {
+      if (mine(a.shiftId, a.createdAt)) {
+        myAdjustments.add(a);
+      } else if (a.shiftId == null && a.affectsDrawer) {
+        orphans++;
+        orphanCash += a.signedAmount;
+      }
+    }
+
+    return _build(
+      report: ShiftReport.fromScoped(
+        opening: shift.openingAmount,
+        payments: myPayments,
+        refunds: myEvents,
+        expenses: myExpenses,
+        withdrawals: myWithdrawals,
+        adjustments: myAdjustments,
+        invoices: invoices.where((i) => mine(i.shiftId, i.createdAt)),
+      ),
+      hasOpenShift: hasOpenShift,
+      payments: myPayments,
+      expenses: myExpenses,
+      unassignedCount: orphans,
+      unassignedCash: orphanCash,
+    );
   }
 
-  /// Расходы по статьям. Название статьи нормализуется к нижнему регистру для
-  /// группировки, но на экран идёт как введено — иначе «Хозтовары» и
-  /// «хозтовары» встали бы двумя строками.
-  static Map<String, num> _byCategory(List<CashExpense> expenses) {
-    final out = <String, num>{};
-    final shown = <String, String>{};
-    for (final e in expenses) {
-      // Расход без статьи — тоже расход. Раньше он выпадал из разбивки, и
-      // печатный «Оборот» не сходился с итогом расходов на эту сумму.
-      final raw = e.category.trim();
-      final key = raw.isEmpty ? '—без статьи—' : raw.toLowerCase();
-      shown.putIfAbsent(key, () => raw.isEmpty ? 'Без статьи' : raw);
-      out[key] = (out[key] ?? 0) + e.amount;
+  static CashSummary _build({
+    required ShiftReport report,
+    required bool hasOpenShift,
+    required List<Payment> payments,
+    required List<CashExpense> expenses,
+    int unassignedCount = 0,
+    num unassignedCash = 0,
+  }) {
+    num direct = 0;
+    var directCount = 0;
+    for (final p in payments) {
+      if (p.isDebtPayment) continue;
+      direct += p.total;
+      directCount++;
     }
-    return <String, num>{
-      for (final entry in out.entries) shown[entry.key]!: entry.value,
-    };
+    return CashSummary(
+      report: report,
+      hasOpenShift: hasOpenShift,
+      // Разбивка считается ЗДЕСЬ, из того же сужения по смене, что и итоги.
+      // Раньше экран и печатный отчёт собирали её сами по ВСЕМ платежам дня,
+      // а итоги рядом приходили из сводки, сужённой до открытой смены. Две
+      // разные выборки стояли в одной таблице со знаками «−» и выделенным
+      // итогом: строки не складывались в показанный остаток.
+      expensesByCategory: expensesByCategoryOf(expenses),
+      directSales: direct,
+      directSalesCount: directCount,
+      unassignedCount: unassignedCount,
+      unassignedCash: unassignedCash,
+    );
   }
+}
+
+/// Ключ группировки статьи расходов: без учёта регистра и пробелов по краям;
+/// пустая статья — отдельный ключ.
+String expenseCategoryKey(String category) {
+  final raw = category.trim();
+  return raw.isEmpty ? kNoCategoryKey : raw.toLowerCase();
+}
+
+/// Ключ статьи «без статьи».
+const String kNoCategoryKey = '—без статьи—';
+
+/// Подпись статьи «без статьи».
+const String kNoCategoryLabel = 'Без статьи';
+
+/// Расходы по статьям (погашенные не входят). Название статьи нормализуется
+/// к нижнему регистру для группировки, но на экран идёт как введено впервые —
+/// иначе «Хозтовары» и «хозтовары» встали бы двумя строками.
+///
+/// Общая функция для кассы и «Финансов»: раньше отчёт за период группировал
+/// с учётом регистра, а касса — без, и набор строк в двух местах был разным.
+Map<String, num> expensesByCategoryOf(Iterable<CashExpense> expenses) {
+  final out = <String, num>{};
+  final shown = <String, String>{};
+  for (final e in expenses) {
+    if (!e.counts) continue;
+    // Расход без статьи — тоже расход. Раньше он выпадал из разбивки, и
+    // печатный «Оборот» не сходился с итогом расходов на эту сумму.
+    final key = expenseCategoryKey(e.category);
+    shown.putIfAbsent(
+      key,
+      () => key == kNoCategoryKey ? kNoCategoryLabel : e.category.trim(),
+    );
+    out[key] = (out[key] ?? 0) + e.amount;
+  }
+  return <String, num>{
+    for (final entry in out.entries) shown[entry.key]!: entry.value,
+  };
 }

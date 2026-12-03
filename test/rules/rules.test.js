@@ -45,6 +45,13 @@ const dayKey = (offsetDays = 0) => {
   return d.toISOString().slice(0, 10);
 };
 
+/**
+ * Id расхода выплаты по начислению — ровно payoutExpenseId() из
+ * lib/features/payroll/data/payroll_repository.dart. Правило выплаты
+ * требует именно его (RV-2): один расход на одно начисление.
+ */
+const payoutId = (runId) => `${runId}__payout`;
+
 let testEnv;
 
 /** Профили сотрудников, которые правила читают через get(staff/{uid}). */
@@ -65,6 +72,8 @@ const STAFF = {
       // Кассир видит назначения, но НЕ создаёт их — это проверяется тестом.
       // Скидку он тоже не даёт: это отдельное право (разделение обязанностей).
       'orders.read',
+      // Фискальная смена ККМ — рядом с кассой (role_catalog.dart).
+      'kkm.manage',
     ],
   },
   // Кассир со скидочным правом — им обладает Ресепшен.
@@ -99,6 +108,65 @@ const STAFF = {
     permissions: [
       'dashboard.view', 'patients.read', 'visits.read', 'payments.read',
       'audit.read', 'orders.read', 'encounters.read',
+      // Управленческие финансовые операции (docs/finance/PLAN.md §6,
+      // role_catalog.dart): каждая своим правом, а не через dashboard.view.
+      'finance.view', 'finance.export', 'cash.adjust', 'cash.override',
+      'payroll.manage', 'kkm.manage',
+      // Решение владельца D-1: директор — владелец клиники, финансы ему
+      // доступны целиком, в том числе касса (приём оплаты, возврат, скидка).
+      // Разделение «кто корректирует, тот не принимает» осталось у
+      // главного бухгалтера (accountantA).
+      'payments.create', 'payments.refund', 'payments.discount',
+    ],
+  },
+  // Директор ДО миграции прав: только dashboard.view. Раньше этого хватало,
+  // чтобы начислять и выплачивать процент; теперь — нет.
+  directorOldA: {
+    clinic_id: CLINIC_A,
+    role: 'Директор',
+    permissions: ['dashboard.view', 'payments.read'],
+  },
+  // Главный бухгалтер — набор ровно из role_catalog.dart: денег не
+  // принимает, но корректирует, выплачивает и ведёт ККМ.
+  accountantA: {
+    clinic_id: CLINIC_A,
+    role: 'Главный бухгалтер',
+    permissions: [
+      'finance.view', 'finance.export', 'reports.view', 'audit.read',
+      'payments.read', 'services.read', 'visits.read', 'inventory.read',
+      'cash.adjust', 'payroll.manage', 'kkm.manage',
+    ],
+  },
+  // Администратор — касса и стойка плюс исключение «без смены».
+  adminA: {
+    clinic_id: CLINIC_A,
+    role: 'Администратор',
+    permissions: [
+      'patients.read', 'patients.create', 'patients.update', 'visits.create',
+      'visits.read', 'visits.update', 'services.read', 'orders.read',
+      'orders.write', 'attachments.read', 'attachments.write', 'payments.read',
+      'payments.create', 'payments.refund', 'payments.discount',
+      'cash.override', 'kkm.manage', 'reports.view',
+    ],
+  },
+  // Кассир клиники, у которой касса (cash_registers) ещё не заведена:
+  // первое открытие смены и «усыновление» уже открытой.
+  cashierC: {
+    clinic_id: 'clinic-c',
+    role: 'Кассир',
+    permissions: [
+      'payments.read', 'payments.create', 'payments.refund', 'services.read',
+      'patients.read', 'visits.read', 'visits.update', 'orders.read',
+      'kkm.manage',
+    ],
+  },
+  cashierD: {
+    clinic_id: 'clinic-d',
+    role: 'Кассир',
+    permissions: [
+      'payments.read', 'payments.create', 'payments.refund', 'services.read',
+      'patients.read', 'visits.read', 'visits.update', 'orders.read',
+      'kkm.manage',
     ],
   },
   // Ресепшен ведёт прайс — и, значит, нормы расхода: норма ценообразующая,
@@ -167,6 +235,99 @@ const STAFF = {
 
 const ctx = (uid) => testEnv.authenticatedContext(uid).firestore();
 
+// Касса клиники и её открытая смена (замок, docs/finance/PLAN.md §2.1).
+// Денежный документ проходит, только если касса своей клиники держит ИМЕННО
+// его смену. Эти две смены не закрывает ни один тест: на них держатся все
+// платежи файла. Тесты открытия и закрытия смены заводят СВОИ кассы.
+const REG_A = `${CLINIC_A}__main`;
+const SH_A = 'sh-main-a';
+const REG_B = `${CLINIC_B}__main`;
+const SH_B = 'sh-main-b';
+const inShiftA = { register_id: REG_A, shift_id: SH_A };
+const inShiftB = { register_id: REG_B, shift_id: SH_B };
+
+/** Снимок отчёта смены в форме ShiftReport.toMap (PLAN §2.3). */
+const shiftReport = ({ opening = 0, counted = 0, expected = 0 } = {}) => ({
+  v: 1,
+  opening,
+  income: { cash: 0, card: 0, transfer: 0, total: 0, count: 0 },
+  refunds: { cash: 0, card: 0, transfer: 0, total: 0, count: 0 },
+  expenses: { cash: 0, card: 0, transfer: 0, total: 0, count: 0 },
+  withdrawals: { total: 0, count: 0 },
+  deposits: { total: 0, count: 0 },
+  adjustments: { in: 0, out: 0, count: 0 },
+  expected_cash: expected,
+  counted,
+  difference: counted - expected,
+  fiscal: { gap_count: 0, gap_ids: [] },
+  debt_issued: 0,
+  debt_collected: 0,
+});
+
+/** Правка закрытия смены — ровно то, что пишет клиент новой схемы. */
+const closeShiftPatch = (uid, { opening = 0, counted = 0, expected = 0 } = {}, extra = {}) => ({
+  status: 'closed',
+  counted_amount: counted,
+  expected_amount: expected,
+  difference: counted - expected,
+  closed_by: uid,
+  closed_at: serverTimestamp(),
+  report: shiftReport({ opening, counted, expected }),
+  ...extra,
+});
+
+/**
+ * Возврат новой схемы: документ payment_refunds + правка платежа ОДНИМ
+ * пакетом (PLAN §2.7).
+ */
+//
+// Накопленные возвраты по способам (refunded_cash/card/transfer) клиент
+// пишет всегда; если правка их не называет, они заполняются так, как у
+// ПЕРВОГО возврата по платежу: ровно части документа. Тесты второго и
+// следующих возвратов задают их явно.
+const refundBatch = (uid, payId, refId, refund, payPatch) => {
+  const db = ctx(uid);
+  const b = writeBatch(db);
+  const patch = { ...payPatch };
+  if ('refunded_amount' in patch) {
+    for (const m of ['cash', 'card', 'transfer']) {
+      if (!(`refunded_${m}` in patch)) {
+        patch[`refunded_${m}`] = refund[`${m}_amount`] ?? 0;
+      }
+    }
+  }
+  b.set(doc(db, 'payment_refunds', refId), refund);
+  b.update(doc(db, 'payments', payId), patch);
+  return b.commit();
+};
+
+/** Документ возврата по умолчанию: 100 сом наличными, смена кассы A. */
+const refundDocA = (payId, over = {}) => ({
+  clinic_id: CLINIC_A,
+  payment_id: payId,
+  amount: 100,
+  cash_amount: 100,
+  card_amount: 0,
+  transfer_amount: 0,
+  reason: 'ошибочно проведён',
+  refund_day: dayKey(),
+  created_by: 'cashierA',
+  created_at: serverTimestamp(),
+  ...inShiftA,
+  ...over,
+});
+
+/** Оплата приёма — платёж + отметка приёма одним пакетом (PLAN §2.5). */
+const payVisitBatch = (uid, visitId, payId, payment, visitPatch = {}) => {
+  const db = ctx(uid);
+  const b = writeBatch(db);
+  b.set(doc(db, 'payments', payId), payment);
+  b.update(doc(db, 'visits', visitId), {
+    status: 'paid', payment_id: payId, ...visitPatch,
+  });
+  return b.commit();
+};
+
 before(async () => {
   testEnv = await initializeTestEnvironment({
     projectId: 'cadmir-rules-test',
@@ -182,6 +343,19 @@ before(async () => {
     await setDoc(doc(db, 'clinics', CLINIC_B), { name: 'Клиника Б' });
     await setDoc(doc(db, 'counters', `${CLINIC_A}__patients`), { seq: 10 });
     await setDoc(doc(db, 'counters', `${CLINIC_B}__patients`), { seq: 20 });
+    for (const [clinic, reg, sh, who] of [
+      [CLINIC_A, REG_A, SH_A, 'cashierA'],
+      [CLINIC_B, REG_B, SH_B, 'cashierB'],
+    ]) {
+      await setDoc(doc(db, 'cash_shifts', sh), {
+        clinic_id: clinic, register_id: reg, day: dayKey(), opening_amount: 0,
+        status: 'open', opened_by: who,
+      });
+      await setDoc(doc(db, 'cash_registers', reg), {
+        clinic_id: clinic, name: 'Основная касса', open_shift_id: sh,
+        last_counted: null, last_closed_shift_id: null,
+      });
+    }
   });
 });
 
@@ -212,6 +386,34 @@ describe('Изоляция клиник', () => {
 
   it('отключённый сотрудник не читает ничего', async () => {
     await assertFails(getDoc(doc(ctx('disabledA'), 'patients', 'p-a')));
+  });
+
+  // Тест выше отказывает и без отключения: у disabledA нет patients.read.
+  // Здесь — ровно то, на что у него ЕСТЬ права (касса), и отказ только из-за
+  // disabled. Мутационная проверка показала, что снятие проверки disabled
+  // в hasPerm/isActive не ловил ни один тест.
+  it('отключённый кассир не видит кассу и не проводит платёж', async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      await setDoc(doc(c.firestore(), 'payments', 'p-dis'), {
+        clinic_id: CLINIC_A, status: 'paid', total: 100, items: [],
+        method: 'cash', day: dayKey(), created_by: 'cashierA',
+      });
+    });
+    const pay = (uid) => ({
+      clinic_id: CLINIC_A, patient_name: 'Иванов', items: [], total: 100,
+      method: 'cash', status: 'paid', day: dayKey(), created_by: uid,
+      created_at: serverTimestamp(), ...inShiftA,
+    });
+    await assertFails(getDoc(doc(ctx('disabledA'), 'payments', 'p-dis')));
+    await assertFails(getDoc(doc(ctx('disabledA'), 'cash_registers', REG_A)));
+    await assertFails(
+      setDoc(doc(ctx('disabledA'), 'payments', 'p-dis-new'), pay('disabledA')),
+    );
+    // Зеркало: те же права у действующего кассира.
+    await assertSucceeds(getDoc(doc(ctx('cashierA'), 'payments', 'p-dis')));
+    await assertSucceeds(
+      setDoc(doc(ctx('cashierA'), 'payments', 'p-dis-ok'), pay('cashierA')),
+    );
   });
 });
 
@@ -250,11 +452,13 @@ describe('Касса: день операции', () => {
     clinic_id: CLINIC_A,
     status: 'paid',
     created_by: 'cashierA',
+    created_at: serverTimestamp(),
     day,
     total: 500,
     items: [{ service: 'ОАК', price: 500, qty: 1 }],
     method: 'cash',
     patient_name: 'Иванов И.',
+    ...inShiftA,
   });
 
   it('сегодняшний день принимается', async () => {
@@ -284,89 +488,241 @@ describe('Касса: день операции', () => {
     const p = { ...payment(dayKey()), created_by: 'regA' };
     await assertFails(setDoc(doc(ctx('cashierA'), 'payments', 'pay-spoof'), p));
   });
-});
 
-describe('Касса: возврат', () => {
-  before(async () => {
-    await testEnv.withSecurityRulesDisabled(async (c) => {
-      await setDoc(doc(c.firestore(), 'payments', 'pay-ref'), {
-        clinic_id: CLINIC_A,
-        status: 'paid',
-        created_by: 'cashierA',
-        created_at: new Date(),
-        day: dayKey(),
-        total: 1000,
-        items: [{ service: 'Фиброскан', price: 1000, qty: 1 }],
-        method: 'mixed',
-        splits: { cash: 400, card: 600 },
-        patient_name: 'Петров П.',
+  // Окно теперь считается сравнением дат, а не пятью строками (предел в
+  // 1000 выражений). Границы обязаны остаться прежними: [−3; +1] дня UTC.
+  //
+  // В открытую смену день дополнительно сверяется со сменой (ниже), поэтому
+  // само окно проверяется на исключении «без смены» — там оно единственная
+  // граница дня.
+  it('границы окна дня: −3 и +1 — да, −4 и +2 — нет', async () => {
+    const off = (day) => ({
+      ...payment(day), created_by: 'adminA', shift_id: null,
+      override_reason: 'Касса закрыта, пациент уезжает',
+    });
+    await assertSucceeds(
+      setDoc(doc(ctx('adminA'), 'payments', 'pay-d-3'), off(dayKey(-3))),
+    );
+    await assertSucceeds(
+      setDoc(doc(ctx('adminA'), 'payments', 'pay-d+1'), off(dayKey(1))),
+    );
+    await assertFails(
+      setDoc(doc(ctx('adminA'), 'payments', 'pay-d-4'), off(dayKey(-4))),
+    );
+    await assertFails(
+      setDoc(doc(ctx('adminA'), 'payments', 'pay-d+2'), off(dayKey(2))),
+    );
+    // В смену — +1 тоже да (часовой пояс).
+    await assertSucceeds(
+      setDoc(doc(ctx('cashierA'), 'payments', 'pay-sd+1'), payment(dayKey(1))),
+    );
+  });
+
+  // РАНЬШЕ 1–3 числа в ТЕКУЩУЮ открытую смену проводили платёж днём
+  // прошлого месяца (окно −3 суток): выручка закрытого месяца менялась после
+  // сдачи отчёта, а снимок смены и дневная аналитика расходились. Теперь
+  // день документа в смене — не раньше дня смены минус сутки (сутки — часы
+  // двух устройств около полуночи).
+  describe('день документа в смене — не раньше дня смены минус сутки', () => {
+    const REG_S10 = `${CLINIC_A}__s10`;
+    before(async () => {
+      await testEnv.withSecurityRulesDisabled(async (c) => {
+        const db = c.firestore();
+        // Смена, открытая позавчера и ещё не закрытая (многодневная).
+        await setDoc(doc(db, 'cash_shifts', 'sh-s10-old'), {
+          clinic_id: CLINIC_A, register_id: REG_S10, day: dayKey(-2),
+          opening_amount: 0, status: 'open', opened_by: 'cashierA',
+        });
+        await setDoc(doc(db, 'cash_registers', REG_S10), {
+          clinic_id: CLINIC_A, name: 'Касса S10', open_shift_id: 'sh-s10-old',
+        });
+        await setDoc(doc(db, 'payments', 'pay-s10-src'), {
+          clinic_id: CLINIC_A, patient_name: 'Иванов', total: 500,
+          items: [], method: 'cash', status: 'paid', day: dayKey(),
+          created_by: 'cashierA', ...inShiftA,
+        });
       });
+    });
+
+    it('платёж: позавчерашний день в сегодняшнюю смену — отказ, вчера и сегодня — да', async () => {
+      await assertFails(
+        setDoc(doc(ctx('cashierA'), 'payments', 'pay-s10-2'), payment(dayKey(-2))),
+      );
+      await assertSucceeds(
+        setDoc(doc(ctx('cashierA'), 'payments', 'pay-s10-1'), payment(dayKey(-1))),
+      );
+      await assertSucceeds(
+        setDoc(doc(ctx('cashierA'), 'payments', 'pay-s10-0'), payment(dayKey())),
+      );
+    });
+
+    it('многодневная смена: сегодняшний платёж в смену, открытую позавчера, — да', async () => {
+      await assertSucceeds(
+        setDoc(doc(ctx('cashierA'), 'payments', 'pay-s10-multi'), {
+          ...payment(dayKey()), register_id: REG_S10, shift_id: 'sh-s10-old',
+        }),
+      );
+    });
+
+    it('возврат: refund_day позавчера в сегодняшнюю смену — отказ, сегодня — да', async () => {
+      const patch = (rid) => ({ refunded_amount: 100, last_refund_id: rid });
+      await assertFails(
+        refundBatch('cashierA', 'pay-s10-src', 'rf-s10-a',
+          refundDocA('pay-s10-src', { refund_day: dayKey(-2) }), patch('rf-s10-a')),
+      );
+      await assertSucceeds(
+        refundBatch('cashierA', 'pay-s10-src', 'rf-s10-b',
+          refundDocA('pay-s10-src'), patch('rf-s10-b')),
+      );
+    });
+
+    it('расход и внесение: тот же предел дня', async () => {
+      const expense = (day) => ({
+        clinic_id: CLINIC_A, amount: 100, category: 'Хозрасходы',
+        method: 'cash', day, created_by: 'cashierA',
+        created_at: serverTimestamp(), ...inShiftA,
+      });
+      await assertFails(
+        setDoc(doc(ctx('cashierA'), 'cash_expenses', 'ex-s10-2'), expense(dayKey(-2))),
+      );
+      await assertSucceeds(
+        setDoc(doc(ctx('cashierA'), 'cash_expenses', 'ex-s10-0'), expense(dayKey())),
+      );
+      const deposit = (day) => ({
+        clinic_id: CLINIC_A, type: 'deposit', amount: 100, method: 'cash',
+        reason: 'Размен', day, created_by: 'cashierA',
+        created_at: serverTimestamp(), ...inShiftA,
+      });
+      await assertFails(
+        setDoc(doc(ctx('cashierA'), 'cash_adjustments', 'adj-s10-2'), deposit(dayKey(-2))),
+      );
+      await assertSucceeds(
+        setDoc(doc(ctx('cashierA'), 'cash_adjustments', 'adj-s10-0'), deposit(dayKey())),
+      );
     });
   });
 
-  it('возврат без изменения состава проходит', async () => {
-    await assertSucceeds(
-      updateDoc(doc(ctx('cashierA'), 'payments', 'pay-ref'), {
+  it('день не в формате ГГГГ-ММ-ДД или несуществующий — отказ', async () => {
+    const [y, m, d] = dayKey().split('-');
+    await assertFails(
+      setDoc(doc(ctx('cashierA'), 'payments', 'pay-fmt1'),
+        payment(`${d}.${m}.${y}`)),
+    );
+    await assertFails(
+      setDoc(doc(ctx('cashierA'), 'payments', 'pay-fmt2'), payment(`${y}-13-45`)),
+    );
+    await assertFails(
+      setDoc(doc(ctx('cashierA'), 'payments', 'pay-fmt3'), payment(null)),
+    );
+  });
+});
+
+describe('Касса: возврат', () => {
+  // Фикстура ПОЛНАЯ, как пишет клиент: refundFitsPayment сверяет клинику,
+  // статус, способ/разбивку и итог платежа — неполная дала бы отказ по НЕ
+  // ТОЙ причине.
+  const pay = (over = {}) => ({
+    clinic_id: CLINIC_A,
+    status: 'paid',
+    created_by: 'cashierA',
+    created_at: new Date(),
+    day: dayKey(),
+    total: 1000,
+    items: [{ service: 'Фиброскан', price: 1000, qty: 1 }],
+    method: 'mixed',
+    splits: { cash: 400, card: 600 },
+    patient_name: 'Петров П.',
+    ...inShiftA,
+    ...over,
+  });
+  const full = (refId, over = {}) => ({
+    refunded_amount: 1000,
+    last_refund_id: refId,
+    status: 'refunded',
+    refund_day: dayKey(),
+    refunded_by: 'cashierA',
+    refunded_at: serverTimestamp(),
+    ...over,
+  });
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      for (const id of ['pay-ref', 'pay-ref-old', 'pay-splits']) {
+        await setDoc(doc(db, 'payments', id), pay());
+      }
+      await setDoc(doc(db, 'payments', 'pay-b'), pay({
+        clinic_id: CLINIC_B, created_by: 'cashierB', total: 100,
+        items: [], method: 'cash', splits: null, patient_name: 'Без карты',
+        ...inShiftB,
+      }));
+    });
+  });
+
+  it('старый путь — статус на платеже без документа возврата — закрыт', async () => {
+    // Раньше возврат был только сменой статуса paid → refunded: без суммы,
+    // без смены, с необязательной причиной. Новый клиент всегда пишет
+    // payment_refunds; прямой запрос старого вида отклоняется — и в
+    // минимальном виде, и со всеми полями, что писал прежний клиент.
+    await assertFails(
+      updateDoc(doc(ctx('cashierA'), 'payments', 'pay-ref-old'), {
         status: 'refunded',
         refund_day: dayKey(),
       }),
+    );
+    await assertFails(
+      updateDoc(doc(ctx('cashierA'), 'payments', 'pay-ref-old'), {
+        status: 'refunded',
+        refunded_at: serverTimestamp(),
+        refunded_by: 'cashierA',
+        refund_day: dayKey(),
+        refund_reason: 'ошибочно проведён',
+        refund_shift_id: SH_A,
+      }),
+    );
+  });
+
+  it('полный возврат новой схемой — документ и платёж одним пакетом', async () => {
+    // Зеркало предыдущего теста: тот же кассир, тот же платёж — путь есть.
+    await assertSucceeds(
+      refundBatch('cashierA', 'pay-ref', 'rf-full-1',
+        refundDocA('pay-ref', { amount: 1000, cash_amount: 400, card_amount: 600 }),
+        full('rf-full-1')),
     );
   });
 
   it('двойной возврат отклоняется', async () => {
+    // pay-ref уже возвращён целиком: статус не paid, а сумма вышла бы за итог.
     await assertFails(
-      updateDoc(doc(ctx('cashierA'), 'payments', 'pay-ref'), {
-        status: 'refunded',
-        refund_day: dayKey(),
-      }),
+      refundBatch('cashierA', 'pay-ref', 'rf-full-2',
+        refundDocA('pay-ref'),
+        { refunded_amount: 1100, last_refund_id: 'rf-full-2' }),
     );
   });
 
   it('подмена splits при возврате отклоняется', async () => {
-    await testEnv.withSecurityRulesDisabled(async (c) => {
-      await setDoc(doc(c.firestore(), 'payments', 'pay-splits'), {
-        clinic_id: CLINIC_A,
-        status: 'paid',
-        created_by: 'cashierA',
-        created_at: new Date(),
-        day: dayKey(),
-        total: 1000,
-        items: [{ service: 'Фиброскан', price: 1000, qty: 1 }],
-        method: 'mixed',
-        splits: { cash: 400, card: 600 },
-        patient_name: 'Петров П.',
-      });
-    });
     // Наличный остаток кассы считается именно из splits — подмена позволила бы
     // вынуть наличные, не создав недостачи при сверке смены.
     await assertFails(
-      updateDoc(doc(ctx('cashierA'), 'payments', 'pay-splits'), {
-        status: 'refunded',
-        refund_day: dayKey(),
-        splits: { cash: 1000 },
-      }),
+      refundBatch('cashierA', 'pay-splits', 'rf-spl',
+        refundDocA('pay-splits', { amount: 1000, cash_amount: 400, card_amount: 600 }),
+        full('rf-spl', { splits: { cash: 1000 } })),
+    );
+    // Зеркало: тот же пакет без подмены проходит.
+    await assertSucceeds(
+      refundBatch('cashierA', 'pay-splits', 'rf-spl',
+        refundDocA('pay-splits', { amount: 1000, cash_amount: 400, card_amount: 600 }),
+        full('rf-spl')),
     );
   });
 
   it('кассир без payments.refund вернуть не может', async () => {
-    await testEnv.withSecurityRulesDisabled(async (c) => {
-      await setDoc(doc(c.firestore(), 'payments', 'pay-b'), {
-        clinic_id: CLINIC_B,
-        status: 'paid',
-        created_by: 'cashierB',
-        created_at: new Date(),
-        day: dayKey(),
-        total: 100,
-        items: [],
-        method: 'cash',
-        patient_name: 'Без карты',
-      });
-    });
     await assertFails(
-      updateDoc(doc(ctx('cashierB'), 'payments', 'pay-b'), {
-        status: 'refunded',
-        refund_day: dayKey(),
-      }),
+      refundBatch('cashierB', 'pay-b', 'rf-b',
+        refundDocA('pay-b', {
+          clinic_id: CLINIC_B, amount: 100, created_by: 'cashierB', ...inShiftB,
+        }),
+        full('rf-b', { refunded_amount: 100, refunded_by: 'cashierB' })),
     );
   });
 });
@@ -383,12 +739,34 @@ describe('Приёмы: маршрут статусов', () => {
     created_by: 'regA',
   });
 
-  it('awaiting_payment → paid разрешён', async () => {
+  // РАНЬШЕ здесь стоял тест «awaiting_payment → paid разрешён» — регистратор
+  // без единого права кассы переводил приём в «оплачен» одной правкой
+  // статуса. Это и была дыра «деньги без денег»: приём «оплачен», платежа
+  // нет. Теперь тот же запрос — ОТКАЗ, а путь «оплачен» идёт через платёж.
+  it('awaiting_payment → paid без платежа отклоняется', async () => {
     await testEnv.withSecurityRulesDisabled(async (c) => {
       await setDoc(doc(c.firestore(), 'visits', 'v-pay'), visit('awaiting_payment'));
     });
-    await assertSucceeds(
+    await assertFails(
       updateDoc(doc(ctx('regA'), 'visits', 'v-pay'), { status: 'paid' }),
+    );
+    // И со ссылкой на несуществующий платёж — тоже.
+    await assertFails(
+      updateDoc(doc(ctx('regA'), 'visits', 'v-pay'), {
+        status: 'paid', payment_id: 'нет-такого-платежа',
+      }),
+    );
+  });
+
+  it('awaiting_payment → paid — пакетом с платежом этого приёма', async () => {
+    // Зеркало: тот же приём, кассир проводит платёж и отметку одним пакетом.
+    await assertSucceeds(
+      payVisitBatch('cashierA', 'v-pay', 'pv-route-1', {
+        clinic_id: CLINIC_A, patient_name: 'Иванов И.', mrn: '00001',
+        visit_id: 'v-pay', items: [{ service: 'Приём', price: 800, qty: 1 }],
+        total: 800, method: 'cash', status: 'paid', day: dayKey(),
+        created_by: 'cashierA', created_at: serverTimestamp(), ...inShiftA,
+      }),
     );
   });
 
@@ -424,13 +802,16 @@ describe('Приёмы: маршрут статусов', () => {
     );
   });
 
+  // Переход — разрешённый (отмена), чтобы отказ был ровно из-за
+  // закреплённого поля: с «оплачен» без платежа тест прошёл бы по другой
+  // причине.
   it('перенос приёма в другой день отклоняется', async () => {
     await testEnv.withSecurityRulesDisabled(async (c) => {
       await setDoc(doc(c.firestore(), 'visits', 'v-move'), visit('awaiting_payment'));
     });
     await assertFails(
       updateDoc(doc(ctx('regA'), 'visits', 'v-move'), {
-        status: 'paid',
+        status: 'cancelled',
         day: '2020-01-01',
       }),
     );
@@ -442,9 +823,13 @@ describe('Приёмы: маршрут статусов', () => {
     });
     await assertFails(
       updateDoc(doc(ctx('regA'), 'visits', 'v-num'), {
-        status: 'paid',
+        status: 'cancelled',
         queue_number: 999,
       }),
+    );
+    // Зеркало: та же отмена без подмены номера проходит.
+    await assertSucceeds(
+      updateDoc(doc(ctx('regA'), 'visits', 'v-num'), { status: 'cancelled' }),
     );
   });
 });
@@ -1098,48 +1483,62 @@ describe('Фискализация: чек ККМ', () => {
 
   it('возврат не переписывает чек продажи', async () => {
     // Иначе через «возврат» можно было бы подменить номер фискализированной
-    // продажи.
+    // продажи. Пакет — новой схемы, иначе отказ был бы из-за закрытого
+    // старого пути, а не из-за чека.
+    const refund = () => refundDocA('f-refund-src', {
+      amount: 350, cash_amount: 350,
+    });
+    const patch = {
+      refunded_amount: 350, last_refund_id: 'rf-fiscal-src',
+      status: 'refunded', refund_day: dayKey(),
+    };
     await assertFails(
-      updateDoc(doc(ctx('cashierA'), 'payments', 'f-refund-src'), {
-        status: 'refunded', refund_day: dayKey(),
-        fiscal_number: 'ККМ-подмена',
+      refundBatch('cashierA', 'f-refund-src', 'rf-fiscal-src', refund(), {
+        ...patch, fiscal_number: 'ККМ-подмена',
       }),
     );
-  });
-
-  it('смену с разрывом нельзя закрыть без объяснения', async () => {
-    await assertFails(
-      updateDoc(doc(ctx('cashierA'), 'cash_shifts', 'sh-gap'), {
-        status: 'closed', counted_amount: 1000, expected_amount: 1000,
-        difference: 0, fiscal_gap_count: 3,
-      }),
-    );
-    await assertFails(
-      updateDoc(doc(ctx('cashierA'), 'cash_shifts', 'sh-gap'), {
-        status: 'closed', counted_amount: 1000, expected_amount: 1000,
-        difference: 0, fiscal_gap_count: 3, fiscal_gap_reason: 'ок',
-      }),
-    );
-  });
-
-  it('смена с разрывом закрывается с внятной причиной', async () => {
-    // Запирать кассира в конце дня нельзя: уйти с открытой сменой тоже нельзя,
-    // следующая откроется поверх и сверка развалится.
     await assertSucceeds(
-      updateDoc(doc(ctx('cashierA'), 'cash_shifts', 'sh-gap2'), {
-        status: 'closed', counted_amount: 1000, expected_amount: 1000,
-        difference: 0, fiscal_gap_count: 3,
-        fiscal_gap_reason: 'ККМ не работала с 14:00, чеки пробьём утром',
-      }),
+      refundBatch('cashierA', 'f-refund-src', 'rf-fiscal-src', refund(), patch),
     );
   });
 
-  it('смена без разрыва закрывается как раньше', async () => {
+  // РАНЬШЕ: «смену с разрывом нельзя закрыть без объяснения». Это и
+  // связывало внутреннюю смену с ККМ: каждый возврат без чека возврата давал
+  // неустранимый «разрыв», и кассир в конце дня обязан был писать причину.
+  // Теперь закрытие от ККМ не зависит (PLAN §2.2): пропущенные чеки — в
+  // снимке (report.fiscal) и в реестре ККМ, где их и закрывают.
+  it('смена с разрывом ККМ закрывается без объяснения разрыва', async () => {
     await assertSucceeds(
+      updateDoc(doc(ctx('cashierA'), 'cash_shifts', 'sh-gap'),
+        closeShiftPatch('cashierA', { opening: 1000, counted: 1000, expected: 1000 },
+          { fiscal_gap_count: 3 })),
+    );
+  });
+
+  it('прежнее поле причины разрыва по-прежнему допустимо', async () => {
+    // Старые экраны его пишут — мешать им незачем.
+    await assertSucceeds(
+      updateDoc(doc(ctx('cashierA'), 'cash_shifts', 'sh-gap2'),
+        closeShiftPatch('cashierA', { opening: 1000, counted: 1000, expected: 1000 }, {
+          fiscal_gap_count: 3,
+          fiscal_gap_reason: 'ККМ не работала с 14:00, чеки пробьём утром',
+        })),
+    );
+  });
+
+  it('закрытие прежнего вида (без снимка, без автора и времени) отклоняется', async () => {
+    // Раньше правило принимало любой difference: смена «сходилась» при любой
+    // недостаче. Теперь без снимка отчёта и арифметики закрыть нельзя.
+    await assertFails(
       updateDoc(doc(ctx('cashierA'), 'cash_shifts', 'sh-clean'), {
         status: 'closed', counted_amount: 1000, expected_amount: 1000,
         difference: 0,
       }),
+    );
+    // Зеркало: та же смена со снимком закрывается.
+    await assertSucceeds(
+      updateDoc(doc(ctx('cashierA'), 'cash_shifts', 'sh-clean'),
+        closeShiftPatch('cashierA', { opening: 1000, counted: 1000, expected: 1000 })),
     );
   });
 
@@ -1237,6 +1636,9 @@ describe('Касса: платёж привязан к настоящей сме
   // Поле shift_id проставляет КЛИЕНТ, а на нём держится сверка кассы. Без
   // проверки платёж можно записать в чужую или уже закрытую смену — и
   // расхождение закрытой смены, уже сохранённое в её документе, разъедется.
+  //
+  // Теперь мало и того, чтобы смена была открыта: её обязана держать касса
+  // своей клиники (замок cash_registers.open_shift_id, PLAN §2.1).
   const pay = (over = {}) => ({
     clinic_id: CLINIC_A,
     patient_name: 'Иванов',
@@ -1246,6 +1648,7 @@ describe('Касса: платёж привязан к настоящей сме
     status: 'paid',
     day: dayKey(),
     created_by: 'cashierA',
+    created_at: serverTimestamp(),
     ...over,
   });
 
@@ -1264,42 +1667,144 @@ describe('Касса: платёж привязан к настоящей сме
         clinic_id: CLINIC_B, day: dayKey(), opening_amount: 0,
         status: 'open', opened_by: 'cashierB',
       });
+      // Касса, замок которой указывает на уже закрытую смену (так бывает
+      // только после ручной миграции): платёж туда не должен пройти.
+      await setDoc(doc(db, 'cash_registers', `${CLINIC_A}__stale`), {
+        clinic_id: CLINIC_A, name: 'Устаревший замок', open_shift_id: 'sh-closed-a',
+      });
     });
   });
 
-  it('платёж в открытую смену своей клиники проходит', async () => {
+  it('платёж в смену, которую держит касса своей клиники, проходит', async () => {
     await assertSucceeds(
-      setDoc(doc(ctx('cashierA'), 'payments', 'p-ok'),
-        pay({ shift_id: 'sh-open-a' })),
+      setDoc(doc(ctx('cashierA'), 'payments', 'p-ok'), pay(inShiftA)),
     );
   });
 
-  it('платёж без смены по-прежнему проходит', async () => {
-    // Иначе касса встала бы там, где смену просто не открыли, и легаси-записи
-    // стали бы невалидными.
-    await assertSucceeds(
+  // РАНЬШЕ здесь стоял тест «платёж без смены по-прежнему проходит»: правила
+  // пропускали платёж без shift_id, и «нет смены — нет денег» держалось
+  // только на клиенте. Прямой запрос проводил выручку мимо любой сверки.
+  it('платёж без смены отклоняется', async () => {
+    await assertFails(
       setDoc(doc(ctx('cashierA'), 'payments', 'p-noshift'), pay()),
     );
+    // Касса без смены (только register_id) — тоже.
+    await assertFails(
+      setDoc(doc(ctx('cashierA'), 'payments', 'p-noshift2'),
+        pay({ register_id: REG_A })),
+    );
   });
 
-  it('платёж в ЗАКРЫТУЮ смену отклоняется', async () => {
+  it('открытая смена, которую касса НЕ держит, не годится', async () => {
+    // Вторая открытая смена (гонка двух устройств до появления замка) —
+    // ровно тот случай, ради которого замок заведён.
+    await assertFails(
+      setDoc(doc(ctx('cashierA'), 'payments', 'p-unlocked'),
+        pay({ register_id: REG_A, shift_id: 'sh-open-a' })),
+    );
+  });
+
+  it('платёж в ЗАКРЫТУЮ смену отклоняется — даже если её «держит» замок', async () => {
     await assertFails(
       setDoc(doc(ctx('cashierA'), 'payments', 'p-closed'),
-        pay({ shift_id: 'sh-closed-a' })),
+        pay({ register_id: REG_A, shift_id: 'sh-closed-a' })),
+    );
+    await assertFails(
+      setDoc(doc(ctx('cashierA'), 'payments', 'p-stale'),
+        pay({ register_id: `${CLINIC_A}__stale`, shift_id: 'sh-closed-a' })),
     );
   });
 
-  it('платёж в смену ЧУЖОЙ клиники отклоняется', async () => {
+  it('платёж в смену или кассу ЧУЖОЙ клиники отклоняется', async () => {
     await assertFails(
       setDoc(doc(ctx('cashierA'), 'payments', 'p-foreign'),
-        pay({ shift_id: 'sh-open-b' })),
+        pay({ register_id: REG_A, shift_id: 'sh-open-b' })),
+    );
+    // Касса B держит свою смену — но платёж клиники A в неё не попадёт.
+    await assertFails(
+      setDoc(doc(ctx('cashierA'), 'payments', 'p-foreign2'), pay(inShiftB)),
     );
   });
 
-  it('платёж в несуществующую смену отклоняется', async () => {
+  it('платёж в несуществующую смену или кассу отклоняется', async () => {
     await assertFails(
       setDoc(doc(ctx('cashierA'), 'payments', 'p-ghost'),
-        pay({ shift_id: 'нет-такой-смены' })),
+        pay({ register_id: REG_A, shift_id: 'нет-такой-смены' })),
+    );
+    await assertFails(
+      setDoc(doc(ctx('cashierA'), 'payments', 'p-ghost2'),
+        pay({ register_id: `${CLINIC_A}__nope`, shift_id: SH_A })),
+    );
+  });
+
+  it('created_at — только серверное время', async () => {
+    // По нему потом судят о сроках; время устройства подделывается.
+    await assertFails(
+      setDoc(doc(ctx('cashierA'), 'payments', 'p-time'),
+        pay({ ...inShiftA, created_at: new Date('2026-01-01T00:00:00Z') })),
+    );
+  });
+});
+
+describe('Касса: исключение «без смены» (cash.override)', () => {
+  // PLAN §2.8: при закрытой кассе платить может только держатель
+  // cash.override (директор, администратор), с причиной от 10 символов и БЕЗ
+  // смены — такая запись помечена причиной в отчётах. Остальным — отказ.
+  const pay = (uid, over = {}) => ({
+    clinic_id: CLINIC_A,
+    patient_name: 'Иванов',
+    items: [{ service: 'ОАК', price: 350, qty: 1 }],
+    total: 350,
+    method: 'cash',
+    status: 'paid',
+    day: dayKey(),
+    created_by: uid,
+    created_at: serverTimestamp(),
+    ...over,
+  });
+
+  it('администратор проводит платёж без смены с причиной', async () => {
+    await assertSucceeds(
+      setDoc(doc(ctx('adminA'), 'payments', 'ov-ok'), pay('adminA', {
+        register_id: REG_A,
+        override_reason: 'Касса закрыта, пациент уезжает',
+      })),
+    );
+  });
+
+  it('короткая причина или её отсутствие — отказ', async () => {
+    await assertFails(
+      setDoc(doc(ctx('adminA'), 'payments', 'ov-short'), pay('adminA', {
+        override_reason: 'срочно',
+      })),
+    );
+    await assertFails(
+      setDoc(doc(ctx('adminA'), 'payments', 'ov-none'), pay('adminA')),
+    );
+  });
+
+  it('кассир без cash.override исключением не пользуется', async () => {
+    await assertFails(
+      setDoc(doc(ctx('cashierA'), 'payments', 'ov-cashier'), pay('cashierA', {
+        override_reason: 'Касса закрыта, пациент уезжает',
+      })),
+    );
+  });
+
+  it('исключение — только БЕЗ смены: в закрытую смену им не попасть', async () => {
+    // Иначе через исключение дописывали бы деньги в уже сведённую смену.
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      await setDoc(doc(c.firestore(), 'cash_shifts', 'ov-closed'), {
+        clinic_id: CLINIC_A, day: dayKey(), opening_amount: 0,
+        status: 'closed', opened_by: 'cashierA',
+      });
+    });
+    await assertFails(
+      setDoc(doc(ctx('adminA'), 'payments', 'ov-into-closed'), pay('adminA', {
+        register_id: REG_A,
+        shift_id: 'ov-closed',
+        override_reason: 'Касса закрыта, пациент уезжает',
+      })),
     );
   });
 });
@@ -1417,6 +1922,8 @@ describe('Касса: скидки', () => {
     status: 'paid',
     day: dayKey(),
     created_by: 'cashierDiscountA',
+    created_at: serverTimestamp(),
+    ...inShiftA,
     ...over,
   });
 
@@ -1474,20 +1981,90 @@ describe('Касса: скидки', () => {
 
   it('возврат не переписывает скидку и её основание', async () => {
     // Иначе возврат стал бы способом задним числом «объяснить» скидку.
+    // Пакет — новой схемы: старый путь закрыт сам по себе, и отказ был бы
+    // не из-за скидки.
     await testEnv.withSecurityRulesDisabled(async (c) => {
       await setDoc(doc(c.firestore(), 'payments', 'd-refund'),
-        pay({ total: 300, gross_total: 350, discount_reason: 'пенсионеру' }));
+        pay({ total: 300, gross_total: 350, discount_reason: 'пенсионеру',
+          created_at: new Date() }));
     });
+    const refund = () => refundDocA('d-refund', { amount: 300, cash_amount: 300 });
+    const patch = {
+      refunded_amount: 300, last_refund_id: 'rf-disc',
+      status: 'refunded', refund_day: dayKey(),
+    };
     await assertFails(
-      updateDoc(doc(ctx('cashierA'), 'payments', 'd-refund'), {
-        status: 'refunded', refund_day: dayKey(),
-        discount_reason: 'другое основание',
+      refundBatch('cashierA', 'd-refund', 'rf-disc', refund(), {
+        ...patch, discount_reason: 'другое основание',
       }),
     );
     await assertFails(
-      updateDoc(doc(ctx('cashierA'), 'payments', 'd-refund'), {
-        status: 'refunded', refund_day: dayKey(), gross_total: 300,
+      refundBatch('cashierA', 'd-refund', 'rf-disc', refund(), {
+        ...patch, gross_total: 300,
       }),
+    );
+    await assertSucceeds(
+      refundBatch('cashierA', 'd-refund', 'rf-disc', refund(), patch),
+    );
+  });
+
+  it('способ оплаты — из перечня, разбивка — только у смешанного', async () => {
+    await assertFails(
+      setDoc(doc(ctx('cashierA'), 'payments', 'd-method'),
+        pay({ created_by: 'cashierA', method: 'barter' })),
+    );
+    await assertFails(
+      setDoc(doc(ctx('cashierA'), 'payments', 'd-splits-card'),
+        pay({ created_by: 'cashierA', method: 'card', splits: { cash: 350 } })),
+    );
+    // Отрицательная наличная часть уменьшила бы ожидаемый остаток ящика.
+    await assertFails(
+      setDoc(doc(ctx('cashierA'), 'payments', 'd-splits-neg'),
+        pay({ created_by: 'cashierA', method: 'mixed',
+          splits: { cash: -150, card: 500 } })),
+    );
+    // Разбивка не сходится с итогом.
+    await assertFails(
+      setDoc(doc(ctx('cashierA'), 'payments', 'd-splits-sum'),
+        pay({ created_by: 'cashierA', method: 'mixed',
+          splits: { cash: 100, card: 100 } })),
+    );
+    await assertSucceeds(
+      setDoc(doc(ctx('cashierA'), 'payments', 'd-splits-ok'),
+        pay({ created_by: 'cashierA', method: 'mixed',
+          splits: { cash: 150, card: 200 },
+          cash_amount: 150, card_amount: 200, transfer_amount: 0 })),
+    );
+  });
+
+  it('разбивка по способам (cash_amount…) обязана совпасть со способом', async () => {
+    // «Наличный» чек с cash_amount = 0 вынул бы деньги из ожидаемого остатка.
+    await assertFails(
+      setDoc(doc(ctx('cashierA'), 'payments', 'd-parts'),
+        pay({ created_by: 'cashierA', cash_amount: 0, card_amount: 350,
+          transfer_amount: 0 })),
+    );
+    await assertSucceeds(
+      setDoc(doc(ctx('cashierA'), 'payments', 'd-parts-ok'),
+        pay({ created_by: 'cashierA', cash_amount: 350, card_amount: 0,
+          transfer_amount: 0 })),
+    );
+  });
+
+  it('набор ключей платежа закрыт: возврат на создании не протащить', async () => {
+    // Раньше платёж создавали сразу с refund_day — и отчёт считал его и
+    // приходом, и возвратом.
+    await assertFails(
+      setDoc(doc(ctx('cashierA'), 'payments', 'd-keys'),
+        pay({ created_by: 'cashierA', refund_day: dayKey() })),
+    );
+    await assertFails(
+      setDoc(doc(ctx('cashierA'), 'payments', 'd-keys2'),
+        pay({ created_by: 'cashierA', refunded_amount: 350 })),
+    );
+    await assertFails(
+      setDoc(doc(ctx('cashierA'), 'payments', 'd-keys3'),
+        pay({ created_by: 'cashierA', anything: 1 })),
     );
   });
 });
@@ -1496,6 +2073,7 @@ describe('Касса: счета и задолженность', () => {
   // Счёт говорит, что оказано и сколько должны; платёж — сколько денег пришло.
   // Правка суммы задним числом либо создала бы долг из ничего, либо списала бы
   // существующий, поэтому состав и сумма неизменны.
+  // Ровно то, что пишет buildInvoiceDoc: набор ключей при создании закрыт.
   const inv = (over = {}) => ({
     clinic_id: CLINIC_A,
     patient_name: 'Иванов',
@@ -1504,7 +2082,10 @@ describe('Касса: счета и задолженность', () => {
     gross_total: 5000,
     status: 'open',
     day: dayKey(),
+    paid_amount: 0,
     created_by: 'cashierA',
+    created_at: serverTimestamp(),
+    ...inShiftA,
     ...over,
   });
 
@@ -1534,25 +2115,101 @@ describe('Касса: счета и задолженность', () => {
     );
   });
 
+  it('счёт без открытой смены не выставить', async () => {
+    // PLAN §2.9: долг заводится только при открытой кассе.
+    await assertFails(
+      setDoc(doc(ctx('cashierA'), 'invoices', 'inv-noshift'),
+        inv({ register_id: null, shift_id: null })),
+    );
+  });
+
   it('сумму и состав счёта переписать нельзя', async () => {
     // По счёту уже могли принять деньги: правка суммы создала бы долг из
-    // ничего или списала бы существующий.
+    // ничего или списала бы существующий. Переход — разрешённое
+    // аннулирование с правом и причиной, чтобы отказ был из-за суммы.
     await assertFails(
-      updateDoc(doc(ctx('cashierA'), 'invoices', 'inv-1'), {
-        status: 'paid', total: 100,
+      updateDoc(doc(ctx('cashierDiscountA'), 'invoices', 'inv-1'), {
+        status: 'cancelled', cancel_reason: 'ошибка оформления', total: 100,
       }),
     );
     await assertFails(
-      updateDoc(doc(ctx('cashierA'), 'invoices', 'inv-1'), {
-        status: 'paid', items: [{ service: 'Другое', price: 1, qty: 1 }],
+      updateDoc(doc(ctx('cashierDiscountA'), 'invoices', 'inv-1'), {
+        status: 'cancelled', cancel_reason: 'ошибка оформления',
+        items: [{ service: 'Другое', price: 1, qty: 1 }],
       }),
     );
   });
 
-  it('счёт закрывается оплатой', async () => {
-    await assertSucceeds(
+  // РАНЬШЕ: «счёт закрывается оплатой» — одной правкой статуса, без единого
+  // платежа. Долг исчезал с экрана бесследно, то есть кассир списывал его в
+  // обход права на списание. Теперь тот же запрос — ОТКАЗ.
+  it('счёт без платежа «оплаченным» не сделать', async () => {
+    await assertFails(
       updateDoc(doc(ctx('cashierA'), 'invoices', 'inv-1'), { status: 'paid' }),
     );
+    // Ссылка на УЖЕ ПРОВЕДЁННЫЙ платёж ДРУГОГО счёта — тоже нет, даже с
+    // правильными paid_amount и отметкой автора.
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      await setDoc(doc(c.firestore(), 'payments', 'pay-other-inv'), {
+        clinic_id: CLINIC_A, status: 'paid', invoice_id: 'inv-3', total: 5000,
+        items: [], method: 'cash', day: dayKey(), created_by: 'cashierA',
+      });
+    });
+    await assertFails(
+      updateDoc(doc(ctx('cashierA'), 'invoices', 'inv-1'), {
+        status: 'paid', settle_payment_id: 'pay-other-inv',
+        paid_amount: 5000, last_payment_id: 'pay-other-inv',
+        settled_by: 'cashierA', settled_at: serverTimestamp(),
+      }),
+    );
+  });
+
+  it('счёт закрывается платежом по нему — одним пакетом', async () => {
+    const db = ctx('cashierA');
+    const b = writeBatch(db);
+    b.set(doc(db, 'payments', 'pay-inv-1'), {
+      clinic_id: CLINIC_A, patient_name: 'Иванов', invoice_id: 'inv-1',
+      items: [{ service: 'Оплата долга', price: 5000, qty: 1 }], total: 5000,
+      method: 'cash', status: 'paid', day: dayKey(), created_by: 'cashierA',
+      created_at: serverTimestamp(), ...inShiftA,
+    });
+    b.update(doc(db, 'invoices', 'inv-1'), {
+      paid_amount: 5000, last_payment_id: 'pay-inv-1',
+      status: 'paid', settle_payment_id: 'pay-inv-1',
+      settled_by: 'cashierA', settled_at: serverTimestamp(),
+    });
+    await assertSucceeds(b.commit());
+  });
+
+  it('по закрытому или аннулированному счёту деньги не принимаются', async () => {
+    // Иначе «долг» гасили бы повторно: платёж ушёл бы в счёт, которого уже
+    // нет в задолженности. Пакет — полный (с правкой счёта), чтобы отказ
+    // был из-за статуса, а не из-за пропущенной правки.
+    const db = ctx('cashierA');
+    const b = writeBatch(db);
+    b.set(doc(db, 'payments', 'pay-inv-paid'), {
+      clinic_id: CLINIC_A, patient_name: 'Иванов', invoice_id: 'inv-paid',
+      items: [{ service: 'Оплата долга', price: 100, qty: 1 }], total: 100,
+      method: 'cash', status: 'paid', day: dayKey(), created_by: 'cashierA',
+      created_at: serverTimestamp(), ...inShiftA,
+    });
+    b.update(doc(db, 'invoices', 'inv-paid'), {
+      paid_amount: 100, last_payment_id: 'pay-inv-paid',
+    });
+    await assertFails(b.commit());
+    // Зеркало: частичная оплата открытого счёта (статус не меняется).
+    const db2 = ctx('cashierA');
+    const b2 = writeBatch(db2);
+    b2.set(doc(db2, 'payments', 'pay-inv-part'), {
+      clinic_id: CLINIC_A, patient_name: 'Иванов', invoice_id: 'inv-3',
+      items: [{ service: 'Оплата долга', price: 100, qty: 1 }], total: 100,
+      method: 'cash', status: 'paid', day: dayKey(), created_by: 'cashierA',
+      created_at: serverTimestamp(), ...inShiftA,
+    });
+    b2.update(doc(db2, 'invoices', 'inv-3'), {
+      paid_amount: 100, last_payment_id: 'pay-inv-part',
+    });
+    await assertSucceeds(b2.commit());
   });
 
   it('аннулировать можно только с причиной', async () => {
@@ -1560,14 +2217,21 @@ describe('Касса: счета и задолженность', () => {
     // блоком ниже, здесь проверяется только обязательность причины. Раньше
     // тест был написан на `cashierA` и тем самым закреплял модель, в которой
     // долг списывает любой, кто принимает оплату.
+    const who = { cancelled_by: 'cashierDiscountA', cancelled_at: serverTimestamp() };
     await assertFails(
       updateDoc(doc(ctx('cashierDiscountA'), 'invoices', 'inv-2'), {
-        status: 'cancelled',
+        status: 'cancelled', ...who,
+      }),
+    );
+    // Причина из одних пробелов — не причина.
+    await assertFails(
+      updateDoc(doc(ctx('cashierDiscountA'), 'invoices', 'inv-2'), {
+        status: 'cancelled', cancel_reason: '     ', ...who,
       }),
     );
     await assertSucceeds(
       updateDoc(doc(ctx('cashierDiscountA'), 'invoices', 'inv-2'), {
-        status: 'cancelled', cancel_reason: 'ошибка оформления',
+        status: 'cancelled', cancel_reason: 'ошибка оформления', ...who,
       }),
     );
   });
@@ -1620,10 +2284,15 @@ describe('Зарплата: процент специалиста', () => {
   });
 
   const ID = `${CLINIC_A}__doctorA__2026-08-01_2026-08-31`;
+  // Отметку «выплачено» ставим на СВОЁМ начислении: ID ждёт выплаты в блоке
+  // «Начисление процента: выплата доходит до кассы».
+  const ID_MARK = `${CLINIC_A}__labA__2026-08-01_2026-08-31`;
 
   before(async () => {
     await testEnv.withSecurityRulesDisabled(async (c) => {
       await setDoc(doc(c.firestore(), 'payroll_runs', ID), run());
+      await setDoc(doc(c.firestore(), 'payroll_runs', ID_MARK),
+        run({ performer_id: 'labA', performer_name: 'Лаборант' }));
     });
   });
 
@@ -1671,12 +2340,67 @@ describe('Зарплата: процент специалиста', () => {
     );
   });
 
-  it('отметка о выплате разрешена', async () => {
-    await assertSucceeds(
-      updateDoc(doc(ctx('directorA'), 'payroll_runs', ID), {
+  it('отметка о выплате разрешена — серверным временем и от своего имени', async () => {
+    // Отметка без paid_at (как раньше проверял этот тест) — уже не отметка:
+    // правило требует момент выплаты.
+    await assertFails(
+      updateDoc(doc(ctx('directorA'), 'payroll_runs', ID_MARK), {
         paid_by: 'directorA',
       }),
     );
+    await assertFails(
+      updateDoc(doc(ctx('directorA'), 'payroll_runs', ID_MARK), {
+        paid_at: serverTimestamp(), paid_by: 'accountantA',
+      }),
+    );
+    await assertSucceeds(
+      updateDoc(doc(ctx('directorA'), 'payroll_runs', ID_MARK), {
+        paid_at: serverTimestamp(), paid_by: 'directorA',
+        paid_by_name: 'Директор',
+      }),
+    );
+  });
+
+  it('отметку «выплачено» нельзя снять или переписать', async () => {
+    // Раньше снятие paid_at было обычной правкой — и после него ветка
+    // выплаты снова пропускала расход: вторая выплата по тому же начислению.
+    await assertFails(
+      updateDoc(doc(ctx('directorA'), 'payroll_runs', ID_MARK), {
+        paid_at: null,
+      }),
+    );
+    await assertFails(
+      updateDoc(doc(ctx('directorA'), 'payroll_runs', ID_MARK), {
+        paid_at: serverTimestamp(),
+      }),
+    );
+    await assertFails(
+      updateDoc(doc(ctx('root'), 'payroll_runs', ID_MARK), {
+        paid_by_name: 'Другой',
+      }),
+    );
+  });
+
+  it('dashboard.view больше не даёт начислять процент', async () => {
+    // Право экрана молча значило «начислять и выплачивать зарплату».
+    await assertFails(
+      setDoc(doc(ctx('directorOldA'), 'payroll_runs',
+        `${CLINIC_A}__doctorA__2026-10-01_2026-10-31`),
+        run({ from_iso: '2026-10-01', to_iso: '2026-10-31',
+          created_by: 'directorOldA' })),
+    );
+  });
+
+  it('главный бухгалтер начисляет процент (payroll.manage)', async () => {
+    await assertSucceeds(
+      setDoc(doc(ctx('accountantA'), 'payroll_runs',
+        `${CLINIC_A}__doctorA__2026-11-01_2026-11-30`),
+        run({ from_iso: '2026-11-01', to_iso: '2026-11-30',
+          created_by: 'accountantA' })),
+    );
+    // И читает ставки для «Выработки» — без dashboard.view.
+    await assertSucceeds(getDoc(doc(ctx('accountantA'), 'staff', 'doctorA')));
+    await assertFails(getDoc(doc(ctx('accountantA'), 'staff', 'cashierB')));
   });
 
   it('начисление не удаляется даже супер-админом', async () => {
@@ -2380,12 +3104,121 @@ describe('Приём и оплата при разделённых ролях', 
     });
   });
 
-  it('кассир переводит приём в «оплачен»', async () => {
-    await assertSucceeds(
+  // Раньше кассир переводил приём в «оплачен» одной правкой статуса. Теперь
+  // «оплачен» — только платежом этого приёма в том же пакете; без платежа
+  // тот же запрос отклоняется (оба направления — ниже).
+  it('кассир переводит приём в «оплачен» платежом в том же пакете', async () => {
+    await assertFails(
       updateDoc(doc(ctx('cashierA'), 'visits', 'v-pay'), {
         ...visit(), status: 'paid',
       }),
     );
+    await assertSucceeds(
+      payVisitBatch('cashierA', 'v-pay', 'pv-split-1', {
+        clinic_id: CLINIC_A, patient_id: 'pat-1', patient_name: 'Иванов Иван',
+        mrn: 'A-000001', visit_id: 'v-pay',
+        items: [{ service: 'Приём', price: 1500, qty: 1 }], total: 1500,
+        method: 'card', status: 'paid', day: dayKey(), created_by: 'cashierA',
+        created_at: serverTimestamp(), ...inShiftA,
+      }),
+    );
+  });
+
+  it('второй платёж за уже оплаченный приём не проходит', async () => {
+    // Сбой между платежом и отметкой раньше давал «деньги взяты, приём
+    // ждёт» — и кассир брал деньги второй раз. Теперь второй платёж со
+    // ссылкой на приём отклоняется: приём указывает на первый.
+    await assertFails(
+      setDoc(doc(ctx('cashierA'), 'payments', 'pv-split-2'), {
+        clinic_id: CLINIC_A, patient_id: 'pat-1', patient_name: 'Иванов Иван',
+        mrn: 'A-000001', visit_id: 'v-pay',
+        items: [{ service: 'Приём', price: 1500, qty: 1 }], total: 1500,
+        method: 'cash', status: 'paid', day: dayKey(), created_by: 'cashierA',
+        created_at: serverTimestamp(), ...inShiftA,
+      }),
+    );
+  });
+
+  it('платёж приёма без отметки приёма (половинка пакета) не проходит', async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      await setDoc(doc(c.firestore(), 'visits', 'v-half'), visit());
+    });
+    await assertFails(
+      setDoc(doc(ctx('cashierA'), 'payments', 'pv-half'), {
+        clinic_id: CLINIC_A, patient_name: 'Иванов Иван', visit_id: 'v-half',
+        items: [{ service: 'Приём', price: 1500, qty: 1 }], total: 1500,
+        method: 'cash', status: 'paid', day: dayKey(), created_by: 'cashierA',
+        created_at: serverTimestamp(), ...inShiftA,
+      }),
+    );
+  });
+
+  it('регистратор отмечает приём по уже проведённому платежу (восстановление)', async () => {
+    // Платёж старой сборки ушёл, а отметка — нет: приём завис в «ждёт
+    // оплаты». Отметить его по ссылке на тот платёж может и регистратор —
+    // денег это не создаёт.
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      await setDoc(doc(db, 'visits', 'v-recover'), visit());
+      await setDoc(doc(db, 'payments', 'pv-recover'), {
+        clinic_id: CLINIC_A, patient_name: 'Иванов Иван', visit_id: 'v-recover',
+        items: [], total: 1500, method: 'cash', status: 'paid', day: dayKey(),
+        created_by: 'cashierA',
+      });
+      await setDoc(doc(db, 'payments', 'pv-refunded'), {
+        clinic_id: CLINIC_A, patient_name: 'Иванов Иван', visit_id: 'v-recover',
+        items: [], total: 1500, method: 'cash', status: 'refunded',
+        day: dayKey(), created_by: 'cashierA',
+      });
+    });
+    // Возвращённый платёж приём не оплачивает.
+    await assertFails(
+      updateDoc(doc(ctx('regA'), 'visits', 'v-recover'), {
+        status: 'paid', payment_id: 'pv-refunded',
+      }),
+    );
+    await assertSucceeds(
+      updateDoc(doc(ctx('regA'), 'visits', 'v-recover'), {
+        status: 'paid', payment_id: 'pv-recover',
+      }),
+    );
+  });
+
+  it('под видом оплаты цену, услугу и пациента не переписать', async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      await setDoc(doc(c.firestore(), 'visits', 'v-price'),
+        visit({ service_id: 'svc-1', service_price: 5000 }));
+    });
+    // Платёж — на полную цену приёма: меньшая сумма теперь отклоняется сама
+    // по себе (см. «Оплата приёма не дешевле его цены»), и отказы ниже были
+    // бы не из-за подмены полей.
+    const payment = (id) => ({
+      clinic_id: CLINIC_A, patient_name: 'Иванов Иван', visit_id: 'v-price',
+      items: [{ service: 'Приём', price: 5000, qty: 1 }], total: 5000,
+      method: 'cash', status: 'paid', day: dayKey(), created_by: 'cashierA',
+      created_at: serverTimestamp(), ...inShiftA,
+    });
+    await assertFails(
+      payVisitBatch('cashierA', 'v-price', 'pv-price-1', payment(),
+        { service_price: 500 }),
+    );
+    await assertFails(
+      payVisitBatch('cashierA', 'v-price', 'pv-price-2', payment(),
+        { patient_name: 'Другой' }),
+    );
+    await assertFails(
+      payVisitBatch('cashierA', 'v-price', 'pv-price-3', payment(),
+        { service_id: 'svc-cheap' }),
+    );
+    // Зеркало: тот же пакет без подмены проходит — отказы выше из-за полей.
+    await assertSucceeds(
+      payVisitBatch('cashierA', 'v-price', 'pv-price-4', payment()),
+    );
+  });
+
+  it('приём не удаляется даже супер-админом', async () => {
+    // Раньше супер-админ удалял любой приём, в том числе оплаченный.
+    await assertFails(deleteDoc(doc(ctx('root'), 'visits', 'v-done')));
   });
 
   it('кассир закрывает оплаченный приём', async () => {
@@ -2612,15 +3445,34 @@ describe('Кассу нельзя стереть', () => {
 
   it('возврат по-прежнему оформляется — append-only не сломан', async () => {
     // Обратная сторона: запрет не должен лишить кассу законной операции.
-    // Ошибочный платёж гасится возвратом, и этот путь обязан работать.
+    // Ошибочный платёж гасится возвратом, и этот путь обязан работать —
+    // теперь документом возврата вместе с правкой платежа.
     await assertSucceeds(
-      updateDoc(doc(ctx('cashierA'), 'payments', 'p-refund'), {
-        status: 'refunded',
-        refunded_at: serverTimestamp(),
-        refunded_by: 'cashierA',
-        refund_day: dayKey(),
-        refund_reason: 'ошибочно проведён',
+      refundBatch('cashierA', 'p-refund', 'rf-del-1',
+        refundDocA('p-refund', { amount: 500, cash_amount: 500 }), {
+          status: 'refunded',
+          refunded_amount: 500,
+          last_refund_id: 'rf-del-1',
+          refunded_at: serverTimestamp(),
+          refunded_by: 'cashierA',
+          refund_day: dayKey(),
+        }),
+    );
+  });
+
+  it('документ возврата не правится и не удаляется', async () => {
+    await assertFails(
+      updateDoc(doc(ctx('cashierA'), 'payment_refunds', 'rf-del-1'), {
+        amount: 1,
       }),
+    );
+    await assertFails(
+      updateDoc(doc(ctx('root'), 'payment_refunds', 'rf-del-1'), {
+        reason: 'другая причина',
+      }),
+    );
+    await assertFails(
+      deleteDoc(doc(ctx('root'), 'payment_refunds', 'rf-del-1')),
     );
   });
 });
@@ -2818,10 +3670,13 @@ describe('Аннулирование счёта под отдельным пра
     });
   });
 
+  // Кто и когда — вошедший и серверное время (как пишет клиент).
+  const by = (uid) => ({ cancelled_by: uid, cancelled_at: serverTimestamp() });
+
   it('кассир БЕЗ права скидки долг не списывает', async () => {
     await assertFails(
       updateDoc(doc(ctx('cashierA'), 'invoices', 'inv-cancel'), {
-        status: 'cancelled', cancel_reason: 'договорились',
+        status: 'cancelled', cancel_reason: 'договорились', ...by('cashierA'),
       }),
     );
   });
@@ -2829,26 +3684,68 @@ describe('Аннулирование счёта под отдельным пра
   it('кассир с правом скидки — списывает, но только с причиной', async () => {
     await assertFails(
       updateDoc(doc(ctx('cashierDiscountA'), 'invoices', 'inv-cancel'), {
-        status: 'cancelled',
+        status: 'cancelled', ...by('cashierDiscountA'),
       }),
     );
     await assertSucceeds(
       updateDoc(doc(ctx('cashierDiscountA'), 'invoices', 'inv-cancel2'), {
         status: 'cancelled', cancel_reason: 'безнадёжный долг',
+        ...by('cashierDiscountA'),
+      }),
+    );
+  });
+
+  // РАНЬШЕ cancelled_by/cancelled_at не сверялись: автором списания долга
+  // через REST записывали коллегу, а журнал аудита при прямой записи не
+  // пишется — кто списал, по данным было не установить.
+  it('автор и время списания — вошедший и серверное время', async () => {
+    await assertFails(
+      updateDoc(doc(ctx('cashierDiscountA'), 'invoices', 'inv-cancel'), {
+        status: 'cancelled', cancel_reason: 'безнадёжный долг',
+        ...by('cashierA'),
+      }),
+    );
+    await assertFails(
+      updateDoc(doc(ctx('cashierDiscountA'), 'invoices', 'inv-cancel'), {
+        status: 'cancelled', cancel_reason: 'безнадёжный долг',
+        cancelled_by: 'cashierDiscountA',
+        cancelled_at: new Date('2026-01-01T00:00:00Z'),
+      }),
+    );
+    // Под видом аннулирования не стереть пометку исключения и не
+    // переписать пациента.
+    await assertFails(
+      updateDoc(doc(ctx('cashierDiscountA'), 'invoices', 'inv-cancel'), {
+        status: 'cancelled', cancel_reason: 'безнадёжный долг',
+        ...by('cashierDiscountA'), patient_name: 'Другой',
       }),
     );
   });
 
   it('принять оплату по счёту кассир по-прежнему может', async () => {
     // Обратная сторона: разделение не должно лишить кассу основной работы.
-    // Пишем ровно то, что пишет клиент (`settleIfPaid` меняет только
-    // статус): лишние поля в update — это уже другая операция, и проверять
-    // надо настоящую.
-    await assertSucceeds(
+    // Пишем ровно то, что пишет клиент новой схемы: платёж по счёту и
+    // закрытие счёта ссылкой на него — одним пакетом. Прежний вид («только
+    // статус») теперь отклоняется: счёт без платежа «оплаченным» не станет.
+    await assertFails(
       updateDoc(doc(ctx('cashierA'), 'invoices', 'inv-pay'), {
         status: 'paid',
       }),
     );
+    const db = ctx('cashierA');
+    const b = writeBatch(db);
+    b.set(doc(db, 'payments', 'pay-inv-pay'), {
+      clinic_id: CLINIC_A, patient_name: 'Иванов Иван', invoice_id: 'inv-pay',
+      items: [{ service: 'Оплата долга', price: 500, qty: 1 }], total: 500,
+      method: 'card', status: 'paid', day: dayKey(), created_by: 'cashierA',
+      created_at: serverTimestamp(), ...inShiftA,
+    });
+    b.update(doc(db, 'invoices', 'inv-pay'), {
+      paid_amount: 500, last_payment_id: 'pay-inv-pay',
+      status: 'paid', settle_payment_id: 'pay-inv-pay',
+      settled_by: 'cashierA', settled_at: serverTimestamp(),
+    });
+    await assertSucceeds(b.commit());
   });
 });
 
@@ -3041,7 +3938,28 @@ describe('Начисление процента: выплата доходит �
     payroll_run_id: docId('doctorA'),
     created_by: 'directorA',
     created_at: serverTimestamp(),
+    ...inShiftA,
     ...over,
+  });
+  // Выплата — расход кассы и отметка «выплачено» ОДНИМ пакетом.
+  const payoutBatch = (uid, expId, exp, runId = docId('doctorA')) => {
+    const db = ctx(uid);
+    const b = writeBatch(db);
+    b.set(doc(db, 'cash_expenses', expId), exp);
+    b.update(doc(db, 'payroll_runs', runId), {
+      paid_at: serverTimestamp(), paid_by: uid,
+    });
+    return b.commit();
+  };
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      for (const p of ['regA', 'storekeeperA', 'cashierA']) {
+        await setDoc(doc(db, 'payroll_runs', docId(p)),
+          run({ performer_id: p, performer_name: p }));
+      }
+    });
   });
 
   it('директор начисляет — имя документа обязано совпадать', async () => {
@@ -3068,32 +3986,68 @@ describe('Начисление процента: выплата доходит �
     );
   });
 
-  it('директор проводит ВЫПЛАТУ расходом кассы', async () => {
+  // РАНЬШЕ выплатой был одиночный расход, а отметка «выплачено» шла
+  // отдельной записью позже. Пока её не было, ту же выплату проводили
+  // второй раз — расходом и изъятием или с двух устройств.
+  it('выплата без отметки начисления в том же пакете отклоняется', async () => {
+    await assertFails(
+      setDoc(doc(ctx('directorA'), 'cash_expenses', payoutId(docId('doctorA'))), payout()),
+    );
+  });
+
+  it('директор проводит ВЫПЛАТУ расходом кассы — вместе с отметкой', async () => {
     // Главное в этом блоке. Раньше директор создавал начисление и получал
     // отказ на расходе кассы (у него нет `payments.create`), оставаясь с
-    // суммой, навсегда висящей как «начислено, не выплачено»: повторить
-    // нельзя — идентификатор занят, закрыть нечем.
-    await assertSucceeds(
-      setDoc(doc(ctx('directorA'), 'cash_expenses', 'ex-payout'), payout()),
+    // суммой, навсегда висящей как «начислено, не выплачено».
+    await assertSucceeds(payoutBatch('directorA', payoutId(docId('doctorA')), payout()));
+  });
+
+  it('повторная выплата по выплаченному начислению отклоняется', async () => {
+    // Повтор с тем же id (сбой связи, второе устройство) — это уже правка
+    // существующего расхода, а начисление уже отмечено «выплачено».
+    await assertFails(
+      payoutBatch('directorA', payoutId(docId('doctorA')), payout()),
+    );
+    await assertFails(
+      setDoc(doc(ctx('directorA'), 'cash_expenses', payoutId(docId('doctorA'))),
+        payout()),
     );
   });
 
   it('послаблением нельзя завести обычный расход', async () => {
-    // Директор по-прежнему не кассир: хозяйственный расход ему недоступен.
+    // Послабление payroll.manage — только выплата по начислению. Проверяем
+    // его на главном бухгалтере: у него payroll.manage есть, а права кассы
+    // (payments.create) нет — хозяйственный расход ему недоступен.
+    //
+    // РАНЬШЕ здесь стоял директор («по-прежнему не кассир»). Решение
+    // владельца D-1: директор — владелец клиники и ведёт кассу сам, поэтому
+    // обычный расход ему теперь разрешён (зеркало ниже), а на нём этот
+    // запрет больше ничего не проверял бы.
     await assertFails(
-      setDoc(doc(ctx('directorA'), 'cash_expenses', 'ex-rent'), payout({
+      setDoc(doc(ctx('accountantA'), 'cash_expenses', 'ex-rent'), payout({
         category: 'Аренда',
         payroll_run_id: '',
+        created_by: 'accountantA',
       })),
     );
     await assertFails(
-      setDoc(doc(ctx('directorA'), 'cash_expenses', 'ex-nolink'), payout({
+      setDoc(doc(ctx('accountantA'), 'cash_expenses', 'ex-nolink'), payout({
+        payroll_run_id: '',
+        created_by: 'accountantA',
+      })),
+    );
+    // Зеркало (D-1): директор с правом кассы проводит хозяйственный расход
+    // в открытую смену — как кассир.
+    await assertSucceeds(
+      setDoc(doc(ctx('directorA'), 'cash_expenses', 'ex-rent-owner'), payout({
+        category: 'Аренда',
         payroll_run_id: '',
       })),
     );
     // И не по чужому/несуществующему начислению.
     await assertFails(
-      setDoc(doc(ctx('directorA'), 'cash_expenses', 'ex-ghost'), payout({
+      setDoc(doc(ctx('directorA'), 'cash_expenses',
+        payoutId(`${CLINIC_A}__nobody__${FROM}_${TO}`)), payout({
         payroll_run_id: `${CLINIC_A}__nobody__${FROM}_${TO}`,
       })),
     );
@@ -3101,9 +4055,39 @@ describe('Начисление процента: выплата доходит �
 
   it('через выплату нельзя вынуть больше начисленного', async () => {
     await assertFails(
-      setDoc(doc(ctx('directorA'), 'cash_expenses', 'ex-inflated'), payout({
-        amount: 99999,
-      })),
+      payoutBatch('directorA', payoutId(docId('nurseA')), payout({
+        amount: 99999, payroll_run_id: docId('nurseA'),
+      }), docId('nurseA')),
+    );
+    // Зеркало: ровно начисленное — проходит.
+    await assertSucceeds(
+      payoutBatch('directorA', payoutId(docId('nurseA')), payout({
+        payroll_run_id: docId('nurseA'),
+      }), docId('nurseA')),
+    );
+  });
+
+  it('выплата при закрытой кассе — только исключением с причиной', async () => {
+    // Выплата наличными без смены не принадлежала бы ни одной сверке.
+    await assertFails(
+      payoutBatch('directorA', payoutId(docId('regA')), payout({
+        payroll_run_id: docId('regA'), register_id: null, shift_id: null,
+      }), docId('regA')),
+    );
+    // У директора есть cash.override: без смены, с причиной — можно.
+    await assertSucceeds(
+      payoutBatch('directorA', payoutId(docId('regA')), payout({
+        payroll_run_id: docId('regA'), register_id: REG_A, shift_id: null,
+        override_reason: 'Касса закрыта, выплата по графику',
+      }), docId('regA')),
+    );
+  });
+
+  it('главный бухгалтер выплачивает процент без права кассы', async () => {
+    await assertSucceeds(
+      payoutBatch('accountantA', payoutId(docId('storekeeperA')), payout({
+        payroll_run_id: docId('storekeeperA'), created_by: 'accountantA',
+      }), docId('storekeeperA')),
     );
   });
 
@@ -3118,6 +4102,34 @@ describe('Начисление процента: выплата доходит �
         day: dayKey(),
         created_by: 'cashierA',
         created_at: serverTimestamp(),
+        ...inShiftA,
+      }),
+    );
+  });
+
+  it('кассир не проводит «выплату» мимо отметки начисления', async () => {
+    // Расход со ссылкой на начисление — только веткой выплаты: иначе по
+    // одному начислению уходило бы две суммы.
+    await assertFails(
+      setDoc(doc(ctx('cashierA'), 'cash_expenses', payoutId(docId('cashierA'))), payout({
+        payroll_run_id: docId('cashierA'), created_by: 'cashierA',
+      })),
+    );
+    await assertFails(
+      payoutBatch('cashierA', payoutId(docId('cashierA')), payout({
+        payroll_run_id: docId('cashierA'), created_by: 'cashierA',
+      }), docId('cashierA')),
+    );
+  });
+
+  it('выплата изъятием больше не проходит', async () => {
+    // Второй путь выплаты был лишь вторым способом заплатить дважды.
+    await assertFails(
+      setDoc(doc(ctx('directorA'), 'cash_withdrawals', 'wd-payout'), {
+        clinic_id: CLINIC_A, amount: 10000, reason: 'выплата процента',
+        category: 'Зарплата (процент)', payroll_run_id: docId('cashierA'),
+        day: dayKey(), created_by: 'directorA', created_at: serverTimestamp(),
+        ...inShiftA,
       }),
     );
   });
@@ -3135,7 +4147,8 @@ describe('Начисление процента: выплата доходит �
 // Возврат привязан к смене, из ящика которой отдали деньги.
 //
 // Раньше возврат относили к смене ПЛАТЕЖА, и возврат вчерашнего чека выпадал
-// из сегодняшней сверки: наличные ушли, а кассиру писали недостачу.
+// из сегодняшней сверки: наличные ушли, а кассиру писали недостачу. Теперь
+// возврат — документ payment_refunds со СВОЕЙ сменой: той, что держит касса.
 // ─────────────────────────────────────────────────────────────────────────────
 describe('Смена возврата', () => {
   const pay = (over = {}) => ({
@@ -3147,65 +4160,1202 @@ describe('Смена возврата', () => {
     status: 'paid',
     day: dayKey(),
     created_by: 'cashierA',
-    created_at: serverTimestamp(),
+    created_at: new Date(),
     ...over,
   });
-  const refund = (over = {}) => ({
-    status: 'refunded',
-    refunded_at: serverTimestamp(),
-    refunded_by: 'cashierA',
-    refund_day: dayKey(),
-    refund_reason: 'ошибочно',
-    ...over,
-  });
+  const refund = (uid, payId, refId, over = {}) => refundBatch(uid, payId, refId,
+    refundDocA(payId, { amount: 500, cash_amount: 500, created_by: uid, ...over }),
+    { refunded_amount: 500, last_refund_id: refId, status: 'refunded',
+      refund_day: dayKey() });
 
   before(async () => {
     await testEnv.withSecurityRulesDisabled(async (c) => {
       const db = c.firestore();
-      await setDoc(doc(db, 'cash_shifts', 'rs-open'), {
-        clinic_id: CLINIC_A, day: dayKey(), status: 'open',
-        opened_by: 'cashierA', opening_amount: 0,
-      });
       await setDoc(doc(db, 'cash_shifts', 'rs-closed'), {
         clinic_id: CLINIC_A, day: dayKey(), status: 'closed',
         opened_by: 'cashierA', opening_amount: 0,
       });
-      await setDoc(doc(db, 'cash_shifts', 'rs-other'), {
-        clinic_id: CLINIC_B, day: dayKey(), status: 'open',
-        opened_by: 'cashierB', opening_amount: 0,
-      });
-      for (const id of ['rp-1', 'rp-2', 'rp-3', 'rp-4']) {
+      for (const id of ['rp-1', 'rp-2', 'rp-3', 'rp-4', 'rp-5']) {
         await setDoc(doc(db, 'payments', id), pay());
       }
+      // Платёж смены, которая уже закрыта (вчерашний чек).
+      await setDoc(doc(db, 'payments', 'rp-6'), pay({ shift_id: 'rs-closed' }));
     });
   });
 
-  it('возврат в открытую смену своей клиники проходит', async () => {
-    await assertSucceeds(
-      updateDoc(doc(ctx('cashierA'), 'payments', 'rp-1'),
-        refund({ refund_shift_id: 'rs-open' })),
-    );
+  it('возврат в смену, которую держит касса своей клиники, проходит', async () => {
+    await assertSucceeds(refund('cashierA', 'rp-1', 'rs-ref-1'));
   });
 
-  it('возврат без смены (смена не открыта) по-прежнему проходит', async () => {
-    await assertSucceeds(
-      updateDoc(doc(ctx('cashierA'), 'payments', 'rp-2'), refund()),
+  // РАНЬШЕ: «возврат без смены (смена не открыта) по-прежнему проходит».
+  // Это и было «нет смены — нет денег» только на клиенте: прямой запрос
+  // отдавал деньги мимо любой сверки. Теперь — отказ.
+  it('возврат без смены отклоняется', async () => {
+    await assertFails(
+      refund('cashierA', 'rp-2', 'rs-ref-2', { register_id: null, shift_id: null }),
     );
   });
 
   it('в ЗАКРЫТУЮ смену возврат не оформить', async () => {
     // Иначе возврат уходил бы в уже сведённую смену, и наличные вынимались
     // бы из ящика без недостачи в текущей.
-    await assertFails(
-      updateDoc(doc(ctx('cashierA'), 'payments', 'rp-3'),
-        refund({ refund_shift_id: 'rs-closed' })),
-    );
+    await assertFails(refund('cashierA', 'rp-3', 'rs-ref-3', { shift_id: 'rs-closed' }));
   });
 
   it('в смену ЧУЖОЙ клиники возврат не оформить', async () => {
+    await assertFails(refund('cashierA', 'rp-4', 'rs-ref-4', inShiftB));
+  });
+
+  it('при закрытой кассе — только cash.override с причиной', async () => {
+    const closed = {
+      register_id: REG_A, shift_id: null,
+      override_reason: 'Касса закрыта, пациент не может ждать',
+    };
+    await assertFails(refund('cashierA', 'rp-5', 'rs-ref-5a', closed));
+    await assertFails(refund('adminA', 'rp-5', 'rs-ref-5b', {
+      ...closed, override_reason: 'срочно',
+    }));
+    await assertSucceeds(refund('adminA', 'rp-5', 'rs-ref-5c', closed));
+  });
+
+  it('возврат вчерашнего чека идёт в ТЕКУЩУЮ смену', async () => {
+    // Смена платежа закрыта — возврат относится к открытой смене кассы.
+    await assertSucceeds(refund('cashierA', 'rp-6', 'rs-ref-6'));
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Частичный возврат (PLAN §2.7).
+//
+// Возврат был только полным: вернуть часть суммы было нечем, и кассир либо
+// возвращал всё и проводил новый чек, либо отдавал деньги без записи.
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Касса: частичный возврат', () => {
+  const pay = (over = {}) => ({
+    clinic_id: CLINIC_A,
+    patient_name: 'Сидоров С.',
+    items: [{ service: 'Курс', price: 1000, qty: 1 }],
+    total: 1000,
+    method: 'cash',
+    status: 'paid',
+    day: dayKey(),
+    created_by: 'cashierA',
+    created_at: new Date(),
+    ...inShiftA,
+    ...over,
+  });
+  // [before] — прежняя сумма возвратов; у платежей этого блока прежние
+  // возвраты — наличными, так что накопленный наличный возврат = before +
+  // наличная часть документа.
+  const part = (payId, refId, amount, before, over = {}, patch = {}) =>
+    refundBatch('cashierA', payId, refId,
+      refundDocA(payId, { amount, cash_amount: amount, ...over }),
+      {
+        refunded_amount: before + amount, last_refund_id: refId,
+        refunded_cash: before + (over.cash_amount ?? amount),
+        refunded_card: over.card_amount ?? 0,
+        refunded_transfer: over.transfer_amount ?? 0,
+        ...patch,
+      });
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      await setDoc(doc(db, 'payments', 'pp-1'), pay({ refunded_amount: 0 }));
+      await setDoc(doc(db, 'payments', 'pp-over'), pay());
+      // Платёж старой схемы: поля refunded_amount нет вовсе.
+      await setDoc(doc(db, 'payments', 'pp-legacy'), {
+        clinic_id: CLINIC_A, patient_name: 'Старый чек', total: 800,
+        items: [], method: 'cash', status: 'paid', day: dayKey(-2),
+        created_by: 'cashierA',
+      });
+      await setDoc(doc(db, 'payments', 'pp-card'), pay({ method: 'card' }));
+      await setDoc(doc(db, 'payments', 'pp-mixed'), pay({
+        method: 'mixed', splits: { cash: 400, card: 600 },
+      }));
+      await setDoc(doc(db, 'payments', 'pp-misc'), pay());
+    });
+  });
+
+  it('частичный возврат: сумма возвратов растёт, статус не меняется', async () => {
+    await assertSucceeds(part('pp-1', 'pr-1', 300, 0));
+  });
+
+  it('второй частичный возврат — к прежней сумме', async () => {
+    await assertSucceeds(part('pp-1', 'pr-2', 200, 300));
+  });
+
+  it('сумма возвратов не может превысить итог платежа', async () => {
+    await assertFails(part('pp-1', 'pr-3', 600, 500));
+  });
+
+  it('возврат, добивающий до итога, — полный: статус и день обязательны', async () => {
+    // Без статуса: старые экраны и отчёты не увидели бы, что чек возвращён.
+    await assertFails(part('pp-1', 'pr-4', 500, 500));
+    await assertSucceeds(part('pp-1', 'pr-4', 500, 500, {}, {
+      status: 'refunded', refund_day: dayKey(),
+    }));
+  });
+
+  it('частичный возврат не трогает статус и день возврата', async () => {
+    // Старые экраны читают refund_day как «возвращён целиком».
+    await assertFails(part('pp-over', 'pr-o1', 100, 0, {}, { status: 'refunded' }));
+    await assertFails(part('pp-over', 'pr-o2', 100, 0, {}, { refund_day: dayKey() }));
+  });
+
+  it('сумму возвратов на платеже не подогнать', async () => {
+    // refunded_amount — ровно прежний + сумма документа.
     await assertFails(
-      updateDoc(doc(ctx('cashierA'), 'payments', 'rp-4'),
-        refund({ refund_shift_id: 'rs-other' })),
+      refundBatch('cashierA', 'pp-over', 'pr-o3', refundDocA('pp-over'),
+        { refunded_amount: 50, last_refund_id: 'pr-o3' }),
+    );
+  });
+
+  it('платёж старой схемы: refunded_amount нет — считается 0', async () => {
+    await assertSucceeds(part('pp-legacy', 'pr-l1', 100, 0));
+    await assertSucceeds(part('pp-legacy', 'pr-l2', 100, 100));
+  });
+
+  it('документ возврата без правки платежа не создаётся', async () => {
+    await assertFails(
+      setDoc(doc(ctx('cashierA'), 'payment_refunds', 'pr-alone'),
+        refundDocA('pp-misc')),
+    );
+  });
+
+  it('без документа возврата сумму на платеже не поднять', async () => {
+    await assertFails(
+      updateDoc(doc(ctx('cashierA'), 'payments', 'pp-misc'), {
+        refunded_amount: 100, last_refund_id: 'pr-nope',
+      }),
+    );
+  });
+
+  it('прежний документ возврата второй раз не засчитывается', async () => {
+    // pr-l1 (100 сом этого же платежа) уже существует: сумма и ссылка
+    // сходятся, но засчитать его ещё раз нельзя — документ не новый.
+    await assertFails(
+      updateDoc(doc(ctx('cashierA'), 'payments', 'pp-legacy'), {
+        refunded_amount: 300, last_refund_id: 'pr-l1',
+      }),
+    );
+  });
+
+  it('карточный чек наличными не возвращается', async () => {
+    // Иначе из ящика уходили бы наличные, которых там никогда не было.
+    await assertFails(part('pp-card', 'pr-c1', 100, 0));
+    await assertSucceeds(part('pp-card', 'pr-c2', 100, 0, {
+      cash_amount: 0, card_amount: 100,
+    }));
+  });
+
+  it('части возврата обязаны сойтись с суммой', async () => {
+    await assertFails(part('pp-mixed', 'pr-m1', 100, 0, {
+      cash_amount: 50, card_amount: 0,
+    }));
+    await assertSucceeds(part('pp-mixed', 'pr-m2', 100, 0, {
+      cash_amount: 40, card_amount: 60,
+    }));
+  });
+
+  it('причина обязательна, сумма положительна', async () => {
+    await assertFails(part('pp-misc', 'pr-x1', 100, 0, { reason: '' }));
+    await assertFails(part('pp-misc', 'pr-x2', 100, 0, { reason: null }));
+    await assertFails(part('pp-misc', 'pr-x3', 0, 0));
+    await assertFails(part('pp-misc', 'pr-x4', -100, 0));
+  });
+
+  it('автор — вошедший, день — текущий, время — серверное', async () => {
+    await assertFails(part('pp-misc', 'pr-y1', 100, 0, { created_by: 'regA' }));
+    await assertFails(part('pp-misc', 'pr-y2', 100, 0, { refund_day: '2020-01-01' }));
+    await assertFails(part('pp-misc', 'pr-y3', 100, 0, {
+      created_at: new Date('2026-01-01T00:00:00Z'),
+    }));
+    // Зеркало: тот же возврат с честными полями проходит.
+    await assertSucceeds(part('pp-misc', 'pr-y4', 100, 0));
+  });
+
+  it('возврат на платёж ЧУЖОЙ клиники не проходит', async () => {
+    // pay-b — платёж клиники B (блок «Касса: возврат»).
+    await assertFails(
+      refundBatch('cashierA', 'pay-b', 'pr-foreign', refundDocA('pay-b'),
+        { refunded_amount: 100, last_refund_id: 'pr-foreign' }),
+    );
+  });
+
+  it('номер чека возврата привязывается один раз', async () => {
+    await assertSucceeds(
+      updateDoc(doc(ctx('cashierA'), 'payment_refunds', 'pr-1'), {
+        fiscal_number: 'ККМ-В-10', fiscal_attached_by: 'cashierA',
+        fiscal_attached_at: serverTimestamp(),
+      }),
+    );
+    await assertFails(
+      updateDoc(doc(ctx('cashierA'), 'payment_refunds', 'pr-1'), {
+        fiscal_number: 'ККМ-В-подмена', fiscal_attached_by: 'cashierA',
+      }),
+    );
+    // Бухгалтер (kkm.manage, без права кассы) — тоже привязывает.
+    await assertSucceeds(
+      updateDoc(doc(ctx('accountantA'), 'payment_refunds', 'pr-2'), {
+        fiscal_number: 'ККМ-В-11', fiscal_attached_by: 'accountantA',
+      }),
+    );
+    // Сумму под видом привязки не поправить.
+    await assertFails(
+      updateDoc(doc(ctx('accountantA'), 'payment_refunds', 'pr-l1'), {
+        fiscal_number: 'ККМ-В-12', fiscal_attached_by: 'accountantA', amount: 1,
+      }),
+    );
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Касса и замок смены (PLAN §2.1, §2.2).
+//
+// Две открытые смены одновременно правила раньше не запрещали: два
+// устройства открывали две, остаток на начало учитывался дважды, платежи
+// уходили в ту, что нашлась первой. Теперь смена открывается только вместе с
+// замком кассы, а закрывается только вместе с его освобождением.
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Касса: замок смены (cash_registers)', () => {
+  const C = 'clinic-c';
+  const D = 'clinic-d';
+  const shift = (clinic, reg, uid, over = {}) => ({
+    clinic_id: clinic,
+    register_id: reg,
+    day: dayKey(),
+    opening_amount: 0,
+    status: 'open',
+    opened_by: uid,
+    opened_at: serverTimestamp(),
+    ...over,
+  });
+  // Пакет: смена + касса (create — новая касса, иначе правка замка).
+  const openBatch = (uid, shiftId, shiftData, regId, reg) => {
+    const db = ctx(uid);
+    const b = writeBatch(db);
+    if (shiftData) b.set(doc(db, 'cash_shifts', shiftId), shiftData);
+    if (reg.create) b.set(doc(db, 'cash_registers', regId), reg.create);
+    if (reg.update) b.update(doc(db, 'cash_registers', regId), reg.update);
+    return b.commit();
+  };
+  const closeBatch = (uid, shiftId, shiftPatch, regId, regPatch) => {
+    const db = ctx(uid);
+    const b = writeBatch(db);
+    b.update(doc(db, 'cash_shifts', shiftId), shiftPatch);
+    if (regPatch) b.update(doc(db, 'cash_registers', regId), regPatch);
+    return b.commit();
+  };
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      // Клиника D переходит на кассы с уже открытой сменой старой схемы.
+      await setDoc(doc(db, 'cash_shifts', 'd-legacy'), {
+        clinic_id: D, day: dayKey(), opening_amount: 200, status: 'open',
+        opened_by: 'cashierD',
+      });
+      await setDoc(doc(db, 'cash_shifts', 'd-closed'), {
+        clinic_id: D, day: dayKey(-1), opening_amount: 0, status: 'closed',
+        opened_by: 'cashierD', counted_amount: 0,
+      });
+      // Старая открытая смена клиники A вне замка.
+      await setDoc(doc(db, 'cash_shifts', 'lg-open-a'), {
+        clinic_id: CLINIC_A, day: dayKey(), opening_amount: 0, status: 'open',
+        opened_by: 'cashierA',
+      });
+      // Замок, указывающий на закрытую смену (после ручной миграции).
+      await setDoc(doc(db, 'cash_shifts', 'st-closed'), {
+        clinic_id: CLINIC_A, day: dayKey(-1), opening_amount: 0,
+        status: 'closed', opened_by: 'cashierA', counted_amount: 0,
+      });
+      await setDoc(doc(db, 'cash_registers', `${CLINIC_A}__stale2`), {
+        clinic_id: CLINIC_A, name: 'Касса 2', open_shift_id: 'st-closed',
+      });
+    });
+  });
+
+  it('первое открытие: касса заводится вместе со сменой', async () => {
+    await assertSucceeds(
+      openBatch('cashierC', 'c-sh-1', shift(C, `${C}__main`, 'cashierC'),
+        `${C}__main`, { create: {
+          clinic_id: C, name: 'Основная касса', open_shift_id: 'c-sh-1',
+          last_counted: null, last_closed_shift_id: null,
+          updated_by: 'cashierC', updated_at: serverTimestamp(),
+        } }),
+    );
+  });
+
+  it('вторую смену на ту же кассу не открыть — замок занят', async () => {
+    await assertFails(
+      openBatch('cashierC', 'c-sh-2', shift(C, `${C}__main`, 'cashierC'),
+        `${C}__main`, { update: { open_shift_id: 'c-sh-2' } }),
+    );
+    // И смену без пакета с кассой — тоже.
+    await assertFails(
+      setDoc(doc(ctx('cashierC'), 'cash_shifts', 'c-sh-3'),
+        shift(C, `${C}__main`, 'cashierC')),
+    );
+  });
+
+  it('платёж идёт в смену, которую держит касса', async () => {
+    await assertSucceeds(
+      setDoc(doc(ctx('cashierC'), 'payments', 'c-pay-1'), {
+        clinic_id: C, patient_name: 'Пациент', items: [], total: 500,
+        method: 'cash', status: 'paid', day: dayKey(), created_by: 'cashierC',
+        created_at: serverTimestamp(), register_id: `${C}__main`,
+        shift_id: 'c-sh-1',
+      }),
+    );
+  });
+
+  it('кассу не правят отдельно от смены', async () => {
+    const ref = doc(ctx('cashierC'), 'cash_registers', `${C}__main`);
+    // Снять замок, не закрыв смену, — нет.
+    await assertFails(updateDoc(ref, { open_shift_id: null }));
+    // Подогнать «пересчёт прошлой смены» под нужный остаток — нет.
+    await assertFails(updateDoc(ref, { last_counted: 100000 }));
+    await assertFails(updateDoc(ref, { name: 'Другая' }));
+    await assertFails(deleteDoc(doc(ctx('root'), 'cash_registers', REG_A)));
+  });
+
+  it('закрыть смену, которую держит касса, можно только вместе с замком', async () => {
+    const patch = closeShiftPatch('cashierC', { opening: 0, counted: 500, expected: 500 });
+    // Без освобождения замка касса «держала» бы закрытую смену.
+    await assertFails(closeBatch('cashierC', 'c-sh-1', patch));
+    // last_counted — ровно пересчёт закрываемой смены.
+    await assertFails(
+      closeBatch('cashierC', 'c-sh-1', patch, `${C}__main`, {
+        open_shift_id: null, last_counted: 999, last_closed_shift_id: 'c-sh-1',
+      }),
+    );
+    // Освободить замок, не закрыв смену, — нет.
+    await assertFails(
+      updateDoc(doc(ctx('cashierC'), 'cash_registers', `${C}__main`), {
+        open_shift_id: null, last_counted: 500, last_closed_shift_id: 'c-sh-1',
+      }),
+    );
+    await assertSucceeds(
+      closeBatch('cashierC', 'c-sh-1', patch, `${C}__main`, {
+        open_shift_id: null, last_counted: 500, last_closed_shift_id: 'c-sh-1',
+        updated_by: 'cashierC', updated_at: serverTimestamp(),
+      }),
+    );
+  });
+
+  it('касса закрыта — платёж отклоняется', async () => {
+    await assertFails(
+      setDoc(doc(ctx('cashierC'), 'payments', 'c-pay-2'), {
+        clinic_id: C, patient_name: 'Пациент', items: [], total: 500,
+        method: 'cash', status: 'paid', day: dayKey(), created_by: 'cashierC',
+        created_at: serverTimestamp(), register_id: `${C}__main`,
+        shift_id: 'c-sh-1',
+      }),
+    );
+  });
+
+  it('остаток на начало ≠ пересчёту прошлой смены — только с причиной', async () => {
+    const reg = { update: { open_shift_id: 'c-sh-4' } };
+    await assertFails(
+      openBatch('cashierC', 'c-sh-4',
+        shift(C, `${C}__main`, 'cashierC', { opening_amount: 400 }), `${C}__main`, reg),
+    );
+    await assertFails(
+      openBatch('cashierC', 'c-sh-4',
+        shift(C, `${C}__main`, 'cashierC', {
+          opening_amount: 400, opening_reason: 'размен',
+        }), `${C}__main`, reg),
+    );
+    // Отрицательный остаток — никогда.
+    await assertFails(
+      openBatch('cashierC', 'c-sh-4',
+        shift(C, `${C}__main`, 'cashierC', {
+          opening_amount: -100, opening_reason: 'ошибка пересчёта вчера',
+        }), `${C}__main`, reg),
+    );
+    await assertSucceeds(
+      openBatch('cashierC', 'c-sh-4',
+        shift(C, `${C}__main`, 'cashierC', {
+          opening_amount: 400, opening_reason: 'Сто сом отдали инкассатору утром',
+        }), `${C}__main`, reg),
+    );
+  });
+
+  it('остаток, равный пересчёту прошлой смены, причины не требует', async () => {
+    // Закрываем c-sh-4 (пересчитано 500) и открываем следующую на 500.
+    await assertSucceeds(
+      closeBatch('cashierC', 'c-sh-4',
+        closeShiftPatch('cashierC', { opening: 400, counted: 500, expected: 500 }),
+        `${C}__main`, {
+          open_shift_id: null, last_counted: 500, last_closed_shift_id: 'c-sh-4',
+        }),
+    );
+    await assertSucceeds(
+      openBatch('cashierC', 'c-sh-5',
+        shift(C, `${C}__main`, 'cashierC', { opening_amount: 500 }),
+        `${C}__main`, { update: { open_shift_id: 'c-sh-5' } }),
+    );
+  });
+
+  it('при переходе касса «усыновляет» уже открытую смену своей клиники', async () => {
+    // Закрытую смену и смену чужой клиники — нет.
+    await assertFails(
+      setDoc(doc(ctx('cashierD'), 'cash_registers', `${D}__main`), {
+        clinic_id: D, name: 'Основная касса', open_shift_id: 'd-closed',
+      }),
+    );
+    await assertFails(
+      setDoc(doc(ctx('cashierD'), 'cash_registers', `${D}__main`), {
+        clinic_id: D, name: 'Основная касса', open_shift_id: SH_A,
+      }),
+    );
+    // Подставленный «пересчёт» на создании — нет.
+    await assertFails(
+      setDoc(doc(ctx('cashierD'), 'cash_registers', `${D}__main`), {
+        clinic_id: D, name: 'Основная касса', open_shift_id: 'd-legacy',
+        last_counted: 200,
+      }),
+    );
+    await assertSucceeds(
+      setDoc(doc(ctx('cashierD'), 'cash_registers', `${D}__main`), {
+        clinic_id: D, name: 'Основная касса', open_shift_id: 'd-legacy',
+        last_counted: null, last_closed_shift_id: null,
+      }),
+    );
+    // Платёж идёт в усыновлённую смену.
+    await assertSucceeds(
+      setDoc(doc(ctx('cashierD'), 'payments', 'd-pay-1'), {
+        clinic_id: D, patient_name: 'Пациент', items: [], total: 300,
+        method: 'cash', status: 'paid', day: dayKey(), created_by: 'cashierD',
+        created_at: serverTimestamp(), register_id: `${D}__main`,
+        shift_id: 'd-legacy',
+      }),
+    );
+  });
+
+  it('усыновлённая смена старой схемы закрывается вместе с замком', async () => {
+    const patch = closeShiftPatch('cashierD', { opening: 200, counted: 500, expected: 500 });
+    await assertFails(closeBatch('cashierD', 'd-legacy', patch));
+    await assertSucceeds(
+      closeBatch('cashierD', 'd-legacy', patch, `${D}__main`, {
+        open_shift_id: null, last_counted: 500, last_closed_shift_id: 'd-legacy',
+      }),
+    );
+  });
+
+  it('старая открытая смена ВНЕ замка закрывается без кассы', async () => {
+    // Касса A держит другую смену: эта смена — наследие (например, вторая
+    // открытая смена той самой гонки). Закрыть её надо, и касса тут ни при
+    // чём.
+    await assertSucceeds(
+      updateDoc(doc(ctx('cashierA'), 'cash_shifts', 'lg-open-a'),
+        closeShiftPatch('cashierA', { opening: 0, counted: 0, expected: 0 })),
+    );
+  });
+
+  it('замок на закрытой смене (после миграции) не запирает кассу', async () => {
+    await assertSucceeds(
+      openBatch('cashierA', 'st-new',
+        shift(CLINIC_A, `${CLINIC_A}__stale2`, 'cashierA'),
+        `${CLINIC_A}__stale2`, { update: { open_shift_id: 'st-new' } }),
+    );
+  });
+
+  it('вторую кассу клиники заводит только супер-админ', async () => {
+    const reg = (id) => setDoc(doc(ctx('cashierA'), 'cash_registers', id), {
+      clinic_id: CLINIC_A, name: 'Касса 3', open_shift_id: null,
+    });
+    await assertFails(reg(`${CLINIC_A}__third`));
+    await assertSucceeds(
+      setDoc(doc(ctx('root'), 'cash_registers', `${CLINIC_A}__third`), {
+        clinic_id: CLINIC_A, name: 'Касса 3', open_shift_id: null,
+      }),
+    );
+  });
+
+  it('касса чужой клиники не читается и не заводится', async () => {
+    await assertSucceeds(getDoc(doc(ctx('cashierA'), 'cash_registers', REG_A)));
+    await assertFails(getDoc(doc(ctx('cashierA'), 'cash_registers', REG_B)));
+    await assertFails(
+      setDoc(doc(ctx('cashierA'), 'cash_registers', `${CLINIC_B}__x`), {
+        clinic_id: CLINIC_B, name: 'Чужая', open_shift_id: null,
+      }),
+    );
+    // Имя документа обязано начинаться со своей клиники.
+    await assertFails(
+      setDoc(doc(ctx('root'), 'cash_registers', `${CLINIC_B}__y`), {
+        clinic_id: CLINIC_A, name: 'Подмена', open_shift_id: null,
+      }),
+    );
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Закрытие смены: снимок отчёта (PLAN §2.3).
+//
+// Раньше закрытие проверяло только переход статуса: difference мог быть
+// любым, и смена с любой недостачей выглядела в истории «сходится».
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Закрытие смены: снимок отчёта', () => {
+  const ids = ['cs-1', 'cs-2', 'cs-3', 'cs-4', 'cs-5', 'cs-6', 'cs-7'];
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      for (const id of ids) {
+        await setDoc(doc(c.firestore(), 'cash_shifts', id), {
+          clinic_id: CLINIC_A, day: dayKey(), opening_amount: 1000,
+          status: 'open', opened_by: 'cashierA',
+        });
+      }
+    });
+  });
+  const close = (id, patch) =>
+    updateDoc(doc(ctx('cashierA'), 'cash_shifts', id), patch);
+  const ok = (over = {}, nums = { opening: 1000, counted: 1000, expected: 1000 }) =>
+    ({ ...closeShiftPatch('cashierA', nums), ...over });
+
+  it('difference обязан быть равен counted − expected', async () => {
+    // Снимок и документ согласованы между собой (оба говорят «0»), но не с
+    // арифметикой: недостача 100 выдана за «сходится». Ровно так раньше
+    // выглядела бы любая смена — правило difference не проверяло.
+    const nums = { opening: 1000, counted: 900, expected: 1000 };
+    await assertFails(close('cs-1', ok({
+      difference: 0,
+      report: { ...shiftReport(nums), difference: 0 },
+    }, nums)));
+    // И снимок не может разойтись с документом.
+    await assertFails(close('cs-1', ok({
+      difference_reason: 'Сдача выдана дважды, пациент обещал вернуть',
+      report: { ...shiftReport(nums), difference: 0 },
+    }, nums)));
+  });
+
+  it('расхождение — только с причиной от 10 символов', async () => {
+    const nums = { opening: 1000, counted: 900, expected: 1000 };
+    await assertFails(close('cs-1', ok({}, nums)));
+    await assertFails(close('cs-1', ok({ difference_reason: 'недостача' }, nums)));
+    await assertSucceeds(close('cs-1', ok({
+      difference_reason: 'Сдача выдана дважды, пациент обещал вернуть',
+    }, nums)));
+  });
+
+  it('снимок обязан сходиться с документом смены', async () => {
+    const r = shiftReport({ opening: 1000, counted: 1000, expected: 1000 });
+    // Остаток на начало в снимке — не тот, что в смене.
+    await assertFails(close('cs-2', ok({ report: { ...r, opening: 0 } })));
+    // Пересчёт в снимке — не тот, что в документе.
+    await assertFails(close('cs-2', ok({ report: { ...r, counted: 5 } })));
+    // Ожидаемое в документе — не то, что в снимке.
+    await assertFails(close('cs-2', ok({ expected_amount: 1 })));
+    // Без снимка — нет.
+    await assertFails(close('cs-2', ok({ report: null })));
+  });
+
+  it('отрицательные суммы снимка и пересчёта отклоняются', async () => {
+    const r = shiftReport({ opening: 1000, counted: 1000, expected: 1000 });
+    await assertFails(close('cs-3', ok({
+      report: { ...r, income: { ...r.income, total: -1 } },
+    })));
+    await assertFails(close('cs-3', ok({
+      report: { ...r, adjustments: { in: 0, out: -5, count: 1 } },
+    })));
+    await assertFails(close('cs-3', ok({}, { opening: 1000, counted: -5, expected: -5 })));
+  });
+
+  it('закрыл — вошедший, в серверное время', async () => {
+    await assertFails(close('cs-4', ok({ closed_by: 'regA' })));
+    await assertFails(close('cs-4', ok({
+      closed_at: new Date('2026-01-01T00:00:00Z'),
+    })));
+    await assertSucceeds(close('cs-4', ok()));
+  });
+
+  it('при закрытии остаток, день и автор открытия не переписываются', async () => {
+    await assertFails(close('cs-5', ok({ opening_amount: 0 })));
+    await assertFails(close('cs-5', ok({ day: '2020-01-01' })));
+    await assertFails(close('cs-5', ok({ opened_by: 'regA' })));
+    await assertFails(close('cs-5', ok({ anything: true })));
+  });
+
+  it('закрытая смена неизменна, повторно не закрывается', async () => {
+    await assertFails(close('cs-4', ok()));
+    await assertFails(close('cs-4', { difference_reason: 'дописать задним числом' }));
+  });
+
+  it('ожидаемый остаток может быть отрицательным — смену всё равно закрыть', async () => {
+    // Корректировка «−» больше остатка дала бы минус в формуле; запирать
+    // из-за этого смену значило бы оставить кассира без выхода.
+    await assertSucceeds(close('cs-6', ok({
+      difference_reason: 'Корректировка превысила остаток, разбирается',
+    }, { opening: 1000, counted: 0, expected: -50 })));
+  });
+
+  it('без права кассы смену не закрыть', async () => {
+    await assertFails(
+      updateDoc(doc(ctx('regA'), 'cash_shifts', 'cs-7'),
+        closeShiftPatch('regA', { opening: 1000, counted: 1000, expected: 1000 })),
+    );
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Внесения и корректировки (PLAN §2.6).
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Касса: внесения и корректировки', () => {
+  const adj = (uid, over = {}) => ({
+    clinic_id: CLINIC_A,
+    type: 'deposit',
+    amount: 1000,
+    method: 'cash',
+    reason: 'размен',
+    day: dayKey(),
+    created_by: uid,
+    created_at: serverTimestamp(),
+    ...inShiftA,
+    ...over,
+  });
+  const add = (uid, id, data) =>
+    setDoc(doc(ctx(uid), 'cash_adjustments', id), data);
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      await setDoc(doc(db, 'cash_shifts', 'adj-closed'), {
+        clinic_id: CLINIC_A, day: dayKey(-1), opening_amount: 0,
+        status: 'closed', opened_by: 'cashierA', counted_amount: 0,
+      });
+      await setDoc(doc(db, 'cash_shifts', 'adj-closed-b'), {
+        clinic_id: CLINIC_B, day: dayKey(-1), opening_amount: 0,
+        status: 'closed', opened_by: 'cashierB', counted_amount: 0,
+      });
+      await setDoc(doc(db, 'cash_shifts', 'adj-open-free'), {
+        clinic_id: CLINIC_A, day: dayKey(), opening_amount: 0,
+        status: 'open', opened_by: 'cashierA',
+      });
+    });
+  });
+
+  it('кассир вносит наличные в открытую смену', async () => {
+    await assertSucceeds(add('cashierA', 'adj-dep-1', adj('cashierA')));
+  });
+
+  it('внесение — только наличными, с причиной, в открытую смену', async () => {
+    await assertFails(add('cashierA', 'adj-dep-2', adj('cashierA', { method: 'card' })));
+    await assertFails(add('cashierA', 'adj-dep-3', adj('cashierA', { reason: '' })));
+    await assertFails(add('cashierA', 'adj-dep-4', adj('cashierA', {
+      register_id: null, shift_id: null,
+    })));
+    await assertFails(add('cashierA', 'adj-dep-5', adj('cashierA', { amount: 0 })));
+    await assertFails(add('cashierA', 'adj-dep-6', adj('cashierA', { amount: -500 })));
+  });
+
+  it('бухгалтер не вносит наличные (нет права кассы)', async () => {
+    await assertFails(add('accountantA', 'adj-dep-acc', adj('accountantA')));
+  });
+
+  it('корректировку делает cash.adjust с причиной от 10 символов', async () => {
+    const corr = (uid, over = {}) => adj(uid, {
+      type: 'correction_out', amount: 50,
+      reason: 'Пересчёт: ошибка в сдаче утром', ...over,
+    });
+    // Кассир — нет: тот, кто принимает деньги, свою недостачу не правит.
+    await assertFails(add('cashierA', 'adj-c-1', corr('cashierA')));
+    await assertFails(add('accountantA', 'adj-c-2', corr('accountantA', {
+      reason: 'ошибка',
+    })));
+    await assertSucceeds(add('accountantA', 'adj-c-3', corr('accountantA')));
+    await assertSucceeds(add('directorA', 'adj-c-4', corr('directorA', {
+      type: 'correction_in',
+    })));
+    // Неизвестный тип — нет.
+    await assertFails(add('accountantA', 'adj-c-5', corr('accountantA', {
+      type: 'gift',
+    })));
+  });
+
+  it('поправка ЗАКРЫТОЙ смены — target_shift_id без shift_id', async () => {
+    const fix = (over = {}) => adj('accountantA', {
+      type: 'correction_in', amount: 100,
+      reason: 'Найден неучтённый чек вчерашней смены', register_id: REG_A,
+      shift_id: null, target_shift_id: 'adj-closed', ...over,
+    });
+    await assertSucceeds(add('accountantA', 'adj-t-1', fix()));
+    // Заодно и в открытую смену — нет: сумма учлась бы дважды.
+    await assertFails(add('accountantA', 'adj-t-2', fix({ shift_id: SH_A })));
+    // Открытую смену «поправкой закрытой» — нет.
+    await assertFails(add('accountantA', 'adj-t-3', fix({
+      target_shift_id: 'adj-open-free',
+    })));
+    // Чужую клинику — нет.
+    await assertFails(add('accountantA', 'adj-t-4', fix({
+      target_shift_id: 'adj-closed-b',
+    })));
+  });
+
+  it('корректировка неизменна', async () => {
+    await assertFails(
+      updateDoc(doc(ctx('accountantA'), 'cash_adjustments', 'adj-c-3'), {
+        amount: 1,
+      }),
+    );
+    await assertFails(
+      deleteDoc(doc(ctx('root'), 'cash_adjustments', 'adj-c-3')),
+    );
+  });
+
+  it('чужая клиника корректировки не видит и не пишет', async () => {
+    await assertFails(getDoc(doc(ctx('cashierB'), 'cash_adjustments', 'adj-dep-1')));
+    await assertSucceeds(getDoc(doc(ctx('cashierA'), 'cash_adjustments', 'adj-dep-1')));
+    await assertFails(add('cashierB', 'adj-b', adj('cashierB', {
+      clinic_id: CLINIC_A,
+    })));
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Расходы и изъятия: суммы, смена и сторно (PLAN §2.6, §2.9).
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Касса: расходы, изъятия и сторно', () => {
+  const wd = (uid, over = {}) => ({
+    clinic_id: CLINIC_A,
+    amount: 1000,
+    reason: 'инкассация',
+    day: dayKey(),
+    created_by: uid,
+    created_at: serverTimestamp(),
+    ...inShiftA,
+    ...over,
+  });
+  const ex = (uid, over = {}) => ({
+    clinic_id: CLINIC_A,
+    amount: 700,
+    category: 'Хозтовары',
+    method: 'cash',
+    day: dayKey(),
+    created_by: uid,
+    created_at: serverTimestamp(),
+    ...inShiftA,
+    ...over,
+  });
+  const voidPatch = (uid, over = {}) => ({
+    voided: true,
+    void_reason: 'Расход проведён дважды по ошибке',
+    voided_by: uid,
+    voided_at: serverTimestamp(),
+    ...over,
+  });
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      await setDoc(doc(db, 'cash_expenses', 'ex-void'), {
+        clinic_id: CLINIC_A, amount: 700, category: 'Хозтовары', method: 'cash',
+        day: dayKey(), created_by: 'cashierA', shift_id: SH_A,
+      });
+      await setDoc(doc(db, 'cash_withdrawals', 'wd-void'), {
+        clinic_id: CLINIC_A, amount: 500, reason: 'инкассация',
+        day: dayKey(), created_by: 'cashierA', shift_id: SH_A,
+      });
+      await setDoc(doc(db, 'cash_expenses', 'ex-void-b'), {
+        clinic_id: CLINIC_B, amount: 700, category: 'Хозтовары', method: 'cash',
+        day: dayKey(), created_by: 'cashierB',
+      });
+    });
+  });
+
+  it('изъятие: сумма > 0, причина, открытая смена', async () => {
+    const put = (id, data) => setDoc(doc(ctx('cashierA'), 'cash_withdrawals', id), data);
+    // Отрицательное изъятие скрывало бы излишек.
+    await assertFails(put('wd-1', wd('cashierA', { amount: -100 })));
+    await assertFails(put('wd-2', wd('cashierA', { amount: '100' })));
+    await assertFails(put('wd-3', wd('cashierA', { reason: null })));
+    await assertFails(put('wd-4', wd('cashierA', { register_id: null, shift_id: null })));
+    await assertSucceeds(put('wd-5', wd('cashierA')));
+  });
+
+  it('изъятие при закрытой кассе — только cash.override с причиной', async () => {
+    await assertSucceeds(
+      setDoc(doc(ctx('adminA'), 'cash_withdrawals', 'wd-ov'), wd('adminA', {
+        shift_id: null, override_reason: 'Инкассация после закрытия кассы',
+      })),
+    );
+  });
+
+  it('расход: способ из перечня, сумма > 0, смена при ЛЮБОМ способе', async () => {
+    const put = (id, data) => setDoc(doc(ctx('cashierA'), 'cash_expenses', id), data);
+    await assertFails(put('ex-1', ex('cashierA', { method: 'barter' })));
+    await assertFails(put('ex-2', ex('cashierA', { amount: 0 })));
+    await assertFails(put('ex-3', ex('cashierA', { category: '' })));
+    // Безналичный расход тоже — только в смене.
+    await assertFails(put('ex-4', ex('cashierA', {
+      method: 'transfer', register_id: null, shift_id: null,
+    })));
+    await assertSucceeds(put('ex-5', ex('cashierA', { method: 'transfer' })));
+    // Запись не рождается погашенной.
+    await assertFails(put('ex-6', ex('cashierA', { voided: true })));
+  });
+
+  it('сторно расхода: cash.adjust, один раз, с причиной, от своего имени', async () => {
+    const ref = (uid) => doc(ctx(uid), 'cash_expenses', 'ex-void');
+    // Кассир сам свой расход не гасит.
+    await assertFails(updateDoc(ref('cashierA'), voidPatch('cashierA')));
+    await assertFails(updateDoc(ref('accountantA'), voidPatch('accountantA', {
+      void_reason: 'ошибка',
+    })));
+    await assertFails(updateDoc(ref('accountantA'), voidPatch('directorA')));
+    // Гашение без отметки «кто/когда» — нет: все четыре поля вместе.
+    await assertFails(updateDoc(ref('accountantA'), {
+      voided: true, void_reason: 'Расход проведён дважды по ошибке',
+    }));
+    // Под видом сторно сумму не поправить.
+    await assertFails(updateDoc(ref('accountantA'), voidPatch('accountantA', {
+      amount: 1,
+    })));
+    await assertSucceeds(updateDoc(ref('accountantA'), voidPatch('accountantA')));
+    // Погашенное заморожено: ни второго гашения, ни правки.
+    await assertFails(updateDoc(ref('directorA'), voidPatch('directorA')));
+    await assertFails(updateDoc(ref('directorA'), { amount: 1 }));
+  });
+
+  it('сторно изъятия — директором; чужой клиники — никем', async () => {
+    await assertSucceeds(
+      updateDoc(doc(ctx('directorA'), 'cash_withdrawals', 'wd-void'),
+        voidPatch('directorA')),
+    );
+    await assertFails(
+      updateDoc(doc(ctx('directorA'), 'cash_expenses', 'ex-void-b'),
+        voidPatch('directorA')),
+    );
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Фискальные смены ККМ (PLAN §2.4).
+// ─────────────────────────────────────────────────────────────────────────────
+describe('ККМ: фискальные смены', () => {
+  const kkm = (uid, over = {}) => ({
+    clinic_id: CLINIC_A,
+    register_id: REG_A,
+    status: 'open',
+    opened_by: uid,
+    opened_at: serverTimestamp(),
+    ...over,
+  });
+  const closePatch = (uid, over = {}) => ({
+    status: 'closed',
+    closed_by: uid,
+    closed_at: serverTimestamp(),
+    z_number: 'Z-0042',
+    z_totals: { cash: 15000, card: 8000, refunds: 500 },
+    ...over,
+  });
+  // Открытие и закрытие фискальной смены — пакетом с замком kkm_locks/{касса}
+  // (S11): одна открытая фискальная смена на кассу держится сервером.
+  const lockA = (uid, sid) => ({
+    clinic_id: CLINIC_A, open_kkm_shift_id: sid,
+    updated_by: uid, updated_at: serverTimestamp(),
+  });
+  const openKkm = (uid, id, data = kkm(uid), lock = lockA(uid, id)) => {
+    const db = ctx(uid);
+    const b = writeBatch(db);
+    b.set(doc(db, 'kkm_shifts', id), data);
+    if (lock) b.set(doc(db, 'kkm_locks', data.register_id), lock);
+    return b.commit();
+  };
+  const closeKkm = (uid, id, patch, release = true) => {
+    const db = ctx(uid);
+    const b = writeBatch(db);
+    b.update(doc(db, 'kkm_shifts', id), patch);
+    if (release) b.set(doc(db, 'kkm_locks', REG_A), lockA(uid, null));
+    return b.commit();
+  };
+
+  it('кассир открывает фискальную смену; регистратор — нет', async () => {
+    // Регистратор — первым, пока замок свободен: отказ из-за права, а не
+    // из-за занятого замка.
+    await assertFails(openKkm('regA', 'kkm-reg'));
+    await assertFails(
+      openKkm('cashierA', 'kkm-bad', kkm('cashierA', { status: 'closed' })),
+    );
+    await assertSucceeds(openKkm('cashierA', 'kkm-1'));
+  });
+
+  it('закрытие — один раз, с номером Z-отчёта и итогами', async () => {
+    const ref = (uid) => doc(ctx(uid), 'kkm_shifts', 'kkm-1');
+    await assertFails(closeKkm('cashierA', 'kkm-1', closePatch('cashierA', { z_number: '' })));
+    await assertFails(closeKkm('cashierA', 'kkm-1', closePatch('cashierA', {
+      z_totals: { cash: -1, card: 0, refunds: 0 },
+    })));
+    await assertFails(closeKkm('cashierA', 'kkm-1', closePatch('cashierA', {
+      z_totals: { cash: 1, card: 0 },
+    })));
+    await assertFails(closeKkm('cashierA', 'kkm-1', closePatch('regA')));
+    await assertSucceeds(closeKkm('cashierA', 'kkm-1', closePatch('cashierA')));
+    // Неизменна после закрытия.
+    await assertFails(updateDoc(ref('cashierA'), { z_number: 'Z-0043' }));
+    await assertFails(updateDoc(ref('directorA'), { note: 'исправление' }));
+    await assertFails(deleteDoc(doc(ctx('root'), 'kkm_shifts', 'kkm-1')));
+  });
+
+  it('бухгалтер ведёт ККМ и привязывает чеки к платежам', async () => {
+    await assertSucceeds(openKkm('accountantA', 'kkm-acc'));
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      await setDoc(doc(c.firestore(), 'payments', 'kkm-pay'), {
+        clinic_id: CLINIC_A, status: 'paid', total: 300, items: [],
+        method: 'cash', day: dayKey(), created_by: 'cashierA',
+      });
+    });
+    await assertSucceeds(
+      updateDoc(doc(ctx('accountantA'), 'payments', 'kkm-pay'), {
+        fiscal_number: 'ККМ-500', fiscal_attached_by: 'accountantA',
+      }),
+    );
+  });
+
+  it('фискальная смена независима от внутренней', async () => {
+    // Внутреннюю смену закрывают, не закрывая ККМ (и наоборот): ради этого
+    // их и развели. kkm-acc остаётся открытой.
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      await setDoc(doc(c.firestore(), 'cash_shifts', 'kkm-internal'), {
+        clinic_id: CLINIC_A, day: dayKey(), opening_amount: 0,
+        status: 'open', opened_by: 'cashierA',
+      });
+    });
+    await assertSucceeds(
+      updateDoc(doc(ctx('cashierA'), 'cash_shifts', 'kkm-internal'),
+        closeShiftPatch('cashierA', { opening: 0, counted: 0, expected: 0 }, {
+          report: {
+            ...shiftReport({ opening: 0, counted: 0, expected: 0 }),
+            fiscal: { gap_count: 2, gap_ids: ['p1', 'p2'] },
+          },
+        })),
+    );
+  });
+
+  it('чужая клиника ККМ не видит', async () => {
+    await assertFails(getDoc(doc(ctx('cashierB'), 'kkm_shifts', 'kkm-1')));
+    await assertSucceeds(getDoc(doc(ctx('directorA'), 'kkm_shifts', 'kkm-1')));
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Платный приём при закрытой кассе (PLAN §2.9).
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Приём: платная запись только при открытой кассе', () => {
+  const visit = (uid, over = {}) => ({
+    clinic_id: CLINIC_A,
+    mrn: '00077',
+    patient_name: 'Новиков Н.',
+    birth_year: 1975,
+    service_id: 'svc-fib',
+    service_name: 'Фиброскан',
+    service_price: 2500,
+    status: 'awaiting_payment',
+    queue_number: 1,
+    day: dayKey(),
+    created_by: uid,
+    created_at: serverTimestamp(),
+    ...over,
+  });
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      await setDoc(doc(c.firestore(), 'cash_registers', `${CLINIC_A}__empty`), {
+        clinic_id: CLINIC_A, name: 'Закрытая касса', open_shift_id: null,
+      });
+    });
+  });
+
+  it('при открытой кассе регистратор записывает платного пациента', async () => {
+    await assertSucceeds(
+      setDoc(doc(ctx('regA'), 'visits', 'vc-1'),
+        visit('regA', { register_id: REG_A })),
+    );
+  });
+
+  it('без кассы (или при закрытой) — отказ', async () => {
+    await assertFails(setDoc(doc(ctx('regA'), 'visits', 'vc-2'), visit('regA')));
+    await assertFails(
+      setDoc(doc(ctx('regA'), 'visits', 'vc-3'),
+        visit('regA', { register_id: `${CLINIC_A}__empty` })),
+    );
+    // Касса чужой клиники открытость не подтверждает.
+    await assertFails(
+      setDoc(doc(ctx('regA'), 'visits', 'vc-4'),
+        visit('regA', { register_id: REG_B })),
+    );
+  });
+
+  it('cash.override записывает платного при закрытой кассе — только с причиной', async () => {
+    // РАНЬШЕ здесь стоял assertSucceeds исключения БЕЗ причины: ветка
+    // cash.override у приёма причину не требовала, и след оставался только
+    // в журнале, который пишется по возможности. Теперь — как у денег
+    // (overrideOk): причина от 10 символов (без пробелов по краям).
+    await assertFails(setDoc(doc(ctx('adminA'), 'visits', 'vc-5'), visit('adminA')));
+    await assertFails(setDoc(doc(ctx('adminA'), 'visits', 'vc-5'),
+      visit('adminA', { override_reason: '   коротко   ' })));
+    // Без права cash.override причина не помогает.
+    await assertFails(setDoc(doc(ctx('regA'), 'visits', 'vc-5r'),
+      visit('regA', { override_reason: 'Касса закрыта, пациент из района' })));
+    await assertSucceeds(setDoc(doc(ctx('adminA'), 'visits', 'vc-5'),
+      visit('adminA', { override_reason: 'Касса закрыта, пациент из района' })));
+  });
+
+  it('приём без услуги — без цены и без кассы, бесплатная услуга — тоже', async () => {
+    // РАНЬШЕ здесь проходил vc-6 — УСЛУГА прайса (svc-fib) с ценой null при
+    // закрытой кассе: отсутствием цены обходили запрет платной записи.
+    // Клиент услугу без цены не записывает («Не удалось определить
+    // услугу»), поэтому названная услуга обязана нести цену.
+    await assertFails(
+      setDoc(doc(ctx('regA'), 'visits', 'vc-6'),
+        visit('regA', { service_price: null })),
+    );
+    // Своя услуга (название без id прайса) — то же самое.
+    const custom = visit('regA', { service_price: null });
+    delete custom.service_id;
+    await assertFails(setDoc(doc(ctx('regA'), 'visits', 'vc-6n'), custom));
+    // Приём без услуги — как раньше: без цены, без кассы.
+    const free = visit('regA');
+    delete free.service_id;
+    delete free.service_name;
+    delete free.service_price;
+    await assertSucceeds(setDoc(doc(ctx('regA'), 'visits', 'vc-6f'), free));
+    await assertSucceeds(
+      setDoc(doc(ctx('regA'), 'visits', 'vc-6z'),
+        { ...free, service_price: null }),
+    );
+    // Бесплатная услуга (цена 0) — не платная запись, касса не нужна.
+    await assertSucceeds(
+      setDoc(doc(ctx('regA'), 'visits', 'vc-7'), visit('regA', { service_price: 0 })),
+    );
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Касса закрыта — медицинская работа идёт.
+//
+// Проверка кассы стоит ТОЛЬКО в денежных коллекциях, а не в isActive():
+// урок «оплаты платформы» — проверка в основании прав закрывает всё сразу, и
+// закрытая касса остановила бы приём врача, анализы и карты.
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Касса закрыта — ЭМК и анализы пишутся', () => {
+  const E = 'clinic-e';
+  const STAFF_E = {
+    doctorE: {
+      clinic_id: E, role: 'Врач',
+      permissions: [
+        'patients.read', 'patients.update', 'analyses.read', 'fibroscan.read',
+        'fibroscan.write', 'visits.read', 'orders.read', 'orders.write',
+        'encounters.read', 'encounters.write',
+      ],
+    },
+    labE: {
+      clinic_id: E, role: 'Лаборант',
+      permissions: ['analyses.read', 'analyses.write', 'patients.read'],
+    },
+    regE: {
+      clinic_id: E, role: 'Регистратор',
+      permissions: [
+        'patients.read', 'patients.create', 'patients.update', 'visits.create',
+        'visits.read', 'visits.update',
+      ],
+    },
+    cashierE: {
+      clinic_id: E, role: 'Кассир',
+      permissions: ['payments.read', 'payments.create', 'visits.read', 'visits.update'],
+    },
+  };
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      for (const [uid, data] of Object.entries(STAFF_E)) {
+        await setDoc(doc(db, 'staff', uid), data);
+      }
+      await setDoc(doc(db, 'cash_shifts', 'e-sh-0'), {
+        clinic_id: E, register_id: `${E}__main`, day: dayKey(-1),
+        opening_amount: 0, status: 'closed', opened_by: 'cashierE',
+        counted_amount: 0,
+      });
+      // Касса закрыта: замок пуст.
+      await setDoc(doc(db, 'cash_registers', `${E}__main`), {
+        clinic_id: E, name: 'Основная касса', open_shift_id: null,
+        last_counted: 0, last_closed_shift_id: 'e-sh-0',
+      });
+      await setDoc(doc(db, 'patients', 'e-pat'), {
+        clinic_id: E, last_name: 'Пациентов',
+      });
+      await setDoc(doc(db, 'encounters', 'e-enc'), {
+        clinic_id: E, status: 'draft', patient_id: 'e-pat', day: dayKey(),
+        created_by: 'doctorE',
+      });
+      await setDoc(doc(db, 'visits', 'e-vis-paid'), {
+        clinic_id: E, mrn: '1', patient_name: 'Пациентов', status: 'paid',
+        queue_number: 1, day: dayKey(), created_by: 'regE',
+      });
+    });
+  });
+
+  it('фикстура честная: касса действительно закрыта — денег не принять', async () => {
+    await assertFails(
+      setDoc(doc(ctx('cashierE'), 'payments', 'e-pay'), {
+        clinic_id: E, patient_name: 'Пациентов', items: [], total: 500,
+        method: 'cash', status: 'paid', day: dayKey(), created_by: 'cashierE',
+        created_at: serverTimestamp(), register_id: `${E}__main`,
+        shift_id: 'e-sh-0',
+      }),
+    );
+  });
+
+  it('врач ведёт ЭМК: создаёт, правит и подписывает приём', async () => {
+    await assertSucceeds(
+      setDoc(doc(ctx('doctorE'), 'encounters', 'e-enc-new'), {
+        clinic_id: E, status: 'draft', patient_id: 'e-pat', day: dayKey(),
+        created_by: 'doctorE',
+      }),
+    );
+    await assertSucceeds(
+      updateDoc(doc(ctx('doctorE'), 'encounters', 'e-enc'), {
+        status: 'signed', signed_by: 'doctorE', signed_by_name: 'Врач Е.',
+      }),
+    );
+  });
+
+  it('лаборант вносит анализ, врач — фиброскан и назначение', async () => {
+    await assertSucceeds(
+      setDoc(doc(ctx('labE'), 'analyses', 'e-an'), {
+        clinic_id: E, patient_id: 'e-pat', analysis_type_name: 'АЛТ', value: 42,
+      }),
+    );
+    await assertSucceeds(
+      setDoc(doc(ctx('doctorE'), 'fibroscan', 'e-fib'), {
+        clinic_id: E, patient_id: 'e-pat', lsm_kpa: 6.2,
+      }),
+    );
+    await assertSucceeds(
+      setDoc(doc(ctx('doctorE'), 'orders', 'e-ord'), {
+        clinic_id: E, status: 'ordered', patient_id: 'e-pat', day: dayKey(),
+        analysis_type_name: 'АСТ',
+      }),
+    );
+  });
+
+  it('регистратура ведёт карты и записывает на бесплатный приём', async () => {
+    await assertSucceeds(
+      updateDoc(doc(ctx('regE'), 'patients', 'e-pat'), { phone: '+996555000111' }),
+    );
+    await assertSucceeds(
+      setDoc(doc(ctx('regE'), 'visits', 'e-vis-free'), {
+        clinic_id: E, mrn: '1', patient_name: 'Пациентов', status: 'awaiting_payment',
+        queue_number: 2, day: dayKey(), created_by: 'regE',
+      }),
+    );
+  });
+
+  it('оплаченная услуга завершается и при закрытой кассе', async () => {
+    // paid → done: деньги уже приняты, завершение — не денежное действие.
+    await assertSucceeds(
+      updateDoc(doc(ctx('cashierE'), 'visits', 'e-vis-paid'), { status: 'done' }),
     );
   });
 });
@@ -3287,10 +5437,15 @@ const ROLE_DIRECTOR = [
   'fibroscan.read', 'inventory.read', 'payments.read', 'services.read',
   'audit.read', 'followup.view', 'orders.read', 'encounters.read',
   'reports.view', 'attachments.read',
+  'finance.view', 'finance.export', 'cash.adjust', 'cash.override',
+  'payroll.manage', 'kkm.manage',
+  // Решение владельца D-1 (role_catalog.dart): владелец ведёт и кассу.
+  'payments.create', 'payments.refund', 'payments.discount',
 ];
 const ROLE_CASHIER = [
   'payments.read', 'payments.create', 'payments.refund', 'services.read',
   'patients.read', 'visits.read', 'visits.update', 'orders.read',
+  'kkm.manage',
 ];
 const ROLE_RECEPTION = [
   'patients.read', 'patients.create', 'patients.update', 'visits.create',
@@ -3300,6 +5455,19 @@ const ROLE_RECEPTION = [
   'payments.discount', 'services.read', 'services.manage', 'audit.read',
   'followup.view', 'orders.read', 'orders.write', 'encounters.read',
   'reports.view', 'attachments.read', 'attachments.write', 'catalog.manage',
+  'kkm.manage',
+];
+const ROLE_ADMINISTRATOR = [
+  'patients.read', 'patients.create', 'patients.update', 'visits.create',
+  'visits.read', 'visits.update', 'services.read', 'orders.read',
+  'orders.write', 'attachments.read', 'attachments.write', 'payments.read',
+  'payments.create', 'payments.refund', 'payments.discount', 'cash.override',
+  'kkm.manage', 'reports.view',
+];
+const ROLE_ACCOUNTANT = [
+  'finance.view', 'finance.export', 'reports.view', 'audit.read',
+  'payments.read', 'services.read', 'visits.read', 'inventory.read',
+  'cash.adjust', 'payroll.manage', 'kkm.manage',
 ];
 
 const GT_CLINICS = {
@@ -3434,7 +5602,22 @@ const GT_STAFF = {
   gt_dir_v1paid: {
     clinic_id: 'gt-v1paid', role: 'Директор', permissions: ROLE_DIRECTOR,
   },
+  gt_rec_v1paid: {
+    clinic_id: 'gt-v1paid', role: 'Ресепшен', permissions: ROLE_RECEPTION,
+  },
+  gt_adm_v1paid: {
+    clinic_id: 'gt-v1paid', role: 'Администратор', permissions: ROLE_ADMINISTRATOR,
+  },
+  gt_acc_v1paid: {
+    clinic_id: 'gt-v1paid', role: 'Главный бухгалтер', permissions: ROLE_ACCOUNTANT,
+  },
 };
+
+// Касса каждой GT-клиники с открытой сменой: без неё денежные документы
+// отклонялись бы из-за смены, а не из-за модуля, который проверяет тест.
+const gtReg = (clinic) => `${clinic}__main`;
+const gtShift = (clinic) => `${clinic}-sh`;
+const gtInShift = (clinic) => ({ register_id: gtReg(clinic), shift_id: gtShift(clinic) });
 
 const GT_FROM = '2026-08-01';
 const GT_TO = '2026-08-31';
@@ -3535,8 +5718,62 @@ describe('Продажа платформы: модули, приостанов�
       await setDoc(doc(db, 'specialists', 'gt_spec_late_dis'), spec('gt-late', true));
       await setDoc(doc(db, 'specialists', 'gt_spec_off'), spec('gt-off'));
       await setDoc(doc(db, 'specialists', 'gt_spec_paid'), spec('gt-paid'));
-      // Пределы правил на дорогом документе клиники.
-      await setDoc(doc(db, 'visits', 'vis-gt-v1paid'), gtVisit('gt-v1paid'));
+      for (const c2 of ['gt-paid', 'gt-v1', 'gt-deps', 'gt-v1nocash', 'gt-v1paid',
+        'gt-lite']) {
+        await setDoc(doc(db, 'cash_shifts', gtShift(c2)), {
+          clinic_id: c2, register_id: gtReg(c2), day: dayKey(),
+          opening_amount: 0, status: 'open', opened_by: 'x',
+        });
+        await setDoc(doc(db, 'cash_registers', gtReg(c2)), {
+          clinic_id: c2, name: 'Основная касса', open_shift_id: gtShift(c2),
+          last_counted: null, last_closed_shift_id: null,
+        });
+      }
+      // Пределы правил на дорогом документе клиники. Приём — с ценой: сверка
+      // платежа с ценой приёма (paysBack) — самый длинный вариант пути.
+      await setDoc(doc(db, 'visits', 'vis-gt-v1paid'),
+        { ...gtVisit('gt-v1paid'), service_price: 1000 });
+      await setDoc(doc(db, 'visits', 'vis2-gt-v1paid'),
+        { ...gtVisit('gt-v1paid'), service_price: 1000 });
+      // Платёж для частичного возврата и смена отдельной кассы — для
+      // закрытия пакетом с замком.
+      await setDoc(doc(db, 'payments', 'pay-gt-v1paid'), {
+        clinic_id: 'gt-v1paid', patient_name: 'Петров', total: 3000,
+        items: [{ service: 'Курс', price: 3000, qty: 1 }], method: 'mixed',
+        splits: { cash: 1000, card: 2000 }, status: 'paid', day: dayKey(),
+        created_by: 'gt_rec_v1paid', ...gtInShift('gt-v1paid'),
+      });
+      await setDoc(doc(db, 'cash_shifts', 'gt-v1paid-close'), {
+        clinic_id: 'gt-v1paid', register_id: 'gt-v1paid__close', day: dayKey(),
+        opening_amount: 500, status: 'open', opened_by: 'gt_rec_v1paid',
+      });
+      await setDoc(doc(db, 'cash_registers', 'gt-v1paid__close'), {
+        clinic_id: 'gt-v1paid', name: 'Касса 2', open_shift_id: 'gt-v1paid-close',
+        last_counted: 500, last_closed_shift_id: 'x',
+      });
+      await setDoc(doc(db, 'invoices', 'inv-gt-v1paid'), {
+        clinic_id: 'gt-v1paid', status: 'open', total: 900, items: [],
+        day: dayKey(), created_by: 'x',
+      });
+      // Счёт, оплаченный смешанным платежом, — для возврата по счёту
+      // пакетом из трёх документов (возврат + платёж + счёт).
+      await setDoc(doc(db, 'invoices', 'inv2-gt-v1paid'), {
+        clinic_id: 'gt-v1paid', status: 'paid', total: 3000, items: [],
+        day: dayKey(), created_by: 'x', paid_amount: 3000,
+        settle_payment_id: 'pay-inv2-gt-v1paid',
+      });
+      await setDoc(doc(db, 'payments', 'pay-inv2-gt-v1paid'), {
+        clinic_id: 'gt-v1paid', patient_name: 'Петров', total: 3000,
+        invoice_id: 'inv2-gt-v1paid',
+        items: [{ service: 'Оплата долга', price: 3000, qty: 1 }],
+        method: 'mixed', splits: { cash: 1000, card: 1500, transfer: 500 },
+        status: 'paid', day: dayKey(), created_by: 'gt_rec_v1paid',
+        ...gtInShift('gt-v1paid'),
+      });
+      await setDoc(doc(db, 'payroll_runs', 'gt-v1paid__gt_rec_v1paid__2026-08-01_2026-08-31'), {
+        clinic_id: 'gt-v1paid', performer_id: 'gt_rec_v1paid', from_iso: GT_FROM,
+        to_iso: GT_TO, percent: 10, amount: 5000, created_by: 'gt_dir_v1paid',
+      });
       await setDoc(doc(db, 'payroll_runs', gtRunId('gt-v1paid')), {
         clinic_id: 'gt-v1paid',
         performer_id: 'gt_doc_v1paid',
@@ -3639,11 +5876,33 @@ describe('Продажа платформы: модули, приостанов�
           status: 'done',
         }),
       );
-      await assertSucceeds(
+      // «Оплачен» и с кассой — только платежом этого приёма. Раньше здесь
+      // регистратор отмечал «оплачен» одной правкой статуса — без денег.
+      await assertFails(
         updateDoc(doc(ctx('gt_reg_paid'), 'visits', 'vis4-gt-paid'), {
           status: 'paid',
         }),
       );
+      await assertSucceeds(
+        payVisitBatch('gt_rec_paid', 'vis4-gt-paid', 'pay-vis4-gt-paid', {
+          clinic_id: 'gt-paid', patient_name: 'Петров', mrn: '77',
+          visit_id: 'vis4-gt-paid', items: [{ service: 'Приём', price: 900, qty: 1 }],
+          total: 900, method: 'cash', status: 'paid', day: dayKey(),
+          created_by: 'gt_rec_paid', created_at: serverTimestamp(),
+          ...gtInShift('gt-paid'),
+        }),
+      );
+    });
+
+    it('платный приём у клиники без кассы заводится без смены', async () => {
+      const visit = (clinic, uid, id) => setDoc(doc(ctx(uid), 'visits', id), {
+        clinic_id: clinic, mrn: '88', patient_name: 'Платный', status: 'awaiting_payment',
+        service_price: 1500, day: dayKey(), queue_number: 9, created_by: uid,
+      });
+      // Клиника без «Кассы» — как раньше: оплаты здесь нет вовсе.
+      await assertSucceeds(visit('gt-nocash', 'gt_reg_nocash', 'vis-price-nocash'));
+      // Зеркало: с «Кассой» платный приём без открытой кассы — нет.
+      await assertFails(visit('gt-paid', 'gt_reg_paid', 'vis-price-paid'));
     });
 
     it('выплата процента — функция модуля «Выработка»', async () => {
@@ -3656,20 +5915,25 @@ describe('Продажа платформы: модули, приостанов�
         payroll_run_id: gtRunId(clinic),
         created_by: uid,
         created_at: serverTimestamp(),
+        ...gtInShift(clinic),
       });
+      // Выплата — расход и отметка начисления одним пакетом.
+      const payoutBatch = (clinic, uid, expId) => {
+        const db = ctx(uid);
+        const b = writeBatch(db);
+        b.set(doc(db, 'cash_expenses', expId), payout(clinic, uid));
+        b.update(doc(db, 'payroll_runs', gtRunId(clinic)), {
+          paid_at: serverTimestamp(), paid_by: uid,
+        });
+        return b.commit();
+      };
       // Без модуля ветка payrollPayout не открывает кассу держателю
-      // dashboard.view, хотя касса в этой клинике включена.
-      await assertFails(
-        setDoc(doc(ctx('gt_dir_lite'), 'cash_expenses', 'ex-gt-lite'),
-          payout('gt-lite', 'gt_dir_lite')),
-      );
+      // payroll.manage, хотя касса в этой клинике включена.
+      await assertFails(payoutBatch('gt-lite', 'gt_dir_lite', payoutId(gtRunId('gt-lite'))));
       await assertFails(
         getDoc(doc(ctx('gt_dir_lite'), 'payroll_runs', gtRunId('gt-lite'))),
       );
-      await assertSucceeds(
-        setDoc(doc(ctx('gt_dir_paid'), 'cash_expenses', 'ex-gt-paid'),
-          payout('gt-paid', 'gt_dir_paid')),
-      );
+      await assertSucceeds(payoutBatch('gt-paid', 'gt_dir_paid', payoutId(gtRunId('gt-paid'))));
       await assertSucceeds(
         getDoc(doc(ctx('gt_dir_paid'), 'payroll_runs', gtRunId('gt-paid'))),
       );
@@ -3761,9 +6025,11 @@ describe('Продажа платформы: модули, приостанов�
   // «Не работают: Долги (нет «Касса»)», а прямой запрос кассира выставлял
   // счета и читал начисления зарплаты.
   describe('Зависимости модулей', () => {
+    // Касса открыта у каждой из этих клиник (см. gtInShift): отказ ниже —
+    // из-за зависимостей модулей, а не из-за смены.
     const invoice = (clinic, uid) => ({
       clinic_id: clinic, status: 'open', total: 1200, items: [], day: dayKey(),
-      created_by: uid,
+      created_by: uid, created_at: serverTimestamp(), ...gtInShift(clinic),
     });
 
     it('фикстура рабочая: включённое в клинике без источников работает', async () => {
@@ -4263,22 +6529,147 @@ describe('Продажа платформы: модули, приостанов�
     // однажды перевела его за предел (сотрудник со всеми правами получал
     // отказ), а тесты выше ходят по документам версии 2, где дешевле.
     // Здесь — документ, как у действующих клиник в проде.
-    it('оплата приёма и выплата процента у клиники со старым списком модулей', async () => {
+    //
+    // Теперь оплата приёма — пакет: платёж (права, модуль, скидка, замок
+    // кассы, смена, ссылка на приём) и приём (маршрут, права, модуль,
+    // платёж через getAfter). Каждый документ пакета считается отдельно, но
+    // оба пути — самые тяжёлые в файле правил.
+    // День −1 при смене, открытой сегодня, — самый длинный вариант сверки
+    // дня со сменой (dayFromShift строит даты только на границе суток).
+    it('оплата приёма пакетом у клиники со старым списком модулей', async () => {
       await assertSucceeds(
-        updateDoc(doc(ctx('gt_reg_v1paid'), 'visits', 'vis-gt-v1paid'), {
-          status: 'paid',
+        payVisitBatch('gt_rec_v1paid', 'vis-gt-v1paid', 'pay-vis-gt-v1paid', {
+          clinic_id: 'gt-v1paid', patient_name: 'Петров', mrn: '77',
+          visit_id: 'vis-gt-v1paid',
+          items: [{ service: 'Приём', price: 1000, qty: 1 }],
+          total: 900, gross_total: 1000, discount_reason: 'пенсионеру',
+          method: 'mixed', splits: { cash: 400, card: 500 },
+          cash_amount: 400, card_amount: 500, transfer_amount: 0,
+          status: 'paid', day: dayKey(-1), created_by: 'gt_rec_v1paid',
+          created_at: serverTimestamp(), ...gtInShift('gt-v1paid'),
         }),
       );
+    });
+
+    it('оплата приёма исключением «без смены» со скидкой — самый длинный путь платежа', async () => {
+      // Скидка (второе право), исключение (третье право), смешанная
+      // разбивка, ссылка на приём — всё сразу.
       await assertSucceeds(
-        setDoc(doc(ctx('gt_dir_v1paid'), 'cash_expenses', 'ex-gt-v1paid'), {
-          clinic_id: 'gt-v1paid',
-          amount: 7000,
-          category: 'Зарплата (процент)',
-          method: 'cash',
-          day: dayKey(-3),
-          payroll_run_id: gtRunId('gt-v1paid'),
-          created_by: 'gt_dir_v1paid',
-          created_at: serverTimestamp(),
+        payVisitBatch('gt_adm_v1paid', 'vis2-gt-v1paid', 'pay-vis2-gt-v1paid', {
+          clinic_id: 'gt-v1paid', patient_name: 'Петров', mrn: '77',
+          visit_id: 'vis2-gt-v1paid',
+          items: [{ service: 'Приём', price: 1000, qty: 1 }],
+          total: 900, gross_total: 1000, discount_reason: 'пенсионеру',
+          method: 'mixed', splits: { cash: 400, card: 300, transfer: 200 },
+          cash_amount: 400, card_amount: 300, transfer_amount: 200,
+          status: 'paid', day: dayKey(-3), created_by: 'gt_adm_v1paid',
+          created_at: serverTimestamp(), register_id: gtReg('gt-v1paid'),
+          override_reason: 'Касса закрыта на пересчёт, пациент уходит',
+        }),
+      );
+    });
+
+    it('выплата процента пакетом у клиники со старым списком модулей', async () => {
+      const db = ctx('gt_dir_v1paid');
+      const b = writeBatch(db);
+      b.set(doc(db, 'cash_expenses', payoutId(gtRunId('gt-v1paid'))), {
+        clinic_id: 'gt-v1paid',
+        amount: 7000,
+        category: 'Зарплата (процент)',
+        method: 'cash',
+        day: dayKey(-1),
+        payroll_run_id: gtRunId('gt-v1paid'),
+        created_by: 'gt_dir_v1paid',
+        created_at: serverTimestamp(),
+        ...gtInShift('gt-v1paid'),
+      });
+      b.update(doc(db, 'payroll_runs', gtRunId('gt-v1paid')), {
+        paid_at: serverTimestamp(), paid_by: 'gt_dir_v1paid',
+      });
+      await assertSucceeds(b.commit());
+    });
+
+    it('частичный возврат смешанного чека пакетом', async () => {
+      await assertSucceeds(
+        refundBatch('gt_rec_v1paid', 'pay-gt-v1paid', 'rf-gt-v1paid', {
+          clinic_id: 'gt-v1paid', payment_id: 'pay-gt-v1paid', amount: 1500,
+          cash_amount: 500, card_amount: 1000, transfer_amount: 0,
+          reason: 'Часть курса не оказана', refund_day: dayKey(-1),
+          created_by: 'gt_rec_v1paid', created_at: serverTimestamp(),
+          ...gtInShift('gt-v1paid'),
+        }, {
+          refunded_amount: 1500, last_refund_id: 'rf-gt-v1paid',
+          refunded_by: 'gt_rec_v1paid', refunded_at: serverTimestamp(),
+        }),
+      );
+    });
+
+    // Самый длинный путь возврата: смешанный чек по СЧЁТУ — три документа
+    // (возврат, платёж, счёт с переоткрытием), три части по способам, день
+    // на границе суток. Обращения к документам у пакета тоже ограничены.
+    it('возврат по счёту: возврат + платёж + переоткрытие счёта одним пакетом', async () => {
+      const db = ctx('gt_rec_v1paid');
+      const b = writeBatch(db);
+      b.set(doc(db, 'payment_refunds', 'rf-inv2-gt-v1paid'), {
+        clinic_id: 'gt-v1paid', payment_id: 'pay-inv2-gt-v1paid',
+        invoice_id: 'inv2-gt-v1paid', amount: 600,
+        cash_amount: 300, card_amount: 200, transfer_amount: 100,
+        reason: 'Часть курса не оказана', refund_day: dayKey(-1),
+        created_by: 'gt_rec_v1paid', created_at: serverTimestamp(),
+        ...gtInShift('gt-v1paid'),
+      });
+      b.update(doc(db, 'payments', 'pay-inv2-gt-v1paid'), {
+        refunded_amount: 600, last_refund_id: 'rf-inv2-gt-v1paid',
+        refunded_cash: 300, refunded_card: 200, refunded_transfer: 100,
+        refunded_by: 'gt_rec_v1paid', refunded_at: serverTimestamp(),
+        updated_by: 'gt_rec_v1paid', updated_at: serverTimestamp(),
+      });
+      b.update(doc(db, 'invoices', 'inv2-gt-v1paid'), {
+        paid_amount: 2400, last_refund_id: 'rf-inv2-gt-v1paid',
+        status: 'open', settle_payment_id: null,
+      });
+      await assertSucceeds(b.commit());
+    });
+
+    it('закрытие смены со снимком и освобождением замка', async () => {
+      const db = ctx('gt_rec_v1paid');
+      const b = writeBatch(db);
+      b.update(doc(db, 'cash_shifts', 'gt-v1paid-close'),
+        closeShiftPatch('gt_rec_v1paid', { opening: 500, counted: 480, expected: 500 }, {
+          difference_reason: 'Недостача 20 сом, сдача выдана с ошибкой',
+        }));
+      b.update(doc(db, 'cash_registers', 'gt-v1paid__close'), {
+        open_shift_id: null, last_counted: 480,
+        last_closed_shift_id: 'gt-v1paid-close',
+        updated_by: 'gt_rec_v1paid', updated_at: serverTimestamp(),
+      });
+      await assertSucceeds(b.commit());
+    });
+
+    it('погашение счёта пакетом и корректировка бухгалтером', async () => {
+      const db = ctx('gt_rec_v1paid');
+      const b = writeBatch(db);
+      // Счёт старше поля paid_amount (до миграции): правила считают от нуля.
+      b.set(doc(db, 'payments', 'pay-inv-gt-v1paid'), {
+        clinic_id: 'gt-v1paid', patient_name: 'Петров',
+        invoice_id: 'inv-gt-v1paid',
+        items: [{ service: 'Оплата долга', price: 900, qty: 1 }], total: 900,
+        method: 'card', status: 'paid', day: dayKey(-1),
+        created_by: 'gt_rec_v1paid', created_at: serverTimestamp(),
+        ...gtInShift('gt-v1paid'),
+      });
+      b.update(doc(db, 'invoices', 'inv-gt-v1paid'), {
+        paid_amount: 900, last_payment_id: 'pay-inv-gt-v1paid',
+        status: 'paid', settle_payment_id: 'pay-inv-gt-v1paid',
+        settled_by: 'gt_rec_v1paid', settled_at: serverTimestamp(),
+      });
+      await assertSucceeds(b.commit());
+      await assertSucceeds(
+        setDoc(doc(ctx('gt_acc_v1paid'), 'cash_adjustments', 'adj-gt-v1paid'), {
+          clinic_id: 'gt-v1paid', type: 'correction_out', amount: 20,
+          method: 'cash', reason: 'Недостача прошлой смены подтверждена',
+          day: dayKey(-1), created_by: 'gt_acc_v1paid',
+          created_at: serverTimestamp(), ...gtInShift('gt-v1paid'),
         }),
       );
     });
@@ -4302,5 +6693,1690 @@ describe('Продажа платформы: модули, приостанов�
       }
       await assertSucceeds(batch.commit());
     });
+  });
+});
+
+describe('Чтение по id ещё не созданного денежного документа', () => {
+  // Идемпотентность: клиент спрашивает «проведена ли уже попытка с этим id»,
+  // а касса до первого открытия смены — «заведена ли касса». Ответ должен
+  // быть «документа нет», а не отказ правил.
+  it('кассир читает несуществующий платёж и возврат по id — «нет», не отказ', async () => {
+    const pay = await assertSucceeds(
+      getDoc(doc(ctx('cashierA'), 'payments', 'attempt-never-written')));
+    if (pay.exists()) throw new Error('платёж не должен существовать');
+    const rf = await assertSucceeds(
+      getDoc(doc(ctx('cashierA'), 'payment_refunds', 'refund-never-written')));
+    if (rf.exists()) throw new Error('возврат не должен существовать');
+  });
+
+  it('без payments.read несуществующий платёж не читается', async () => {
+    await assertFails(
+      getDoc(doc(ctx('doctorA'), 'payments', 'attempt-never-written')));
+    await assertFails(
+      getDoc(doc(ctx('regA'), 'payment_refunds', 'refund-never-written')));
+  });
+
+  it('существующий платёж чужой клиники по-прежнему закрыт', async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      await setDoc(doc(c.firestore(), 'payments', 'pay-of-b-get'), {
+        clinic_id: CLINIC_B, total: 10, status: 'paid',
+      });
+    });
+    await assertFails(getDoc(doc(ctx('cashierA'), 'payments', 'pay-of-b-get')));
+    await assertSucceeds(getDoc(doc(ctx('cashierB'), 'payments', 'pay-of-b-get')));
+  });
+
+  it('несуществующая касса своей клиники читается, чужой — нет', async () => {
+    const own = await assertSucceeds(
+      getDoc(doc(ctx('cashierA'), 'cash_registers', `${CLINIC_A}__never`)));
+    if (own.exists()) throw new Error('касса не должна существовать');
+    await assertFails(
+      getDoc(doc(ctx('cashierA'), 'cash_registers', `${CLINIC_B}__never`)));
+    await assertFails(
+      getDoc(doc(ctx('doctorA'), 'cash_registers', `${CLINIC_A}__never`)));
+  });
+
+  it('список платежей — только своей клиники', async () => {
+    await assertSucceeds(getDocs(query(collection(ctx('cashierA'), 'payments'),
+      where('clinic_id', '==', CLINIC_A))));
+    await assertFails(getDocs(query(collection(ctx('cashierA'), 'payments'),
+      where('clinic_id', '==', CLINIC_B))));
+    await assertFails(getDocs(collection(ctx('cashierA'), 'payments')));
+  });
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Целостность денег (проверка волны 3: S2–S5, S7, S12; решение владельца D-3).
+//
+// Каждый блок ниже — дыра, через которую прямой запрос (REST, SDK из
+// devtools) проводил деньги мимо смысла кассы, хотя экран так не делал.
+// Тесты двусторонние: отказ тому, что нельзя, и проход честной операции —
+// тем же сотрудником, тем же документом с одним изменённым условием.
+// ═════════════════════════════════════════════════════════════════════════════
+
+/** Платёж клиники A в открытую смену — ровно как пишет buildPaymentDoc. */
+const moneyPay = (over = {}) => ({
+  clinic_id: CLINIC_A,
+  patient_name: 'Иванов',
+  items: [{ service: 'Приём', price: 500, qty: 1 }],
+  total: 500,
+  method: 'cash',
+  status: 'paid',
+  day: dayKey(),
+  created_by: 'cashierA',
+  created_at: serverTimestamp(),
+  ...inShiftA,
+  ...over,
+});
+
+describe('Деньги: суммы конечны — Infinity и NaN не проходят', () => {
+  // РАНЬШЕ суммы проверялись только знаком: Infinity >= 0 и Inf == Inf.
+  // Платёж «на бесконечность» делал ожидаемый остаток смены Infinity,
+  // разницу при закрытии — NaN, и честный кассир не мог закрыть смену.
+  it('платёж: итог, наличная часть и итог до скидок', async () => {
+    await assertFails(setDoc(doc(ctx('cashierA'), 'payments', 'inf-p1'),
+      moneyPay({ total: Infinity })));
+    await assertFails(setDoc(doc(ctx('cashierA'), 'payments', 'inf-p2'),
+      moneyPay({ total: Infinity, cash_amount: Infinity, card_amount: 0,
+        transfer_amount: 0 })));
+    await assertFails(setDoc(doc(ctx('cashierA'), 'payments', 'inf-p3'),
+      moneyPay({ total: NaN })));
+    // Держатель скидки — «итог до скидок» на бесконечность.
+    await assertFails(setDoc(doc(ctx('cashierDiscountA'), 'payments', 'inf-p4'),
+      moneyPay({ created_by: 'cashierDiscountA', gross_total: Infinity,
+        discount_reason: 'пенсионеру' })));
+    // Зеркало: обычные суммы.
+    await assertSucceeds(setDoc(doc(ctx('cashierA'), 'payments', 'inf-p-ok'),
+      moneyPay()));
+    await assertSucceeds(setDoc(doc(ctx('cashierDiscountA'), 'payments', 'inf-p-ok2'),
+      moneyPay({ created_by: 'cashierDiscountA', gross_total: 600,
+        discount_reason: 'пенсионеру' })));
+  });
+
+  it('внесение, корректировка, расход, изъятие', async () => {
+    const adj = (over) => ({
+      clinic_id: CLINIC_A, type: 'deposit', amount: 100, method: 'cash',
+      reason: 'Размен', day: dayKey(), created_by: 'cashierA',
+      created_at: serverTimestamp(), ...inShiftA, ...over,
+    });
+    await assertFails(setDoc(doc(ctx('cashierA'), 'cash_adjustments', 'inf-a1'),
+      adj({ amount: Infinity })));
+    await assertFails(setDoc(doc(ctx('accountantA'), 'cash_adjustments', 'inf-a2'),
+      adj({ type: 'correction_in', amount: Infinity, created_by: 'accountantA',
+        reason: 'Нашли ошибку пересчёта смены' })));
+    await assertSucceeds(setDoc(doc(ctx('cashierA'), 'cash_adjustments', 'inf-a-ok'),
+      adj()));
+    const exp = (over) => ({
+      clinic_id: CLINIC_A, amount: 100, category: 'Хозрасходы', method: 'cash',
+      day: dayKey(), created_by: 'cashierA', created_at: serverTimestamp(),
+      ...inShiftA, ...over,
+    });
+    await assertFails(setDoc(doc(ctx('cashierA'), 'cash_expenses', 'inf-e1'),
+      exp({ amount: Infinity })));
+    await assertSucceeds(setDoc(doc(ctx('cashierA'), 'cash_expenses', 'inf-e-ok'),
+      exp()));
+    const wd = (over) => ({
+      clinic_id: CLINIC_A, amount: 100, reason: 'Инкассация', day: dayKey(),
+      created_by: 'cashierA', created_at: serverTimestamp(), ...inShiftA,
+      ...over,
+    });
+    await assertFails(setDoc(doc(ctx('cashierA'), 'cash_withdrawals', 'inf-w1'),
+      wd({ amount: Infinity })));
+    await assertSucceeds(setDoc(doc(ctx('cashierA'), 'cash_withdrawals', 'inf-w-ok'),
+      wd()));
+  });
+
+  it('возврат и счёт', async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      await setDoc(doc(c.firestore(), 'payments', 'inf-src'),
+        moneyPay({ created_at: new Date() }));
+    });
+    await assertFails(
+      refundBatch('cashierA', 'inf-src', 'inf-r1',
+        refundDocA('inf-src', { amount: Infinity, cash_amount: Infinity }),
+        { refunded_amount: Infinity, last_refund_id: 'inf-r1' }),
+    );
+    await assertSucceeds(
+      refundBatch('cashierA', 'inf-src', 'inf-r-ok', refundDocA('inf-src'),
+        { refunded_amount: 100, last_refund_id: 'inf-r-ok' }),
+    );
+    const inv = (over) => ({
+      clinic_id: CLINIC_A, patient_name: 'Иванов',
+      items: [{ service: 'Пакет', price: 5000, qty: 1 }], total: 5000,
+      gross_total: 5000, status: 'open', day: dayKey(), paid_amount: 0,
+      created_by: 'cashierA', created_at: serverTimestamp(), ...inShiftA,
+      ...over,
+    });
+    await assertFails(setDoc(doc(ctx('cashierA'), 'invoices', 'inf-i1'),
+      inv({ total: Infinity, gross_total: Infinity })));
+    await assertSucceeds(setDoc(doc(ctx('cashierA'), 'invoices', 'inf-i-ok'),
+      inv()));
+  });
+
+  it('открытие смены с остатком на начало Infinity', async () => {
+    const REG = `${CLINIC_A}__inf`;
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      await setDoc(doc(c.firestore(), 'cash_registers', REG), {
+        clinic_id: CLINIC_A, name: 'Касса Inf', open_shift_id: null,
+      });
+    });
+    const open = (sid, opening) => {
+      const db = ctx('cashierA');
+      const b = writeBatch(db);
+      b.set(doc(db, 'cash_shifts', sid), {
+        clinic_id: CLINIC_A, register_id: REG, day: dayKey(),
+        opening_amount: opening, status: 'open', opened_by: 'cashierA',
+        opened_at: serverTimestamp(),
+      });
+      b.update(doc(db, 'cash_registers', REG), {
+        open_shift_id: sid, updated_by: 'cashierA', updated_at: serverTimestamp(),
+      });
+      return b.commit();
+    };
+    await assertFails(open('sh-inf-1', Infinity));
+    await assertSucceeds(open('sh-inf-2', 0));
+  });
+});
+
+describe('Оплата приёма не дешевле его цены (меньше — только скидкой)', () => {
+  // РАНЬШЕ приём за 2500 отмечался оплаченным платежом на 100 без
+  // gross_total: validDiscount видел «скидки нет», и скидка 96 % проходила
+  // без права payments.discount и без основания; долг по приёму исчезал.
+  const visit = (over = {}) => ({
+    clinic_id: CLINIC_A, patient_id: 'pat-1', patient_name: 'Иванов Иван',
+    mrn: 'A-000001', queue_number: 7, status: 'awaiting_payment',
+    day: dayKey(), created_by: 'regA', service_id: 'svc-fib',
+    service_price: 2500, ...over,
+  });
+  const pay = (visitId, over = {}) => moneyPay({
+    patient_name: 'Иванов Иван', visit_id: visitId,
+    items: [{ service: 'Фиброскан', price: 2500, qty: 1 }], total: 2500,
+    ...over,
+  });
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      for (const id of ['v-s3-1', 'v-s3-2', 'v-s3-3']) {
+        await setDoc(doc(db, 'visits', id), visit());
+      }
+      // Приём старой записи: цена строкой — правила её не сравнивают.
+      await setDoc(doc(db, 'visits', 'v-s3-legacy'), visit({ service_price: '2500' }));
+    });
+  });
+
+  it('платёж на 100 без скидки за приём ценой 2500 — отказ, на 2500 — да', async () => {
+    await assertFails(payVisitBatch('cashierA', 'v-s3-1', 'p-s3-100',
+      pay('v-s3-1', { items: [{ service: 'Фиброскан', price: 100, qty: 1 }],
+        total: 100 })));
+    await assertSucceeds(payVisitBatch('cashierA', 'v-s3-1', 'p-s3-2500',
+      pay('v-s3-1')));
+  });
+
+  it('меньше цены — только скидкой: с правом и основанием — да, без права — нет', async () => {
+    const discounted = (uid) => pay('v-s3-2', {
+      items: [{ service: 'Фиброскан', price: 2500, qty: 1, discount: 250 }],
+      total: 2250, gross_total: 2500, discount_reason: 'пенсионеру',
+      created_by: uid,
+    });
+    // Кассир без payments.discount — отказ даже с основанием.
+    await assertFails(payVisitBatch('cashierA', 'v-s3-2', 'p-s3-d1',
+      discounted('cashierA')));
+    // «Итог до скидок» меньше цены — тоже не скидка, а занижение.
+    await assertFails(payVisitBatch('adminA', 'v-s3-3', 'p-s3-d2', {
+      ...discounted('adminA'), visit_id: 'v-s3-3', gross_total: 2400,
+    }));
+    await assertSucceeds(payVisitBatch('adminA', 'v-s3-2', 'p-s3-d3',
+      discounted('adminA')));
+  });
+
+  it('приём старой записи с ценой-строкой — как раньше', async () => {
+    await assertSucceeds(payVisitBatch('cashierA', 'v-s3-legacy', 'p-s3-leg',
+      pay('v-s3-legacy', { items: [{ service: 'Фиброскан', price: 100, qty: 1 }],
+        total: 100 })));
+  });
+});
+
+describe('Привязка уже проведённой оплаты к приёму, застрявшему в «ждёт оплаты» (D4)', () => {
+  // Старый поток: платёж прошёл, а отметка приёма — нет. Регистратура и
+  // миграция привязывают СУЩЕСТВУЮЩИЙ платёж без нового в пакете. Правила
+  // пускают это только для проведённого платежа ЭТОГО приёма своей клиники.
+  const visit = (over = {}) => ({
+    clinic_id: CLINIC_A, patient_id: 'pat-1', patient_name: 'Иванов Иван',
+    mrn: 'A-000001', queue_number: 9, status: 'awaiting_payment',
+    day: dayKey(), created_by: 'regA', service_id: 'svc-fib',
+    service_price: 500, ...over,
+  });
+  const link = (uid, visitId, payId) => updateDoc(
+    doc(ctx(uid), 'visits', visitId), {
+      status: 'paid', payment_id: payId, paid_at: new Date(),
+      updated_by: uid, updated_at: serverTimestamp(),
+    });
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      for (const id of ['v-d4-ok', 'v-d4-other', 'v-d4-ref', 'v-d4-b']) {
+        await setDoc(doc(db, 'visits', id), visit());
+      }
+      await setDoc(doc(db, 'payments', 'p-d4-ok'), moneyPay({ visit_id: 'v-d4-ok' }));
+      // Платёж другого приёма той же клиники.
+      await setDoc(doc(db, 'payments', 'p-d4-other'), moneyPay({ visit_id: 'v-d4-x' }));
+      // Возвращённый платёж этого приёма.
+      await setDoc(doc(db, 'payments', 'p-d4-ref'), moneyPay({
+        visit_id: 'v-d4-ref', status: 'refunded',
+      }));
+      // Платёж чужой клиники с тем же visit_id.
+      await setDoc(doc(db, 'payments', 'p-d4-b'), moneyPay({
+        visit_id: 'v-d4-b', clinic_id: CLINIC_B,
+      }));
+    });
+  });
+
+  it('кассир привязывает проведённый платёж этого приёма своей клиники', async () => {
+    await assertSucceeds(link('cashierA', 'v-d4-ok', 'p-d4-ok'));
+  });
+
+  it('платёж другого приёма, возвращённый или чужой клиники — отказ', async () => {
+    await assertFails(link('cashierA', 'v-d4-other', 'p-d4-other'));
+    await assertFails(link('cashierA', 'v-d4-ref', 'p-d4-ref'));
+    await assertFails(link('cashierA', 'v-d4-b', 'p-d4-b'));
+    // Несуществующий платёж — тоже.
+    await assertFails(link('cashierA', 'v-d4-other', 'p-d4-none'));
+  });
+});
+
+describe('Возвраты по способам: не больше, чем пришло этим способом', () => {
+  // РАНЬШЕ предел стоял на ОДИН документ возврата: чек {нал 400, карта 600}
+  // тремя возвратами наличными (400 + 400 + 200) выносил из ящика 1000
+  // наличных при 400 пришедших — каждый документ ≤ 400, сумма ≤ 1000.
+  const mixed = { method: 'mixed', splits: { cash: 400, card: 600 },
+    cash_amount: 400, card_amount: 600, transfer_amount: 0, total: 1000,
+    items: [{ service: 'Курс', price: 1000, qty: 1 }], created_at: new Date() };
+  const rf = (payId, cash, card) => refundDocA(payId, {
+    amount: cash + card, cash_amount: cash, card_amount: card,
+  });
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      await setDoc(doc(db, 'payments', 'p-s4'), moneyPay(mixed));
+      await setDoc(doc(db, 'payments', 'p-s4b'), moneyPay(mixed));
+    });
+  });
+
+  it('второй наличный возврат сверх наличной части — отказ, картой — да', async () => {
+    await assertSucceeds(refundBatch('cashierA', 'p-s4', 'rf-s4-1', rf('p-s4', 400, 0), {
+      refunded_amount: 400, last_refund_id: 'rf-s4-1',
+      refunded_cash: 400, refunded_card: 0, refunded_transfer: 0,
+    }));
+    // Честный накопленный итог (800 наличными) больше наличной части.
+    await assertFails(refundBatch('cashierA', 'p-s4', 'rf-s4-2', rf('p-s4', 400, 0), {
+      refunded_amount: 800, last_refund_id: 'rf-s4-2',
+      refunded_cash: 800, refunded_card: 0, refunded_transfer: 0,
+    }));
+    // Подогнанный накопленный итог (не прибавили часть) — тоже нет.
+    await assertFails(refundBatch('cashierA', 'p-s4', 'rf-s4-3', rf('p-s4', 400, 0), {
+      refunded_amount: 800, last_refund_id: 'rf-s4-3',
+      refunded_cash: 400, refunded_card: 0, refunded_transfer: 0,
+    }));
+    // Зеркало: те же 400 — картой.
+    await assertSucceeds(refundBatch('cashierA', 'p-s4', 'rf-s4-4', rf('p-s4', 0, 400), {
+      refunded_amount: 800, last_refund_id: 'rf-s4-4',
+      refunded_cash: 400, refunded_card: 400, refunded_transfer: 0,
+    }));
+  });
+
+  it('правка платежа без накопленных по способам — отказ', async () => {
+    const raw = (rid, patch) => {
+      const db = ctx('cashierA');
+      const b = writeBatch(db);
+      b.set(doc(db, 'payment_refunds', rid), rf('p-s4b', 100, 0));
+      b.update(doc(db, 'payments', 'p-s4b'), patch);
+      return b.commit();
+    };
+    await assertFails(raw('rf-s4b-1', {
+      refunded_amount: 100, last_refund_id: 'rf-s4b-1',
+    }));
+    await assertSucceeds(raw('rf-s4b-2', {
+      refunded_amount: 100, last_refund_id: 'rf-s4b-2',
+      refunded_cash: 100, refunded_card: 0, refunded_transfer: 0,
+    }));
+  });
+});
+
+describe('Счёт: оплачено по счёту (paid_amount, решение D-3)', () => {
+  // paid_amount — чистая сумма, оставшаяся у клиники по счёту. Её ведут
+  // правила: платёж прибавляет ровно свой total, возврат — вычитает свою
+  // сумму; «оплачен» — только когда дошли до итога; аннулировать — только
+  // пока ничего не принято.
+  const invoice = (over = {}) => ({
+    clinic_id: CLINIC_A, patient_name: 'Сидоров',
+    items: [{ service: 'Пакет', price: 5000, qty: 1 }], total: 5000,
+    gross_total: 5000, status: 'open', day: dayKey(), paid_amount: 0,
+    created_by: 'cashierA', created_at: new Date(), ...inShiftA, ...over,
+  });
+  const payInv = (payId, invId, amount, invPatch, uid = 'cashierA') => {
+    const db = ctx(uid);
+    const b = writeBatch(db);
+    b.set(doc(db, 'payments', payId), moneyPay({
+      patient_name: 'Сидоров', invoice_id: invId, created_by: uid,
+      items: [{ service: 'Оплата по счёту', price: amount, qty: 1 }],
+      total: amount,
+    }));
+    if (invPatch) b.update(doc(db, 'invoices', invId), invPatch);
+    return b.commit();
+  };
+  const settled = (payId, uid = 'cashierA') => ({
+    status: 'paid', settle_payment_id: payId, settled_by: uid,
+    settled_at: serverTimestamp(),
+  });
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      await setDoc(doc(db, 'invoices', 'inv-d3-a'), invoice());
+      // Счёт до миграции: поля paid_amount нет, по нему уже платили.
+      const legacy = invoice();
+      delete legacy.paid_amount;
+      await setDoc(doc(db, 'invoices', 'inv-d3-legacy'), legacy);
+      await setDoc(doc(db, 'payments', 'pay-d3-old'), moneyPay({
+        invoice_id: 'inv-d3-legacy', total: 1000, created_at: new Date(),
+        items: [{ service: 'Оплата по счёту', price: 1000, qty: 1 }],
+      }));
+      await setDoc(doc(db, 'invoices', 'inv-d3-part'), invoice({ paid_amount: 1000 }));
+      await setDoc(doc(db, 'invoices', 'inv-d3-none'), invoice());
+      // Оплаченный счёт и его платёж — для возврата.
+      await setDoc(doc(db, 'invoices', 'inv-d3-r'), invoice({
+        status: 'paid', paid_amount: 5000, settle_payment_id: 'pay-d3-r',
+      }));
+      await setDoc(doc(db, 'payments', 'pay-d3-r'), moneyPay({
+        invoice_id: 'inv-d3-r', total: 5000, created_at: new Date(),
+        items: [{ service: 'Оплата по счёту', price: 5000, qty: 1 }],
+      }));
+      // Платёж без счёта — им чужой счёт не переоткрыть.
+      await setDoc(doc(db, 'payments', 'pay-d3-plain'), moneyPay({
+        total: 3000, created_at: new Date(),
+        items: [{ service: 'Курс', price: 3000, qty: 1 }],
+      }));
+      // Оплаченный счёт СТАРОЙ схемы (без paid_amount) и его платёж.
+      const legacyPaid = invoice({ status: 'paid', settle_payment_id: 'pay-d3-lp' });
+      delete legacyPaid.paid_amount;
+      await setDoc(doc(db, 'invoices', 'inv-d3-lp'), legacyPaid);
+      await setDoc(doc(db, 'payments', 'pay-d3-lp'), moneyPay({
+        invoice_id: 'inv-d3-lp', total: 5000, created_at: new Date(),
+        day: dayKey(-20), shift_id: 'sh-d3-closed',
+        items: [{ service: 'Оплата по счёту', price: 5000, qty: 1 }],
+      }));
+      // Закрытая смена прошлого месяца и платёж из неё.
+      await setDoc(doc(db, 'cash_shifts', 'sh-d3-closed'), {
+        clinic_id: CLINIC_A, register_id: REG_A, day: dayKey(-20),
+        opening_amount: 0, status: 'closed', opened_by: 'cashierA',
+      });
+      await setDoc(doc(db, 'payments', 'pay-d3-past'), moneyPay({
+        total: 700, created_at: new Date(), day: dayKey(-20),
+        shift_id: 'sh-d3-closed',
+        items: [{ service: 'Курс', price: 700, qty: 1 }],
+      }));
+    });
+  });
+
+  it('платёж по счёту без правки счёта — отказ', async () => {
+    await assertFails(payInv('pay-d3-nolink', 'inv-d3-a', 100, null));
+  });
+
+  it('копеечный платёж не закрывает счёт — только прибавляется', async () => {
+    await assertFails(payInv('pay-d3-1a', 'inv-d3-a', 1, {
+      paid_amount: 1, last_payment_id: 'pay-d3-1a', ...settled('pay-d3-1a'),
+    }));
+    await assertSucceeds(payInv('pay-d3-1b', 'inv-d3-a', 1, {
+      paid_amount: 1, last_payment_id: 'pay-d3-1b',
+    }));
+  });
+
+  it('paid_amount растёт ровно на сумму платежа', async () => {
+    await assertFails(payInv('pay-d3-2a', 'inv-d3-a', 100, {
+      paid_amount: 4000, last_payment_id: 'pay-d3-2a',
+    }));
+    await assertSucceeds(payInv('pay-d3-2b', 'inv-d3-a', 100, {
+      paid_amount: 101, last_payment_id: 'pay-d3-2b',
+    }));
+  });
+
+  it('переплата по счёту не принимается', async () => {
+    await assertFails(payInv('pay-d3-3a', 'inv-d3-a', 6000, {
+      paid_amount: 6101, last_payment_id: 'pay-d3-3a', ...settled('pay-d3-3a'),
+    }));
+  });
+
+  it('дошли до итога — тем же пакетом «оплачен», автор — вошедший', async () => {
+    // Без перевода в «оплачен» — нет: статус обязан следовать сумме.
+    await assertFails(payInv('pay-d3-4a', 'inv-d3-a', 4899, {
+      paid_amount: 5000, last_payment_id: 'pay-d3-4a',
+    }));
+    // Чужой автор закрытия — нет.
+    await assertFails(payInv('pay-d3-4b', 'inv-d3-a', 4899, {
+      paid_amount: 5000, last_payment_id: 'pay-d3-4b',
+      ...settled('pay-d3-4b', 'regA'),
+    }));
+    await assertSucceeds(payInv('pay-d3-4c', 'inv-d3-a', 4899, {
+      paid_amount: 5000, last_payment_id: 'pay-d3-4c', ...settled('pay-d3-4c'),
+    }));
+  });
+
+  it('старым частичным платежом счёт не закрыть и не дополнить', async () => {
+    // РАНЬШЕ хватало правки {status: paid, settle_payment_id: <старый
+    // частичный платёж>}: остаток 4000 пропадал из «Долгов» без права.
+    await assertFails(
+      updateDoc(doc(ctx('cashierA'), 'invoices', 'inv-d3-legacy'), {
+        ...settled('pay-d3-old'),
+      }),
+    );
+    // Наращивать paid_amount старым платежом — тоже нет: сумма сходится
+    // (0 + 1000), но платёж не новый.
+    await assertFails(
+      updateDoc(doc(ctx('cashierA'), 'invoices', 'inv-d3-legacy'), {
+        paid_amount: 1000, last_payment_id: 'pay-d3-old',
+      }),
+    );
+    // Зеркало: новый платёж по счёту старше поля — считается от нуля.
+    await assertSucceeds(payInv('pay-d3-5', 'inv-d3-legacy', 500, {
+      paid_amount: 500, last_payment_id: 'pay-d3-5',
+    }));
+  });
+
+  it('аннулирование: с оплатой — отказ, без оплаты — да', async () => {
+    const cancel = (id) => updateDoc(doc(ctx('cashierDiscountA'), 'invoices', id), {
+      status: 'cancelled', cancel_reason: 'ошибка оформления',
+      cancelled_by: 'cashierDiscountA', cancelled_at: serverTimestamp(),
+    });
+    await assertFails(cancel('inv-d3-part'));
+    await assertSucceeds(cancel('inv-d3-none'));
+  });
+
+  it('возврат по счёту уменьшает paid_amount и переоткрывает «оплаченный»', async () => {
+    const refund = (rid, refOver, invPatch) => {
+      const db = ctx('cashierA');
+      const b = writeBatch(db);
+      b.set(doc(db, 'payment_refunds', rid), refundDocA('pay-d3-r', {
+        amount: 2000, cash_amount: 2000, invoice_id: 'inv-d3-r', ...refOver,
+      }));
+      b.update(doc(db, 'payments', 'pay-d3-r'), {
+        refunded_amount: 2000, last_refund_id: rid, refunded_cash: 2000,
+        refunded_card: 0, refunded_transfer: 0,
+      });
+      if (invPatch) b.update(doc(db, 'invoices', 'inv-d3-r'), invPatch(rid));
+      return b.commit();
+    };
+    const reopen = (rid) => ({
+      paid_amount: 3000, last_refund_id: rid, status: 'open',
+      settle_payment_id: null,
+    });
+    // Без правки счёта — нет: долг на сервере не вернулся бы.
+    await assertFails(refund('rf-d3-1', {}, null));
+    // Счёт остался «оплачен» при вернувшемся долге — нет.
+    await assertFails(refund('rf-d3-2', {}, (rid) => ({
+      paid_amount: 3000, last_refund_id: rid,
+    })));
+    // paid_amount не на сумму возврата — нет.
+    await assertFails(refund('rf-d3-3', {}, (rid) => ({
+      ...reopen(rid), paid_amount: 4500,
+    })));
+    // Документ возврата без invoice_id платежа — нет.
+    await assertFails(refund('rf-d3-4', { invoice_id: null }, reopen));
+    await assertSucceeds(refund('rf-d3-5', {}, reopen));
+  });
+
+  it('платёж по переоткрытому счёту закрывает его обычным путём', async () => {
+    await assertSucceeds(payInv('pay-d3-6', 'inv-d3-r', 2000, {
+      paid_amount: 5000, last_payment_id: 'pay-d3-6', ...settled('pay-d3-6'),
+    }));
+  });
+
+  it('возвратом платежа без счёта чужой счёт не переоткрыть', async () => {
+    const db = ctx('cashierA');
+    const b = writeBatch(db);
+    b.set(doc(db, 'payment_refunds', 'rf-d3-x'), refundDocA('pay-d3-plain', {
+      amount: 1000, cash_amount: 1000, invoice_id: 'inv-d3-a',
+    }));
+    b.update(doc(db, 'payments', 'pay-d3-plain'), {
+      refunded_amount: 1000, last_refund_id: 'rf-d3-x', refunded_cash: 1000,
+      refunded_card: 0, refunded_transfer: 0,
+    });
+    b.update(doc(db, 'invoices', 'inv-d3-a'), {
+      paid_amount: 4000, last_refund_id: 'rf-d3-x', status: 'open',
+      settle_payment_id: null,
+    });
+    await assertFails(b.commit());
+    // Документ без invoice_id (как у платежа), но правка счёта ссылается на
+    // него — отказ правила самого счёта.
+    const db2 = ctx('cashierA');
+    const b2 = writeBatch(db2);
+    b2.set(doc(db2, 'payment_refunds', 'rf-d3-y'), refundDocA('pay-d3-plain', {
+      amount: 1000, cash_amount: 1000,
+    }));
+    b2.update(doc(db2, 'payments', 'pay-d3-plain'), {
+      refunded_amount: 1000, last_refund_id: 'rf-d3-y', refunded_cash: 1000,
+      refunded_card: 0, refunded_transfer: 0,
+    });
+    b2.update(doc(db2, 'invoices', 'inv-d3-a'), {
+      paid_amount: 4000, last_refund_id: 'rf-d3-y', status: 'open',
+      settle_payment_id: null,
+    });
+    await assertFails(b2.commit());
+  });
+
+  // Исполнитель экрана смены строит на этом кнопку «Возврат» в карточке
+  // ЗАКРЫТОЙ смены: возврат уходит в сегодняшнюю открытую смену.
+  it('платёж прошлой закрытой смены и давнего дня возвращается в ТЕКУЩУЮ смену', async () => {
+    await assertSucceeds(refundBatch('cashierA', 'pay-d3-past', 'rf-d3-past',
+      refundDocA('pay-d3-past', { amount: 700, cash_amount: 700 }), {
+        refunded_amount: 700, last_refund_id: 'rf-d3-past', status: 'refunded',
+        refund_day: dayKey(),
+      }));
+  });
+
+  it('возврат по счёту старше поля paid_amount (до миграции) проходит и переоткрывает', async () => {
+    // Правила считают отсутствующий paid_amount нулём: после возврата он
+    // уходит в минус до миграции, но возврат не блокируется, а счёт снова
+    // принимает оплату (см. migration_needs: пересчёт paid_amount).
+    const db = ctx('cashierA');
+    const b = writeBatch(db);
+    b.set(doc(db, 'payment_refunds', 'rf-d3-lp'), refundDocA('pay-d3-lp', {
+      amount: 5000, cash_amount: 5000, invoice_id: 'inv-d3-lp',
+    }));
+    b.update(doc(db, 'payments', 'pay-d3-lp'), {
+      refunded_amount: 5000, last_refund_id: 'rf-d3-lp', refunded_cash: 5000,
+      refunded_card: 0, refunded_transfer: 0, status: 'refunded',
+      refund_day: dayKey(),
+    });
+    b.update(doc(db, 'invoices', 'inv-d3-lp'), {
+      paid_amount: -5000, last_refund_id: 'rf-d3-lp', status: 'open',
+      settle_payment_id: null,
+    });
+    await assertSucceeds(b.commit());
+  });
+});
+
+describe('Счёт: день текущий, набор ключей закрыт, скидка — по праву', () => {
+  // РАНЬШЕ день счёта не проверялся («выставить задним числом безвредно»),
+  // а он задаёт начисление периода и срез дебиторки в «Финансах»: счёт днём
+  // прошлого месяца менял «Начислено» уже сданного отчёта.
+  const inv = (over = {}) => ({
+    clinic_id: CLINIC_A, patient_name: 'Петров',
+    items: [{ service: 'Пакет', price: 5000, qty: 1 }], total: 5000,
+    gross_total: 5000, status: 'open', day: dayKey(), paid_amount: 0,
+    created_by: 'cashierA', created_at: serverTimestamp(), ...inShiftA,
+    ...over,
+  });
+
+  it('прошлый месяц и будущее — отказ, сегодня — да', async () => {
+    await assertFails(setDoc(doc(ctx('cashierA'), 'invoices', 's7-old'),
+      inv({ day: '2020-01-01' })));
+    await assertFails(setDoc(doc(ctx('cashierA'), 'invoices', 's7-future'),
+      inv({ day: dayKey(5) })));
+    await assertSucceeds(setDoc(doc(ctx('cashierA'), 'invoices', 's7-today'), inv()));
+  });
+
+  it('счёт не рождается оплаченным, закрытым или с чужим временем', async () => {
+    await assertFails(setDoc(doc(ctx('cashierA'), 'invoices', 's7-paid'),
+      inv({ paid_amount: 5000 })));
+    await assertFails(setDoc(doc(ctx('cashierA'), 'invoices', 's7-settle'),
+      inv({ settle_payment_id: 'x' })));
+    await assertFails(setDoc(doc(ctx('cashierA'), 'invoices', 's7-time'),
+      inv({ created_at: new Date('2026-01-01T00:00:00Z') })));
+  });
+
+  it('скидка в счёте — только с правом и основанием', async () => {
+    const disc = (uid, over = {}) => inv({
+      items: [{ service: 'Пакет', price: 5000, qty: 1, discount: 500 }],
+      total: 4500, gross_total: 5000, discount_reason: 'многодетная семья',
+      created_by: uid, ...over,
+    });
+    await assertFails(setDoc(doc(ctx('cashierA'), 'invoices', 's7-d1'),
+      disc('cashierA')));
+    await assertFails(setDoc(doc(ctx('cashierDiscountA'), 'invoices', 's7-d2'),
+      disc('cashierDiscountA', { discount_reason: '   ' })));
+    await assertSucceeds(setDoc(doc(ctx('cashierDiscountA'), 'invoices', 's7-d3'),
+      disc('cashierDiscountA')));
+  });
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Волна 3, исполнитель A2: приёмы, замок кассы, ККМ, роли.
+// ═════════════════════════════════════════════════════════════════════════════
+
+// Приём рождается «ждёт оплаты» (S1). Раньше create статус не смотрел:
+// регистратор, у которого нет ни одного права кассы, одной записью заводил
+// приём сразу «оплачен» или «завершён» — деньги мимо кассы, а дебиторка и
+// «не оплачено услуг» (они берут только awaiting_payment) его не видели.
+describe('Приём рождается «ждёт оплаты» — без следов оплаты (S1)', () => {
+  const visit = (uid, over = {}) => ({
+    clinic_id: CLINIC_A,
+    mrn: '00078',
+    patient_name: 'Орлов О.',
+    birth_year: 1980,
+    service_id: 'svc-fib',
+    service_name: 'Фиброскан',
+    service_price: 2500,
+    register_id: REG_A,
+    status: 'awaiting_payment',
+    queue_number: 4,
+    day: dayKey(),
+    created_by: uid,
+    created_at: serverTimestamp(),
+    ...over,
+  });
+  const put = (uid, id, data) => setDoc(doc(ctx(uid), 'visits', id), data);
+
+  it('сразу «оплачен» или «завершён» — отказ, даже при открытой кассе', async () => {
+    await assertFails(put('regA', 's1-paid', visit('regA', { status: 'paid' })));
+    await assertFails(put('regA', 's1-done', visit('regA', { status: 'done' })));
+    // Без услуги и цены «завершён» тоже не рождается: клиника без «Кассы»
+    // доходит до done переходом (тест «без кассы приём закрывается…»).
+    const free = visit('regA', { status: 'done' });
+    delete free.service_id;
+    delete free.service_name;
+    delete free.service_price;
+    delete free.register_id;
+    await assertFails(put('regA', 's1-done-free', free));
+    // Без статуса — тоже нет.
+    const noStatus = visit('regA');
+    delete noStatus.status;
+    await assertFails(put('regA', 's1-nostatus', noStatus));
+  });
+
+  it('следы оплаты на создании — отказ', async () => {
+    await assertFails(put('regA', 's1-pid', visit('regA', { payment_id: 'p-x' })));
+    await assertFails(put('regA', 's1-pat', visit('regA', { paid_at: serverTimestamp() })));
+    await assertFails(put('regA', 's1-dat', visit('regA', { done_at: serverTimestamp() })));
+    // Супер-админ — не исключение.
+    await assertFails(put('root', 's1-root', visit('root', { status: 'paid' })));
+  });
+
+  it('зеркало: тот же приём «ждёт оплаты» проходит', async () => {
+    await assertSucceeds(put('regA', 's1-ok', visit('regA')));
+  });
+});
+
+// Цена приёма и открытость кассы (S9, C5, D5).
+describe('Приём: цена — число, касса держит ОТКРЫТУЮ смену (S9, D5)', () => {
+  const STALE_REG = `${CLINIC_A}__a2-stale`;
+  const visit = (uid, over = {}) => ({
+    clinic_id: CLINIC_A,
+    mrn: '00079',
+    patient_name: 'Зуев З.',
+    birth_year: 1970,
+    service_id: 'svc-fib',
+    service_name: 'Фиброскан',
+    service_price: 2500,
+    status: 'awaiting_payment',
+    queue_number: 5,
+    day: dayKey(),
+    created_by: uid,
+    created_at: serverTimestamp(),
+    ...over,
+  });
+  const put = (uid, id, data) => setDoc(doc(ctx(uid), 'visits', id), data);
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      // Замок остался на уже закрытой смене: миграция кассы прошла ДО
+      // выкатки, а старый клиент закрыл смену, не тронув кассу.
+      await setDoc(doc(db, 'cash_shifts', 'a2-stale-closed'), {
+        clinic_id: CLINIC_A, register_id: STALE_REG, day: dayKey(-1),
+        opening_amount: 0, status: 'closed', opened_by: 'cashierA',
+        counted_amount: 0,
+      });
+      await setDoc(doc(db, 'cash_registers', STALE_REG), {
+        clinic_id: CLINIC_A, name: 'Касса с устаревшим замком',
+        open_shift_id: 'a2-stale-closed',
+      });
+      // Замок на смену, которой нет вовсе.
+      await setDoc(doc(db, 'cash_registers', `${CLINIC_A}__a2-ghost`), {
+        clinic_id: CLINIC_A, name: 'Касса-призрак', open_shift_id: 'a2-no-such-shift',
+      });
+    });
+  });
+
+  it('цена строкой обходила запрет платной записи — теперь отказ', async () => {
+    // Клиент читает '2500' через num.tryParse как 2500: на экране это
+    // обычный платный приём, записанный при закрытой кассе.
+    await assertFails(put('regA', 's9-str', visit('regA', { service_price: '2500' })));
+    // И при открытой кассе строка — не цена.
+    await assertFails(put('regA', 's9-str-open',
+      visit('regA', { service_price: '2500', register_id: REG_A })));
+  });
+
+  it('отрицательная, бесконечная и запредельная цена — отказ', async () => {
+    // −50000 занижал дебиторку: receivablesOf складывает цены без отсечки.
+    await assertFails(put('regA', 's9-neg', visit('regA', { service_price: -50000 })));
+    await assertFails(put('regA', 's9-inf',
+      visit('regA', { service_price: Infinity, register_id: REG_A })));
+    await assertFails(put('regA', 's9-big',
+      visit('regA', { service_price: 1e12, register_id: REG_A })));
+  });
+
+  it('зеркало: честная цена при открытой кассе проходит', async () => {
+    await assertSucceeds(put('regA', 's9-ok', visit('regA', { register_id: REG_A })));
+    await assertSucceeds(put('regA', 's9-frac',
+      visit('regA', { service_price: 2499.5, register_id: REG_A })));
+  });
+
+  it('замок на ЗАКРЫТОЙ смене — касса закрыта, платная запись — отказ (D5)', async () => {
+    // Раньше хватало open_shift_id != null.
+    await assertFails(put('regA', 'd5-stale', visit('regA', { register_id: STALE_REG })));
+    await assertFails(put('regA', 'd5-ghost',
+      visit('regA', { register_id: `${CLINIC_A}__a2-ghost` })));
+    // Исключение с причиной при этом работает — касса закрыта честно.
+    await assertSucceeds(put('adminA', 'd5-override', visit('adminA', {
+      register_id: STALE_REG,
+      override_reason: 'Смена закрыта, пациент по записи',
+    })));
+    // Бесплатный приём кассу не спрашивает.
+    await assertSucceeds(put('regA', 'd5-free',
+      visit('regA', { service_price: 0, register_id: STALE_REG })));
+  });
+});
+
+// Замок кассы не «усыновляет» существующую смену правкой (S6).
+describe('Касса: правка замка — только на смену из того же пакета (S6)', () => {
+  const S = 'clinic-s6';
+  const REG = `${S}__main`;
+  const shift = (over = {}) => ({
+    clinic_id: S, register_id: REG, day: dayKey(), opening_amount: 12000,
+    status: 'open', opened_by: 'cashierS6', opened_at: serverTimestamp(),
+    ...over,
+  });
+  const lockTo = (sid) => ({
+    open_shift_id: sid, updated_by: 'cashierS6', updated_at: serverTimestamp(),
+  });
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      await setDoc(doc(db, 'staff', 'cashierS6'), {
+        clinic_id: S, role: 'Кассир',
+        permissions: ['payments.read', 'payments.create', 'payments.refund',
+          'visits.read', 'visits.update', 'kkm.manage'],
+      });
+      // Вчера смена закрыта с пересчётом 12000.
+      await setDoc(doc(db, 'cash_shifts', 's6-prev'), {
+        clinic_id: S, register_id: REG, day: dayKey(-1), opening_amount: 0,
+        status: 'closed', opened_by: 'cashierS6', counted_amount: 12000,
+      });
+      await setDoc(doc(db, 'cash_registers', REG), {
+        clinic_id: S, name: 'Основная касса', open_shift_id: null,
+        last_counted: 12000, last_closed_shift_id: 's6-prev',
+      });
+      // Сирота старой схемы: открыта, без register_id, на начало 0.
+      await setDoc(doc(db, 'cash_shifts', 's6-orphan'), {
+        clinic_id: S, day: dayKey(), opening_amount: 0, status: 'open',
+        opened_by: 'cashierS6',
+      });
+      // Открытая смена новой схемы, заведённая мимо замка.
+      await setDoc(doc(db, 'cash_shifts', 's6-stray'), {
+        clinic_id: S, register_id: REG, day: dayKey(), opening_amount: 0,
+        status: 'open', opened_by: 'cashierS6',
+      });
+    });
+  });
+
+  it('захватить замок существующей сменой одной правкой — отказ', async () => {
+    // Разница «пересчитано вчера 12000 — на начало 0» исчезала без причины.
+    await assertFails(updateDoc(doc(ctx('cashierS6'), 'cash_registers', REG),
+      lockTo('s6-orphan')));
+    await assertFails(updateDoc(doc(ctx('cashierS6'), 'cash_registers', REG),
+      lockTo('s6-stray')));
+  });
+
+  it('новая смена с остатком ≠ пересчёту пакетом — только с причиной', async () => {
+    const open = (id, data) => {
+      const db = ctx('cashierS6');
+      const b = writeBatch(db);
+      b.set(doc(db, 'cash_shifts', id), data);
+      b.update(doc(db, 'cash_registers', REG), lockTo(id));
+      return b.commit();
+    };
+    await assertFails(open('s6-zero', shift({ opening_amount: 0 })));
+    // Зеркало: остаток = пересчёту — проходит.
+    await assertSucceeds(open('s6-new', shift()));
+  });
+});
+
+// Замок фискальной смены ККМ (S11). Выполняется после «ККМ: фискальные
+// смены»: там замок кассы A остаётся на открытой смене kkm-acc.
+describe('ККМ: замок фискальной смены — одна открытая на кассу (S11)', () => {
+  const SECOND_REG = `${CLINIC_A}__a2-second`;
+  const K = 'clinic-kkm';
+  const kkm = (uid, over = {}) => ({
+    clinic_id: CLINIC_A, register_id: REG_A, status: 'open',
+    opened_by: uid, opened_at: serverTimestamp(), ...over,
+  });
+  const lock = (uid, sid, clinic = CLINIC_A) => ({
+    clinic_id: clinic, open_kkm_shift_id: sid,
+    updated_by: uid, updated_at: serverTimestamp(),
+  });
+  const openKkm = (uid, id, data = kkm(uid), l = lock(uid, id, data.clinic_id)) => {
+    const db = ctx(uid);
+    const b = writeBatch(db);
+    b.set(doc(db, 'kkm_shifts', id), data);
+    if (l) b.set(doc(db, 'kkm_locks', data.register_id), l);
+    return b.commit();
+  };
+  const closePatch = (uid) => ({
+    status: 'closed', closed_by: uid, closed_at: serverTimestamp(),
+    z_number: 'Z-7', z_totals: { cash: 0, card: 0, refunds: 0 },
+  });
+  const closeKkm = (uid, id, release, regId = REG_A) => {
+    const db = ctx(uid);
+    const b = writeBatch(db);
+    b.update(doc(db, 'kkm_shifts', id), closePatch(uid));
+    if (release) b.set(doc(db, 'kkm_locks', regId), lock(uid, null));
+    return b.commit();
+  };
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      // Клиника, у которой ещё нет документа кассы: фискальную смену
+      // открывают и до первой смены кассы.
+      await setDoc(doc(db, 'staff', 'kkmZ'), {
+        clinic_id: K, role: 'Кассир', permissions: ['payments.read', 'kkm.manage'],
+      });
+      await setDoc(doc(db, 'cash_registers', SECOND_REG), {
+        clinic_id: CLINIC_A, name: 'Касса 2', open_shift_id: null,
+      });
+      // Фискальная смена, открытая ДО появления замка.
+      await setDoc(doc(db, 'kkm_shifts', 'kkm-legacy-a'), {
+        clinic_id: CLINIC_A, register_id: REG_A, status: 'open',
+        opened_by: 'cashierA', opened_at: new Date(Date.now() - 3600e3),
+      });
+      // Возврат без номера чека — его номер привязывает бухгалтер (K3).
+      await setDoc(doc(db, 'payment_refunds', 'k3-refund'), {
+        clinic_id: CLINIC_A, payment_id: 'kkm-pay', amount: 100,
+        cash_amount: 100, card_amount: 0, transfer_amount: 0,
+        reason: 'частичный возврат', refund_day: dayKey(),
+        created_by: 'cashierA', ...inShiftA,
+      });
+    });
+  });
+
+  it('вторую фискальную смену на ту же кассу не открыть', async () => {
+    // Замок держит открытую kkm-acc.
+    await assertFails(openKkm('cashierA', 'kkm-second'));
+    // И без замка — тоже: смена открывается только пакетом с ним.
+    await assertFails(setDoc(doc(ctx('cashierA'), 'kkm_shifts', 'kkm-nolock'),
+      kkm('cashierA')));
+  });
+
+  it('замок отдельно от смены не правится и не удаляется', async () => {
+    const ref = (uid) => doc(ctx(uid), 'kkm_locks', REG_A);
+    // «Освободить» замок открытой смены — нет.
+    await assertFails(setDoc(ref('cashierA'), lock('cashierA', null)));
+    // Перевесить на существующую (закрытую) смену — нет.
+    await assertFails(setDoc(ref('cashierA'), lock('cashierA', 'kkm-1')));
+    // На смену, которой нет и которая не создаётся в пакете, — нет.
+    await assertFails(setDoc(ref('cashierA'), lock('cashierA', 'kkm-ghost')));
+    await assertFails(deleteDoc(ref('root')));
+  });
+
+  it('касса фискальной смены — своей клиники', async () => {
+    // Чужая касса — нет (и чужой замок тоже).
+    await assertFails(openKkm('cashierA', 'kkm-foreign', kkm('cashierA', {
+      register_id: REG_B,
+    })));
+    // Несуществующая неосновная касса своей клиники — нет.
+    await assertFails(openKkm('cashierA', 'kkm-ghost-reg', kkm('cashierA', {
+      register_id: `${CLINIC_A}__ghost`,
+    })));
+    // Чужой клиники от своего имени — нет.
+    await assertFails(openKkm('kkmZ', 'kkm-z-cross', kkm('kkmZ', {
+      clinic_id: CLINIC_A, register_id: REG_A,
+    }), lock('kkmZ', 'kkm-z-cross', CLINIC_A)));
+    // Зеркала: основная касса без документа кассы (первый день) и заведённая
+    // вторая касса своей клиники — проходят, у каждой свой замок.
+    await assertSucceeds(openKkm('kkmZ', 'kkm-z-1', kkm('kkmZ', {
+      clinic_id: K, register_id: `${K}__main`,
+    })));
+    await assertSucceeds(openKkm('cashierA', 'kkm-second-reg', kkm('cashierA', {
+      register_id: SECOND_REG,
+    })));
+  });
+
+  it('закрыть смену, которую держит замок, — только с освобождением', async () => {
+    await assertFails(closeKkm('accountantA', 'kkm-acc', false));
+    await assertSucceeds(closeKkm('accountantA', 'kkm-acc', true));
+    // Замок свободен — следующая смена открывается.
+    await assertSucceeds(openKkm('cashierA', 'kkm-next'));
+  });
+
+  it('смена, открытая до замка, закрывается как раньше', async () => {
+    // Замок держит kkm-next, а kkm-legacy-a он не держит: её закрывают без
+    // замка — иначе её нечем было бы закрыть.
+    await assertSucceeds(
+      updateDoc(doc(ctx('cashierA'), 'kkm_shifts', 'kkm-legacy-a'),
+        closePatch('cashierA')),
+    );
+  });
+
+  it('две попытки открыть одновременно — открывается одна', async () => {
+    await assertSucceeds(closeKkm('cashierA', 'kkm-next', true));
+    const results = await Promise.allSettled([
+      openKkm('cashierA', 'kkm-race-1'),
+      openKkm('accountantA', 'kkm-race-2'),
+    ]);
+    assert.equal(results.filter((r) => r.status === 'fulfilled').length, 1);
+  });
+
+  it('свободный замок не «усыновляет» уже открытую смену одной правкой', async () => {
+    // Та же дыра, что S6 у кассы: замок пишется только пакетом с
+    // ОТКРЫТИЕМ смены. Смена, открытая до замка, им не захватывается.
+    await assertSucceeds(closeKkm('cashierA', 'kkm-second-reg', true, SECOND_REG));
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      await setDoc(doc(c.firestore(), 'kkm_shifts', 'kkm-legacy-2'), {
+        clinic_id: CLINIC_A, register_id: SECOND_REG, status: 'open',
+        opened_by: 'cashierA', opened_at: new Date(Date.now() - 600e3),
+      });
+    });
+    await assertFails(setDoc(doc(ctx('cashierA'), 'kkm_locks', SECOND_REG),
+      lock('cashierA', 'kkm-legacy-2')));
+    // Зеркало: новая смена этой кассы пакетом с замком — проходит.
+    await assertSucceeds(openKkm('cashierA', 'kkm-second-reg-2', kkm('cashierA', {
+      register_id: SECOND_REG,
+    })));
+  });
+
+  it('замок читает своя клиника; несуществующий — «нет», а не отказ', async () => {
+    await assertSucceeds(getDoc(doc(ctx('cashierA'), 'kkm_locks', REG_A)));
+    await assertFails(getDoc(doc(ctx('cashierB'), 'kkm_locks', REG_A)));
+    const none = await assertSucceeds(
+      getDoc(doc(ctx('cashierA'), 'kkm_locks', `${CLINIC_A}__none`)));
+    assert.equal(none.exists(), false);
+    await assertFails(getDoc(doc(ctx('cashierB'), 'kkm_locks', `${CLINIC_A}__none`)));
+    // Без права кассы или ККМ — нет.
+    await assertFails(getDoc(doc(ctx('regA'), 'kkm_locks', REG_A)));
+  });
+
+  it('номер чека возврата привязывает ведущий ККМ — один раз (K3)', async () => {
+    const ref = (uid) => doc(ctx(uid), 'payment_refunds', 'k3-refund');
+    await assertFails(updateDoc(ref('cashierB'), {
+      fiscal_number: 'В-1', fiscal_attached_by: 'cashierB',
+    }));
+    await assertSucceeds(updateDoc(ref('accountantA'), {
+      fiscal_number: 'В-1', fiscal_attached_by: 'accountantA',
+      fiscal_attached_at: serverTimestamp(),
+    }));
+    await assertFails(updateDoc(ref('accountantA'), {
+      fiscal_number: 'В-2', fiscal_attached_by: 'accountantA',
+    }));
+  });
+});
+
+// Карта пациента и назначение не удаляются (S13).
+describe('Карта пациента и назначение не удаляются даже супер-админом (S13)', () => {
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      await setDoc(doc(db, 'patients', 's13-pat'), {
+        clinic_id: CLINIC_A, last_name: 'Удалёнкин', first_name: 'У',
+      });
+      await setDoc(doc(db, 'orders', 's13-ord'), {
+        clinic_id: CLINIC_A, status: 'paid', patient_id: 's13-pat',
+        day: dayKey(), analysis_type_name: 'АЛТ',
+      });
+    });
+  });
+
+  it('супер-админ не удаляет карту, но правит её', async () => {
+    await assertFails(deleteDoc(doc(ctx('root'), 'patients', 's13-pat')));
+    await assertFails(deleteDoc(doc(ctx('platform'), 'patients', 's13-pat')));
+    await assertSucceeds(updateDoc(doc(ctx('root'), 'patients', 's13-pat'), {
+      phone: '+996555000222',
+    }));
+  });
+
+  it('оплаченное назначение не удаляется, а отменяется', async () => {
+    await assertFails(deleteDoc(doc(ctx('root'), 'orders', 's13-ord')));
+    await assertSucceeds(updateDoc(doc(ctx('root'), 'orders', 's13-ord'), {
+      status: 'cancelled',
+    }));
+    // Отменённое — тоже не удалить.
+    await assertFails(deleteDoc(doc(ctx('root'), 'orders', 's13-ord')));
+  });
+});
+
+// Выплаты врачам (U1, решение D-2).
+describe('Выплаты врачам: читают payroll.manage и finance.view (U1, D-2)', () => {
+  const RUN = `${CLINIC_A}__doctorA__2026-10-01_2026-10-31`;
+  const NOT_YET = `${CLINIC_A}__doctorA__2026-07-01_2026-07-31`;
+  const NOT_YET_B = `${CLINIC_B}__x__2026-07-01_2026-07-31`;
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      await setDoc(doc(db, 'payroll_runs', RUN), {
+        clinic_id: CLINIC_A, performer_id: 'doctorA', performer_name: 'Врач',
+        from_iso: '2026-10-01', to_iso: '2026-10-31', revenue: 10000,
+        percent: 20, amount: 2000, created_by: 'directorA',
+      });
+      // Аналитик: только обзор финансов, без выплат и без кассы.
+      await setDoc(doc(db, 'staff', 'analystA'), {
+        clinic_id: CLINIC_A, role: 'Главный бухгалтер',
+        permissions: ['finance.view'],
+      });
+    });
+  });
+
+  it('кассир, ресепшен и администратор процент врача не читают (D-2)', async () => {
+    // Раньше читали по payments.read: процент, база и сумма каждого врача.
+    for (const uid of ['cashierA', 'cashierDiscountA', 'adminA']) {
+      await assertFails(getDoc(doc(ctx(uid), 'payroll_runs', RUN)));
+    }
+    await assertFails(getDocs(query(collection(ctx('cashierA'), 'payroll_runs'),
+      where('clinic_id', '==', CLINIC_A))));
+  });
+
+  it('бухгалтер, директор и аналитик читают', async () => {
+    for (const uid of ['accountantA', 'directorA', 'analystA', 'root']) {
+      await assertSucceeds(getDoc(doc(ctx(uid), 'payroll_runs', RUN)));
+    }
+    await assertSucceeds(getDocs(query(collection(ctx('accountantA'), 'payroll_runs'),
+      where('clinic_id', '==', CLINIC_A))));
+  });
+
+  it('ещё не созданное начисление своей клиники — «нет», а не отказ (U1)', async () => {
+    // Начисление проверяет «уже начислено?» чтением по составному id ДО
+    // записи. Раньше это был отказ у всех, кроме владельца платформы.
+    for (const uid of ['accountantA', 'directorA']) {
+      const snap = await assertSucceeds(
+        getDoc(doc(ctx(uid), 'payroll_runs', NOT_YET)));
+      assert.equal(snap.exists(), false);
+    }
+    // Чужой клиники — отказ: по префиксу id о чужих начислениях не узнать.
+    await assertFails(getDoc(doc(ctx('accountantA'), 'payroll_runs', NOT_YET_B)));
+    // Кассиру — отказ и здесь.
+    await assertFails(getDoc(doc(ctx('cashierA'), 'payroll_runs', NOT_YET)));
+  });
+});
+
+// Директор — владелец клиники (решение D-1): касса целиком.
+describe('Директор — владелец: принимает оплату, возвращает, даёт скидку (D-1)', () => {
+  const pay = (uid, over = {}) => ({
+    clinic_id: CLINIC_A,
+    patient_name: 'Владельцев В.',
+    items: [{ service: 'Консультация', price: 1000, qty: 1 }],
+    total: 1000,
+    method: 'cash',
+    status: 'paid',
+    day: dayKey(),
+    created_by: uid,
+    created_at: serverTimestamp(),
+    ...over,
+  });
+
+  it('принимает оплату в открытую смену и даёт скидку с основанием', async () => {
+    await assertSucceeds(setDoc(doc(ctx('directorA'), 'payments', 'd1-pay'),
+      pay('directorA', { ...inShiftA })));
+    await assertSucceeds(setDoc(doc(ctx('directorA'), 'payments', 'd1-disc'),
+      pay('directorA', {
+        ...inShiftA,
+        items: [{ service: 'Консультация', price: 1000, qty: 1, discount: 100 }],
+        total: 900, gross_total: 1000, discount_reason: 'постоянный пациент',
+      })));
+  });
+
+  it('исключение «без смены» у директора теперь живое', async () => {
+    // Раньше cash.override у директора работал только для выплаты процента:
+    // принять оплату он не мог вовсе.
+    await assertSucceeds(setDoc(doc(ctx('directorA'), 'payments', 'd1-override'),
+      pay('directorA', {
+        register_id: REG_A,
+        override_reason: 'Кассир ушёл, касса закрыта',
+      })));
+  });
+
+  it('оформляет возврат', async () => {
+    await assertSucceeds(
+      refundBatch('directorA', 'd1-pay', 'd1-ref',
+        refundDocA('d1-pay', { created_by: 'directorA' }),
+        { refunded_amount: 100, last_refund_id: 'd1-ref' }),
+    );
+  });
+
+  it('разделение обязанностей у главного бухгалтера осталось', async () => {
+    // Кто корректирует остаток, тот денег не принимает и не возвращает.
+    await assertFails(setDoc(doc(ctx('accountantA'), 'payments', 'd1-acc'),
+      pay('accountantA', { ...inShiftA })));
+    await assertFails(
+      refundBatch('accountantA', 'd1-pay', 'd1-ref-acc',
+        refundDocA('d1-pay', { created_by: 'accountantA' }),
+        { refunded_amount: 200, last_refund_id: 'd1-ref-acc' }),
+    );
+  });
+});
+
+// Пределы правил на путях A2: документ клиники старой схемы (самый дорогой).
+describe('Пределы правил: запись приёма и ККМ у клиники со старым списком модулей', () => {
+  const visit = (uid, over = {}) => ({
+    clinic_id: 'gt-v1paid', mrn: '91', patient_name: 'Платный',
+    service_id: 'svc-x', service_name: 'Приём', service_price: 1500,
+    status: 'awaiting_payment', day: dayKey(), queue_number: 11,
+    created_by: uid, created_at: serverTimestamp(), ...over,
+  });
+
+  it('платный приём при открытой кассе (касса + смена)', async () => {
+    await assertSucceeds(setDoc(doc(ctx('gt_reg_v1paid'), 'visits', 'a2-gt-vis'),
+      visit('gt_reg_v1paid', { register_id: gtReg('gt-v1paid') })));
+  });
+
+  it('платный приём исключением с причиной', async () => {
+    await assertSucceeds(setDoc(doc(ctx('gt_adm_v1paid'), 'visits', 'a2-gt-vis-ov'),
+      visit('gt_adm_v1paid', {
+        register_id: 'gt-v1paid__none',
+        override_reason: 'Касса закрыта, пациент по записи',
+      })));
+  });
+
+  it('открытие фискальной смены пакетом с замком', async () => {
+    const db = ctx('gt_rec_v1paid');
+    const b = writeBatch(db);
+    b.set(doc(db, 'kkm_shifts', 'a2-gt-kkm'), {
+      clinic_id: 'gt-v1paid', register_id: gtReg('gt-v1paid'), status: 'open',
+      opened_by: 'gt_rec_v1paid', opened_at: serverTimestamp(),
+    });
+    b.set(doc(db, 'kkm_locks', gtReg('gt-v1paid')), {
+      clinic_id: 'gt-v1paid', open_kkm_shift_id: 'a2-gt-kkm',
+      updated_by: 'gt_rec_v1paid', updated_at: serverTimestamp(),
+    });
+    await assertSucceeds(b.commit());
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Исправления после независимой проверки (волна 5): RV-1, RV-2, RV-3 и
+// исполнитель начисления. Своя клиника clinic-r5 — чтобы чужие блоки файла
+// не трогали её кассу, приёмы и начисления.
+// ─────────────────────────────────────────────────────────────────────────────
+const R5 = 'clinic-r5';
+const R5_REG = `${R5}__main`;
+const R5_SH = 'r5-sh';
+const r5InShift = { register_id: R5_REG, shift_id: R5_SH };
+const R5_STAFF = {
+  // Наборы прав — ровно role_catalog.dart (ROLE_* выше).
+  r5Cashier: { clinic_id: R5, role: 'Кассир', permissions: ROLE_CASHIER },
+  r5Acc: { clinic_id: R5, role: 'Главный бухгалтер', permissions: ROLE_ACCOUNTANT },
+  r5Doc: { clinic_id: R5, role: 'Врач', permissions: ROLE_DOCTOR },
+  r5Lab: { clinic_id: R5, role: 'Лаборант', permissions: [] },
+  // Уволенный: за отработанный период процент ему по-прежнему положен.
+  r5Fired: { clinic_id: R5, role: 'Врач', disabled: true, permissions: ROLE_DOCTOR },
+};
+
+/**
+ * Местный день клиники — Бишкек, UTC+6 круглый год (kClinicUtcOffset в
+ * lib/core/auth/clinic_types.dart) — со сдвигом в днях. dayKey() выше —
+ * день UTC: от 18:00 до полуночи по Бишкеку он на сутки отстаёт, и тест
+ * «вчера» по нему был бы то позавчера, то вчера в зависимости от часа.
+ */
+const bishkekDayKey = (offsetDays = 0) => {
+  const d = new Date(Date.now() + 6 * 3600e3);
+  d.setUTCDate(d.getUTCDate() + offsetDays);
+  return d.toISOString().slice(0, 10);
+};
+
+describe('Волна 5: клиника clinic-r5', () => {
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      for (const [uid, data] of Object.entries(R5_STAFF)) {
+        await setDoc(doc(db, 'staff', uid), data);
+      }
+      await setDoc(doc(db, 'cash_shifts', R5_SH), {
+        clinic_id: R5, register_id: R5_REG, day: dayKey(), opening_amount: 0,
+        status: 'open', opened_by: 'r5Cashier',
+      });
+      await setDoc(doc(db, 'cash_registers', R5_REG), {
+        clinic_id: R5, name: 'Основная касса', open_shift_id: R5_SH,
+        last_counted: null, last_closed_shift_id: null,
+      });
+    });
+  });
+
+  // RV-1. РАНЬШЕ платёж мог нести И visit_id, И invoice_id: payLinksOk
+  // проверял обе ссылки независимо, и один платёж на 2500 закрывал приём за
+  // 2500 и ЛЮБОЙ открытый счёт клиники на 2500. В кассе одна сумма вместо
+  // двух; долг по счёту исчезал без права payments.discount и без следа в
+  // возвратах и скидках. Клиент обе ссылки не передаёт никогда.
+  describe('Один платёж — либо приём, либо счёт, не оба сразу (RV-1)', () => {
+    const visit = () => ({
+      clinic_id: R5, patient_id: 'r5-pat', patient_name: 'Пациент Р5',
+      mrn: 'R5-1', queue_number: 1, status: 'awaiting_payment', day: dayKey(),
+      created_by: 'r5Cashier', service_id: 'svc-uzi', service_name: 'УЗИ',
+      service_price: 2500,
+    });
+    const invoice = () => ({
+      clinic_id: R5, patient_name: 'Должник Р5',
+      items: [{ service: 'Курс', price: 2500, qty: 1 }], total: 2500,
+      gross_total: 2500, status: 'open', day: dayKey(), paid_amount: 0,
+      created_by: 'r5Cashier', created_at: new Date(), ...r5InShift,
+    });
+    const pay = (over) => ({
+      clinic_id: R5, patient_name: 'Пациент Р5',
+      items: [{ service: 'УЗИ', price: 2500, qty: 1 }], total: 2500,
+      method: 'cash', status: 'paid', day: dayKey(), created_by: 'r5Cashier',
+      created_at: serverTimestamp(), ...r5InShift, ...over,
+    });
+    const invoicePaid = (payId) => ({
+      paid_amount: 2500, last_payment_id: payId, status: 'paid',
+      settle_payment_id: payId, settled_by: 'r5Cashier',
+      settled_at: serverTimestamp(),
+    });
+    // Пакет, как его собрал бы клиент, если бы передал обе ссылки.
+    const payBoth = (payId, visitId, invId) => {
+      const db = ctx('r5Cashier');
+      const b = writeBatch(db);
+      b.set(doc(db, 'payments', payId), pay({ visit_id: visitId, invoice_id: invId }));
+      b.update(doc(db, 'visits', visitId), { status: 'paid', payment_id: payId });
+      b.update(doc(db, 'invoices', invId), invoicePaid(payId));
+      return b.commit();
+    };
+
+    before(async () => {
+      await testEnv.withSecurityRulesDisabled(async (c) => {
+        const db = c.firestore();
+        for (const id of ['r5-vis-both', 'r5-vis-only']) {
+          await setDoc(doc(db, 'visits', id), visit());
+        }
+        for (const id of ['r5-inv-both', 'r5-inv-only']) {
+          await setDoc(doc(db, 'invoices', id), invoice());
+        }
+      });
+    });
+
+    it('платёж с приёмом и счётом сразу — отказ: долг по счёту не гасится заодно', async () => {
+      await assertFails(payBoth('r5-pay-both', 'r5-vis-both', 'r5-inv-both'));
+      // Ничего не записано: приём ждёт оплаты, долг по счёту на месте.
+      // withSecurityRulesDisabled не возвращает значение колбэка.
+      let v;
+      let i;
+      await testEnv.withSecurityRulesDisabled(async (c) => {
+        v = (await getDoc(doc(c.firestore(), 'visits', 'r5-vis-both'))).data();
+        i = (await getDoc(doc(c.firestore(), 'invoices', 'r5-inv-both'))).data();
+      });
+      assert.equal(v.status, 'awaiting_payment');
+      assert.equal(i.status, 'open');
+      assert.equal(i.paid_amount, 0);
+    });
+
+    it('зеркало: тот же приём одним платежом — да, тот же счёт отдельным платежом — да', async () => {
+      // Тот же кассир, те же суммы и документы: отказ выше — именно из-за
+      // двух ссылок, а не из-за прав, смены или суммы.
+      await assertSucceeds(payVisitBatch('r5Cashier', 'r5-vis-both', 'r5-pay-vis',
+        pay({ visit_id: 'r5-vis-both' })));
+      const db = ctx('r5Cashier');
+      const b = writeBatch(db);
+      b.set(doc(db, 'payments', 'r5-pay-inv'), pay({
+        invoice_id: 'r5-inv-both',
+        items: [{ service: 'Оплата по счёту', price: 2500, qty: 1 }],
+      }));
+      b.update(doc(db, 'invoices', 'r5-inv-both'), invoicePaid('r5-pay-inv'));
+      await assertSucceeds(b.commit());
+    });
+
+    it('платёж за приём не закрывает счёт, а платёж по счёту — приём', async () => {
+      // Платёж только с visit_id не годится для правки счёта: счёт
+      // принимает лишь платёж ПО НЕМУ (invoice_id) и без приёма.
+      const db = ctx('r5Cashier');
+      const b = writeBatch(db);
+      b.set(doc(db, 'payments', 'r5-pay-x'), pay({ visit_id: 'r5-vis-only' }));
+      b.update(doc(db, 'visits', 'r5-vis-only'), { status: 'paid', payment_id: 'r5-pay-x' });
+      b.update(doc(db, 'invoices', 'r5-inv-only'), invoicePaid('r5-pay-x'));
+      await assertFails(b.commit());
+      const b2 = writeBatch(db);
+      b2.set(doc(db, 'payments', 'r5-pay-y'), pay({ invoice_id: 'r5-inv-only' }));
+      b2.update(doc(db, 'invoices', 'r5-inv-only'), invoicePaid('r5-pay-y'));
+      b2.update(doc(db, 'visits', 'r5-vis-only'), { status: 'paid', payment_id: 'r5-pay-y' });
+      await assertFails(b2.commit());
+    });
+  });
+
+  // RV-2. РАНЬШЕ выплатной расход проверял только «начисление до пакета не
+  // оплачено, после — оплачено». Для каждого из N расходов в ОДНОМ пакете
+  // оба условия одинаково верны: по начислению на 10 000 из кассы уходило
+  // N × 10 000, а начисление выглядело как одна выплата. Теперь id расхода
+  // выплаты — «<начисление>__payout», то есть расход на начисление один.
+  describe('Выплата: один расход на одно начисление (RV-2)', () => {
+    const RUN1 = `${R5}__r5Doc__2026-06-01_2026-06-30`;
+    const RUN2 = `${R5}__r5Lab__2026-06-01_2026-06-30`;
+    const payout = (runId, over = {}) => ({
+      clinic_id: R5, amount: 10000, category: 'Зарплата (процент)',
+      method: 'cash', day: dayKey(), payroll_run_id: runId,
+      created_by: 'r5Acc', created_at: serverTimestamp(), ...r5InShift, ...over,
+    });
+    // Пакет выплаты: расходы [id, документ] + отметка «выплачено».
+    const payoutBatch = (expenses, runId, uid = 'r5Acc') => {
+      const db = ctx(uid);
+      const b = writeBatch(db);
+      for (const [id, data] of expenses) b.set(doc(db, 'cash_expenses', id), data);
+      b.update(doc(db, 'payroll_runs', runId), {
+        paid_at: serverTimestamp(), paid_by: uid,
+      });
+      return b.commit();
+    };
+    // Расходы начисления — в обход правил (withSecurityRulesDisabled не
+    // возвращает значение колбэка, поэтому — через переменную).
+    const expensesOf = async (runId) => {
+      let ids;
+      await testEnv.withSecurityRulesDisabled(async (c) => {
+        ids = (await getDocs(query(collection(c.firestore(), 'cash_expenses'),
+          where('payroll_run_id', '==', runId)))).docs.map((d) => d.id);
+      });
+      return ids;
+    };
+
+    before(async () => {
+      await testEnv.withSecurityRulesDisabled(async (c) => {
+        const db = c.firestore();
+        for (const [id, performer] of [[RUN1, 'r5Doc'], [RUN2, 'r5Lab']]) {
+          await setDoc(doc(db, 'payroll_runs', id), {
+            clinic_id: R5, performer_id: performer, performer_name: performer,
+            from_iso: '2026-06-01', to_iso: '2026-06-30', revenue: 50000,
+            percent: 20, amount: 10000, created_by: 'r5Acc',
+          });
+        }
+      });
+    });
+
+    it('два расхода по одному начислению одним пакетом — отказ', async () => {
+      await assertFails(payoutBatch([
+        [payoutId(RUN1), payout(RUN1)],
+        ['r5-ex-extra', payout(RUN1)],
+      ], RUN1));
+      // Пять расходов переводом (ящик не ограничивает) — тоже.
+      await assertFails(payoutBatch(
+        [1, 2, 3, 4, 5].map((n) => [`r5-ex-tr-${n}`, payout(RUN1, { method: 'transfer' })]),
+        RUN1));
+      assert.deepEqual(await expensesOf(RUN1), []);
+    });
+
+    it('расход выплаты с чужим id — отказ', async () => {
+      // Произвольный id, id ДРУГОГО начисления и id без суффикса.
+      await assertFails(payoutBatch([['r5-ex-random', payout(RUN1)]], RUN1));
+      await assertFails(payoutBatch([[payoutId(RUN2), payout(RUN1)]], RUN1));
+      await assertFails(payoutBatch([[RUN1, payout(RUN1)]], RUN1));
+    });
+
+    it('зеркало: один расход с id начисления — да; повтор того же id — отказ', async () => {
+      await assertSucceeds(payoutBatch([[payoutId(RUN1), payout(RUN1)]], RUN1));
+      // Повтор после сбоя связи или со второго устройства — тот же id: это
+      // правка существующего расхода, а начисление уже отмечено.
+      await assertFails(payoutBatch([[payoutId(RUN1), payout(RUN1)]], RUN1));
+      assert.deepEqual(await expensesOf(RUN1), [payoutId(RUN1)]);
+    });
+
+    it('тот же id дважды в одном пакете — один документ, одна сумма', async () => {
+      // Детерминированный id и есть защита: две записи одного id в пакете
+      // — один документ (вторая перезаписывает первую), из кассы уходит
+      // одна сумма начисления, а не две.
+      await assertSucceeds(payoutBatch([
+        [payoutId(RUN2), payout(RUN2)],
+        [payoutId(RUN2), payout(RUN2, { method: 'transfer' })],
+      ], RUN2));
+      assert.deepEqual(await expensesOf(RUN2), [payoutId(RUN2)]);
+    });
+
+    it('обычный расход по-прежнему с обычным id (не на «__payout»)', async () => {
+      // Детерминированный id требуется только у выплаты по начислению.
+      await assertSucceeds(setDoc(doc(ctx('r5Cashier'), 'cash_expenses', 'r5-ex-plain'), {
+        clinic_id: R5, amount: 300, category: 'Хозтовары', method: 'cash',
+        day: dayKey(), created_by: 'r5Cashier', created_at: serverTimestamp(),
+        ...r5InShift,
+      }));
+    });
+  });
+
+  // RV-3. РАНЬШЕ день открываемой смены проверялся окном isCurrentDay —
+  // [сегодня − 3; сегодня + 1] суток UTC. Кассир 1–3 числа открывал смену
+  // днём 29-го прошлого месяца, и через неё платежи, расходы и изъятия шли
+  // днём уже сданного месяца (день документа держится от дня смены). Клиент
+  // открывает смену только при связи и всегда днём устройства, поэтому
+  // окно сужено до «местное сегодня или вчера» (Бишкек, UTC+6). «Вчера» —
+  // это компьютер с поясом UTC: с 00:00 до 06:00 по Бишкеку его дата ещё
+  // вчерашняя.
+  describe('Смена открывается только местным днём: сегодня или вчера (RV-3)', () => {
+    const reg = (code) => `${R5}__${code}`;
+    const openBatch = (sid, regId, day) => {
+      const db = ctx('r5Cashier');
+      const b = writeBatch(db);
+      b.set(doc(db, 'cash_shifts', sid), {
+        clinic_id: R5, register_id: regId, day, opening_amount: 0,
+        status: 'open', opened_by: 'r5Cashier', opened_at: serverTimestamp(),
+      });
+      b.update(doc(db, 'cash_registers', regId), {
+        open_shift_id: sid, updated_at: serverTimestamp(), updated_by: 'r5Cashier',
+      });
+      return b.commit();
+    };
+
+    before(async () => {
+      await testEnv.withSecurityRulesDisabled(async (c) => {
+        const db = c.firestore();
+        for (const code of ['dm3', 'dm2', 'd0', 'dm1', 'dp1']) {
+          await setDoc(doc(db, 'cash_registers', reg(code)), {
+            clinic_id: R5, name: `Касса ${code}`, open_shift_id: null,
+            last_counted: null, last_closed_shift_id: null,
+          });
+        }
+      });
+    });
+
+    it('смена днём −3 и −2 по Бишкеку — отказ', async () => {
+      await assertFails(openBatch('r5-sh-m3', reg('dm3'), bishkekDayKey(-3)));
+      await assertFails(openBatch('r5-sh-m2', reg('dm2'), bishkekDayKey(-2)));
+      // Зеркало на той же кассе: сегодня — да. Отказ выше — из-за дня.
+      await assertSucceeds(openBatch('r5-sh-m2-ok', reg('dm2'), bishkekDayKey()));
+    });
+
+    it('сегодня по Бишкеку — да', async () => {
+      await assertSucceeds(openBatch('r5-sh-0', reg('d0'), bishkekDayKey()));
+    });
+
+    it('вчера по Бишкеку — да (компьютер с поясом UTC после полуночи)', async () => {
+      await assertSucceeds(openBatch('r5-sh-m1', reg('dm1'), bishkekDayKey(-1)));
+    });
+
+    it('завтра по Бишкеку — отказ; день не датой — отказ', async () => {
+      await assertFails(openBatch('r5-sh-p1', reg('dp1'), bishkekDayKey(1)));
+      await assertFails(openBatch('r5-sh-bad', reg('dp1'), '2026-13-45'));
+      await assertFails(openBatch('r5-sh-null', reg('dp1'), null));
+      await assertSucceeds(openBatch('r5-sh-p1-ok', reg('dp1'), bishkekDayKey()));
+    });
+
+    it('деньги днём −3 через смену не провести: открыть её нельзя', async () => {
+      // Сценарий находки целиком: смену «задним днём» не открыть, а в
+      // открытую сегодня смену документ днём −3 не идёт.
+      await assertFails(openBatch('r5-sh-m3b', reg('dm3'), dayKey(-3)));
+      await assertFails(setDoc(doc(ctx('r5Cashier'), 'payments', 'r5-pay-m3'), {
+        clinic_id: R5, patient_name: 'Пациент', items: [], total: 700,
+        method: 'cash', status: 'paid', day: dayKey(-3), created_by: 'r5Cashier',
+        created_at: serverTimestamp(), ...r5InShift,
+      }));
+    });
+  });
+
+  // Исполнитель начисления — сотрудник ЭТОЙ клиники. РАНЬШЕ performer_id
+  // был любой строкой: id начисления уникален только по паре «исполнитель +
+  // период», и начисление на вымышленного исполнителя проходило.
+  describe('Начисление — только на сотрудника своей клиники', () => {
+    const FROM = '2026-05-01';
+    const TO = '2026-05-31';
+    const runId = (p) => `${R5}__${p}__${FROM}_${TO}`;
+    const run = (performer, over = {}) => ({
+      clinic_id: R5, performer_id: performer, performer_name: performer,
+      from_iso: FROM, to_iso: TO, revenue: 50000, percent: 20, amount: 10000,
+      created_by: 'r5Acc', created_at: serverTimestamp(), ...over,
+    });
+    const create = (performer) =>
+      setDoc(doc(ctx('r5Acc'), 'payroll_runs', runId(performer)), run(performer));
+
+    it('исполнитель из чужой клиники или несуществующий — отказ', async () => {
+      await assertFails(create('cashierA'));
+      await assertFails(create('r5-ghost'));
+    });
+
+    it('зеркало: сотрудник своей клиники — да, уволенный — тоже', async () => {
+      await assertSucceeds(create('r5Doc'));
+      await assertSucceeds(create('r5Fired'));
+    });
+  });
+
+  // Волна 6, X6. Захват id выплаты. Id расхода выплаты предсказуем:
+  // «<клиника>__<исполнитель>__<с>_<по>__payout» (payoutExpenseId). РАНЬШЕ
+  // ветка ОБЫЧНОГО расхода принимала любой id, и любой держатель
+  // payments.create (кассир) мог провести обычный расход с id будущей
+  // выплаты. После этого законная выплата по начислению отклонялась
+  // НАВСЕГДА: set по занятому id — это правка, правка расхода — только
+  // сторно, а другого id правило выплаты не допускает. Проверяющий волны 5
+  // подтвердил это на эмуляторе: захват прошёл, выплата — PERMISSION_DENIED.
+  describe('Обычный расход не занимает id выплаты (X6)', () => {
+    const RUN3 = `${R5}__r5Doc__2026-07-01_2026-07-31`;
+    const plain = (over = {}) => ({
+      clinic_id: R5, amount: 300, category: 'Хозтовары', method: 'cash',
+      day: dayKey(), created_by: 'r5Cashier', created_at: serverTimestamp(),
+      ...r5InShift, ...over,
+    });
+    const plainAs = (id, over) =>
+      setDoc(doc(ctx('r5Cashier'), 'cash_expenses', id), plain(over));
+    // Законная выплата: расход с id начисления + отметка «выплачено»
+    // одним пакетом, как пишет PayrollRepository._payOut.
+    const payout = (runId) => {
+      const db = ctx('r5Acc');
+      const b = writeBatch(db);
+      b.set(doc(db, 'cash_expenses', payoutId(runId)), {
+        clinic_id: R5, amount: 10000, category: 'Зарплата (процент)',
+        method: 'cash', day: dayKey(), payroll_run_id: runId,
+        created_by: 'r5Acc', created_at: serverTimestamp(), ...r5InShift,
+      });
+      b.update(doc(db, 'payroll_runs', runId), {
+        paid_at: serverTimestamp(), paid_by: 'r5Acc',
+      });
+      return b.commit();
+    };
+    // Документ в обход правил (withSecurityRulesDisabled не возвращает
+    // значение колбэка, поэтому — через переменную).
+    const expenseData = async (id) => {
+      let d;
+      await testEnv.withSecurityRulesDisabled(async (c) => {
+        d = (await getDoc(doc(c.firestore(), 'cash_expenses', id))).data();
+      });
+      return d;
+    };
+
+    before(async () => {
+      await testEnv.withSecurityRulesDisabled(async (c) => {
+        await setDoc(doc(c.firestore(), 'payroll_runs', RUN3), {
+          clinic_id: R5, performer_id: 'r5Doc', performer_name: 'r5Doc',
+          from_iso: '2026-07-01', to_iso: '2026-07-31', revenue: 50000,
+          percent: 20, amount: 10000, created_by: 'r5Acc',
+        });
+      });
+    });
+
+    it('обычный расход с id «<начисление>__payout» — отказ', async () => {
+      await assertFails(plainAs(payoutId(RUN3)));
+      // Любой id с этим окончанием — не только id существующего начисления:
+      // начисление могут завести и после захвата.
+      await assertFails(plainAs(`${R5}__r5Lab__2026-07-01_2026-07-31__payout`));
+      await assertFails(plainAs('r5-anything__payout'));
+      // Статья выплаты без ссылки на начисление — это не ветка выплаты, и
+      // занять её id обычным расходом тоже нельзя.
+      await assertFails(plainAs(payoutId(RUN3), { category: 'Зарплата (процент)' }));
+      assert.equal(await expenseData(payoutId(RUN3)), undefined);
+    });
+
+    it('зеркало: тот же расход с обычным id — да', async () => {
+      // Тот же кассир, те же поля: отказ выше — именно из-за id.
+      await assertSucceeds(plainAs('r5-x6-plain'));
+      // «__payout» не в конце — это не id выплаты.
+      await assertSucceeds(plainAs('r5-x6__payout-note'));
+    });
+
+    it('законная выплата по начислению после попытки захвата — да', async () => {
+      // Сценарий находки целиком: захват не прошёл — выплата проходит, и
+      // расход под id выплаты — именно выплата, а не чужой расход.
+      await assertFails(plainAs(payoutId(RUN3)));
+      await assertSucceeds(payout(RUN3));
+      const d = await expenseData(payoutId(RUN3));
+      assert.equal(d.payroll_run_id, RUN3);
+      assert.equal(d.category, 'Зарплата (процент)');
+      assert.equal(d.created_by, 'r5Acc');
+    });
+  });
+});
+
+// Пределы правил на путях волны 5: документ клиники старой схемы (самый
+// дорогой). Открытие смены теперь сверяет день по поясу клиники
+// (shiftOpenDayOk), начисление — профиль исполнителя (ещё одно чтение).
+describe('Пределы правил: открытие смены и начисление (волна 5)', () => {
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      await setDoc(doc(c.firestore(), 'cash_registers', 'gt-v1paid__r5'), {
+        clinic_id: 'gt-v1paid', name: 'Касса Р5', open_shift_id: null,
+        last_counted: 500, last_closed_shift_id: 'gt-v1paid-r5-prev',
+      });
+    });
+  });
+
+  it('открытие смены вчерашним днём с причиной расхождения пакетом с замком', async () => {
+    // Самая длинная ветка shiftTakesLock: остаток не равен пересчёту, и
+    // правило дочитывает причину.
+    const db = ctx('gt_rec_v1paid');
+    const b = writeBatch(db);
+    b.set(doc(db, 'cash_shifts', 'gt-v1paid-r5-open'), {
+      clinic_id: 'gt-v1paid', register_id: 'gt-v1paid__r5',
+      day: bishkekDayKey(-1), opening_amount: 450,
+      opening_reason: 'Размен выдан утром, 50 сом в сейфе', status: 'open',
+      opened_by: 'gt_rec_v1paid', opened_at: serverTimestamp(),
+    });
+    b.update(doc(db, 'cash_registers', 'gt-v1paid__r5'), {
+      open_shift_id: 'gt-v1paid-r5-open', updated_at: serverTimestamp(),
+      updated_by: 'gt_rec_v1paid',
+    });
+    await assertSucceeds(b.commit());
+  });
+
+  it('начисление процента сотруднику своей клиники', async () => {
+    await assertSucceeds(setDoc(doc(ctx('gt_dir_v1paid'), 'payroll_runs',
+      'gt-v1paid__gt_rec_v1paid__2026-04-01_2026-04-30'), {
+      clinic_id: 'gt-v1paid', performer_id: 'gt_rec_v1paid',
+      performer_name: 'Ресепшен', from_iso: '2026-04-01', to_iso: '2026-04-30',
+      revenue: 50000, percent: 10, amount: 5000, created_by: 'gt_dir_v1paid',
+      created_at: serverTimestamp(),
+    }));
+  });
+
+  // Волна 6, X6: ветка обычного расхода стала на одно условие длиннее
+  // (id не оканчивается на «__payout»). Обычный расход раньше в пределах не
+  // мерился вовсе — только выплата. День −1 в смене, открытой сегодня, —
+  // самый длинный вариант сверки дня со сменой.
+  it('обычный расход кассы в смене днём −1 (клиника старой схемы)', async () => {
+    await assertSucceeds(setDoc(doc(ctx('gt_rec_v1paid'), 'cash_expenses',
+      'x6-gt-exp-shift'), {
+      clinic_id: 'gt-v1paid', amount: 300, category: 'Хозтовары',
+      description: 'Бумага для принтера', method: 'card', day: dayKey(-1),
+      created_by: 'gt_rec_v1paid', created_at: serverTimestamp(),
+      ...gtInShift('gt-v1paid'),
+    }));
+  });
+
+  it('обычный расход исключением «без смены» (клиника старой схемы)', async () => {
+    await assertSucceeds(setDoc(doc(ctx('gt_adm_v1paid'), 'cash_expenses',
+      'x6-gt-exp-override'), {
+      clinic_id: 'gt-v1paid', amount: 300, category: 'Хозтовары',
+      method: 'cash', day: dayKey(-3), created_by: 'gt_adm_v1paid',
+      created_at: serverTimestamp(), register_id: gtReg('gt-v1paid'),
+      override_reason: 'Касса закрыта, срочная покупка расходников',
+    }));
   });
 });
