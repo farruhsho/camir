@@ -49,7 +49,38 @@ enum ChartLegendKind {
   /// рейтинга («По услугам»). Горизонтальная [line] здесь не годится — на
   /// графике такой линии нет, и метка легенды не совпала бы с меткой.
   tick,
+
+  /// Штриховка цвета ряда с рамкой того же цвета — значение-граница («не
+  /// более», «не менее»): вклад услуги, у которой часть затрат не учтена
+  /// ([paintBoundHatch]). Состояние значения, а не отдельный ряд.
+  bound,
 }
+
+/// С какой стороны известно значение: «не менее X» или «не более X».
+///
+/// ЗАЧЕМ В НАБОРЕ ГРАФИКОВ. До отчёта 15 у метки было два состояния: число
+/// (сплошная заливка) или «неизвестно» (серая штриховка и «—»). Вклад
+/// услуги, у которой у части позиций нормы нет цены, — ни то, ни другое:
+/// верхняя граница известна и полезна, но нарисованная сплошной полосой
+/// она выглядела бы точной суммой — как в старой «Марже по услугам».
+enum ChartBound { atLeast, atMost }
+
+/// «не менее» / «не более».
+String chartBoundWord(ChartBound b) =>
+    b == ChartBound.atLeast ? 'не менее' : 'не более';
+
+/// Штриховка значения-границы: полосы цвета ряда по его светлой ступени и
+/// рамка того же цвета. Рамка отличает её от штриховки «ещё идёт» (без
+/// рамки), серый цвет «неизвестно» — от неё же: граница — это всё-таки
+/// значение своего ряда.
+void paintBoundHatch(Canvas canvas, RRect area, ChartPalette p, Color color) =>
+    paintHatch(
+      canvas,
+      area,
+      background: p.runningTint(color),
+      stripe: color,
+      border: color,
+    );
 
 /// Пункт легенды.
 @immutable
@@ -79,7 +110,9 @@ class ChartLegendItem {
     ChartLegendKind.tick => 'tick',
     ChartLegendKind.move => 'hatch',
     ChartLegendKind.ring => 'ring',
-    ChartLegendKind.running || ChartLegendKind.unknown => null,
+    ChartLegendKind.running ||
+    ChartLegendKind.unknown ||
+    ChartLegendKind.bound => null,
   };
 }
 
@@ -248,6 +281,12 @@ class ChartLegend extends StatelessWidget {
           background: p.unknownBg,
           stripe: p.unknownStripe,
           border: p.unknownStripe,
+        );
+      case ChartLegendKind.bound:
+        return HatchSwatch(
+          background: p.runningTint(i.color),
+          stripe: i.color,
+          border: i.color,
         );
       case ChartLegendKind.point:
         return Container(

@@ -109,18 +109,31 @@ class FigureDelta {
 // Главная цифра
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Значение плитки текстом: `null` — «не посчитано», частичное — «не менее».
+/// Значение плитки текстом: `null` — «не посчитано», частичное — «не менее»,
+/// верхняя граница ([atMost]) — «не более».
 String figureText(
   num? value, {
   bool partial = false,
+  bool atMost = false,
   bool signed = false,
   String Function(num v, {bool signed})? format,
 }) {
   if (value == null) return 'не посчитано';
   final f =
       format ?? (num v, {bool signed = false}) => chartMoney(v, signed: signed);
-  return '${partial ? 'не менее ' : ''}${f(value, signed: signed)}';
+  return '${_boundPrefix(partial: partial, atMost: atMost)}'
+      '${f(value, signed: signed)}';
 }
+
+/// «не более » / «не менее » / пусто — у самого числа плитки.
+///
+/// ЗАЧЕМ «не более». До отчёта 15 у цифры было два состояния: точная и
+/// «не менее» (данные прочитаны не все). «Вклад всех услуг» при части
+/// неоценённых затрат — верхняя граница: настоящий вклад такой или МЕНЬШЕ.
+/// Без слова у числа плитка печатала бы границу как точную сумму, а
+/// оговорка жила бы в подсказке, которой на телефоне не видно.
+String _boundPrefix({required bool partial, required bool atMost}) =>
+    atMost ? 'не более ' : (partial ? 'не менее ' : '');
 
 /// Главная цифра экрана — одна на вид: тёмная плитка с градиентом, крупное
 /// число пропорциональными цифрами, изменение пилюлей, спарклайн.
@@ -134,18 +147,22 @@ class HeroFigureTile extends StatelessWidget {
     required this.value,
     this.unit = 'сом',
     this.partial = false,
+    this.atMost = false,
     this.signed = false,
     this.delta,
     this.caption,
     this.sparkline,
     this.compact = false,
     this.format,
-  });
+  }) : assert(!(partial && atMost));
 
   final String label;
   final num? value;
   final String unit;
   final bool partial;
+
+  /// Верхняя граница — «не более» у самого числа.
+  final bool atMost;
   final bool signed;
   final FigureDelta? delta;
 
@@ -173,7 +190,7 @@ class HeroFigureTile extends StatelessWidget {
     return Semantics(
       container: true,
       label:
-          '$label: ${known ? '${partial ? 'не менее ' : ''}$valueText $unit' : 'не посчитано'}'
+          '$label: ${known ? '${_boundPrefix(partial: partial, atMost: atMost)}$valueText $unit' : 'не посчитано'}'
           '${delta == null ? '' : ', ${delta!.text}'}',
       child: ExcludeSemantics(
         child: Container(
@@ -208,9 +225,9 @@ class HeroFigureTile extends StatelessWidget {
                 child: Text.rich(
                   TextSpan(
                     children: [
-                      if (known && partial)
+                      if (known && (partial || atMost))
                         TextSpan(
-                          text: 'не менее ',
+                          text: _boundPrefix(partial: partial, atMost: atMost),
                           style: ChartText.body(
                             compact ? 15 : 18,
                             color: ChartHex.heroLabel,
@@ -327,16 +344,20 @@ class FigureChip extends StatelessWidget {
     required this.value,
     this.unit = 'сом',
     this.partial = false,
+    this.atMost = false,
     this.signed = false,
     this.scope,
     this.tooltip,
     this.format,
-  });
+  }) : assert(!(partial && atMost));
 
   final String label;
   final num? value;
   final String unit;
   final bool partial;
+
+  /// Верхняя граница — «не более» у самого числа.
+  final bool atMost;
   final bool signed;
 
   /// Пометка охвата («вся клиника»): показатель не следует за отбором.
@@ -355,7 +376,8 @@ class FigureChip extends StatelessWidget {
         format ??
         (num x, {bool signed = false}) => chartMoney(x, signed: signed);
     final valueText = known
-        ? '${partial ? 'не менее ' : ''}${f(v, signed: signed)}'
+        ? '${_boundPrefix(partial: partial, atMost: atMost)}'
+              '${f(v, signed: signed)}'
               '${unit.isEmpty ? '' : ' $unit'}'
         : 'не посчитано';
     final chip = Container(
@@ -425,6 +447,7 @@ class StatTile extends StatelessWidget {
     required this.value,
     this.unit = 'сом',
     this.partial = false,
+    this.atMost = false,
     this.signed = false,
     this.sub,
     this.scope,
@@ -434,12 +457,15 @@ class StatTile extends StatelessWidget {
     this.compact = false,
     this.format,
     this.tooltip,
-  });
+  }) : assert(!(partial && atMost));
 
   final String label;
   final num? value;
   final String unit;
   final bool partial;
+
+  /// Верхняя граница — «не более» у самого числа.
+  final bool atMost;
   final bool signed;
   final String? sub;
   final String? scope;
@@ -489,9 +515,9 @@ class StatTile extends StatelessWidget {
             child: Text.rich(
               TextSpan(
                 children: [
-                  if (known && partial)
+                  if (known && (partial || atMost))
                     TextSpan(
-                      text: 'не менее ',
+                      text: _boundPrefix(partial: partial, atMost: atMost),
                       style: ChartText.body(
                         compact ? 12 : 13,
                         color: p.sub,
@@ -527,9 +553,12 @@ class StatTile extends StatelessWidget {
           ),
           if (sub != null) ...[
             const SizedBox(height: 2),
+            // Три строки, а не две: на телефоне плитка ~165 px, и пояснение
+            // со смыслом («Консультация гепатолога первичная», «у 3 услуг
+            // вклад не точный») резалось многоточием на середине.
             Text(
               sub!,
-              maxLines: 2,
+              maxLines: 3,
               overflow: TextOverflow.ellipsis,
               style: ChartText.body(compact ? 11.5 : 12.5, color: p.sub),
             ),
@@ -568,7 +597,7 @@ class StatTile extends StatelessWidget {
       ),
     );
     final semantic =
-        '$label: ${known ? '${partial ? 'не менее ' : ''}${f(v, signed: signed)} $unit' : 'не посчитано'}'
+        '$label: ${known ? '${_boundPrefix(partial: partial, atMost: atMost)}${f(v, signed: signed)} $unit' : 'не посчитано'}'
         '${sub == null ? '' : ', $sub'}${scope == null ? '' : ', $scope'}'
         '${delta == null ? '' : ', ${delta!.text}'}';
     final body = Semantics(

@@ -81,12 +81,17 @@ class _Fig {
     this.hint,
     this.muted = false,
     this.whole = false,
+    this.atMost = false,
   });
 
   final String label;
   final num? value;
   final ReportValueType type;
   final bool partial;
+
+  /// Верхняя граница — «не более» у числа ([ReportFigureSpec.atMost],
+  /// [ReportFigure.atMost]).
+  final bool atMost;
   final bool signed;
   final String? sub;
   final String? scope;
@@ -163,6 +168,7 @@ class ReportFiguresView extends StatelessWidget {
           hint: f.hint,
           muted: f.muted,
           whole: f.whole,
+          atMost: f.atMost,
         ),
       for (final f in summary)
         if (!visual.usedSummary.contains(f.label))
@@ -176,6 +182,7 @@ class ReportFiguresView extends StatelessWidget {
             // ряда «Уникальных пациентов 6» выглядело точным. Та же
             // оговорка в пояснении была бы повтором — она уходит из него.
             partial: f.partial,
+            atMost: f.atMost,
             sub: f.partial ? _withoutLowerBound(f.hint) : f.hint,
             hint: f.hint,
             scope: 'вся клиника',
@@ -209,6 +216,7 @@ class ReportFiguresView extends StatelessWidget {
             value: hero.value,
             unit: _unitOf(hero.type),
             partial: hero.partial,
+            atMost: hero.atMost,
             signed: hero.signed,
             caption: hero.sub,
             delta: _delta(hero.delta, hero.type, long: !compact),
@@ -374,6 +382,7 @@ class ReportFiguresView extends StatelessWidget {
     value: f.value,
     unit: _unitOf(f.type),
     partial: f.partial,
+    atMost: f.atMost,
     signed: f.signed,
     sub: f.sub,
     scope: f.scope,
@@ -402,6 +411,7 @@ class ReportFiguresView extends StatelessWidget {
     value: f.value,
     unit: _unitOf(f.type),
     partial: f.partial,
+    atMost: f.atMost,
     signed: f.signed,
     scope: f.muted
         ? (f.sub ?? f.scope)
@@ -672,6 +682,18 @@ String? reportChartSubtitle(
 /// внесения)»: при одних изъятиях легенда обещала внесения, а
 /// корректировки, нарисованные той же штриховкой, в подписи не значились.
 List<ChartLegendItem> waterfallLegend(WaterfallSpec spec, ChartPalette p) {
+  // Только шаги, у которых полоса НАРИСОВАНА хоть в одной панели: после
+  // неизвестного шага полос нет (где они начинались бы — неизвестно), и
+  // квадрат «Расходники, процент врачам» при «—» у расходников обещал бы
+  // метку, которой на графике нет.
+  final drawn = <String>{};
+  for (final (_, list) in spec.panels) {
+    var broken = false;
+    for (final s in list) {
+      if (s.value == null) broken = true;
+      if (!broken) drawn.add(s.key);
+    }
+  }
   final seen = <String>{};
   final items = <ChartLegendItem>[];
   final moves = <String>[];
@@ -680,6 +702,7 @@ List<ChartLegendItem> waterfallLegend(WaterfallSpec spec, ChartPalette p) {
   for (final (_, list) in spec.panels) {
     for (final s in list) {
       if (s.value == null) unknown = true;
+      if (!drawn.contains(s.key)) continue;
       if (!seen.add(s.key)) continue;
       final tone = s.tone;
       final move = s.kind == ReportWaterfallKind.move;
@@ -721,8 +744,54 @@ List<ChartLegendItem> waterfallLegend(WaterfallSpec spec, ChartPalette p) {
       ),
     );
   }
+  // Шаги одного цвета и вида — одним пунктом («Расходники, процент
+  // врачам»): два одинаковых квадрата с разными подписями заставляли бы
+  // искать разницу, которой на графике нет.
+  final merged = <ChartLegendItem>[];
+  for (final i in items) {
+    final at = merged.indexWhere((m) => m.color == i.color && m.kind == i.kind);
+    if (at < 0) {
+      merged.add(i);
+    } else {
+      final m = merged[at];
+      merged[at] = ChartLegendItem(
+        '${m.label}, ${i.label.toLowerCase()}',
+        m.color,
+        kind: m.kind,
+      );
+    }
+  }
+  // Граница — штриховкой цвета шага: свой пункт на вид границы и цвет
+  // («не менее» у затрат — терракотой, «не более» у вклада — цветом вклада),
+  // чтобы штриховка в легенде совпадала с нарисованной.
+  final bounds = <ChartLegendItem>[];
+  final boundSeen = <String>{};
+  for (final (_, list) in spec.panels) {
+    for (final s in list) {
+      final b = s.bound;
+      if (b == null || s.value == null || !drawn.contains(s.key)) continue;
+      final color = s.tone == null
+          ? switch (s.kind) {
+              ReportWaterfallKind.outflow => p.expense,
+              ReportWaterfallKind.saldo => p.saldo,
+              _ => p.income,
+            }
+          : p.tone(s.tone!);
+      if (!boundSeen.add('${b.name}|${color.toARGB32()}')) continue;
+      bounds.add(
+        ChartLegendItem(
+          b == ReportBoundKind.atLeast
+              ? '«Не менее» — может оказаться больше'
+              : '«Не более» — может оказаться меньше',
+          color,
+          kind: ChartLegendKind.bound,
+        ),
+      );
+    }
+  }
   return <ChartLegendItem>[
-    ...items,
+    ...merged,
+    ...bounds,
     if (unknown)
       ChartLegendItem(
         'Не посчитано — не ноль',
@@ -731,6 +800,56 @@ List<ChartLegendItem> waterfallLegend(WaterfallSpec spec, ChartPalette p) {
       ),
   ];
 }
+
+ChartBound? _chartBound(ReportBoundKind? b) => switch (b) {
+  ReportBoundKind.atLeast => ChartBound.atLeast,
+  ReportBoundKind.atMost => ChartBound.atMost,
+  null => null,
+};
+
+/// Строки рейтинга со знаком ([SignedRankSpec]) — расходящимися полосами:
+/// плюс вправо (ряд), «Прочие» — серым, минус влево (цвет убытка).
+List<DivergingRow> signedRankRows(SignedRankSpec spec) => <DivergingRow>[
+  for (final e in spec.items)
+    DivergingRow(
+      label: e.label,
+      right: e.value >= 0
+          ? <num?>[
+              e.others == null ? e.value : 0,
+              e.others == null ? 0 : e.value,
+            ]
+          : const <num?>[],
+      left: e.value < 0
+          ? <num?>[
+              e.others == null ? -e.value : 0,
+              e.others == null ? 0 : -e.value,
+            ]
+          : const <num?>[],
+      bound: _chartBound(e.bound),
+      note: e.note,
+      // Ноль — словом «0»: строка без полосы и без числа читалась бы как
+      // «нет данных».
+      rightLabel: e.value == 0
+          ? '${e.bound == null ? '' : '${chartBoundWord(_chartBound(e.bound)!)} '}0'
+          : null,
+    ),
+];
+
+/// Ряды рейтинга со знаком: вправо — ряд и «Прочие», влево — убыток и
+/// «Прочие убыточные».
+(List<DivergingSeries>, List<DivergingSeries>) signedRankSeries(
+  SignedRankSpec spec,
+  ChartPalette p,
+) => (
+  <DivergingSeries>[
+    DivergingSeries(spec.seriesLabel, p.tone(spec.tone)),
+    DivergingSeries('Прочие', p.other),
+  ],
+  <DivergingSeries>[
+    DivergingSeries(spec.lossLabel, p.tone(spec.lossTone)),
+    DivergingSeries('Прочие убыточные', p.other),
+  ],
+);
 
 /// Карточка графика отчёта: варианты, «График | Таблица», легенда, сам
 /// график или сообщение вместо него, пометки о неполноте.
@@ -960,6 +1079,24 @@ class ReportChartView extends StatelessWidget {
         ];
       case WaterfallSpec():
         return waterfallLegend(spec, p);
+      case SignedRankSpec():
+        final (right, left) = signedRankSeries(spec, p);
+        final items = DivergingBars.legendItems(
+          rows: signedRankRows(spec),
+          right: right,
+          left: left,
+          boundLabel: spec.boundLabel,
+          palette: p,
+        );
+        // «Прочие» и «Прочие убыточные» — один серый пункт.
+        final seen = <String>{};
+        return <ChartLegendItem>[
+          for (final i in items)
+            if (!i.label.startsWith('Прочие') || seen.add('other'))
+              i.label.startsWith('Прочие')
+                  ? ChartLegendItem('Прочие', i.color, kind: i.kind)
+                  : i,
+        ];
       case DivergingSpec():
         final (rows, right, left, marker) = _diverging(p, spec);
         return DivergingBars.legendItems(
@@ -1253,6 +1390,7 @@ class ReportChartView extends StatelessWidget {
                   },
                   color: s.tone == null ? null : p.tone(s.tone!),
                   note: s.note,
+                  bound: _chartBound(s.bound),
                 ),
             ],
         ];
@@ -1307,24 +1445,66 @@ class ReportChartView extends StatelessWidget {
                               ),
                               if (steps[i].isNotEmpty &&
                                   steps[i].last.kind == WaterfallKind.saldo)
+                                // Граница — со словом и здесь: «не более
+                                // 2 300», а не «+2 300» (раньше шапка
+                                // печатала итог всегда точным).
                                 Text(
-                                  steps[i].last.value == null
-                                      ? '—'
-                                      : chartMoney(
-                                          steps[i].last.value!,
-                                          signed: true,
-                                        ),
+                                  waterfallValueText(
+                                    steps[i].last,
+                                    (v) => chartMoney(v),
+                                  ),
                                   style: ChartText.number(17, color: p.ink),
                                 ),
                             ],
                           ),
                         ),
-                        WaterfallRows(steps: steps[i], domain: (lo, hi)),
+                        WaterfallRows(
+                          steps: steps[i],
+                          domain: (lo, hi),
+                          showAfterUnknown: spec.showAfterUnknown,
+                          stackBound: compact,
+                        ),
                       ],
                     ),
                   ),
               ],
             );
+          },
+        );
+      case SignedRankSpec():
+        final (right, left) = signedRankSeries(spec, p);
+        final money = spec.valueType == ReportValueType.money;
+        String pct(num v) => '${chartCount(v)} %';
+        // Под осью — поимённо первые [kSignedRankAsideShown] строк,
+        // остальные — «и ещё N — в таблице»: длинный список «нет норм»
+        // вытеснил бы сам рейтинг с экрана телефона.
+        const shown = kSignedRankAsideShown;
+        final aside = spec.aside;
+        return DivergingBars(
+          rows: signedRankRows(spec),
+          right: right,
+          left: left,
+          format: money ? (num v) => chartMoney(v) : pct,
+          axisFormat: money ? chartCompact : pct,
+          labelWidth: 200,
+          boundLabel: spec.boundLabel,
+          showLegend: false,
+          residual: <RankedResidual>[
+            for (final a in aside.take(shown))
+              RankedResidual(a.label, a.valueText, note: a.note),
+            if (aside.length > shown)
+              RankedResidual('И ещё ${aside.length - shown}', 'в таблице'),
+          ],
+          tipOf: (i) {
+            final e = spec.items[i];
+            if (e.tip.isEmpty) return null;
+            return ChartTip(e.label, <ChartTipLine>[
+              for (final l in e.tip) ChartTipLine(l.text, strong: l.strong),
+            ]);
+          },
+          onTap: (i) {
+            final id = spec.items[i].rowId;
+            if (id != null) onDrill(id);
           },
         );
       case DivergingSpec():

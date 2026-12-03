@@ -7,6 +7,7 @@ import 'report_context.dart';
 import 'report_definitions.dart' show reportMonthOf, reportWeekOf;
 import 'report_delta.dart';
 import 'report_engine.dart';
+import 'report_visuals_kpi.dart';
 import 'report_visuals_money.dart';
 import 'report_visuals_slices.dart';
 
@@ -164,9 +165,14 @@ class ReportFigureSpec {
     this.period,
     this.muted = false,
     this.whole = false,
-  });
+    this.atMost = false,
+  }) : assert(!(partial && atMost));
 
   final String label;
+
+  /// Верхняя граница — «не более» у самого числа («Вклад всех услуг», когда
+  /// у части услуг затраты учтены не все).
+  final bool atMost;
 
   /// Показывать деньги целым сомом («2 896 сом», а не «2 896,2»): для
   /// средних. Значение не округляется — только подпись; выгрузка и таблица
@@ -250,7 +256,14 @@ class ChartSum {
     this.known = 0,
     this.unknown = 0,
     this.lowerBound = false,
+    this.upperBound = false,
   });
+
+  /// Сумма — верхняя граница («не более»): в ряду есть значения-границы
+  /// сверху (вклад при неполных затратах), как «Итого» таблицы по
+  /// [ReportTotals.upper]. Без этого признака сверка графика с таблицей
+  /// приняла бы «не более 2 300» за точные 2 300.
+  final bool upperBound;
 
   final num value;
   final int known;
@@ -266,7 +279,13 @@ class ChartSum {
 
   /// Та же сумма, помеченная нижней границей при [bound].
   ChartSum bounded(bool bound) => bound
-      ? ChartSum(value, known: known, unknown: unknown, lowerBound: true)
+      ? ChartSum(
+          value,
+          known: known,
+          unknown: unknown,
+          lowerBound: true,
+          upperBound: upperBound,
+        )
       : this;
 
   /// `null` — ни одной известной точки при неизвестных.
@@ -732,6 +751,7 @@ class WaterfallStepSpec {
     this.kind, {
     this.tone,
     this.note,
+    this.bound,
   });
 
   final String key;
@@ -740,21 +760,44 @@ class WaterfallStepSpec {
   final ReportWaterfallKind kind;
   final ChartTone? tone;
   final String? note;
+
+  /// Величина — граница («не менее» расходников, «не более» вклада);
+  /// `null` — точно. Берётся из «Итого» колонки таблицы ([ReportTotals]).
+  final ReportBoundKind? bound;
 }
 
 /// «Мосты» (по способу оплаты) на общей шкале.
 final class WaterfallSpec extends ReportChartSpec {
-  const WaterfallSpec({required this.panels});
+  const WaterfallSpec({required this.panels, this.showAfterUnknown = false});
 
   /// (заголовок панели, шаги).
   final List<(String, List<WaterfallStepSpec>)> panels;
 
+  /// После неизвестного шага печатать числа известных (без полосы) — в
+  /// мосте вклада процент врачам известен и при «—» у расходников. У
+  /// мостов движения денег — «—» до конца, как было.
+  final bool showAfterUnknown;
+
+  /// Шаг-граница делает сумму ряда той же границей: «не менее» расходников
+  /// — нижней, «не более» вклада — верхней (как «Итого» таблицы).
   @override
-  ChartSum sumOf(String key) => chartSumOf(<num?>[
-    for (final (_, steps) in panels)
-      for (final s in steps)
-        if (s.key == key) s.value,
-  ]);
+  ChartSum sumOf(String key) {
+    final steps = <WaterfallStepSpec>[
+      for (final (_, list) in panels)
+        for (final s in list)
+          if (s.key == key) s,
+    ];
+    final sum = chartSumOf(<num?>[for (final s in steps) s.value]);
+    bool any(ReportBoundKind k) =>
+        steps.any((s) => s.value != null && s.bound == k);
+    return ChartSum(
+      sum.value,
+      known: sum.known,
+      unknown: sum.unknown,
+      lowerBound: any(ReportBoundKind.atLeast),
+      upperBound: any(ReportBoundKind.atMost),
+    );
+  }
 }
 
 /// Цифра строки расходящихся полос ТЕКСТОМ, не полосой: «Остаток наличных
@@ -852,6 +895,142 @@ final class DivergingSpec extends ReportChartSpec {
       ]).bounded(left[b].partial);
     }
     return const ChartSum(0);
+  }
+}
+
+/// Строка рейтинга со знаком ([SignedRankSpec]): плюс — вправо от нуля,
+/// минус — влево.
+class SignedRankEntry {
+  const SignedRankEntry({
+    required this.label,
+    required this.value,
+    this.bound,
+    this.rowId,
+    this.note,
+    this.others,
+    this.tip = const <ReportTipLine>[],
+  });
+
+  final String label;
+
+  /// Значение со знаком — ячейка строки таблицы (или сумма свёрнутых
+  /// строк у «Прочих»). Неизвестных здесь нет: они — в
+  /// [SignedRankSpec.aside], под рейтингом.
+  final num value;
+
+  /// Граница: «не более» (вклад при неполных затратах); `null` — точно.
+  final ReportBoundKind? bound;
+  final String? rowId;
+
+  /// Приглушённо под подписью: почему граница, «убыточная», изменение.
+  final String? note;
+
+  /// Сколько строк свёрнуто в эту («Прочие (N)»); `null` — обычная строка.
+  final int? others;
+  final List<ReportTipLine> tip;
+}
+
+/// Сколько строк под рейтингом со знаком показывать поимённо; остальные —
+/// одной строкой «И ещё N — в таблице».
+const int kSignedRankAsideShown = 8;
+
+/// Строка под рейтингом со знаком: в рейтинг не входит, полосы нет. Услуга
+/// с неизвестным вкладом («нет норм» — словом), услуга, которой в периоде
+/// не было, остаток без услуги прайса.
+class SignedRankAside {
+  const SignedRankAside({
+    required this.label,
+    required this.valueText,
+    this.note,
+    this.rowId,
+    this.value,
+    this.inSum = false,
+  });
+
+  final String label;
+
+  /// Что стоит справа: слово причины («нет норм») или число («300»).
+  final String valueText;
+  final String? note;
+  final String? rowId;
+
+  /// Значение ряда у этой строки (для сверки суммы); `null` — неизвестно.
+  final num? value;
+
+  /// Входит ли строка в сумму ряда (в «Итого» колонки таблицы): услуга с
+  /// неизвестным вкладом — входит (и делает сумму неизвестной), остаток
+  /// «Не разложено по прайсу» — нет (у него колонки вклада нет).
+  final bool inSum;
+}
+
+/// Рейтинг СО ЗНАКОМ на одной оси: положительные — вправо от нуля по
+/// убыванию, отрицательные (убыток) — влево, в самом низу; граница
+/// («не более») — штриховкой и словом у числа; неизвестные — строками под
+/// осью ([aside]) со словом причины, а не нулевой полосой.
+///
+/// ЗАЧЕМ ОТДЕЛЬНАЯ МОДЕЛЬ. Рейтинг ([RankedSpec]) не умеет минус:
+/// убыточная услуга стала бы полосой нулевой длины в конце списка или
+/// уехала бы в «Прочие» — а это главное, что ищут в отчёте «Прибыльность
+/// услуг». Расходящиеся полосы ([DivergingSpec]) складывают правую и
+/// левую стороны РАЗНЫМИ рядами, и сумма вклада (плюс минус убытки) не
+/// сверялась бы с «Итого» колонки одним рядом.
+final class SignedRankSpec extends ReportChartSpec {
+  const SignedRankSpec({
+    required this.seriesKey,
+    required this.seriesLabel,
+    required this.tone,
+    required this.lossLabel,
+    required this.lossTone,
+    required this.items,
+    this.aside = const <SignedRankAside>[],
+    this.valueType = ReportValueType.money,
+    this.summable = true,
+    this.boundLabel = 'Не более — затраты учтены не все',
+  });
+
+  /// Колонка таблицы, из которой ряд.
+  final String seriesKey;
+  final String seriesLabel;
+  final ChartTone tone;
+
+  /// Подпись и цвет стороны «минус».
+  final String lossLabel;
+  final ChartTone lossTone;
+
+  /// В порядке показа: плюсы по убыванию, «Прочие», минусы.
+  final List<SignedRankEntry> items;
+  final List<SignedRankAside> aside;
+  final ReportValueType valueType;
+
+  /// Ряд складывается (вклад); «на услугу» и маржинальность — нет: их сумма
+  /// ничего не значит, и [sumOf] для них пуст.
+  final bool summable;
+  final String boundLabel;
+
+  /// Сумма ряда по правилу колонки вклада (`unknownBlanksTotal`): есть
+  /// неизвестная строка — сумма неизвестна (ни одной известной точки), как
+  /// «—» в «Итого» таблицы; граница сверху — сумма «не более».
+  @override
+  ChartSum sumOf(String key) {
+    if (!summable || key != seriesKey) return const ChartSum(0);
+    final unknown = aside.where((a) => a.inSum && a.value == null).length;
+    if (unknown > 0) return ChartSum(0, unknown: unknown);
+    final values = <num>[
+      for (final e in items) e.value,
+      for (final a in aside)
+        if (a.inSum) a.value!,
+    ];
+    final sum = chartSumOf(values);
+    final lower = items.any((e) => e.bound == ReportBoundKind.atLeast);
+    final upper = items.any((e) => e.bound == ReportBoundKind.atMost);
+    // Границы с двух сторон не дают ни одной: сумма неизвестна.
+    if (lower && upper) return ChartSum(0, unknown: items.length);
+    return ChartSum(
+      sum.value,
+      known: sum.known,
+      lowerBound: lower,
+      upperBound: upper,
+    );
   }
 }
 
@@ -1213,10 +1392,15 @@ class ReportVisualEntry {
   final bool usesPrevious;
 }
 
-/// Построители по id отчёта: деньги (1–8) и разрезы (9–14). Отчёта нет в
-/// реестре — экран остаётся прежним, без пустой карточки графика.
+/// Построители по id отчёта: деньги (1–8), разрезы (9–14) и «Прибыльность
+/// услуг» (15). Отчёта нет в реестре — экран остаётся прежним, без пустой
+/// карточки графика.
 final Map<String, ReportVisualEntry> kReportVisuals =
-    <String, ReportVisualEntry>{...kMoneyVisuals, ...kSliceVisuals};
+    <String, ReportVisualEntry>{
+      ...kMoneyVisuals,
+      ...kSliceVisuals,
+      ...kKpiVisuals,
+    };
 
 /// Построитель отчёта [reportId]; `null` — наглядной части нет.
 ReportVisualEntry? reportVisualFor(String reportId) => kReportVisuals[reportId];
