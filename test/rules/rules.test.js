@@ -27,6 +27,7 @@ import {
   getDocs,
   query,
   where,
+  limit,
   setLogLevel,
   serverTimestamp,
   Timestamp,
@@ -9024,6 +9025,341 @@ describe('Волна 8: направления, цена услуги, опла�
       await assertSucceeds(updateDoc(doc(db, 'visits', 'r8-v4'), {
         status: 'cancelled', cancel_reason: 'Ушёл',
       }));
+    });
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Отчёт 15 «Прибыльность услуг»: чтения вклада.
+//
+// Загрузчик (lib/features/finance/data/service_kpi_load.dart) решает ДО
+// запроса, какие из четырёх коллекций читать (planServiceKpi), и читает
+// каждую ровно так: collection(X).where('clinic_id', '==', клиника)
+// .limit(kPeriodScanCeiling + 1). Правила ради отчёта не менялись, поэтому
+// прод обязан пустить ровно то, что план называет «читать»: иначе владелец
+// видит «не загрузилось» вместо вклада, а отказ уходит в журнал ошибок как
+// сбой. И наоборот — тому, кому план читать не велит, правила обязаны
+// отказать: план только «не спрашивать того, чего не дадут», граница здесь.
+//
+// Для каждой строки таблицы ниже — что решает план (комментарий) и что
+// обязаны сделать правила. Каждый отказ имеет зеркало с тем же запросом и
+// одним изменённым условием (роль, клиника, модуль), поэтому отказ — именно
+// из-за проверяемого условия, а не из-за формы фикстуры.
+//
+// Фикстуры — свои клиники k15-*: база эмулятора общая со всем файлом и со
+// storage.test.js. Наборы прав — ровно lib/core/auth/role_catalog.dart
+// (ROLE_* выше); профили — как пишет StaffRepository.createStaff (ставка —
+// setSalaryPercent), клиника — как ClinicsRepository.create + setModules,
+// норма — ServiceMaterialsRepository.add, партия — приход
+// WarehouseRepository, услуга — ServicesRepository.add.
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Отчёт 15: чтения вклада', () => {
+  const K15A = 'k15-a'; // все модули, оплачена
+  const K15B = 'k15-b'; // вторая клиника, все модули
+  const K15NOCOST = 'k15-nocost'; // выключены «Нормы расхода и себестоимость»
+  // Выключен «Склад», а переключатель «Норм» остался включённым — ровно так
+  // остаётся после выключения склада (зависимые владелец не трогает).
+  const K15NOINV = 'k15-noinv';
+  const K15LATE = 'k15-late'; // оплата истекла: режим «только просмотр»
+  const K15OFF = 'k15-off'; // приостановлена владельцем платформы
+  const K15_CLINICS = [K15A, K15B, K15NOCOST, K15NOINV, K15LATE, K15OFF];
+
+  // kPeriodScanCeiling (lib/core/constants/period_scan.dart) + 1 — лимит,
+  // с которым загрузчик узнаёт «прочитано не всё».
+  const KPI_LIMIT = 5001;
+  const KPI_COLLECTIONS = ['service_materials', 'stock_batches', 'staff', 'services'];
+
+  // kAllModules (lib/core/auth/clinic_types.dart) — ALL_MODULES выше плюс
+  // «ККМ» и «Финансы»: без «Финансов» отчётов у клиники нет вовсе.
+  const K15_MODULES = [...ALL_MODULES, 'kkm', 'finance'];
+  const ROLE_STOREKEEPER = ['inventory.read', 'inventory.manage', 'inventory.write_off'];
+
+  const clinicDoc = (name, modules, over = {}) => ({
+    name,
+    type: 'hepatology',
+    subtitle: 'Гепатологический центр',
+    modules,
+    modules_v: 2,
+    modules_at: serverTimestamp(),
+    active: true,
+    paid_until: tsIn(30),
+    created_at: serverTimestamp(),
+    created_by: 'k15_platform',
+    ...over,
+  });
+
+  const K15_CLINIC_DOCS = {
+    [K15A]: clinicDoc('Клиника А (отчёт 15)', K15_MODULES),
+    [K15B]: clinicDoc('Клиника Б (отчёт 15)', K15_MODULES),
+    [K15NOCOST]: clinicDoc('Без норм расхода',
+      K15_MODULES.filter((m) => m !== 'service_costing')),
+    [K15NOINV]: clinicDoc('Без склада',
+      K15_MODULES.filter((m) => m !== 'inventory')),
+    [K15LATE]: clinicDoc('Оплата истекла', K15_MODULES, { paid_until: tsIn(-10) }),
+    [K15OFF]: clinicDoc('Приостановлена', K15_MODULES, { active: false }),
+  };
+
+  /** Профиль так, как его пишет StaffRepository.createStaff. */
+  const profile = (uid, clinic, role, permissions, over = {}) => ({
+    full_name: `Сотрудник ${uid}`,
+    email: `${uid}@k15.kg`,
+    role,
+    permissions,
+    is_superuser: false,
+    disabled: false,
+    clinic_id: clinic,
+    created_at: serverTimestamp(),
+    created_by: 'k15_root',
+    ...over,
+  });
+
+  const K15_STAFF = {
+    k15_dir: profile('k15_dir', K15A, 'Директор', ROLE_DIRECTOR),
+    // Директор ДО миграции финансовых прав (как directorOldA выше): только
+    // dashboard.view — ветка плана и правила staff без payroll.manage.
+    k15_dir_dash: profile('k15_dir_dash', K15A, 'Директор', ['dashboard.view', 'payments.read']),
+    k15_acc: profile('k15_acc', K15A, 'Главный бухгалтер', ROLE_ACCOUNTANT),
+    k15_store: profile('k15_store', K15A, 'Кладовщик', ROLE_STOREKEEPER),
+    k15_cash: profile('k15_cash', K15A, 'Кассир', ROLE_CASHIER),
+    // Кассир, у которого в СОХРАНЁННЫХ правах осталась одна касса (так
+    // выглядит профиль с расхождением прав и роли, см. withStalePermissions).
+    // В каталоге ролей такого набора нет; он нужен, чтобы проверить ветку
+    // плана `can('payments.create')` отдельно от `services.read`.
+    k15_payonly: profile('k15_payonly', K15A, 'Кассир', ['payments.create']),
+    // Врач со ставкой — его ставку и читает отчёт (setSalaryPercent).
+    k15_doc: profile('k15_doc', K15A, 'Врач', ROLE_DOCTOR, {
+      salary_percent: 20, updated_by: 'k15_root', updated_at: serverTimestamp(),
+    }),
+    k15_root: profile('k15_root', K15A, 'Супер-админ', [], { is_superuser: true }),
+    k15_dirB: profile('k15_dirB', K15B, 'Директор', ROLE_DIRECTOR),
+    k15_rootB: profile('k15_rootB', K15B, 'Супер-админ', [], { is_superuser: true }),
+    k15_dir_nocost: profile('k15_dir_nocost', K15NOCOST, 'Директор', ROLE_DIRECTOR),
+    k15_dir_noinv: profile('k15_dir_noinv', K15NOINV, 'Директор', ROLE_DIRECTOR),
+    k15_dir_late: profile('k15_dir_late', K15LATE, 'Директор', ROLE_DIRECTOR),
+    k15_dir_off: profile('k15_dir_off', K15OFF, 'Директор', ROLE_DIRECTOR),
+    // Владелец платформы — как в README → Bootstrap: оба флага.
+    k15_platform: profile('k15_platform', K15A, 'Супер-админ', [], {
+      is_superuser: true, is_platform_admin: true,
+    }),
+  };
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      for (const [id, data] of Object.entries(K15_CLINIC_DOCS)) {
+        await setDoc(doc(db, 'clinics', id), data);
+      }
+      for (const [uid, data] of Object.entries(K15_STAFF)) {
+        await setDoc(doc(db, 'staff', uid), data);
+      }
+      for (const cl of K15_CLINICS) {
+        // Норма — ServiceMaterialsRepository.add.
+        await setDoc(doc(db, 'service_materials', `${cl}-norm`), {
+          clinic_id: cl,
+          service_id: `${cl}-svc`,
+          service_name: 'Фиброскан',
+          product_id: `${cl}-gel`,
+          product_name: 'Гель для УЗИ',
+          qty_per_service: 20,
+          unit: 'мл',
+          created_by: 'k15_root',
+          created_at: serverTimestamp(),
+        });
+        // Партия — приход WarehouseRepository (isIn).
+        await setDoc(doc(db, 'stock_batches', `${cl}-batch`), {
+          clinic_id: cl,
+          product_id: `${cl}-gel`,
+          qty: 5000,
+          remaining: 4000,
+          unit_cost: 0.7,
+          expiry: '2027-12-31',
+          supplier: 'Поставщик',
+          date: dayKey(-5),
+          created_by: 'k15_store',
+          created_at: serverTimestamp(),
+        });
+        // Услуга — ServicesRepository.add.
+        await setDoc(doc(db, 'services', `${cl}-svc`), {
+          clinic_id: cl,
+          name: 'Фиброскан',
+          price: 2500,
+          active: true,
+          created_by: 'k15_root',
+          created_at: serverTimestamp(),
+        });
+      }
+    });
+  });
+
+  /** Ровно запрос FirestoreServiceKpiReader.query. */
+  const kpiQuery = (uid, collectionName, clinic) => getDocs(query(
+    collection(ctx(uid), collectionName),
+    where('clinic_id', '==', clinic),
+    limit(KPI_LIMIT),
+  ));
+
+  /**
+   * Проверяет все четыре чтения: true — правила обязаны пустить (и вернуть
+   * документы именно этой клиники), false — обязаны отказать.
+   */
+  const expectReads = async (uid, clinic, expected) => {
+    for (const col of KPI_COLLECTIONS) {
+      assert.ok(col in expected, `в ожидании нет коллекции ${col}`);
+      if (expected[col]) {
+        const snap = await assertSucceeds(kpiQuery(uid, col, clinic));
+        // Пустой ответ здесь значил бы, что фикстура не дошла до запроса, и
+        // «разрешено» проверяло бы пустую коллекцию.
+        assert.ok(snap.size > 0, `${uid} → ${col}@${clinic}: пусто`);
+        assert.ok(
+          snap.docs.every((d) => d.data().clinic_id === clinic),
+          `${uid} → ${col}@${clinic}: документ чужой клиники`,
+        );
+      } else {
+        await assertFails(kpiQuery(uid, col, clinic));
+      }
+    }
+  };
+
+  const ALL = {
+    service_materials: true, stock_batches: true, staff: true, services: true,
+  };
+  const NONE = {
+    service_materials: false, stock_batches: false, staff: false, services: false,
+  };
+
+  describe('план «читать» — правила пускают', () => {
+    it('директор (dashboard.view): нормы, партии, ставки, прайс', async () => {
+      // План: всё loaded (inventory.read, dashboard.view, services.read).
+      await expectReads('k15_dir', K15A, ALL);
+    });
+
+    it('директор только с dashboard.view: ставки — да, склад и прайс — нет', async () => {
+      // План: rates loaded (dashboard.view), norms/prices denied (нет
+      // inventory.read), catalog denied (нет services.read/payments.create).
+      await expectReads('k15_dir_dash', K15A, {
+        service_materials: false, stock_batches: false, staff: true, services: false,
+      });
+    });
+
+    it('главный бухгалтер (payroll.manage без dashboard.view): всё', async () => {
+      // План: ставки — по payroll.manage; склад и прайс — свои права.
+      await expectReads('k15_acc', K15A, ALL);
+    });
+
+    it('супер-админ клиники: всё', async () => {
+      await expectReads('k15_root', K15A, ALL);
+    });
+
+    it('ставка врача доходит до отчёта: salary_percent в выборке staff', async () => {
+      const snap = await assertSucceeds(kpiQuery('k15_dir', 'staff', K15A));
+      const docRow = snap.docs.find((d) => d.id === 'k15_doc');
+      assert.ok(docRow, 'врача нет в выборке staff');
+      assert.equal(docRow.data().salary_percent, 20);
+    });
+
+    it('владелец платформы в ДРУГОЙ клинике (ClinicScope.current = её id): всё', async () => {
+      // План: is_superuser → все права; isPlatformAdmin → ставки. Правила:
+      // isPlatform() на чтение, moduleOn владельца не ограничивает.
+      await expectReads('k15_platform', K15B, ALL);
+    });
+
+    it('оплата истекла (только просмотр): чтения отчёта остаются', async () => {
+      // План про оплату не знает и велит читать — значит, правила обязаны
+      // пускать на чтение и после paid_until + 3 дня.
+      await expectReads('k15_dir_late', K15LATE, ALL);
+    });
+  });
+
+  describe('план «нет доступа» — правила отказывают (и пускают нужное)', () => {
+    it('кладовщик (inventory.read): нормы и партии — да, ставки и прайс — нет', async () => {
+      // План: norms/prices loaded, rates denied, catalog denied.
+      await expectReads('k15_store', K15A, {
+        service_materials: true, stock_batches: true, staff: false, services: false,
+      });
+    });
+
+    it('кассир: прайс — да, партии и ставки — нет', async () => {
+      // План: catalog loaded; prices и rates denied; norms denied (нормы
+      // без цен склада ничего не дают). Правила нормы ему ОТКРЫВАЮТ — по
+      // services.read: план здесь осознанно уже правил, отказа он не
+      // получит, потому что не спрашивает.
+      await expectReads('k15_cash', K15A, {
+        service_materials: true, stock_batches: false, staff: false, services: true,
+      });
+    });
+
+    it('только payments.create: прайс — да, остальное — нет', async () => {
+      // Ветка плана can('payments.create') для прайса — ровно второе
+      // условие правила services; норм без services.read/inventory.read нет.
+      await expectReads('k15_payonly', K15A, {
+        service_materials: false, stock_batches: false, staff: false, services: true,
+      });
+    });
+
+    it('врач: ни одного из четырёх чтений', async () => {
+      // План: всё denied. Свой профиль врач читает по id, но не списком.
+      await expectReads('k15_doc', K15A, NONE);
+    });
+  });
+
+  describe('чужая клиника — отказ в обе стороны', () => {
+    it('директор клиники Б не читает клинику А', async () => {
+      await expectReads('k15_dirB', K15A, NONE);
+    });
+
+    it('директор клиники А не читает клинику Б', async () => {
+      await expectReads('k15_dir', K15B, NONE);
+    });
+
+    it('супер-админ клиники Б не читает клинику А', async () => {
+      // is_superuser — власть ВНУТРИ своей клиники, не над клиниками.
+      await expectReads('k15_rootB', K15A, NONE);
+    });
+
+    it('зеркало: каждый читает СВОЮ клинику', async () => {
+      await expectReads('k15_dirB', K15B, ALL);
+      await expectReads('k15_rootB', K15B, ALL);
+    });
+  });
+
+  describe('модули клиники', () => {
+    it('«Нормы расхода» выключены: нормы — отказ, остальное читается', async () => {
+      // План: norms/prices moduleOff (партии без норм не читаются, хотя
+      // правила их пускают), rates и catalog loaded.
+      await expectReads('k15_dir_nocost', K15NOCOST, {
+        service_materials: false, stock_batches: true, staff: true, services: true,
+      });
+    });
+
+    it('«Склад» выключен: партии — отказ, и нормы тоже (зависимость)', async () => {
+      // Переключатель норм в документе включён, но без склада правила
+      // (moduleDepsOk) его не признают — как и клиент (effectiveModules),
+      // поэтому план и здесь говорит moduleOff, а не «читать».
+      await expectReads('k15_dir_noinv', K15NOINV, {
+        service_materials: false, stock_batches: false, staff: true, services: true,
+      });
+    });
+
+    it('зеркало: тот же директор при включённых модулях читает нормы и партии', async () => {
+      await expectReads('k15_dir', K15A, ALL);
+    });
+
+    it('владелец платформы модулем не ограничен — moduleOff плана не отказ правил', async () => {
+      // Клиент берёт модули из документа выбранной клиники и норм не
+      // читает (moduleOff — «у клиники этого нет»); правила владельцу
+      // прочитали бы. Расхождение в безопасную сторону: меньше, чем можно.
+      await expectReads('k15_platform', K15NOCOST, ALL);
+      await expectReads('k15_platform', K15NOINV, ALL);
+    });
+  });
+
+  describe('приостановленная клиника', () => {
+    it('директор приостановленной клиники не читает ничего из четырёх', async () => {
+      await expectReads('k15_dir_off', K15OFF, NONE);
+    });
+
+    it('зеркало: владелец платформы приостановленную клинику читает', async () => {
+      await expectReads('k15_platform', K15OFF, ALL);
     });
   });
 });
