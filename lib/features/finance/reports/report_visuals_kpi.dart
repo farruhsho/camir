@@ -58,6 +58,9 @@ bool _isGone(ReportRow r) => r.marks.contains(kKpiMarkGone);
 
 bool _isLoss(ReportRow r) => r.marks.contains(kKpiMarkLoss);
 
+/// Не оказывалась, в периоде — только возврат прошлой продажи.
+bool _isRefundOnly(ReportRow r) => r.marks.contains(kKpiMarkRefundOnly);
+
 bool _isSalaried(ReportRow r) =>
     r.marks.any((m) => m.startsWith(kKpiMarkSalaried));
 
@@ -277,6 +280,11 @@ ReportVisual? serviceKpiVisual(ReportVisualInput input) {
           'вклад не посчитан у ${unknown.length} ${_ofServices(unknown.length)}'
           ' — список под рейтингом';
     }
+  } else if (current.isEmpty && rows.isNotEmpty && !sections.failed) {
+    // Ноль без единой услуги прайса — сумма по пустому списку, а не
+    // измеренный вклад: без слов он читался бы как «услуги ничего не
+    // приносят».
+    why = 'услуг прайса в периоде не оказано';
   }
   final hero = ReportFigureSpec(
     label: kKpiFigureTotal,
@@ -516,9 +524,12 @@ ReportChart _bridge(
             ? ReportNoteKind.failed
             : ReportNoteKind.partial,
       ),
-    if (residual.isNotEmpty)
+    // Процент за период ниже нуля — шаг «Процент врачам» не уход, а приход
+    // («+200»): без слов это выглядело бы ошибкой знака.
+    if (t[kKpiColPercent] case final num pc when pc < 0)
       ReportChartNote(
-        'В мост не входят остатки без услуги прайса — ${<String>[for (final r in residual) '«${cellText(r, kKpiColName)}» ${r[kKpiColNet] is num ? '${_text(input, r, kKpiColNet)} сом' : '—'}'].join(', ')}: в «Итого» таблицы они есть, а вклада у них нет.',
+        'Процент врачам за период — «+${reportMoney(-pc)}» сом: возвраты чеков '
+        'прошлых периодов вернули больше процента, чем начислено в этом.',
         kind: ReportNoteKind.info,
       ),
     if (input.searching)
@@ -541,6 +552,37 @@ ReportChart _bridge(
       message:
           '«Возвраты» ${refundsFailed ? 'не загрузились' : 'прочитаны не все'}'
           ' — без них чистой выручки нет, и мост не построить. Это НЕ ноль.',
+    );
+  }
+  // Ни одной услуги прайса в периоде: мост из четырёх нулей выдавал
+  // отсутствие услуг за нулевой вклад.
+  if (problem == null && !rows.any(_isCurrentService)) {
+    problem = ReportChartProblem(
+      kind: ReportProblemKind.empty,
+      title: 'Услуг прайса в периоде не оказано — вклад не из чего считать',
+      message: residual.isNotEmpty
+          ? 'Начисления периода — только без услуги прайса («Своя услуга» '
+                'или старые чеки): у них нет норм, и вклад у них не '
+                'считается. Чистая выручка — в таблице.'
+          : 'Чистая выручка — в таблице.',
+    );
+  }
+  // Остатки — словами под мостом, только когда мост нарисован: под
+  // сообщением вместо него пояснение к шагам ни к чему. Неизвестная сумма —
+  // «не посчитано», а не голое «—» («… прайсу» —, …» читалось обрывом).
+  if (problem == null && residual.isNotEmpty) {
+    String sumOf(ReportRow r) => r[kKpiColNet] is num
+        ? '${_text(input, r, kKpiColNet)} сом'
+        : 'не посчитано';
+    final parts = <String>[
+      for (final r in residual) '«${cellText(r, kKpiColName)}» (${sumOf(r)})',
+    ];
+    notes.add(
+      ReportChartNote(
+        'В мост не входят остатки без услуги прайса — ${parts.join(', ')}: '
+        'в «Итого» таблицы они есть, а вклада у них нет.',
+        kind: ReportNoteKind.info,
+      ),
     );
   }
 
@@ -652,12 +694,19 @@ List<String> _markReasons(ReportRow r) => <String>[
 ];
 
 /// Почему граница: какая из затрат известна только снизу — из ячеек строки.
+///
+/// Граница со словом вместо числа («ставка не задана») не повторяется:
+/// причину уже назвала пометка строки ([_markReasons]), а «процент врачам
+/// не менее 0» выдавал бы ноль ни одной известной строки за цифру.
 List<String> _boundReasons(ReportVisualInput input, ReportRow r) => <String>[
-  if (_boundOf(r[kKpiColMaterials]) == ReportBoundKind.atLeast)
+  if (_numericLowerBound(r[kKpiColMaterials]))
     'расходники ${_text(input, r, kKpiColMaterials)}',
-  if (_boundOf(r[kKpiColPercent]) == ReportBoundKind.atLeast)
+  if (_numericLowerBound(r[kKpiColPercent]))
     'процент врачам ${_text(input, r, kKpiColPercent)}',
 ];
+
+bool _numericLowerBound(Object? v) =>
+    v is ReportBound && v.kind == ReportBoundKind.atLeast && v.reason == null;
 
 List<ReportTipLine> _tipOf(ReportVisualInput input, ReportRow r) {
   final out = <ReportTipLine>[];
@@ -690,9 +739,14 @@ ReportChartVariant _rankVariant(
   _RankVariant def,
 ) {
   final key = def.key;
+  // Услуга, у которой в периоде только возврат прошлой продажи, — не в
+  // рейтинге: её минус — отмена другого периода, а полоса влево от нуля
+  // цветом и подписью «Убыток» говорила бы, что услуга убыточна. Она — под
+  // рейтингом, с суммой и словами почему (и в сумме графика, как в
+  // «Итого»).
   final current = <ReportRow>[
     for (final r in rows)
-      if (_isCurrentService(r)) r,
+      if (_isCurrentService(r) && !_isRefundOnly(r)) r,
   ];
 
   String? noteOf(ReportRow r) {
@@ -854,6 +908,22 @@ ReportChartVariant _rankVariant(
   }
   if (key == kKpiColContribution) {
     for (final r in rows) {
+      if (_isRefundOnly(r)) {
+        aside.add(
+          SignedRankAside(
+            label: cellText(r, kKpiColName),
+            valueText: _text(input, r, kKpiColContribution),
+            note:
+                'в периоде не оказывалась — только возврат прошлой продажи: '
+                'минус из-за возврата, а не убыток',
+            rowId: r.id,
+            value: reportNumericOf(r[kKpiColContribution]),
+            inSum: true,
+          ),
+        );
+      }
+    }
+    for (final r in rows) {
       if (_isGone(r)) {
         aside.add(
           SignedRankAside(
@@ -872,7 +942,9 @@ ReportChartVariant _rankVariant(
         aside.add(
           SignedRankAside(
             label: cellText(r, kKpiColName),
-            valueText: _text(input, r, kKpiColNet),
+            // «выручка 700»: справа под рейтингом стоят вклады, и голое
+            // «700» у остатка читалось как его вклад.
+            valueText: 'выручка ${_text(input, r, kKpiColNet)}',
             note: 'остаток, а не услуга прайса — вклада нет',
             rowId: r.id,
           ),

@@ -152,23 +152,6 @@ class ReportContext {
     serviceKpi: serviceKpi,
   );
 
-  /// Тот же контекст с источниками вклада [sources] (отчёт 15).
-  ReportContext withServiceKpi(ServiceKpiSources? sources) => ReportContext(
-    ledger: ledger,
-    input: input,
-    periodLabel: periodLabel,
-    today: today,
-    clinicLabel: clinicLabel,
-    multiClinic: multiClinic,
-    cashOnHandApplies: cashOnHandApplies,
-    cashOnHandByClinic: cashOnHandByClinic,
-    loadNotes: loadNotes,
-    audit: audit,
-    kkm: kkm,
-    previous: previous,
-    serviceKpi: sources,
-  );
-
   /// Сотрудник по uid — по имени; без имени — «Сотрудник без имени · хвост»,
   /// но никогда не сырой uid: бухгалтеру он ничего не говорит.
   String staffName(String? uid) {

@@ -1,5 +1,6 @@
 import 'package:cadmir/app/theme.dart';
 import 'package:cadmir/core/charts/charts.dart';
+import 'package:cadmir/core/theme/app_colors.dart';
 import 'package:cadmir/core/utils/date_range.dart';
 import 'package:cadmir/core/utils/period_presets.dart';
 import 'package:cadmir/features/auth/application/auth_controller.dart';
@@ -10,8 +11,12 @@ import 'package:cadmir/features/finance/domain/finance_ledger.dart';
 import 'package:cadmir/features/finance/domain/payment_refund.dart';
 import 'package:cadmir/features/finance/domain/service_contribution.dart';
 import 'package:cadmir/features/finance/presentation/finance_states.dart';
+import 'package:cadmir/features/finance/presentation/reports/report_table.dart'
+    show ReportRowCard, kReportCardSummaries, reportCardTotalFigureTexts;
 import 'package:cadmir/features/finance/presentation/reports/report_view.dart';
 import 'package:cadmir/features/finance/reports/report_context.dart';
+import 'package:cadmir/features/finance/reports/report_definitions.dart'
+    show buildReport;
 import 'package:cadmir/features/finance/reports/report_engine.dart';
 import 'package:cadmir/features/finance/reports/report_service_kpi.dart';
 import 'package:cadmir/features/finance/reports/report_visuals.dart';
@@ -19,6 +24,7 @@ import 'package:cadmir/features/finance/reports/report_visuals_kpi.dart';
 import 'package:cadmir/features/payments/domain/payment.dart';
 import 'package:cadmir/features/service_costing/domain/service_material.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -709,7 +715,10 @@ void main() {
       expect(_n(pcr.note!), contains('расходники не менее 100'));
       final nodoc = _entry(spec, 'Эластометрия');
       expect(nodoc.bound, ReportBoundKind.atMost);
-      expect(_n(nodoc.note!), contains('процент врачам не менее 0'));
+      // Почему — словами пометки; «процент врачам не менее 0» (ноль ни
+      // одной известной строки) больше не печатается.
+      expect(_n(nodoc.note!), contains('у 1 строки не указан врач'));
+      expect(_n(nodoc.note!), isNot(contains('не менее 0')));
       final sal = _entry(spec, 'Осмотр');
       expect(sal.bound, isNull);
       expect(sal.note, contains('оклад'));
@@ -749,7 +758,8 @@ void main() {
         (a) => a.label == 'Не разложено по прайсу',
       );
       expect(own.inSum, isFalse);
-      expect(_n(own.valueText), '300');
+      // Сумма остатка — выручка, а не вклад: так и подписано.
+      expect(_n(own.valueText), 'выручка 300');
       // «Итого» вклада — «—»: у графика нет известной суммы.
       expectChartMatchesTotals(spec, input.table.totals, <String, List<String>>{
         kKpiColContribution: <String>[kKpiColContribution],
@@ -1090,6 +1100,286 @@ void main() {
         });
       }
     }
+  });
+
+  // ── Находки ревью: мост, карточки и закреплённый итог телефона ─────────
+  group('ревью: мост и телефон', () {
+    FinanceView viewOf(LedgerInput input) {
+      final load = FinanceLoad(
+        range: input.range,
+        today: _today,
+        input: input,
+        clinics: <ClinicLoad>[
+          ClinicLoad(clinicId: 'c1', clinicName: 'Цадмир', input: input),
+        ],
+      );
+      return FinanceView(
+        period: PeriodSelection.custom(input.range, now: _today),
+        current: FinanceLedger.compute(input),
+        load: load,
+        previous: const AsyncValue<FinanceLedger?>.data(null),
+      );
+    }
+
+    Widget app(FinanceView v) => ProviderScope(
+      overrides: [
+        authControllerProvider.overrideWith(() => _FakeAuth(_user)),
+        serviceKpiSourcesProvider.overrideWith((ref, q) async => _sources()),
+      ],
+      child: MaterialApp(
+        theme: KozTheme.light(),
+        home: Scaffold(
+          body: ReportView(def: kReportServiceKpi, view: v, onBack: () {}),
+        ),
+      ),
+    );
+
+    test(
+      'ни одной услуги прайса — ноль вклада объяснён, моста из нулей нет',
+      () {
+        final input = _in(
+          _ctxPayments(<Payment>[
+            _pay('U1', 10, <PaymentItem>[
+              _item(null, 1200, name: 'Своя услуга'),
+            ]),
+          ]),
+        );
+        final v = _visual(input);
+        expect(v.hero!.sub, contains('услуг прайса в периоде не оказано'));
+        final bridge = _bridgeVariant(v);
+        expect(bridge.problem, isNotNull);
+        expect(bridge.problem!.title, contains('Услуг прайса в периоде не'));
+        // Пояснение об остатках — только под нарисованным мостом.
+        expect(
+          bridge.notes.where((n) => n.text.contains('В мост не входят')),
+          isEmpty,
+        );
+      },
+    );
+
+    test('остатки под мостом — суммой в скобках, неизвестная — словами', () {
+      final v = _visual(_in(_mixedCtx()));
+      final note = _bridgeVariant(
+        v,
+      ).notes.firstWhere((n) => n.text.contains('В мост не входят'));
+      expect(_n(note.text), contains('«Не разложено по прайсу» (300 сом)'));
+    });
+
+    test('шаг-расход с минусом — «+200», а не «−−200»', () {
+      // Процент врачам за период уходит в минус, когда возвраты прошлых
+      // чеков вернули больше процента, чем начислено: шаг «ушло» с
+      // отрицательной величиной — это приход.
+      expect(
+        _n(
+          waterfallValueText(
+            const WaterfallStep('Процент врачам', -200, WaterfallKind.outflow),
+            chartMoney,
+          ),
+        ),
+        '+200',
+      );
+      expect(
+        _n(
+          waterfallValueText(
+            const WaterfallStep('Расходники', 1360, WaterfallKind.outflow),
+            chartMoney,
+          ),
+        ),
+        '−1 360',
+      );
+    });
+
+    test('только возврат прошлой продажи — не полосой «Убыток», а под '
+        'рейтингом; сумма = «Итого»', () {
+      final old = _pay(
+        'OLD',
+        20,
+        <PaymentItem>[_item('fib', 1000, doc: 'dA')],
+        month: 11,
+        refunded: 1000,
+      );
+      final input = _in(
+        _ctxOf(
+          LedgerInput(
+            range: _range,
+            today: _today,
+            payments: <Payment>[
+              _pay('U1', 3, <PaymentItem>[
+                _item('uzi', 1500, doc: 'dA', name: 'УЗИ печени'),
+              ]),
+            ],
+            refundedPayments: <Payment>[old],
+            refunds: <PaymentRefund>[_refund('RO', 'OLD', 1000, 4)],
+            staffNames: const <String, String>{'k1': 'Кассир'},
+            clinicNames: const <String, String>{'c1': 'Цадмир'},
+          ),
+          sources: _sources(),
+        ),
+      );
+      final spec = _rank(_visual(input));
+      expect(spec.items.any((e) => e.label == 'Фиброскан'), isFalse);
+      final fib = spec.aside.firstWhere((a) => a.label == 'Фиброскан');
+      expect(fib.note, contains('только возврат прошлой продажи'));
+      expect(fib.value, -800);
+      expect(fib.inSum, isTrue);
+      expectChartMatchesTotals(spec, input.table.totals, <String, List<String>>{
+        kKpiColContribution: <String>[kKpiColContribution],
+      });
+    });
+
+    testWidgets('в периоде только возврат прошлого чека — в мосте нет '
+        '«−−»', (tester) async {
+      tester.view.physicalSize = const Size(1440, 1100);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final old = _pay(
+        'OLD',
+        20,
+        <PaymentItem>[_item('fib', 1000, doc: 'dA')],
+        month: 11,
+        refunded: 1000,
+      );
+      final input = LedgerInput(
+        range: _range,
+        today: _today,
+        payments: const <Payment>[],
+        refundedPayments: <Payment>[old],
+        refunds: <PaymentRefund>[_refund('RO', 'OLD', 1000, 4)],
+        staffNames: const <String, String>{'k1': 'Кассир'},
+        clinicNames: const <String, String>{'c1': 'Цадмир'},
+      );
+      await tester.pumpWidget(app(viewOf(input)));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.text(kKpiBridgeTitle), findsOneWidget);
+      expect(find.textContaining('−−'), findsNothing);
+      expect(find.text('+200'), findsWidgets);
+    });
+
+    testWidgets('карточка 360 px: «не более» у вклада не съедает название '
+        'услуги', (tester) async {
+      tester.view.physicalSize = const Size(360, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      const name = 'Фиброэластометрия печени (FibroScan)';
+      final cols = serviceKpiColumns(withDiff: false);
+      final s = kReportCardSummaries['service_kpi']!;
+      Future<double> titleWidth(Object contribution) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: KozTheme.light(),
+            home: Scaffold(
+              body: ListView(
+                children: <Widget>[
+                  ReportRowCard(
+                    row: ReportRow(
+                      id: 'fib',
+                      values: <String, Object?>{
+                        kKpiColName: name,
+                        kKpiColNet: 200000,
+                        kKpiColContribution: contribution,
+                      },
+                    ),
+                    columns: cols,
+                    onTap: (_) {},
+                    summary: s,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        return tester.getSize(find.text(name)).width;
+      }
+
+      final exact = await titleWidth(152494);
+      final bound = await titleWidth(const ReportBound.atMost(152494));
+      // Слово границы — своей строкой над числом: столбец суммы не шире,
+      // чем у точного значения, и название не ломается посреди слова.
+      expect(bound, closeTo(exact, 1));
+      expect(find.text(kReportAtMost), findsOneWidget);
+      expect(find.textContaining(RegExp(r'^152\s494 сом$')), findsOneWidget);
+    });
+
+    test('закреплённый итог отчёта 15 — все три слагаемых вклада', () {
+      final d = buildReport(
+        kReportServiceKpi,
+        _ctxPayments(<Payment>[..._mixedPayments, ..._manyPayments]),
+      );
+      final t = buildReportTable(d, const ReportViewState()).totals;
+      final f = reportCardTotalFigureTexts(
+        t,
+        d.columns,
+        kReportCardSummaries['service_kpi']!,
+      );
+      expect(f, hasLength(3));
+      expect(f[0], startsWith('выручка'));
+      expect(f[1], startsWith('расходники'));
+      expect(f[2], startsWith('процент врачам'));
+    });
+
+    testWidgets('закреплённый итог 360 px: числа с «не менее» не обрезаны', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(360, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final payments = <Payment>[..._mixedPayments, ..._manyPayments];
+      await tester.pumpWidget(app(viewOf(_input(_range, payments))));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      final d = buildReport(kReportServiceKpi, _ctxPayments(payments));
+      final chunks = reportCardTotalFigureTexts(
+        buildReportTable(d, const ReportViewState()).totals,
+        d.columns,
+        kReportCardSummaries['service_kpi']!,
+      );
+      expect(chunks.any((c) => c.contains(kReportAtLeast)), isTrue);
+      final bar = find.byKey(const ValueKey<String>('report-pinned-totals'));
+      expect(bar, findsOneWidget);
+      for (final c in chunks) {
+        expect(
+          find.descendant(of: bar, matching: find.textContaining(c)),
+          findsOneWidget,
+          reason: c,
+        );
+      }
+      for (final e
+          in find
+              .descendant(of: bar, matching: find.byType(RichText))
+              .evaluate()) {
+        final p = e.renderObject! as RenderParagraph;
+        expect(p.didExceedMaxLines, isFalse, reason: p.text.toPlainText());
+      }
+    });
+
+    testWidgets('закреплённый итог «не более» — цветом границы, как «не '
+        'менее»', (tester) async {
+      tester.view.physicalSize = const Size(360, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      // Фиброскан точен, ПЦР — «не более»: итог вклада «не более 2 300».
+      await tester.pumpWidget(
+        app(
+          viewOf(
+            _input(_range, <Payment>[
+              _pay('F1', 2, <PaymentItem>[_item('fib', 1000, doc: 'dA')]),
+              _pay('P1', 5, <PaymentItem>[_item('pcr', 2000, doc: 'dB')]),
+            ]),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final bar = find.byKey(const ValueKey<String>('report-pinned-totals'));
+      final total = find.descendant(
+        of: bar,
+        matching: find.textContaining(kReportAtMost),
+      );
+      expect(total, findsOneWidget);
+      expect(tester.widget<Text>(total).style!.color, AppColors.amber);
+    });
   });
 }
 

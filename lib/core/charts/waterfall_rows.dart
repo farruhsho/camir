@@ -53,7 +53,8 @@ class WaterfallStep {
   final String label;
 
   /// Величина. У [WaterfallKind.inflow] и [WaterfallKind.outflow] —
-  /// положительная (направление задаёт вид), у [WaterfallKind.move] и
+  /// положительная (направление задаёт вид; отрицательный уход — приход,
+  /// «+200», и полоса идёт вправо), у [WaterfallKind.move] и
   /// [WaterfallKind.saldo] — со знаком. `null` — неизвестно: штриховка и
   /// «—», и всё после него в мосте тоже неизвестно.
   final num? value;
@@ -95,7 +96,11 @@ String waterfallValueText(WaterfallStep s, String Function(num v) format) {
   }
   return switch (s.kind) {
     WaterfallKind.inflow => format(v),
-    WaterfallKind.outflow => v == 0 ? format(0) : '−${format(v)}',
+    // Уход с минусом — это приход: процент врачам за период уходит в минус,
+    // когда возвраты прошлых чеков вернули больше процента, чем начислено.
+    // Раньше печаталось «−−200»: свой минус перед уже отрицательным числом.
+    WaterfallKind.outflow =>
+      v == 0 ? format(0) : (v < 0 ? '+${format(-v)}' : '−${format(v)}'),
     WaterfallKind.move ||
     WaterfallKind.signed ||
     WaterfallKind.saldo => signed(v),

@@ -90,6 +90,13 @@ const ReportSortPreset kKpiSortFalling = ReportSortPreset(
   ascending: true,
 );
 
+/// Группы ABC, когда у части услуг вклад не точен: класс — среди точных.
+const Map<String, ReportText> _abcAmongExact = <String, ReportText>{
+  'A': ReportText('A — 80 % среди точных', sortKey: 'A'),
+  'B': ReportText('B — 15 % среди точных', sortKey: 'B'),
+  'C': ReportText('C — 5 % среди точных', sortKey: 'C'),
+};
+
 const ReportColumn _abcColumn = ReportColumn(
   kKpiColAbc,
   'Группа ABC по вкладу',
@@ -212,8 +219,8 @@ Object? kpiCellOf(KpiValue v) {
   if (x == null) return v.word == null ? null : ReportUnknown(v.word!);
   return switch (v.precision) {
     KpiPrecision.exact => x,
-    KpiPrecision.atLeast => ReportBound.atLeast(x),
-    KpiPrecision.atMost => ReportBound.atMost(x),
+    KpiPrecision.atLeast => ReportBound.atLeast(x, reason: v.word),
+    KpiPrecision.atMost => ReportBound.atMost(x, reason: v.word),
   };
 }
 
@@ -224,6 +231,7 @@ class _Period {
     this.byId, {
     required this.qtyExact,
     required this.linesExact,
+    required this.netExact,
   });
 
   final ReportData base;
@@ -235,6 +243,15 @@ class _Period {
   /// И возвраты тоже — строки для процента полны.
   final bool linesExact;
 
+  /// Чистая выручка строки без операций известна — правилом отчёта 10.
+  ///
+  /// Не то же, что [linesExact]: при «Счетах в долг» возвратов в строках
+  /// нет, и процент от них не зависит, но отчёт 10 при упавших «Возвратах»
+  /// ставит «—» в «За вычетом возвратов» у ВСЕХ строк. Раньше услуга
+  /// прошлого периода получала здесь 0 по [linesExact]: отчёт 10 печатал
+  /// итог «—», а отчёт 15 — «не менее 0», хотя база у них одна.
+  final bool netExact;
+
   /// Вклад услуги, которой в периоде нет ни одной строки: при полных
   /// данных — точный ноль (нечего ни продавать, ни возвращать), иначе —
   /// неизвестно.
@@ -242,7 +259,7 @@ class _Period {
       serviceContributionOf(
         serviceId: id,
         qty: qtyExact ? 0 : null,
-        net: linesExact ? 0 : null,
+        net: netExact ? 0 : null,
         lines: ServiceLines(),
         linesComplete: linesExact,
         sources: s,
@@ -265,6 +282,12 @@ _Period _periodOf(
       qtyExact &&
       (accrual == 'invoice' ||
           (!c.isFailed(kSecRefunds) && !c.isPartial(kSecRefunds)));
+  // Как у отчёта 10 (`_buildSlice`): упавшие возвраты — «—» при любом
+  // отборе, усечённые — кроме «Счетов в долг».
+  final netExact =
+      qtyExact &&
+      !c.isFailed(kSecRefunds) &&
+      (accrual == 'invoice' || !c.isPartial(kSecRefunds));
   final lines = serviceLinesOf(ctx.ledger.operations, accrual: accrual);
   final byId = <String, ServiceContribution>{};
   for (final r in base.rows) {
@@ -280,7 +303,13 @@ _Period _periodOf(
       sources: sources,
     );
   }
-  return _Period(base, byId, qtyExact: qtyExact, linesExact: linesExact);
+  return _Period(
+    base,
+    byId,
+    qtyExact: qtyExact,
+    linesExact: linesExact,
+    netExact: netExact,
+  );
 }
 
 /// Строит отчёт 15.
@@ -307,12 +336,22 @@ ReportData buildServiceKpi(ReportContext ctx, Map<String, String?> f) {
     return kpiRound2(c.contribution.value! - pc.contribution.value!);
   }
 
-  // ── Группа ABC — только среди услуг с ТОЧНЫМ вкладом.
+  // ── Группа ABC — только среди услуг с ТОЧНЫМ вкладом (ТЗ). Когда у
+  // части услуг вклад не точен, подпись говорит, среди кого считали:
+  // «A — основные 80 %» обещало долю ВСЕГО вклада, и услуга на 0,2 % от
+  // крупной «не более» получала «A» — в таблице и в Excel, где пояснения
+  // рядом нет.
   final exact = <String, num>{
     for (final e in cur.byId.entries)
       if (e.value.contribution.isExact) e.key: e.value.contribution.value!,
   };
-  final abc = exact.isEmpty ? const <String, ReportText>{} : abcClasses(exact);
+  final amongExact = exact.length < cur.byId.length;
+  final abc = exact.isEmpty
+      ? const <String, ReportText>{}
+      : <String, ReportText>{
+          for (final e in abcClasses(exact).entries)
+            e.key: amongExact ? _abcAmongExact[e.value.key]! : e.value,
+        };
 
   String nameOf(String id, Object? receipt) =>
       sources.serviceNames[id] ?? (receipt?.toString() ?? id);
@@ -386,12 +425,18 @@ ReportData buildServiceKpi(ReportContext ctx, Map<String, String?> f) {
       services.add(
         ReportRow(
           id: r.id,
+          // Расходников и процента у неоказанной услуги нет — ячейки
+          // неприменимы (как «на услугу», маржинальность и группа), а не
+          // «точный 0». Раньше этот 0 входил в итог колонки: у клиники без
+          // норм все расходники «нет норм», и итог был бы «—», но ноль
+          // ушедшей услуги превращал его в «не менее 0» — в таблице, в
+          // мосте и в закреплённом итоге телефона. Вклад (0 или «—») и его
+          // изменение остаются: по ним работает «Вклад падает сильнее
+          // всего».
           values: <String, Object?>{
             kKpiColName: name,
             kKpiColQty: 0,
             kKpiColNet: c.net,
-            kKpiColMaterials: kpiCellOf(c.materials.value),
-            kKpiColPercent: kpiCellOf(c.percent.value),
             kKpiColContribution: kpiCellOf(c.contribution),
             kKpiColDiff: diffOf(r.id, c),
           },
@@ -477,8 +522,8 @@ ReportData buildServiceKpi(ReportContext ctx, Map<String, String?> f) {
         'Изменение вклада — к прошлому периоду '
             '(${p.label.isEmpty ? 'прошлый период' : p.label}), только когда '
             'вклад точен в обоих периодах; нормы, цены и ставки для обоих — '
-            'текущие. Строки сопоставляются по услуге прайса (service_id), а '
-            'не по названию.'
+            'текущие. Строки сопоставляются по услуге прайса, а не по '
+            'названию в чеке.'
       else
         'Изменение вклада к прошлому периоду — при включённом «Сравнивать с '
             'прошлым периодом» над отчётами.',
@@ -544,8 +589,15 @@ List<ReportFigure> _summary(
   // Покрытие нормами — доля НАЧИСЛЕННОГО (оно не бывает отрицательным) у
   // услуг, у которых нормы заведены, среди всего начисленного периода,
   // включая «Не разложено по прайсу» (у него норм не бывает).
+  //
+  // Есть ли у услуги нормы — по самим нормам, а не по расчёту расходников:
+  // тот при неудачной загрузке ЦЕН возвращается раньше, чем прочтёт нормы,
+  // и покрытие при загруженных нормах печаталось точным 0 % — на плитке, в
+  // сводке и в листе «Параметры» Excel. Цены нужны расходникам, покрытию —
+  // нет.
   num? coverage;
   if (kpiSourceUsable(sources.norms) && cur.qtyExact) {
+    final normed = <String>{for (final m in sources.materials) m.serviceId};
     num all = 0, covered = 0;
     var known = true;
     for (final r in cur.base.rows) {
@@ -555,7 +607,7 @@ List<ReportFigure> _summary(
         break;
       }
       all += a;
-      if (cur.byId[r.id]?.materials.hasNorms ?? false) covered += a;
+      if (normed.contains(r.id)) covered += a;
     }
     if (known && all > 0) coverage = kpiRound1(covered / all * 100);
   }
@@ -623,11 +675,27 @@ List<String> _sourceWarnings(ServiceKpiSources s) {
           'клинику, чтобы увидеть расходники, процент и вклад.',
     ];
   }
+  // Что из затрат видно — по состояниям источников, а не готовой фразой.
+  // Раньше хвосты были постоянными: без права на склад И на ставки шапка
+  // говорила разом «процент врачам виден» и «расходники видны», а в таблице
+  // стояли «нет доступа» и «скрыто правами».
+  final materialsHidden =
+      !kpiSourceUsable(s.norms) ||
+      !kpiSourceUsable(s.prices) ||
+      s.prices == KpiSourceState.truncated;
+  final percentHidden = !kpiSourceUsable(s.rates);
+  const onlyNet = 'видна только чистая выручка';
+  final visibleButMaterials = percentHidden
+      ? onlyNet
+      : 'чистая выручка и процент врачам видны';
+  final visibleButPercent = materialsHidden
+      ? onlyNet
+      : 'чистая выручка и расходники видны';
   final out = <String>[];
   if (s.norms == KpiSourceState.denied || s.prices == KpiSourceState.denied) {
     out.add(
       'Расходники скрыты правами: нужно право «Склад: просмотр». Вклад — «—» '
-      'по всем услугам; чистая выручка и процент врачам видны.',
+      'по всем услугам; $visibleButMaterials.',
     );
   } else if (s.norms == KpiSourceState.moduleOff ||
       s.prices == KpiSourceState.moduleOff) {
@@ -667,7 +735,7 @@ List<String> _sourceWarnings(ServiceKpiSources s) {
       out.add(
         'Процент врачам скрыт правами: ставки видны с правом «Выработка: '
         'начисление и выплата процента» или «Дашборд: просмотр». Вклад — «—» '
-        'по всем услугам; чистая выручка и расходники видны.',
+        'по всем услугам; $visibleButPercent.',
       );
     case KpiSourceState.failed:
       out.add(

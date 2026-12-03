@@ -579,6 +579,10 @@ List<ReportChartNote> _sliceNotes(
     ),
 ];
 
+/// Заголовок раздела рейтинга «По услугам» для услуг, которые оказывали
+/// только в прошлом периоде.
+const String kGoneServicesDivider = 'Не оказывались в этом периоде';
+
 /// Разрез «Итого»: рейтинг полосами одного цвета, группы ABC из колонки
 /// отчёта, остатки — строками под рейтингом.
 _SliceChart _sliceRank(
@@ -742,6 +746,19 @@ _SliceChart _sliceRank(
       ));
     }
   }
+  // Услуги прошлого периода — своим разделом после групп ABC. Группы у них
+  // нет (в ABC они не входят), а без раздела при «Показать все» они стояли
+  // под «C — 3 услуги», и строк под заголовком было больше, чем он
+  // называл. Начислено у них 0 и строки добавлены последними — они в
+  // самом конце рейтинга.
+  if (dividers.isNotEmpty) {
+    final gone = <String>{
+      for (final r in main)
+        if (isGoneServiceRow(r)) r.id,
+    };
+    final at = byAccrued.indexWhere((e) => gone.contains(e.rowId));
+    if (at >= 0) dividers.add((at, kGoneServicesDivider));
+  }
 
   final changeNote = hasChange ? serviceChangeChartNote(change) : null;
   final notes = <ReportChartNote>[
@@ -756,9 +773,10 @@ _SliceChart _sliceRank(
             : ReportNoteKind.info,
       ),
   ];
+  // Без «service_id»: сотрудникам клиники этот код ничего не говорит.
   const previousFooter =
-      ' Отметка поперёк полосы — прошлый период той же услуги (по '
-      'service_id, а не по названию).';
+      ' Отметка поперёк полосы — прошлый период той же услуги прайса (по '
+      'услуге, а не по названию в чеке).';
   const emptyTitle = 'За период начислений нет';
   final accrued = ReportChartVariant(
     label: 'Сумма',

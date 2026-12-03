@@ -53,15 +53,18 @@ class KpiValue {
   const KpiValue.exact(num this.value)
     : precision = KpiPrecision.exact,
       word = null;
-  const KpiValue.atLeast(num this.value)
-    : precision = KpiPrecision.atLeast,
-      word = null;
+
+  /// [word] — когда ни одной известной части нет: граница 0 верна для
+  /// арифметики, а в ячейке печатается слово («ставка не задана»).
+  const KpiValue.atLeast(num this.value, [this.word])
+    : precision = KpiPrecision.atLeast;
   const KpiValue.atMost(num this.value)
     : precision = KpiPrecision.atMost,
       word = null;
 
   /// Не посчитано; [word] — почему, словом для ячейки («нет норм»); `null`
-  /// — «—» (причина сказана в шапке отчёта).
+  /// — «—» (причина сказана в шапке отчёта). У границы [word] — слово
+  /// вместо числа, когда известной части нет вовсе.
   const KpiValue.unknown([this.word])
     : value = null,
       precision = KpiPrecision.exact;
@@ -138,6 +141,10 @@ const String kKpiWordNoNorms = 'нет норм';
 const String kKpiWordNoPrices = 'нет цен';
 const String kKpiWordPricesPartial = 'цены не посчитаны';
 const String kKpiWordNotCounted = 'не посчитан';
+const String kKpiWordNoDoctor = 'врач не указан';
+const String kKpiWordNoRate = 'ставка не задана';
+const String kKpiWordNoProfile = 'нет профиля';
+const String kKpiWordPercentUnknown = 'процент не известен';
 
 /// Слово ячейки для источника в состоянии [s], который считать нельзя;
 /// [denied] — своё слово отказа («нет доступа» у склада, «скрыто правами»
@@ -481,6 +488,9 @@ DoctorPercent doctorPercentOf({
   }
 
   num known = 0;
+  // Строк с известной ставкой — продаж и возвратов. Ноль — «не менее 0»
+  // держится ни на одной строке, и в ячейке вместо числа пишется почему.
+  var knownLines = 0;
   final salaried = <String>{};
   // Неизвестные строки продаж — по «чек|врач|сумма»: возврат того же чека
   // несёт ровно эти строки и гасит их.
@@ -489,6 +499,7 @@ DoctorPercent doctorPercentOf({
   for (final l in lines.lines.where((l) => !l.refund)) {
     final rate = rateOf(l);
     if (rate != null) {
+      knownLines++;
       known += l.amount * rate / 100;
       if (rate == 0) salaried.add(nameOf(l));
       continue;
@@ -501,6 +512,7 @@ DoctorPercent doctorPercentOf({
   for (final l in lines.lines.where((l) => l.refund)) {
     final rate = rateOf(l);
     if (rate != null) {
+      knownLines++;
       known -= l.amount * rate / 100;
       if (rate == 0) salaried.add(nameOf(l));
       continue;
@@ -529,7 +541,12 @@ DoctorPercent doctorPercentOf({
   if (refundUnknown > 0) {
     value = const KpiValue.unknown(kKpiWordNotCounted);
   } else if (unknownSales > 0) {
-    value = KpiValue.atLeast(kpiRound2(known));
+    // Раньше здесь всегда стояло число: услуга, у которой ни одной строки
+    // со ставкой, печаталась «не менее 0» — ноль, подставленный вместо
+    // «ставка не задана» (ТЗ §2). Граница 0 остаётся для итога и вклада.
+    value = knownLines == 0
+        ? KpiValue.atLeast(0, _percentWordOf(reasons))
+        : KpiValue.atLeast(kpiRound2(known));
   } else {
     value = KpiValue.exact(kpiRound2(known));
   }
@@ -541,6 +558,21 @@ DoctorPercent doctorPercentOf({
     salaried: salaried.toList()..sort(),
     refundLinesUnknown: refundUnknown,
   );
+}
+
+/// Почему процент неизвестен целиком — по причинам неизвестных строк
+/// продаж ('' — нет врача, 'r:' — ставка не задана, 'p:' — нет профиля).
+String _percentWordOf(Map<String, int> reasons) {
+  final kinds = <String>{
+    for (final e in reasons.entries)
+      if (e.value > 0) e.key.isEmpty ? '' : e.key.substring(0, 2),
+  };
+  if (kinds.length != 1) return kKpiWordPercentUnknown;
+  return switch (kinds.single) {
+    '' => kKpiWordNoDoctor,
+    'r:' => kKpiWordNoRate,
+    _ => kKpiWordNoProfile,
+  };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -583,7 +615,18 @@ class ServiceContribution {
   /// Убыточная — ТОЛЬКО при точном вкладе (полная себестоимость и точный
   /// процент), как требует ТЗ §2: при неполной себестоимости старая маржа
   /// объявляла бы убыток или прибыль по цифре, которой нет.
-  bool get isLoss => contribution.isExact && contribution.value! < 0;
+  ///
+  /// И только у ОКАЗАННОЙ в периоде услуги. Услуга, у которой за период
+  /// один возврат прошлой продажи, получает вклад ниже нуля — но это
+  /// отмена чужого периода, а не убыток: раньше она попадала в «Убыточных
+  /// услуг» и рейтинг убыточных, и владелице говорили, что прибыльная
+  /// услуга теряет деньги ([kKpiMarkRefundOnly]).
+  bool get isLoss =>
+      contribution.isExact && contribution.value! < 0 && (qty ?? 0) > 0;
+
+  /// Не оказывалась, а чистая выручка ниже нуля — в периоде только возврат
+  /// прошлой продажи.
+  bool get isRefundOnly => qty == 0 && net != null && net! < 0;
 }
 
 /// Вклад услуги [serviceId].
@@ -676,6 +719,12 @@ const String kKpiMarkSalaried = 'врач на окладе — оклад не 
 /// Пометка убыточной услуги.
 const String kKpiMarkLoss = 'убыточная: вклад меньше нуля';
 
+/// Пометка услуги, которую в периоде не оказывали, а вернули прошлую
+/// продажу.
+const String kKpiMarkRefundOnly =
+    'в периоде не оказывалась — только возврат прошлой продажи: вклад ниже '
+    'нуля из-за возврата, а не убыточности';
+
 /// Пометка возврата, процент по которому не оценить.
 const String kKpiMarkRefundUnknown =
     'вклад не посчитан: у возвращённой строки не указан врач или ставка, а '
@@ -718,6 +767,7 @@ List<String> serviceContributionMarks(ServiceContribution c) {
     if (p.refundLinesUnknown > 0) kKpiMarkRefundUnknown,
     if (p.salaried.isNotEmpty) '$kKpiMarkSalaried (${p.salaried.join(', ')})',
     if (c.isLoss) kKpiMarkLoss,
+    if (c.isRefundOnly) kKpiMarkRefundOnly,
   ];
 }
 

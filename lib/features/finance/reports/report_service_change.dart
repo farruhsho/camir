@@ -7,6 +7,8 @@ import '../domain/finance_ledger.dart'
         kSecPayments,
         kSecRefunds,
         kUnallocatedRefundKey;
+// Округление — одно на отчёты 10 и 15: две копии разошлись бы молча.
+import '../domain/service_contribution.dart' show kpiRound1, kpiRound2;
 import 'report_context.dart';
 import 'report_delta.dart';
 import 'report_engine.dart';
@@ -238,7 +240,7 @@ num? previousValueOf(ReportRow r, String valueKey, String diffKey) {
   final v = r[valueKey];
   final d = r[diffKey];
   if (v is! num || d is! num) return null;
-  return _round2(v - d);
+  return kpiRound2(v - d);
 }
 
 /// Изменение строки словами — под полосой графика: «+33,3 % к прошлому»,
@@ -315,12 +317,15 @@ ReportData withServiceChange(
 }) {
   if (current.isUnavailable) return current;
   final accrual = filters['accrual'];
+  // Разрез «Услуга × врач» — первым: изменения в нём нет НИ при каком
+  // сравнении. Раньше выключенное сравнение проверялось раньше, и здесь
+  // советовали «включите сравнение» — а включённое ничего не добавляло.
+  if (filters['view'] == 'cross') {
+    return _copy(current, notes: <String>[...current.notes, _crossNote]);
+  }
   final status = serviceChangeStatus(ctx, accrual);
   if (status == ServiceChangeStatus.off) {
     return _copy(current, notes: <String>[...current.notes, _offNote]);
-  }
-  if (filters['view'] == 'cross') {
-    return _copy(current, notes: <String>[...current.notes, _crossNote]);
   }
 
   final prev = status == ServiceChangeStatus.ready ? previous : null;
@@ -347,9 +352,9 @@ ReportData withServiceChange(
       previousPartial: !prevExact,
     );
     if (d == null) return (null, null);
-    final diff = _round2(d.diff);
+    final diff = kpiRound2(d.diff);
     final p = d.percent;
-    return (diff, p == null ? (diff == 0 ? 0 : kChangeNew) : _round1(p));
+    return (diff, p == null ? (diff == 0 ? 0 : kChangeNew) : kpiRound1(p));
   }
 
   Map<String, Object?> changeValues(
@@ -490,9 +495,9 @@ ReportData withServiceChange(
       ...current.notes,
       'Изменение — к прошлому периоду: $label. По каждой услуге — '
           'начислено (сом и %) и число услуг (штук и %).',
-      'Строки сопоставляются по услуге прайса (service_id), а не по '
-          'названию: переименованная услуга остаётся одной строкой с '
-          'названием этого периода.',
+      'Строки сопоставляются по услуге прайса, а не по названию в чеке: '
+          'переименованная услуга остаётся одной строкой с названием этого '
+          'периода.',
       '«$kChangeNew» — в прошлом периоде начислений по услуге не было: '
           'процент от нуля не считается.',
       'Услуга, по которой начисления были в прошлом периоде, а в этом нет, '
@@ -552,16 +557,3 @@ ReportData _copy(
   partialColumns: d.partialColumns,
   sortPresets: sortPresets ?? d.sortPresets,
 );
-
-/// Копейки без хвостов двоичной арифметики.
-num _round2(num v) {
-  if (v is int) return v;
-  final r = (v * 100).roundToDouble() / 100;
-  return r == r.roundToDouble() ? r.toInt() : r;
-}
-
-/// Процент — до десятой: «+33,3 %», как изменение в плитках.
-num _round1(num v) {
-  final r = (v * 10).roundToDouble() / 10;
-  return r == r.roundToDouble() ? r.toInt() : r;
-}

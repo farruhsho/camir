@@ -161,11 +161,23 @@ enum ReportBoundKind {
 /// её печатают все, кто печатает ячейку: таблица, карточка телефона, Excel,
 /// PDF, — и итог колонки знает, что сумма с такой строкой тоже граница.
 class ReportBound implements Comparable<ReportBound> {
-  const ReportBound.atLeast(this.value) : kind = ReportBoundKind.atLeast;
-  const ReportBound.atMost(this.value) : kind = ReportBoundKind.atMost;
+  const ReportBound.atLeast(this.value, {this.reason})
+    : kind = ReportBoundKind.atLeast;
+  const ReportBound.atMost(this.value, {this.reason})
+    : kind = ReportBoundKind.atMost;
 
   final num value;
   final ReportBoundKind kind;
+
+  /// Почему граница — словами, ВМЕСТО числа в ячейке («ставка не задана»).
+  ///
+  /// ЗАЧЕМ. Процент врачам услуги, у которой ни у одной строки ставка не
+  /// известна, — это нижняя граница 0: для итога и вклада она верна («не
+  /// менее» + известные = «не менее», вклад «не более»). Но в ячейке «не
+  /// менее 0» читалось как измеренная цифра, хотя за ней ноль известных
+  /// строк — подставленный ноль, против ТЗ §2 («ставка не задана»). Печать
+  /// берёт слово, арифметика (итоги, сортировка, графики) — число.
+  final String? reason;
 
   bool get isAtMost => kind == ReportBoundKind.atMost;
 
@@ -178,13 +190,17 @@ class ReportBound implements Comparable<ReportBound> {
 
   @override
   bool operator ==(Object other) =>
-      other is ReportBound && other.value == value && other.kind == kind;
+      other is ReportBound &&
+      other.value == value &&
+      other.kind == kind &&
+      other.reason == reason;
 
   @override
-  int get hashCode => Object.hash(value, kind);
+  int get hashCode => Object.hash(value, kind, reason);
 
   @override
-  String toString() => '$word $value';
+  String toString() =>
+      reason == null ? '$word $value' : '$word $value ($reason)';
 }
 
 /// «не менее» — нижняя граница.
@@ -854,6 +870,7 @@ bool reportRowMatches(ReportRow r, List<ReportColumn> cols, String q) {
   for (final c in cols) {
     final v = r[c.key];
     if (v is ReportUnknown && has(v.word)) return true;
+    if (v is ReportBound && v.reason != null && has(v.reason!)) return true;
     if (v == null || c.isNumeric) continue;
     if (has(formatReportValue(v, c))) return true;
   }
@@ -882,8 +899,13 @@ bool reportRowMatches(ReportRow r, List<ReportColumn> cols, String q) {
 final NumberFormat _num = NumberFormat.decimalPattern('ru')
   ..maximumFractionDigits = 2;
 
-/// Число с разрядами: «12 500», «12 500,5».
-String reportNumber(num v) => _num.format(v);
+/// Число с разрядами: «12 500», «12 500,5», «−10,7».
+///
+/// Минус — знаком «−» (U+2212), как у денег ([reportMoney]) и графиков.
+/// NumberFormat ставит дефис: отрицательная маржинальность печаталась
+/// «-10,7 %» в таблице, карточках и выгрузке — рядом с «−2 400» в соседней
+/// колонке и «−10,7 %» на графике.
+String reportNumber(num v) => v < 0 ? '−${_num.format(-v)}' : _num.format(v);
 
 /// Деньги: «12 500» (единица — в заголовке колонки) или «12 500 сом».
 String reportMoney(num v, {bool currency = false, bool signed = false}) {
@@ -915,6 +937,8 @@ String formatReportValue(Object? v, ReportColumn c, {bool currency = false}) {
   // карточки телефона, Excel и PDF — поэтому оговорка едет везде.
   if (v is ReportUnknown) return v.word;
   if (v is ReportBound) {
+    final reason = v.reason;
+    if (reason != null) return reason;
     return '${v.word} ${formatReportValue(v.value, c, currency: currency)}';
   }
   switch (c.type) {

@@ -1011,16 +1011,24 @@ List<String> reportCardFigureTexts(
 }
 
 /// Цифры под «Итого» закреплённой полосы: суммируемые колонки сводки, не
-/// больше двух; частичный итог — «не менее», неизвестный — «—».
+/// больше двух — или все [ReportCardSummary.totalFigures], если сводка
+/// назвала их явно; частичный итог — «не менее», неизвестный — «—».
+///
+/// Раньше предел два стоял и у явного списка: у «Прибыльности услуг» из
+/// трёх слагаемых вклада полоса показывала два — «выручка · расходники →
+/// вклад», и «процент врачам» молча пропадал из суммы, которая не
+/// сходилась.
 List<String> reportCardTotalFigureTexts(
   ReportTotals t,
   List<ReportColumn> cols,
   ReportCardSummary s,
 ) {
   final main = reportCardTotalColumn(cols, s);
+  final explicit = s.totalFigures;
+  final limit = explicit?.length ?? 2;
   final out = <String>[];
-  for (final f in s.totalFigures ?? s.figures) {
-    if (out.length == 2) break;
+  for (final f in explicit ?? s.figures) {
+    if (out.length == limit) break;
     final c = _columnOf(cols, f.key);
     if (c == null || !c.summable || c == main) continue;
     final v = t[f.key];
@@ -1290,6 +1298,47 @@ class ReportRowCard extends StatelessWidget {
     ];
   }
 
+  /// Главная сумма карточки справа. Граница — словом НАД числом: «не более
+  /// 152 494 сом» одной строкой занимало около 170 px из 360, и названию
+  /// услуги оставалось ~110 px — «Фиброэластом|етрия печени (» ломалось
+  /// посреди слова, а две консультации («первичная» / «повторная»)
+  /// обрезались до одинакового «Консультация гепатолога п…». Столбиком
+  /// столбец не шире точного числа.
+  Widget _mainValue(
+    BuildContext context,
+    ReportCardSummary s,
+    ReportColumn main,
+    Color ink,
+    TextDecoration? strike,
+  ) {
+    final r = row;
+    final style = _signedColor(
+      context,
+      r,
+      main,
+      ChartText.number(15, color: ink),
+    ).copyWith(decoration: strike);
+    final v = r[main.key];
+    if (v is ReportBound && v.reason == null) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.end,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            v.word,
+            style: ChartText.body(
+              11,
+              color: style.color ?? context.fc.sub,
+            ).copyWith(decoration: strike),
+          ),
+          // Тем же форматом, что [reportCardMainText]: «152 494 сом».
+          Text(formatReportValue(v.value, main, currency: true), style: style),
+        ],
+      );
+    }
+    return Text(reportCardMainText(r, main, s), style: style);
+  }
+
   Widget _compact(BuildContext context, ReportCardSummary s) {
     final r = row;
     final primary = _primary(columns);
@@ -1322,15 +1371,7 @@ class ReportRowCard extends StatelessWidget {
               ),
               if (main != null) ...[
                 const SizedBox(width: 10),
-                Text(
-                  reportCardMainText(r, main, s),
-                  style: _signedColor(
-                    context,
-                    r,
-                    main,
-                    ChartText.number(15, color: ink),
-                  ).copyWith(decoration: strike),
-                ),
+                _mainValue(context, s, main, ink, strike),
               ],
               const SizedBox(width: 2),
               Icon(

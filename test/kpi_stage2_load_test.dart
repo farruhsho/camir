@@ -166,6 +166,25 @@ void main() {
       expect(p.catalog, KpiSourceState.denied);
     });
 
+    test('прайс и касса не открывают склад: services.read и payments.create '
+        '— нормы и цены «нет доступа», прайс читается', () {
+      // В правилах service_materials читается и с services.read, а
+      // stock_batches — ТОЛЬКО с inventory.read. Регистратор, кассир и
+      // администратор несут services.read без склада: «упростить» условие
+      // до «склад или прайс» значило бы послать запрос, который правила
+      // отклонят целиком, и записать отказ в журнал ошибок как сбой.
+      final p = plan(<String>[
+        'finance.view',
+        'payroll.manage',
+        'services.read',
+        'payments.create',
+      ]);
+      expect(p.norms, KpiSourceState.denied);
+      expect(p.prices, KpiSourceState.denied);
+      expect(p.rates, KpiSourceState.loaded);
+      expect(p.catalog, KpiSourceState.loaded);
+    });
+
     test('ставки — с payroll.manage, dashboard.view или владельцу платформы; '
         'иначе «скрыто правами»', () {
       expect(plan(<String>['dashboard.view']).rates, KpiSourceState.loaded);
@@ -347,13 +366,15 @@ void main() {
         permission: 'inventory.read',
         module: 'service_costing',
       );
+      // Без своих слов — название права и модуля по-русски, а не код.
       expect(
         reportHiddenReason(other, moduleOff: false),
-        '«Другой» — нет права «inventory.read».',
+        '«Другой» — нет права «Склад: просмотр».',
       );
       expect(
         reportHiddenReason(other, moduleOff: true),
-        '«Другой» — у клиники выключен модуль «service_costing».',
+        '«Другой» — у клиники выключен модуль «Нормы расхода и '
+        'себестоимость».',
       );
     });
   });
@@ -419,11 +440,20 @@ void main() {
 
     test('нормы, цены и ставки — в контексте обоих периодов (они текущие)', () {
       final v = view();
+      // Прошлый — ровно прошлый период выбора: чужой расчёт экран не берёт.
+      final prev = FinanceLedger.compute(
+        LedgerInput(
+          range: v.period.previous,
+          today: today,
+          staffNames: const <String, String>{'k1': 'Кассир'},
+          clinicNames: const <String, String>{'c1': 'Цадмир'},
+        ),
+      );
       final withPrev = FinanceView(
         period: v.period,
         current: v.current,
         load: v.load,
-        previous: AsyncValue<FinanceLedger?>.data(v.current),
+        previous: AsyncValue<FinanceLedger?>.data(prev),
       );
       const s = ServiceKpiSources(rates: KpiSourceState.denied);
       final ctx = reportContextOf(withPrev, serviceKpi: s);
@@ -470,6 +500,62 @@ void main() {
       expect(find.textContaining(RegExp(r'^2\s358$')), findsWidgets);
       // Итог — тоже граница.
       expect(find.textContaining(RegExp(r'не более\s4\s737')), findsWidgets);
+    });
+
+    testWidgets('«Все клиники» — нормы, цены и ставки не читаются вовсе', (
+      tester,
+    ) async {
+      // Нормы и ставки у каждой клиники свои: приложить нормы клиники
+      // сессии к чекам всех клиник значило бы выдумать вклад.
+      tester.view.physicalSize = const Size(1440, 1000);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final one = view();
+      final multi = FinanceView(
+        period: one.period,
+        current: one.current,
+        previous: one.previous,
+        load: FinanceLoad(
+          range: one.load.range,
+          today: one.load.today,
+          input: one.load.input,
+          clinics: <ClinicLoad>[
+            ClinicLoad(
+              clinicId: 'c1',
+              clinicName: 'Цадмир',
+              input: one.load.input,
+            ),
+            ClinicLoad(
+              clinicId: 'c2',
+              clinicName: 'Филиал',
+              input: one.load.input,
+            ),
+          ],
+        ),
+      );
+      final reader = _FakeReader(_screenDocs);
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            authControllerProvider.overrideWith(() => _FakeAuth(_user)),
+            serviceKpiReaderProvider.overrideWithValue(reader),
+          ],
+          child: MaterialApp(
+            theme: KozTheme.light(),
+            home: Scaffold(
+              body: ReportView(
+                def: kReportServiceKpi,
+                view: multi,
+                onBack: () {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(reader.asked, isEmpty);
+      expect(find.textContaining(kKpiWordAllClinics), findsWidgets);
     });
 
     testWidgets('телефон 360 px: карточки без наездов', (tester) async {

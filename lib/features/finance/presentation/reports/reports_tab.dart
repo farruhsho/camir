@@ -1,12 +1,14 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../../core/auth/clinic_types.dart' show moduleInfo;
 import '../../../../core/auth/module_access.dart';
 import '../../../../core/charts/charts.dart';
 import '../../../../core/theme/app_typography.dart';
 import '../finance_colors.dart';
 import '../../../../core/utils/period_presets.dart' show periodLabel;
 import '../../../auth/application/auth_controller.dart';
+import '../../../staff/presentation/staff_tile.dart' show kPermissionLabels;
 import '../../domain/finance_ledger.dart';
 import '../../reports/report_definitions.dart';
 import '../../reports/report_engine.dart';
@@ -114,10 +116,19 @@ class _FinanceReportsTabState extends ConsumerState<FinanceReportsTab>
 /// изменений» и «выключен модуль журнала» — правда только для «Аудита
 /// действий». Отчёт с другим правом или модулем получил бы чужую причину,
 /// и человек просил бы у администратора не то право.
+///
+/// Без своих слов — названия права и модуля по-русски, как в карточке
+/// сотрудника и в списке модулей клиники: «нет права «inventory.read»»
+/// человеку ничего не говорит, и просить у администратора нечего.
 String reportHiddenReason(ReportDefinition d, {required bool moduleOff}) {
+  final module = d.module;
+  final permission = d.permission;
+  final moduleName =
+      (module == null ? null : moduleInfo(module)?.label) ?? module;
+  final permissionName = kPermissionLabels[permission] ?? permission;
   final why = moduleOff
-      ? (d.moduleOffReason ?? 'у клиники выключен модуль «${d.module}»')
-      : (d.deniedReason ?? 'нет права «${d.permission}»');
+      ? (d.moduleOffReason ?? 'у клиники выключен модуль «$moduleName»')
+      : (d.deniedReason ?? 'нет права «$permissionName»');
   return '«${d.title}» — $why.';
 }
 

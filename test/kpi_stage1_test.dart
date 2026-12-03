@@ -1,7 +1,9 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:cadmir/app/theme.dart';
+import 'package:cadmir/core/auth/module_access.dart' show kkmEnabledProvider;
 import 'package:cadmir/core/charts/chart_card.dart';
 import 'package:cadmir/core/charts/ranked_bars.dart';
 import 'package:cadmir/core/pdf/pdf_brand.dart';
@@ -9,7 +11,10 @@ import 'package:cadmir/core/utils/date_range.dart';
 import 'package:cadmir/core/utils/period_presets.dart';
 import 'package:cadmir/features/auth/application/auth_controller.dart';
 import 'package:cadmir/features/auth/domain/auth_user.dart';
+import 'package:cadmir/features/finance/application/finance_providers.dart';
 import 'package:cadmir/features/finance/data/finance_load.dart';
+import 'package:cadmir/features/finance/data/finance_repository.dart'
+    show FinanceSources;
 import 'package:cadmir/features/finance/domain/finance_ledger.dart';
 import 'package:cadmir/features/finance/domain/payment_refund.dart';
 import 'package:cadmir/features/finance/presentation/finance_states.dart';
@@ -20,6 +25,8 @@ import 'package:cadmir/features/finance/reports/report_definitions.dart';
 import 'package:cadmir/features/finance/reports/report_engine.dart';
 import 'package:cadmir/features/finance/reports/report_export.dart';
 import 'package:cadmir/features/finance/reports/report_service_change.dart';
+import 'package:cadmir/features/finance/reports/report_service_kpi.dart'
+    show kReportServiceKpi;
 import 'package:cadmir/features/finance/reports/report_visuals.dart';
 import 'package:cadmir/features/finance/reports/report_visuals_slices.dart';
 import 'package:cadmir/features/payments/domain/payment.dart';
@@ -375,7 +382,9 @@ void main() {
     test('пояснение называет прошлый период и правило сопоставления', () {
       final notes = data.notes.join('\n');
       expect(notes, contains(_prevLabel));
-      expect(notes, contains('service_id'));
+      // Правило сопоставления — словами, без кода «service_id».
+      expect(notes, contains('по услуге прайса, а не по названию в чеке'));
+      expect(notes, isNot(contains('service_id')));
       expect(notes, contains('новая'));
       // Полные данные — предупреждений об изменении нет.
       expect(data.warnings.where((w) => w.contains('Изменение')), isEmpty);
@@ -524,6 +533,21 @@ void main() {
         expect(d.column(k), isNull, reason: k);
       }
       expect(d.notes.any((n) => n.contains('Итого по услуге')), isTrue);
+    });
+
+    test('«Услуга × врач» при выключенном сравнении — то же пояснение, а не '
+        '«включите сравнение»', () {
+      // Включённое сравнение в этом разрезе колонок не добавляет: совет
+      // «включите» обещал бы то, чего не будет.
+      final d = _services(
+        _ctx(state: ReportPreviousState.off),
+        const <String, String?>{'view': 'cross'},
+      );
+      expect(d.notes.any((n) => n.contains('Итого по услуге')), isTrue);
+      expect(
+        d.notes.any((n) => n.contains('Сравнивать с прошлым периодом')),
+        isFalse,
+      );
     });
 
     test('отчёт 9 «По врачам» не меняется', () {
@@ -697,7 +721,15 @@ void main() {
       final off = servicesVisual(
         visualInputFor(kReportServices, _ctx(state: ReportPreviousState.off)),
       )!;
-      expect(rank(on, 'Сумма').dividers, rank(off, 'Сумма').dividers);
+      // Группы ABC те же; услуга прошлого периода — своим разделом в конце,
+      // а не под «C» (её в группах нет).
+      final onDividers = rank(on, 'Сумма').dividers;
+      expect(onDividers.last.$2, kGoneServicesDivider);
+      expect(rank(on, 'Сумма').items[onDividers.last.$1].label, 'Биохимия');
+      expect(
+        onDividers.take(onDividers.length - 1).toList(),
+        rank(off, 'Сумма').dividers,
+      );
       expect(rank(on, 'Сумма').sharesPartial, rank(off, 'Сумма').sharesPartial);
       expect(rank(off, 'Сумма').previousLabel, isNull);
       expect(rank(off, 'Сумма').items.every((e) => e.previous == null), isTrue);
@@ -810,7 +842,11 @@ void main() {
         ],
       );
       return FinanceView(
-        period: PeriodSelection.custom(_range, now: _today),
+        // «Сейчас» — после конца периода: его прошлый — ровно 21–30.11,
+        // как у загруженного [prev]. Иначе (07.12) прошлым были бы «те же
+        // дни» 21–27.11, и расчёт 21–30.11 — чужой период: экран его
+        // справедливо не принимает (см. «прошлый период ещё грузится»).
+        period: PeriodSelection.custom(_range, now: DateTime(2026, 12, 25)),
         current: FinanceLedger.compute(cur),
         load: load,
         previous: AsyncValue<FinanceLedger?>.data(
@@ -857,6 +893,31 @@ void main() {
       expect(find.text('Порядок: Падают сильнее всего'), findsOneWidget);
     });
 
+    testWidgets('прошлый период пришёл позже — отчёт перестраивается: '
+        'появляются изменения и услуга прошлого периода', (tester) async {
+      tester.view.physicalSize = const Size(1440, 1000);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final ready = view(compare: true);
+      final loading = FinanceView(
+        period: ready.period,
+        current: ready.current,
+        load: ready.load,
+        previous: const AsyncValue<FinanceLedger?>.loading(),
+      );
+      await tester.pumpWidget(app(loading));
+      await tester.pumpAndSettle();
+      expect(find.text('Изм. начисленного, сом'), findsOneWidget);
+      // Биохимию продавали только в ноябре: её строка строится, лишь когда
+      // прошлый период готов.
+      expect(find.text('Биохимия'), findsNothing);
+      await tester.pumpWidget(app(ready));
+      await tester.pumpAndSettle();
+      // Без ключа «прошлый период» в памяти отчёта здесь осталась бы
+      // таблица, построенная при загрузке: «—» и без строки биохимии.
+      expect(find.text('Биохимия'), findsWidgets);
+    });
+
     testWidgets('сравнение выключено — колонок изменения нет', (tester) async {
       tester.view.physicalSize = const Size(1440, 1000);
       tester.view.devicePixelRatio = 1;
@@ -885,6 +946,208 @@ void main() {
       }
       expect(find.textContaining('к прошлому +3 200'), findsWidgets);
       expect(tester.takeException(), isNull);
+    });
+  });
+
+  // ── Смена периода: провайдер держит расчёт СТАРОГО прошлого ────────────
+  group('прошлый период ещё грузится, а в провайдере — старый', () {
+    // Riverpod при пересчёте зависимого провайдера (ref.watch) отдаёт
+    // AsyncLoading, в котором ЕЩЁ лежит прежнее значение — расчёт прошлого
+    // периода ДРУГОГО выбора. Раньше reportContextOf брал его как готовый:
+    // после смены декабря на ноябрь «По услугам» сравнивало ноябрь с
+    // декабрём под подписью октября — в таблице, порядке «Падают», на
+    // графике и в выгрузке, без единого предупреждения.
+    final period = PeriodSelection.custom(_range, now: DateTime(2026, 12, 25));
+    final cur = _input(_range, _current, refunds: _currentRefunds);
+    final load = FinanceLoad(
+      range: _range,
+      today: _today,
+      input: cur,
+      clinics: <ClinicLoad>[
+        ClinicLoad(clinicId: 'c1', clinicName: 'Цадмир', input: cur),
+      ],
+    );
+    FinanceView viewWith(AsyncValue<FinanceLedger?> previous) => FinanceView(
+      period: period,
+      current: FinanceLedger.compute(cur),
+      load: load,
+      previous: previous,
+    );
+    // Расчёт другого периода — тот, что остался от прежнего выбора.
+    final stale = FinanceLedger.compute(
+      _input(
+        DateRange(DateTime(2026, 11, 11), DateTime(2026, 11, 20)),
+        _current,
+      ),
+    );
+
+    test('старый расчёт — «загружается», а не «готов»', () {
+      expect(period.previous, _prevRange);
+      final v = viewWith(
+        const AsyncLoading<FinanceLedger?>().copyWithPrevious(
+          AsyncData<FinanceLedger?>(stale),
+          isRefresh: false,
+        ),
+      );
+      expect(v.previous.isLoading, isTrue);
+      expect(v.previous.valueOrNull, same(stale));
+      final ctx = reportContextOf(v);
+      expect(ctx.previous.state, ReportPreviousState.loading);
+      expect(ctx.previous.ctx, isNull);
+
+      final d = _services(ctx);
+      for (final r in d.rows.where((r) => !r.id.startsWith('~'))) {
+        for (final k in _changeKeys) {
+          expect(r[k], isNull, reason: '${r.id} $k');
+        }
+      }
+      expect(
+        d.warnings,
+        contains(
+          'Изменение к прошлому периоду — «—»: прошлый период ещё '
+          'загружается.',
+        ),
+      );
+      final kpi = buildReport(kReportServiceKpi, ctx);
+      expect(
+        kpi.warnings,
+        contains('Изменение вклада — «—»: прошлый период ещё загружается.'),
+      );
+    });
+
+    test('расчёт ТОГО прошлого периода — готов, и при обновлении тоже', () {
+      final right = FinanceLedger.compute(_input(_prevRange, _previous));
+      expect(
+        reportContextOf(
+          viewWith(AsyncData<FinanceLedger?>(right)),
+        ).previous.state,
+        ReportPreviousState.ready,
+      );
+      // «Обновить» того же периода: прежний расчёт — тот же период, его
+      // можно показывать, пока идёт перечитывание.
+      final refreshing = const AsyncLoading<FinanceLedger?>().copyWithPrevious(
+        AsyncData<FinanceLedger?>(right),
+      );
+      final ctx = reportContextOf(viewWith(refreshing));
+      expect(ctx.previous.state, ReportPreviousState.ready);
+      expect(ctx.previous.ctx!.ledger, same(right));
+    });
+
+    test('цепочка провайдеров: после смены периода — «—», пока не '
+        'загрузится новый прошлый', () async {
+      final now = DateTime(2026, 12, 25, 15);
+      DateRange r(int m1, int d1, int m2, int d2) =>
+          DateRange(DateTime(2026, m1, d1), DateTime(2026, m2, d2));
+      final pA = PeriodSelection.custom(r(12, 11, 12, 20), now: now);
+      final pB = PeriodSelection.custom(r(11, 21, 11, 30), now: now);
+      expect(pA.previous, r(12, 1, 12, 10));
+      expect(pB.previous, r(11, 11, 11, 20));
+      Payment pay(String id, int m, int d) => _pay(
+        id,
+        m,
+        d,
+        1000,
+        items: <PaymentItem>[_item('uzi', 1000, name: 'УЗИ печени', doc: 'd1')],
+      );
+      // Декабрь 1–10 — пять УЗИ (старый «прошлый»), ноябрь 11–20 — четыре.
+      final byFrom = <String, List<Payment>>{
+        '2026-12-11': <Payment>[
+          for (var i = 1; i <= 3; i++) pay('E$i', 12, 10 + i),
+        ],
+        '2026-12-01': <Payment>[for (var i = 1; i <= 5; i++) pay('D$i', 12, i)],
+        '2026-11-21': <Payment>[
+          for (var i = 1; i <= 4; i++) pay('N$i', 11, 20 + i),
+        ],
+        '2026-11-11': <Payment>[
+          for (var i = 1; i <= 4; i++) pay('M$i', 11, 10 + i),
+        ],
+      };
+      final loads = <String, Completer<FinanceLoad>>{};
+      Completer<FinanceLoad> of(DateRange x) =>
+          loads.putIfAbsent(x.fromIso, Completer<FinanceLoad>.new);
+      void complete(DateRange x) {
+        final input = LedgerInput(
+          range: x,
+          today: now,
+          payments: byFrom[x.fromIso]!,
+          staffNames: const <String, String>{'k1': 'Кассир'},
+          clinicNames: const <String, String>{'c1': 'Цадмир'},
+        );
+        of(x).complete(
+          FinanceLoad(
+            range: x,
+            today: now,
+            input: input,
+            clinics: <ClinicLoad>[
+              ClinicLoad(clinicId: 'c1', clinicName: 'Цадмир', input: input),
+            ],
+          ),
+        );
+      }
+
+      Future<void> drain() async {
+        for (var i = 0; i < 10; i++) {
+          await Future<void>.delayed(Duration.zero);
+        }
+      }
+
+      final c = ProviderContainer(
+        overrides: [
+          authControllerProvider.overrideWith(() => _FakeAuth(_accountant)),
+          financeClinicsProvider.overrideWith(
+            (ref) async => const <FinanceSources>[
+              FinanceSources(clinicId: 'c1', clinicName: 'Цадмир'),
+            ],
+          ),
+          financeLoadProvider.overrideWith((ref, q) => of(q.range).future),
+          kkmEnabledProvider.overrideWithValue(false),
+        ],
+      );
+      addTearDown(c.dispose);
+      c.read(financePeriodProvider.notifier).state = pA;
+      final subs = <ProviderSubscription<Object?>>[
+        c.listen(currentLedgerProvider, (_, _) {}),
+        c.listen(previousLedgerProvider, (_, _) {}),
+        c.listen(currentFinanceLoadProvider, (_, _) {}),
+      ];
+      addTearDown(() {
+        for (final s in subs) {
+          s.close();
+        }
+      });
+      await drain();
+      complete(pA.range);
+      complete(pA.previous);
+      await c.read(previousLedgerProvider.future);
+
+      // Смена периода: этот загрузился, прошлый (11–20.11) — ещё нет.
+      c.read(financePeriodProvider.notifier).state = pB;
+      await drain();
+      complete(pB.range);
+      await c.read(currentLedgerProvider.future);
+      await c.read(currentFinanceLoadProvider.future);
+      await drain();
+      FinanceView v() => FinanceView(
+        period: c.read(financePeriodProvider),
+        current: c.read(currentLedgerProvider).requireValue,
+        load: c.read(currentFinanceLoadProvider).requireValue,
+        previous: c.read(previousLedgerProvider),
+        kkm: false,
+      );
+      // Провайдер держит старый расчёт (01–10.12) — экран его не берёт.
+      expect(v().previous.valueOrNull?.range, pA.previous);
+      final stale = reportContextOf(v());
+      expect(stale.previous.state, ReportPreviousState.loading);
+      expect(_row(_services(stale), 'uzi')[kChangeAccruedDiff], isNull);
+
+      complete(pB.previous);
+      await c.read(previousLedgerProvider.future);
+      await drain();
+      final fresh = reportContextOf(v());
+      expect(fresh.previous.state, ReportPreviousState.ready);
+      expect(fresh.previous.ctx!.ledger.range, pB.previous);
+      // Ноябрь 21–30 — четыре УЗИ, 11–20 — тоже четыре: изменения нет.
+      expect(_row(_services(fresh), 'uzi')[kChangeAccruedDiff], 0);
     });
   });
 }

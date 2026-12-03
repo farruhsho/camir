@@ -3514,14 +3514,6 @@ final ReportDefinition kReportServices = ReportDefinition(
   build: _buildServices,
 );
 
-/// Отчёт 10: разрез по услугам и — в разрезе «Итого по услуге» при
-/// включённом сравнении — изменение каждой услуги к прошлому периоду
-/// ([withServiceChange]).
-///
-/// Прошлый период строится ЭТИМ ЖЕ разрезом с теми же отборами: своей
-/// формулы «что было раньше» нет, и строки сравниваются по id (service_id).
-/// Строится, только когда изменение можно посчитать: при неполных данных
-/// любой стороны оно «—», и прошлый отчёт был бы лишней работой.
 /// Разрез «по услугам» отчёта 10 БЕЗ колонок изменения — основа отчёта 15
 /// «Прибыльность услуг»: та же чистая выручка, то же количество, те же
 /// строки-остатки и те же правила неполных данных. Своей формулы выручки у
@@ -3530,8 +3522,16 @@ final ReportDefinition kReportServices = ReportDefinition(
 ReportData buildServicesSlice(ReportContext ctx, Map<String, String?> f) =>
     _buildSlice(ctx, f, group: LedgerGroup.service);
 
+/// Отчёт 10: разрез по услугам и — в разрезе «Итого по услуге» при
+/// включённом сравнении — изменение каждой услуги к прошлому периоду
+/// ([withServiceChange]).
+///
+/// Прошлый период строится ЭТИМ ЖЕ разрезом с теми же отборами: своей
+/// формулы «что было раньше» нет, и строки сравниваются по id услуги
+/// прайса. Строится, только когда изменение можно посчитать: при неполных
+/// данных любой стороны оно «—», и прошлый отчёт был бы лишней работой.
 ReportData _buildServices(ReportContext ctx, Map<String, String?> f) {
-  final data = _buildSlice(ctx, f, group: LedgerGroup.service);
+  final data = buildServicesSlice(ctx, f);
   final prev = ctx.previous.ctx;
   final ready =
       f['view'] != 'cross' &&
@@ -3540,9 +3540,7 @@ ReportData _buildServices(ReportContext ctx, Map<String, String?> f) {
     data,
     ctx: ctx,
     filters: f,
-    previous: ready && prev != null
-        ? _buildSlice(prev, f, group: LedgerGroup.service)
-        : null,
+    previous: ready && prev != null ? buildServicesSlice(prev, f) : null,
   );
 }
 

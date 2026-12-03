@@ -53,7 +53,18 @@ ReportContext reportContextOf(
       ? 'Все клиники (${load.clinics.length})'
       : load.clinics.first.clinicName;
   final p = v.previous;
-  final prev = p.valueOrNull;
+  // Прошлый период — только если это ДЕЙСТВИТЕЛЬНО прошлый для выбранного,
+  // как в «Обзоре» (overview_tab.dart). При смене периода провайдер
+  // пересчитывается через ref.watch, и Riverpod отдаёт AsyncLoading, в
+  // котором ещё лежит расчёт СТАРОГО прошлого. Раньше он брался как
+  // готовый: после смены декабря на ноябрь «По услугам» показывало
+  // изменение ноября к декабрю под подписью октября — в таблице, в порядке
+  // «Падают сильнее всего», на графике, в карточках и в Excel/PDF, и ни
+  // одного предупреждения. Теперь это «загружается» и «—».
+  final raw = p.valueOrNull;
+  final prev = raw != null && raw.range == v.period.previous.normalized()
+      ? raw
+      : null;
   final ReportPrevious previous;
   if (prev != null) {
     previous = ReportPrevious(
@@ -79,6 +90,13 @@ ReportContext reportContextOf(
   } else if (p.hasError) {
     previous = ReportPrevious(
       state: ReportPreviousState.failed,
+      label: v.period.previousLabel,
+    );
+  } else if (raw != null) {
+    // Расчёт другого периода без загрузки и без ошибки — новый ещё не
+    // начат: тоже «загружается», а не «готов».
+    previous = ReportPrevious(
+      state: ReportPreviousState.loading,
       label: v.period.previousLabel,
     );
   } else {
@@ -276,14 +294,6 @@ class _ReportViewState extends ConsumerState<ReportView> {
     return cmp;
   }
 
-  ReportPreviousState _previousState() {
-    final p = widget.view.previous;
-    if (p.valueOrNull != null) return ReportPreviousState.ready;
-    if (p.isLoading) return ReportPreviousState.loading;
-    if (p.hasError) return ReportPreviousState.failed;
-    return ReportPreviousState.off;
-  }
-
   ReportRow? _rowById(ReportTable table, String id) {
     for (final r in table.rows) {
       if (r.id == id) return r;
@@ -381,8 +391,12 @@ class _ReportViewState extends ConsumerState<ReportView> {
         final entry = reportVisualFor(def.id);
         ReportVisual? visual;
         if (entry != null) {
+          // Состояние прошлого периода — то же, что видит таблица
+          // ([reportContextOf]): своя проверка здесь брала старый расчёт
+          // прошлого как готовый и рисовала линию сравнения не к тому
+          // периоду.
           final state = entry.usesPrevious
-              ? _previousState()
+              ? ctx.previous.state
               : ReportPreviousState.off;
           visual = entry.build(
             ReportVisualInput(
@@ -1517,10 +1531,11 @@ class _EmptyReport extends StatelessWidget {
 /// Телефон: итог отчёта закреплён внизу — прокрутка длинного списка его не
 /// прячет. Нажатие — все итоги листом.
 ///
-/// Со сводкой карточек ([summary]) — как в макете: слева «Итого (N)» и две
-/// цифры, справа крупно главная сумма отчёта (та же, что справа в
-/// карточках). Раньше здесь подряд шли первые три суммируемые колонки —
-/// у «Доходов» это «Начислено» и «из них счетами в долг», а чистых
+/// Со сводкой карточек ([summary]) — как в макете: слева «Итого (N)», справа
+/// крупно главная сумма отчёта (та же, что справа в карточках), ниже во
+/// всю ширину — цифры сводки ([reportCardTotalFigureTexts]). Раньше здесь
+/// подряд шли первые три суммируемые колонки — у «Доходов» это
+/// «Начислено» и «из них счетами в долг», а чистых
 /// поступлений, ради которых отчёт открывают, в полосе не было вовсе.
 class _PinnedTotals extends StatelessWidget {
   const _PinnedTotals({required this.table, this.summary});
@@ -1572,80 +1587,99 @@ class _PinnedTotals extends StatelessWidget {
     final t = table.totals;
     final figures = reportCardTotalFigureTexts(t, table.columns, s);
     final partial = t.isPartial(main.key);
+    // Верхняя граница («не более 890 184 сом») — тем же цветом и размером,
+    // что «не менее»: уверенный крупный бирюзовый у неё читался как точный
+    // итог.
+    final bounded = partial || t.isUpper(main.key);
     return Container(
       decoration: BoxDecoration(
         border: Border(top: BorderSide(color: context.fc.accentFg, width: 1.5)),
       ),
       padding: const EdgeInsets.fromLTRB(16, 10, 8, 12),
-      child: Row(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
         children: [
-          Expanded(
-            flex: 5,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  'Итого (${t.count})',
-                  style: ChartText.body(
-                    12.5,
-                    color: context.fc.accentFg,
-                    weight: FontWeight.w700,
-                  ),
+          _summaryHead(context, t, main, bounded),
+          // Цифры — своей строкой во всю ширину и без многоточия. Раньше
+          // они жались в левую колонку (~135 px на 360) в две строки с
+          // многоточием: «расходники не мене…», а на 390 — «не менее 1…»,
+          // обрезанное число читалось как «не менее 1». Разряды числа
+          // разделены неразрывным пробелом — перенос его не режет.
+          if (figures.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 2, right: 28),
+              child: Text(
+                figures.join(' · '),
+                style: ChartText.body(
+                  11.5,
+                  color: context.fc.sub,
+                  tabular: true,
                 ),
-                if (figures.isNotEmpty)
-                  Text(
-                    figures.join(' · '),
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: ChartText.body(
-                      11.5,
-                      color: context.fc.sub,
-                      tabular: true,
-                    ),
-                  ),
-              ],
+              ),
             ),
-          ),
-          const SizedBox(width: 10),
-          // Правая часть — не шире своей доли: длинная подпись («начислено
-          // за вычетом возвратов») иначе выдавливала полосу за край экрана.
-          Flexible(
-            flex: 6,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                // «не менее» — вместе с цифрой: частичный итог без оговорки
-                // читался бы как полный.
-                FittedBox(
-                  fit: BoxFit.scaleDown,
-                  alignment: Alignment.centerRight,
-                  child: Text(
-                    formatReportTotal(t, main, currency: true),
-                    maxLines: 1,
-                    softWrap: false,
-                    style: ChartText.number(
-                      partial ? 16 : 20,
-                      color: partial ? AppColors.amber : context.fc.accentFg,
-                      tabular: false,
-                    ),
-                  ),
-                ),
-                Text(
-                  reportCardMainLabel(main),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  textAlign: TextAlign.end,
-                  style: ChartText.body(10.5, color: context.fc.sub),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(width: 4),
-          Icon(Icons.expand_less, color: context.fc.sub),
         ],
       ),
+    );
+  }
+
+  Widget _summaryHead(
+    BuildContext context,
+    ReportTotals t,
+    ReportColumn main,
+    bool bounded,
+  ) {
+    return Row(
+      children: [
+        Expanded(
+          flex: 5,
+          child: Text(
+            'Итого (${t.count})',
+            style: ChartText.body(
+              12.5,
+              color: context.fc.accentFg,
+              weight: FontWeight.w700,
+            ),
+          ),
+        ),
+        const SizedBox(width: 10),
+        // Правая часть — не шире своей доли: длинная подпись («начислено
+        // за вычетом возвратов») иначе выдавливала полосу за край экрана.
+        Flexible(
+          flex: 6,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              // «не менее» — вместе с цифрой: частичный итог без оговорки
+              // читался бы как полный.
+              FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.centerRight,
+                child: Text(
+                  formatReportTotal(t, main, currency: true),
+                  maxLines: 1,
+                  softWrap: false,
+                  style: ChartText.number(
+                    bounded ? 16 : 20,
+                    color: bounded ? AppColors.amber : context.fc.accentFg,
+                    tabular: false,
+                  ),
+                ),
+              ),
+              Text(
+                reportCardMainLabel(main),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                textAlign: TextAlign.end,
+                style: ChartText.body(10.5, color: context.fc.sub),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(width: 4),
+        Icon(Icons.expand_less, color: context.fc.sub),
+      ],
     );
   }
 
