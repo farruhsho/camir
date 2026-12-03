@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:printing/printing.dart';
 
+import '../../../../core/auth/clinic_scope.dart';
 import '../../../../core/charts/chart_palette.dart';
 import '../../../../core/charts/chart_text.dart';
 import '../../../../core/export/xlsx_export.dart';
@@ -20,12 +21,15 @@ import '../../../audit/data/audit_repository.dart';
 import '../../../auth/application/auth_controller.dart';
 import '../../application/finance_providers.dart' show refreshFinance;
 import '../../data/finance_load.dart' show FinanceUnavailable;
+import '../../data/service_kpi_load.dart';
+import '../../domain/service_contribution.dart' show ServiceKpiSources;
 import '../../domain/finance_ledger.dart'
     show FinanceLedger, LedgerCompleteness;
 import '../../reports/report_context.dart';
 import '../../reports/report_definitions.dart';
 import '../../reports/report_engine.dart';
 import '../../reports/report_export.dart';
+import '../../reports/report_service_kpi.dart' show kReportServiceKpi;
 import '../../reports/report_visuals.dart';
 import '../finance_states.dart';
 import '../operations_sheet.dart';
@@ -33,24 +37,96 @@ import 'report_table.dart';
 import 'report_visual_view.dart';
 
 /// Контекст отчётов из данных вкладки: тот же расчёт, что у «Обзора».
-ReportContext reportContextOf(FinanceView v, {AuditPage? audit}) {
+///
+/// Прошлый период ([ReportContext.previous]) — уже загруженный для
+/// сравнения `previousLedgerProvider`: новых чтений Firestore нет. Его
+/// читают графики «Доходов» и «Расходов» и колонки изменения отчёта 10.
+///
+/// [serviceKpi] — нормы, цены и ставки отчёта 15; они ТЕКУЩИЕ и одни для
+/// обоих периодов, поэтому кладутся и в контекст прошлого периода (по нему
+/// считается «Δ вклада»).
+ReportContext reportContextOf(
+  FinanceView v, {
+  AuditPage? audit,
+  ServiceKpiSources? serviceKpi,
+}) {
   final load = v.load;
+  final clinicLabel = load.isMultiClinic
+      ? 'Все клиники (${load.clinics.length})'
+      : load.clinics.first.clinicName;
+  final p = v.previous;
+  // Прошлый период — только если это ДЕЙСТВИТЕЛЬНО прошлый для выбранного,
+  // как в «Обзоре» (overview_tab.dart). При смене периода провайдер
+  // пересчитывается через ref.watch, и Riverpod отдаёт AsyncLoading, в
+  // котором ещё лежит расчёт СТАРОГО прошлого. Раньше он брался как
+  // готовый: после смены декабря на ноябрь «По услугам» показывало
+  // изменение ноября к декабрю под подписью октября — в таблице, в порядке
+  // «Падают сильнее всего», на графике, в карточках и в Excel/PDF, и ни
+  // одного предупреждения. Теперь это «загружается» и «—».
+  final raw = p.valueOrNull;
+  final prev = raw != null && raw.range == v.period.previous.normalized()
+      ? raw
+      : null;
+  final ReportPrevious previous;
+  if (prev != null) {
+    previous = ReportPrevious(
+      state: ReportPreviousState.ready,
+      label: v.period.previousLabel,
+      ctx: ReportContext(
+        ledger: prev,
+        input: prev.input,
+        periodLabel: periodLabel(prev.range, bare: true),
+        today: load.today,
+        clinicLabel: clinicLabel,
+        multiClinic: load.isMultiClinic,
+        cashOnHandApplies: false,
+        kkm: v.kkm,
+        serviceKpi: serviceKpi,
+      ),
+    );
+  } else if (p.isLoading) {
+    previous = ReportPrevious(
+      state: ReportPreviousState.loading,
+      label: v.period.previousLabel,
+    );
+  } else if (p.hasError) {
+    previous = ReportPrevious(
+      state: ReportPreviousState.failed,
+      label: v.period.previousLabel,
+    );
+  } else if (raw != null) {
+    // Расчёт другого периода без загрузки и без ошибки — новый ещё не
+    // начат: тоже «загружается», а не «готов».
+    previous = ReportPrevious(
+      state: ReportPreviousState.loading,
+      label: v.period.previousLabel,
+    );
+  } else {
+    previous = ReportPrevious.off;
+  }
   return ReportContext(
     ledger: v.current,
     input: load.input,
     periodLabel: periodLabel(v.current.range, bare: true),
     today: load.today,
-    clinicLabel: load.isMultiClinic
-        ? 'Все клиники (${load.clinics.length})'
-        : load.clinics.first.clinicName,
+    clinicLabel: clinicLabel,
     multiClinic: load.isMultiClinic,
     cashOnHandApplies: load.cashOnHandApplies,
     cashOnHandByClinic: load.cashOnHandByClinic,
     loadNotes: load.allNotes,
     audit: audit,
     kkm: v.kkm,
+    previous: previous,
+    serviceKpi: serviceKpi,
   );
 }
+
+/// Ключ ленивой загрузки отчёта 15 для вкладки [v]: клиника сессии и режим
+/// «все клиники» (в нём нормы и ставки не читаются).
+ServiceKpiQuery serviceKpiQueryOf(FinanceView v) => ServiceKpiQuery(
+  clinicId: ClinicScope.current ?? '',
+  allClinics: v.load.isMultiClinic,
+);
 
 /// Формат выгрузки отчёта.
 enum ReportExportKind { excel, pdf, print }
@@ -116,6 +192,13 @@ class _ReportViewState extends ConsumerState<ReportView> {
   Object? _memoAudit;
   String? _memoKey;
   ReportData? _memoData;
+  // Прошлый период входит в отчёт 10 (колонки изменения): его загрузка —
+  // тоже смена данных. Без этого колонки остались бы «—» («загружается»)
+  // и после того, как прошлый период пришёл.
+  Object? _memoPrevious;
+  ReportPreviousState? _memoPreviousState;
+  // Нормы, цены и ставки отчёта 15: пришли — отчёт строится заново.
+  Object? _memoKpi;
 
   // Отчёт прошлого периода — тем же определением с теми же фильтрами; только
   // для отчётов, чей график сравнивает с прошлым.
@@ -145,15 +228,22 @@ class _ReportViewState extends ConsumerState<ReportView> {
   ReportData _dataOf(ReportContext ctx, Map<String, String?> values) {
     final key = values.entries.map((e) => '${e.key}=${e.value}').join('&');
     final cached = _memoData;
+    final prevLedger = ctx.previous.ctx?.ledger;
     if (cached != null &&
         identical(_memoLedger, ctx.ledger) &&
         identical(_memoAudit, ctx.audit) &&
+        identical(_memoPrevious, prevLedger) &&
+        _memoPreviousState == ctx.previous.state &&
+        identical(_memoKpi, ctx.serviceKpi) &&
         _memoKey == key) {
       return cached;
     }
     final data = widget.def.build(ctx, values);
     _memoLedger = ctx.ledger;
     _memoAudit = ctx.audit;
+    _memoPrevious = prevLedger;
+    _memoPreviousState = ctx.previous.state;
+    _memoKpi = ctx.serviceKpi;
     _memoKey = key;
     _memoData = data;
     return data;
@@ -177,22 +267,15 @@ class _ReportViewState extends ConsumerState<ReportView> {
     Map<String, String?> values,
   ) {
     final v = widget.view;
-    final prev = v.previousLedger;
-    if (prev == null) return null;
+    // Контекст прошлого периода — тот же, что видит таблица
+    // ([reportContextOf]): одна сборка, а не две.
+    final pctx = ctx.previous.ctx;
+    if (pctx == null) return null;
+    final prev = pctx.ledger;
     final key = values.entries.map((e) => '${e.key}=${e.value}').join('&');
     if (identical(_memoPrevLedger, prev) && _memoPrevKey == key) {
       return _memoPrev;
     }
-    final pctx = ReportContext(
-      ledger: prev,
-      input: prev.input,
-      periodLabel: periodLabel(prev.range, bare: true),
-      today: ctx.today,
-      clinicLabel: ctx.clinicLabel,
-      multiClinic: ctx.multiClinic,
-      cashOnHandApplies: false,
-      kkm: ctx.kkm,
-    );
     final data = widget.def.build(pctx, values);
     final cmp = data.isUnavailable
         ? null
@@ -211,14 +294,6 @@ class _ReportViewState extends ConsumerState<ReportView> {
     _memoPrevKey = key;
     _memoPrev = cmp;
     return cmp;
-  }
-
-  ReportPreviousState _previousState() {
-    final p = widget.view.previous;
-    if (p.valueOrNull != null) return ReportPreviousState.ready;
-    if (p.isLoading) return ReportPreviousState.loading;
-    if (p.hasError) return ReportPreviousState.failed;
-    return ReportPreviousState.off;
   }
 
   ReportRow? _rowById(ReportTable table, String id) {
@@ -243,9 +318,36 @@ class _ReportViewState extends ConsumerState<ReportView> {
       // нужен, а чтение журнала — это до полутора тысяч документов.
       audit = ref.watch(auditForPeriodProvider(v.current.range));
     }
+    AsyncValue<ServiceKpiSources>? kpi;
+    if (def.id == kReportServiceKpi.id) {
+      // Нормы, цены склада и ставки — только когда открыт отчёт 15 (как
+      // журнал у «Аудита»): остальным отчётам они не нужны, а партии склада
+      // и профили сотрудников — коллекции без даты.
+      kpi = ref.watch(serviceKpiSourcesProvider(serviceKpiQueryOf(v)));
+    }
     return LayoutBuilder(
       builder: (context, box) {
         final wide = box.maxWidth >= kReportTableBreakpoint;
+        if (kpi != null && kpi.valueOrNull == null) {
+          final k = kpi;
+          return ListView(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+            children: [
+              _Header(def: def, onBack: widget.onBack, actions: null),
+              const SizedBox(height: 12),
+              if (k.hasError && !k.isLoading)
+                FinanceSectionError(
+                  error: k.error!,
+                  title: 'Нормы расхода, цены и ставки',
+                  onRetry: () => ref.invalidate(
+                    serviceKpiSourcesProvider(serviceKpiQueryOf(v)),
+                  ),
+                )
+              else
+                const FinanceSkeleton(tiles: 4, chart: false, rows: 6),
+            ],
+          );
+        }
         if (audit != null && audit.valueOrNull == null) {
           final a = audit;
           return ListView(
@@ -265,7 +367,11 @@ class _ReportViewState extends ConsumerState<ReportView> {
             ],
           );
         }
-        final ctx = reportContextOf(v, audit: audit?.valueOrNull);
+        final ctx = reportContextOf(
+          v,
+          audit: audit?.valueOrNull,
+          serviceKpi: kpi?.valueOrNull,
+        );
         final filters = def.filtersOf(ctx);
         final values = effectiveFilterValues(filters, _state.filters);
         final data = _dataOf(ctx, values);
@@ -287,8 +393,12 @@ class _ReportViewState extends ConsumerState<ReportView> {
         final entry = reportVisualFor(def.id);
         ReportVisual? visual;
         if (entry != null) {
+          // Состояние прошлого периода — то же, что видит таблица
+          // ([reportContextOf]): своя проверка здесь брала старый расчёт
+          // прошлого как готовый и рисовала линию сравнения не к тому
+          // периоду.
           final state = entry.usesPrevious
-              ? _previousState()
+              ? ctx.previous.state
               : ReportPreviousState.off;
           visual = entry.build(
             ReportVisualInput(
@@ -560,6 +670,7 @@ class _ReportViewState extends ConsumerState<ReportView> {
     List<ReportFilter> filters,
     Map<String, String?> values,
     ReportTable table,
+    ReportData data,
   ) {
     final out = <(String, String)>[
       for (final f in filters)
@@ -570,9 +681,12 @@ class _ReportViewState extends ConsumerState<ReportView> {
     if (q.isNotEmpty) out.add(('Поиск', '«$q»'));
     final sort = table.columns.where((c) => c.key == _state.sortKey);
     if (sort.isNotEmpty) {
+      // Названный порядок — его именем: в файле «Падают сильнее всего»
+      // понятнее, чем «Изм. начисленного, сом — по возрастанию».
+      final preset = data.sortPresetOf(_state);
       out.add((
         'Сортировка',
-        '${sort.first.label} — '
+        '${preset == null ? '' : '«${preset.label}»: '}${sort.first.label} — '
             '${_state.ascending ? 'по возрастанию' : 'по убыванию'}',
       ));
     }
@@ -602,7 +716,7 @@ class _ReportViewState extends ConsumerState<ReportView> {
       period: ctx.periodLabel,
       generatedAt: DateTime.now(),
       generatedBy: who,
-      filters: _metaFilters(filters, values, table),
+      filters: _metaFilters(filters, values, table, data),
       warnings: <String>{...data.warnings, ...ctx.loadNotes}.toList(),
       notes: data.notes,
       summary: data.summary,
@@ -909,6 +1023,17 @@ class _TopPanel extends StatelessWidget {
         filters.any((f) => !f.isChoice && values[f.key] != null) ||
         filters.any((f) => f.isChoice && values[f.key] != f.defaultValue);
     final sortCol = cols.where((c) => c.key == state.sortKey).firstOrNull;
+    // Названные порядки («Растут сильнее всего») — первыми; их пары
+    // «колонка ↑/↓» в меню не повторяются.
+    String sortValue(String key, bool asc) => '$key|${asc ? 'asc' : 'desc'}';
+    final presets = <ReportSortPreset>[
+      for (final p in data.sortPresets)
+        if (sortable.any((c) => c.key == p.key)) p,
+    ];
+    final presetValues = <String>{
+      for (final p in presets) sortValue(p.key, p.ascending),
+    };
+    final preset = sortCol == null ? null : data.sortPresetOf(state);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -966,20 +1091,26 @@ class _TopPanel extends StatelessWidget {
               _MenuChip(
                 label: sortCol == null
                     ? 'Порядок: как в отчёте'
-                    : 'Порядок: ${sortCol.label} '
-                          '${state.ascending ? '↑' : '↓'}',
+                    : (preset != null
+                          ? 'Порядок: ${preset.label}'
+                          : 'Порядок: ${sortCol.label} '
+                                '${state.ascending ? '↑' : '↓'}'),
                 icon: Icons.sort,
                 active: sortCol != null,
                 options: <(String?, String)>[
                   (null, 'Как в отчёте'),
+                  for (final p in presets)
+                    (sortValue(p.key, p.ascending), p.label),
                   for (final c in sortable) ...<(String?, String)>[
-                    ('${c.key}|asc', '${c.label} ↑'),
-                    ('${c.key}|desc', '${c.label} ↓'),
+                    if (!presetValues.contains(sortValue(c.key, true)))
+                      (sortValue(c.key, true), '${c.label} ↑'),
+                    if (!presetValues.contains(sortValue(c.key, false)))
+                      (sortValue(c.key, false), '${c.label} ↓'),
                   ],
                 ],
                 selected: sortCol == null
                     ? null
-                    : '${sortCol.key}|${state.ascending ? 'asc' : 'desc'}',
+                    : sortValue(sortCol.key, state.ascending),
                 onSelected: (val) {
                   if (val == null) {
                     onChange(state.copyWith(sortKey: () => null));
@@ -1219,22 +1350,9 @@ class _FigureChip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final v = figure.value;
-    // Счёт по неполным данным — «не менее» у самого числа, а не только в
-    // подсказке.
-    final low = v != null && figure.partial ? 'не менее ' : '';
-    final text = v == null
-        ? 'не посчитано'
-        : low +
-              switch (figure.type) {
-                ReportValueType.money => reportMoney(
-                  v,
-                  currency: true,
-                  signed: figure.signed,
-                ),
-                ReportValueType.percent => '${reportNumber(v)} %',
-                _ => reportNumber(v),
-              };
+    // Счёт по неполным данным — «не менее», верхняя граница — «не более»
+    // у самого числа, а не только в подсказке.
+    final text = reportFigureText(figure);
     return Tooltip(
       message: figure.hint ?? '',
       child: Container(
@@ -1262,7 +1380,7 @@ class _FigureChip extends StatelessWidget {
                 fontSize: 14.5,
                 fontWeight: FontWeight.w800,
                 fontVariations: AppTypography.weight(FontWeight.w800),
-                color: v == null ? context.fc.sub : context.fc.ink,
+                color: figure.value == null ? context.fc.sub : context.fc.ink,
                 fontFeatures: const [FontFeature.tabularFigures()],
               ),
             ),
@@ -1425,10 +1543,11 @@ class _EmptyReport extends StatelessWidget {
 /// Телефон: итог отчёта закреплён внизу — прокрутка длинного списка его не
 /// прячет. Нажатие — все итоги листом.
 ///
-/// Со сводкой карточек ([summary]) — как в макете: слева «Итого (N)» и две
-/// цифры, справа крупно главная сумма отчёта (та же, что справа в
-/// карточках). Раньше здесь подряд шли первые три суммируемые колонки —
-/// у «Доходов» это «Начислено» и «из них счетами в долг», а чистых
+/// Со сводкой карточек ([summary]) — как в макете: слева «Итого (N)», справа
+/// крупно главная сумма отчёта (та же, что справа в карточках), ниже во
+/// всю ширину — цифры сводки ([reportCardTotalFigureTexts]). Раньше здесь
+/// подряд шли первые три суммируемые колонки — у «Доходов» это
+/// «Начислено» и «из них счетами в долг», а чистых
 /// поступлений, ради которых отчёт открывают, в полосе не было вовсе.
 class _PinnedTotals extends StatelessWidget {
   const _PinnedTotals({required this.table, this.summary});
@@ -1480,86 +1599,104 @@ class _PinnedTotals extends StatelessWidget {
     final t = table.totals;
     final figures = reportCardTotalFigureTexts(t, table.columns, s);
     final partial = t.isPartial(main.key);
+    // Верхняя граница («не более 890 184 сом») — тем же цветом и размером,
+    // что «не менее»: уверенный крупный бирюзовый у неё читался как точный
+    // итог.
+    final bounded = partial || t.isUpper(main.key);
     return Container(
       decoration: BoxDecoration(
         border: Border(top: BorderSide(color: context.fc.accentFg, width: 1.5)),
       ),
       padding: const EdgeInsets.fromLTRB(16, 10, 8, 12),
-      child: Row(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
         children: [
-          Expanded(
-            flex: 5,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  'Итого (${t.count})',
-                  style: ChartText.body(
-                    12.5,
-                    color: context.fc.accentFg,
-                    weight: FontWeight.w700,
-                  ),
+          _summaryHead(context, t, main, bounded),
+          // Цифры — своей строкой во всю ширину и без многоточия. Раньше
+          // они жались в левую колонку (~135 px на 360) в две строки с
+          // многоточием: «расходники не мене…», а на 390 — «не менее 1…»,
+          // обрезанное число читалось как «не менее 1». Разряды числа
+          // разделены неразрывным пробелом — перенос его не режет.
+          if (figures.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 2, right: 28),
+              child: Text(
+                figures.join(' · '),
+                style: ChartText.body(
+                  11.5,
+                  color: context.fc.sub,
+                  tabular: true,
                 ),
-                if (figures.isNotEmpty)
-                  Text(
-                    figures.join(' · '),
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: ChartText.body(
-                      11.5,
-                      color: context.fc.sub,
-                      tabular: true,
-                    ),
-                  ),
-              ],
+              ),
             ),
-          ),
-          const SizedBox(width: 10),
-          // Правая часть — не шире своей доли: длинная подпись («начислено
-          // за вычетом возвратов») иначе выдавливала полосу за край экрана.
-          Flexible(
-            flex: 6,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                // «не менее» — вместе с цифрой: частичный итог без оговорки
-                // читался бы как полный.
-                FittedBox(
-                  fit: BoxFit.scaleDown,
-                  alignment: Alignment.centerRight,
-                  child: Text(
-                    formatReportTotal(t, main, currency: true),
-                    maxLines: 1,
-                    softWrap: false,
-                    style: ChartText.number(
-                      partial ? 16 : 20,
-                      // «не менее» — тёмным янтарём палитры (warnText), как в
-                      // таблице и листе «Итого»: раньше здесь был значковый
-                      // #E0962A — 2,2:1 на бирюзовом фоне полосы, главный
-                      // итог отчёта читался с трудом.
-                      color: partial
-                          ? ChartPalette.of(context).warnText
-                          : context.fc.accentFg,
-                      tabular: false,
-                    ),
-                  ),
-                ),
-                Text(
-                  reportCardMainLabel(main),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  textAlign: TextAlign.end,
-                  style: ChartText.body(10.5, color: context.fc.sub),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(width: 4),
-          Icon(Icons.expand_less, color: context.fc.sub),
         ],
       ),
+    );
+  }
+
+  Widget _summaryHead(
+    BuildContext context,
+    ReportTotals t,
+    ReportColumn main,
+    bool bounded,
+  ) {
+    return Row(
+      children: [
+        Expanded(
+          flex: 5,
+          child: Text(
+            'Итого (${t.count})',
+            style: ChartText.body(
+              12.5,
+              color: context.fc.accentFg,
+              weight: FontWeight.w700,
+            ),
+          ),
+        ),
+        const SizedBox(width: 10),
+        // Правая часть — не шире своей доли: длинная подпись («начислено
+        // за вычетом возвратов») иначе выдавливала полосу за край экрана.
+        Flexible(
+          flex: 6,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              // «не менее» — вместе с цифрой: частичный итог без оговорки
+              // читался бы как полный.
+              FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.centerRight,
+                child: Text(
+                  formatReportTotal(t, main, currency: true),
+                  maxLines: 1,
+                  softWrap: false,
+                  style: ChartText.number(
+                    bounded ? 16 : 20,
+                    // Граница — тёмным янтарём палитры (warnText), как в
+                    // таблице и листе «Итого»: значковый #E0962A давал
+                    // 2,2:1 на бирюзовом фоне полосы.
+                    color: bounded
+                        ? ChartPalette.of(context).warnText
+                        : context.fc.accentFg,
+                    tabular: false,
+                  ),
+                ),
+              ),
+              Text(
+                reportCardMainLabel(main),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                textAlign: TextAlign.end,
+                style: ChartText.body(10.5, color: context.fc.sub),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(width: 4),
+        Icon(Icons.expand_less, color: context.fc.sub),
+      ],
     );
   }
 

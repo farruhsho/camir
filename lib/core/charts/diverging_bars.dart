@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'chart_card.dart';
 import 'chart_palette.dart';
 import 'chart_text.dart';
+import 'ranked_bars.dart' show RankedResidual;
 
 /// Ряд расходящихся полос: подпись (для легенды и подсказки) и цвет метки.
 @immutable
@@ -55,9 +56,30 @@ class DivergingRow {
     this.left = const <num?>[],
     this.marker,
     this.figures = const <DivergingFigure>[],
+    this.bound,
+    this.note,
+    this.rightLabel,
+    this.leftLabel,
   });
 
   final String label;
+
+  /// Значение строки (со знаком: справа «+», слева «−») — граница: «не
+  /// более 1 600» (вклад услуги, у которой часть затрат не учтена). Части
+  /// рисуются штриховкой своего цвета с рамкой ([paintBoundHatch]), итог у
+  /// конца — со словом и ПОЛНЫМ числом даже на телефоне: сокращение «2
+  /// тыс» округлило бы границу, и «не более 2 тыс» при 2 300 было бы
+  /// неправдой.
+  final ChartBound? bound;
+
+  /// Приглушённая пометка под подписью строки: почему граница, «убыточная».
+  final String? note;
+
+  /// Своя подпись у конца правой (левой) стороны вместо суммы частей:
+  /// «0» у нулевого вклада (без неё строка без полосы и без числа читалась
+  /// бы как «нет данных»).
+  final String? rightLabel;
+  final String? leftLabel;
 
   /// Величины ≥ 0 по рядам [DivergingBars.right], от нуля наружу.
   final List<num?> right;
@@ -403,10 +425,19 @@ class DivergingBars extends StatelessWidget {
     this.labelWidth = 168,
     this.showLegend = true,
     this.unknownLabel = 'Не посчитано — не ноль',
+    this.boundLabel = 'Граница — «не более» / «не менее»',
+    this.residual = const <RankedResidual>[],
     this.onTap,
     this.tipOf,
     this.semanticLabel,
   });
+
+  /// Подпись штриховки «граница» в легенде ([DivergingRow.bound]).
+  final String boundLabel;
+
+  /// Строки под осью — не в рейтинге и без полосы («нет норм», остатки):
+  /// как строки под рейтингом ([RankedBars.residual]).
+  final List<RankedResidual> residual;
 
   final List<DivergingRow> rows;
 
@@ -461,12 +492,35 @@ class DivergingBars extends StatelessWidget {
     List<DivergingSeries> left = const <DivergingSeries>[],
     DivergingSeries? marker,
     String unknownLabel = 'Не посчитано — не ноль',
+    String boundLabel = 'Граница — «не более» / «не менее»',
     ChartPalette? palette,
   }) {
     bool drawn(int k, bool isLeft) => rows.any((r) {
       final l = isLeft ? r.left : r.right;
       return k < l.length && l[k] != null && l[k]! > 0;
     });
+    // Штриховка границы — цветом той части, где она нарисована: раньше
+    // других — основной ряд справа, затем остальные справа, затем слева
+    // (у вклада граница обычно у прибыльной услуги, реже — у «Прочих» или
+    // у убытка).
+    (int, Color)? boundAt;
+    for (final r in rows) {
+      if (r.bound == null) continue;
+      for (var k = 0; k < r.right.length && k < right.length; k++) {
+        final v = r.right[k];
+        if (v != null && v > 0 && (boundAt == null || k < boundAt.$1)) {
+          boundAt = (k, right[k].color);
+        }
+      }
+      for (var k = 0; k < r.left.length && k < left.length; k++) {
+        final v = r.left[k];
+        final rank = 100 + k;
+        if (v != null && v > 0 && (boundAt == null || rank < boundAt.$1)) {
+          boundAt = (rank, left[k].color);
+        }
+      }
+    }
+    final boundColor = boundAt?.$2;
     return <ChartLegendItem>[
       for (var k = 0; k < right.length; k++)
         if (drawn(k, false)) ChartLegendItem(right[k].label, right[k].color),
@@ -482,6 +536,8 @@ class DivergingBars extends StatelessWidget {
         ),
       // Цвет штриховки — палитры темы (раньше — светлая константа
       // `ChartHex.unknownStripe` и в тёмной теме).
+      if (boundColor != null)
+        ChartLegendItem(boundLabel, boundColor, kind: ChartLegendKind.bound),
       if (rows.any((r) => r.rightPartial || r.leftPartial))
         ChartLegendItem(
           unknownLabel,
@@ -498,19 +554,26 @@ class DivergingBars extends StatelessWidget {
 
   /// Итог правой стороны у конца полосы.
   String? _rightText(DivergingRow r, String Function(num v) f) {
+    if (r.rightLabel != null) return r.rightLabel;
     if (r.right.isEmpty) return null;
     final k = r.rightKnown;
     if (r.rightPartial) return k > 0 ? 'не менее ${f(k)}' : '—';
+    final b = r.bound;
+    if (b != null && k > 0) return '${chartBoundWord(b)} ${format(k)}';
     return k > 0 ? f(k) : null;
   }
 
   /// Итог левой стороны у конца полосы: «−8 300». При неполноте —
   /// «не менее 8 300»: величина ухода без знака, знак здесь показывает
-  /// сторона.
+  /// сторона. Граница значения строки ([DivergingRow.bound]) — к числу со
+  /// знаком: «не более −500».
   String? _leftText(DivergingRow r, String Function(num v) f) {
+    if (r.leftLabel != null) return r.leftLabel;
     if (r.left.isEmpty) return null;
     final k = r.leftKnown;
     if (r.leftPartial) return k > 0 ? 'не менее ${f(k)}' : '—';
+    final b = r.bound;
+    if (b != null && k > 0) return '${chartBoundWord(b)} −${format(k)}';
     return k > 0 ? '−${f(k)}' : null;
   }
 
@@ -522,6 +585,18 @@ class DivergingBars extends StatelessWidget {
   }
 
   String _value(num? v) => v == null ? 'не посчитано' : format(v);
+
+  static TextStyle _nameStyle(ChartPalette p) =>
+      ChartText.body(13.5, color: p.ink, weight: FontWeight.w600);
+
+  static TextStyle _subStyle(ChartPalette p) =>
+      ChartText.body(11.5, color: p.sub, tabular: true);
+
+  /// Приглушённые строки под подписью: пометка и цифры строки.
+  List<String> _subOf(DivergingRow r) => <String>[
+    ?r.note,
+    ...r.figures.map(_figureText),
+  ];
 
   String _autoSemantics() {
     const cap = 8;
@@ -537,7 +612,11 @@ class DivergingBars extends StatelessWidget {
         for (final f in r.figures)
           f.value == null ? '${f.label} не посчитано' : _figureText(f),
       ];
-      parts.add('${r.label}: ${bits.join(', ')}');
+      final b = r.bound;
+      parts.add(
+        '${r.label}${b == null ? '' : ' (${chartBoundWord(b)})'}: '
+        '${bits.join(', ')}',
+      );
     }
     if (rows.length > cap) parts.add('ещё строк: ${rows.length - cap}');
     return '${parts.join('; ')}. Все значения — в таблице.';
@@ -563,6 +642,9 @@ class DivergingBars extends StatelessWidget {
           swatch: marker!.color,
         ),
       for (final f in r.figures) ChartTipLine(_figureText(f)),
+      if (r.bound != null)
+        ChartTipLine('${chartBoundWord(r.bound!)}: значение — граница'),
+      if (r.note != null) ChartTipLine(r.note!),
     ]);
   }
 
@@ -593,6 +675,7 @@ class DivergingBars extends StatelessWidget {
             left: left,
             marker: marker,
             unknownLabel: unknownLabel,
+            boundLabel: boundLabel,
             palette: ChartPalette.of(context),
           )
         : const <ChartLegendItem>[];
@@ -646,10 +729,44 @@ class DivergingBars extends StatelessWidget {
               ticks: narrow ? 2 : 4,
             );
             final t = barThickness;
-            final hasFigures = rows.any((r) => r.figures.isNotEmpty);
+            final hasFigures = rows.any(
+              (r) => r.figures.isNotEmpty || r.note != null,
+            );
             final bandH = narrow
                 ? t + 12
                 : math.max(t + 16, hasFigures ? 54.0 : 36.0);
+            // Высота строки на широком экране — по её подписи: название в
+            // две строки и пометка под ним. Раньше название резалось в одну
+            // строку многоточием, и «Консультация гепатолога первичная» и
+            // «… повторная» читались одной и той же услугой.
+            final nameStyle = inherited.merge(_nameStyle(p));
+            final subStyle = inherited.merge(_subStyle(p));
+            double linesH(String text, TextStyle style) {
+              final tp = TextPainter(
+                text: TextSpan(text: text, style: style),
+                textDirection: TextDirection.ltr,
+                textScaler: scaler,
+                maxLines: 2,
+                ellipsis: '…',
+              )..layout(maxWidth: labelWidth);
+              final h = tp.height;
+              tp.dispose();
+              return h;
+            }
+
+            final bands = <double>[
+              for (final r in rows)
+                narrow
+                    ? bandH
+                    : math.max(
+                        bandH,
+                        linesH(r.label, nameStyle) +
+                            (_subOf(r).isEmpty
+                                ? 0
+                                : 2 + linesH(_subOf(r).join(' · '), subStyle)) +
+                            10,
+                      ),
+            ];
             final children = <Widget>[
               if (legend.isNotEmpty) ...[
                 ChartLegend(items: legend, compact: narrow),
@@ -663,7 +780,7 @@ class DivergingBars extends StatelessWidget {
                   geo,
                   narrow: narrow,
                   plotW: plotW,
-                  bandH: bandH,
+                  bandH: bands[i],
                   valueStyle: valueStyle,
                   rightText: rTexts[i],
                   leftText: lTexts[i],
@@ -677,6 +794,7 @@ class DivergingBars extends StatelessWidget {
                 scaler: scaler,
                 inherited: inherited,
               ),
+              if (residual.isNotEmpty) _residual(p),
             ];
             return Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -703,17 +821,18 @@ class DivergingBars extends StatelessWidget {
     final r = rows[i];
     final name = Text(
       r.label,
-      maxLines: 1,
+      maxLines: 2,
       overflow: TextOverflow.ellipsis,
-      style: ChartText.body(13.5, color: p.ink, weight: FontWeight.w600),
+      style: _nameStyle(p),
     );
-    final figures = r.figures.isEmpty
+    final sub = _subOf(r);
+    final figures = sub.isEmpty
         ? null
         : Text(
-            r.figures.map(_figureText).join(' · '),
+            sub.join(' · '),
             maxLines: 2,
             overflow: TextOverflow.ellipsis,
-            style: ChartText.body(11.5, color: p.sub, tabular: true),
+            style: _subStyle(p),
           );
     final plot = SizedBox(
       width: plotW,
@@ -732,6 +851,7 @@ class DivergingBars extends StatelessWidget {
                 markerValue: r.marker,
                 palette: p,
                 thickness: barThickness,
+                bound: r.bound != null,
               ),
             ),
           ),
@@ -819,6 +939,38 @@ class DivergingBars extends StatelessWidget {
     );
   }
 
+  /// Строки под осью: подпись и пометка слева, значение справа — как
+  /// строки под рейтингом ([RankedBars]).
+  Widget _residual(ChartPalette p) => Container(
+    margin: const EdgeInsets.only(top: 10),
+    padding: const EdgeInsets.only(top: 8),
+    decoration: BoxDecoration(
+      border: Border(top: BorderSide(color: p.grid)),
+    ),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (final r in residual)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 3),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  child: Text(
+                    r.note == null ? r.label : '${r.label} — ${r.note}',
+                    style: ChartText.body(13, color: p.sub),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Text(r.valueText, style: ChartText.number(13.5, color: p.ink)),
+              ],
+            ),
+          ),
+      ],
+    ),
+  );
+
   /// Деления общей оси под строками. Подписи, которые наехали бы на
   /// соседнюю, пропускаются (ноль — всегда): сетка остаётся, а число —
   /// в подсказке и таблице.
@@ -895,7 +1047,11 @@ class _DivergingRowPainter extends CustomPainter {
     required this.markerValue,
     required this.palette,
     required this.thickness,
+    this.bound = false,
   });
+
+  /// Значение строки — граница: части штриховкой своего цвета.
+  final bool bound;
 
   final DivergingGeometry geo;
   final int row;
@@ -945,7 +1101,11 @@ class _DivergingRowPainter extends CustomPainter {
           : (m.left
                 ? RRect.fromRectAndCorners(rect, topLeft: r, bottomLeft: r)
                 : RRect.fromRectAndCorners(rect, topRight: r, bottomRight: r));
-      canvas.drawRRect(rrect, Paint()..color = color);
+      if (bound) {
+        paintBoundHatch(canvas, rrect, p, color);
+      } else {
+        canvas.drawRRect(rrect, Paint()..color = color);
+      }
     }
     // Ноль — поверх оснований полос.
     final zx = geo.x(0).roundToDouble() + 0.5;
@@ -973,5 +1133,6 @@ class _DivergingRowPainter extends CustomPainter {
       old.palette != palette ||
       old.marker != marker ||
       old.markerValue != markerValue ||
-      old.thickness != thickness;
+      old.thickness != thickness ||
+      old.bound != bound;
 }

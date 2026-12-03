@@ -2,7 +2,13 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
-import 'chart_card.dart' show paintMoveHatch, paintUnknownHatch;
+import 'chart_card.dart'
+    show
+        ChartBound,
+        chartBoundWord,
+        paintBoundHatch,
+        paintMoveHatch,
+        paintUnknownHatch;
 import 'chart_palette.dart';
 import 'chart_text.dart';
 
@@ -41,12 +47,14 @@ class WaterfallStep {
     this.kind, {
     this.color,
     this.note,
+    this.bound,
   });
 
   final String label;
 
   /// Величина. У [WaterfallKind.inflow] и [WaterfallKind.outflow] —
-  /// положительная (направление задаёт вид), у [WaterfallKind.move] и
+  /// положительная (направление задаёт вид; отрицательный уход — приход,
+  /// «+200», и полоса идёт вправо), у [WaterfallKind.move] и
   /// [WaterfallKind.saldo] — со знаком. `null` — неизвестно: штриховка и
   /// «—», и всё после него в мосте тоже неизвестно.
   final num? value;
@@ -55,6 +63,48 @@ class WaterfallStep {
   /// Свой цвет шага (возвраты — нейтральный, расходы — терракота).
   final Color? color;
   final String? note;
+
+  /// Величина — граница: «не менее» (расходники, у части позиций нормы нет
+  /// цены) или «не более» (вклад при таких расходниках). Полоса — штриховкой
+  /// своего цвета ([paintBoundHatch]), число — со словом. `null` — точно.
+  ///
+  /// Положение шагов после границы считается от её числа: мост рисует
+  /// ту же арифметику, что таблица («не более» вклада = выручка − «не
+  /// менее» расходников).
+  final ChartBound? bound;
+}
+
+/// Подпись величины шага [s] — та же у строки моста и в шапке панели.
+///
+/// * пришло — «58 500»; ушло — «−1 360»; перемещение и итог — со знаком;
+/// * граница — словом у числа: «не менее 1 360» у ухода (величина без
+///   минуса — направление показывает сторона, как у расходящихся полос),
+///   «не более 46 190» / «не более −500» у итога;
+/// * неизвестно — «—».
+String waterfallValueText(WaterfallStep s, String Function(num v) format) {
+  final v = s.value;
+  if (v == null) return '—';
+  String signed(num x) =>
+      x > 0 ? '+${format(x)}' : (x < 0 ? '−${format(-x)}' : format(0));
+  final b = s.bound;
+  if (b != null) {
+    final word = chartBoundWord(b);
+    return switch (s.kind) {
+      WaterfallKind.inflow || WaterfallKind.outflow => '$word ${format(v)}',
+      _ => '$word ${v < 0 ? '−${format(-v)}' : format(v)}',
+    };
+  }
+  return switch (s.kind) {
+    WaterfallKind.inflow => format(v),
+    // Уход с минусом — это приход: процент врачам за период уходит в минус,
+    // когда возвраты прошлых чеков вернули больше процента, чем начислено.
+    // Раньше печаталось «−−200»: свой минус перед уже отрицательным числом.
+    WaterfallKind.outflow =>
+      v == 0 ? format(0) : (v < 0 ? '+${format(-v)}' : '−${format(v)}'),
+    WaterfallKind.move ||
+    WaterfallKind.signed ||
+    WaterfallKind.saldo => signed(v),
+  };
 }
 
 /// Пределы шкалы моста: от наименьшего до наибольшего накопленного. Общая
@@ -96,9 +146,28 @@ class WaterfallRows extends StatelessWidget {
     this.format = chartMoney,
     this.labelWidth = 104,
     this.semanticLabel,
+    this.showAfterUnknown = false,
+    this.stackBound = false,
   });
 
+  /// Узкая карточка (телефон): слово границы — мелко НАД числом («не более»
+  /// / «289 833»), подписи шагов — не шире 120 px. Иначе «не более 289 833»
+  /// одной строкой занимало треть карточки, и полосе не оставалось места.
+  ///
+  /// Не замером ширины: мост стоит и внутри `IntrinsicHeight` (старые
+  /// «Отчёты»), а `LayoutBuilder` высоту заранее не отдаёт — экран падал.
+  final bool stackBound;
+
   final List<WaterfallStep> steps;
+
+  /// После неизвестного шага показывать ЧИСЛА известных шагов (без полосы:
+  /// где она начиналась бы, неизвестно). По умолчанию — «—» до конца, как
+  /// у моста движения денег.
+  ///
+  /// ЗАЧЕМ. В мосте вклада расходники бывают неизвестны (модуль норм
+  /// выключен), а процент врачам при этом посчитан. «—» у процента сказал
+  /// бы, что его не знают, — неправда, которая прячет известную сумму.
+  final bool showAfterUnknown;
 
   /// Общая шкала (`waterfallDomain` нескольких мостов); `null` — своя.
   final (num, num)? domain;
@@ -116,52 +185,121 @@ class WaterfallRows extends StatelessWidget {
     double frac(num v) => (v - lo) / (hi - lo);
     num acc = 0;
     var broken = false;
-    final rows = <Widget>[];
+    // (шаг, подпись, начало, конец, без полосы — известен, но после «—»).
+    final laid = <(WaterfallStep, String, double?, double?, bool)>[];
     for (final s in steps) {
       final v = s.value;
       double? from, to;
-      String text;
+      var text = waterfallValueText(s, format);
+      var orphan = false;
       if (v == null || broken) {
+        // Итог после неизвестного шага — тоже неизвестен (он из них), а
+        // промежуточная известная величина — только числом, без полосы.
+        orphan =
+            v != null &&
+            broken &&
+            showAfterUnknown &&
+            s.kind != WaterfallKind.saldo;
         broken = true;
-        text = '—';
+        if (!orphan) text = '—';
       } else {
         switch (s.kind) {
           case WaterfallKind.inflow:
             from = frac(acc).toDouble();
             acc += v;
             to = frac(acc).toDouble();
-            text = format(v);
           case WaterfallKind.outflow:
             from = frac(acc).toDouble();
             acc -= v;
             to = frac(acc).toDouble();
-            text = v == 0 ? format(0) : '−${format(v)}';
           case WaterfallKind.move:
           case WaterfallKind.signed:
             from = frac(acc).toDouble();
             acc += v;
             to = frac(acc).toDouble();
-            text = v > 0
-                ? '+${format(v)}'
-                : (v < 0 ? '−${format(-v)}' : format(0));
           case WaterfallKind.saldo:
             from = frac(0).toDouble();
             to = frac(v).toDouble();
-            text = v > 0
-                ? '+${format(v)}'
-                : (v < 0 ? '−${format(-v)}' : format(0));
         }
       }
-      final color =
-          s.color ??
-          switch (s.kind) {
-            WaterfallKind.inflow => p.income,
-            WaterfallKind.outflow => p.expense,
-            WaterfallKind.move || WaterfallKind.signed => p.muted,
-            WaterfallKind.saldo => p.saldo,
-          };
-      rows.add(_row(p, s, text, from, to, color, unknown: from == null));
+      laid.add((s, text, from, to, orphan));
     }
+    // Колонка чисел — по самой широкой подписи: «не более 46 190» не
+    // помещалась в прежние 78 px и уезжала на полосу.
+    final numberStyle = DefaultTextStyle.of(context).style.merge(
+      ChartText.number(12.5, color: p.ink, weight: FontWeight.w700),
+    );
+    final wordStyle = DefaultTextStyle.of(context).style.merge(_wordStyle(p));
+    double widthOf(String t, TextStyle style) {
+      final tp = TextPainter(
+        text: TextSpan(text: t, style: style),
+        textDirection: TextDirection.ltr,
+        textScaler: MediaQuery.textScalerOf(context),
+        maxLines: 1,
+      )..layout();
+      final w = tp.width.ceilToDouble() + 2;
+      tp.dispose();
+      return w;
+    }
+
+    var valueWidth = 78.0;
+    for (final (s, text, _, _, _) in laid) {
+      final (word, number) = _split(s, text);
+      valueWidth = math.max(
+        valueWidth,
+        word == null
+            ? widthOf(text, numberStyle)
+            : math.max(widthOf(word, wordStyle), widthOf(number, numberStyle)),
+      );
+    }
+    // Колонка подписей — по самой длинной подписи (не уже [labelWidth], не
+    // шире 150 px): «Процент врачам» в 104 px ломалось на две строки, и
+    // шаг моста выглядел выше соседних.
+    final labelStyle = DefaultTextStyle.of(
+      context,
+    ).style.merge(ChartText.body(12.5, color: p.sub));
+    var labelW = labelWidth;
+    for (final s in steps) {
+      final tp = TextPainter(
+        text: TextSpan(
+          text: s.label,
+          style: s.kind == WaterfallKind.saldo
+              ? labelStyle.merge(
+                  ChartText.body(12.5, color: p.ink, weight: FontWeight.w700),
+                )
+              : labelStyle,
+        ),
+        textDirection: TextDirection.ltr,
+        textScaler: MediaQuery.textScalerOf(context),
+        maxLines: 1,
+      )..layout();
+      labelW = math.max(
+        labelW,
+        math.min(stackBound ? 120.0 : 150.0, tp.width.ceilToDouble() + 2),
+      );
+      tp.dispose();
+    }
+    List<Widget> rowsFor(double lw, double vw) => <Widget>[
+      for (final (s, text, from, to, orphan) in laid)
+        _row(
+          p,
+          s,
+          text,
+          from,
+          to,
+          s.color ??
+              switch (s.kind) {
+                WaterfallKind.inflow => p.income,
+                WaterfallKind.outflow => p.expense,
+                WaterfallKind.move || WaterfallKind.signed => p.muted,
+                WaterfallKind.saldo => p.saldo,
+              },
+          unknown: from == null && !orphan,
+          orphan: orphan,
+          valueWidth: vw,
+          labelW: lw,
+        ),
+    ];
     return Semantics(
       container: true,
       label:
@@ -169,16 +307,30 @@ class WaterfallRows extends StatelessWidget {
           steps
               .map(
                 (s) =>
-                    '${s.label}: ${s.value == null ? 'не посчитано' : format(s.value!)}',
+                    '${s.label}: ${s.value == null ? 'не посчитано' : waterfallValueText(s, format)}',
               )
               .join('; '),
       child: ExcludeSemantics(
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: rows,
+          children: rowsFor(labelW, valueWidth),
         ),
       ),
     );
+  }
+
+  static TextStyle _wordStyle(ChartPalette p) =>
+      ChartText.body(11, color: p.sub, weight: FontWeight.w600);
+
+  /// (слово границы, число) — при [stackBound] у шага-границы; иначе
+  /// (`null`, вся подпись).
+  (String?, String) _split(WaterfallStep s, String text) {
+    final b = s.bound;
+    if (!stackBound || b == null || s.value == null) return (null, text);
+    final word = chartBoundWord(b);
+    return text.startsWith('$word ')
+        ? (word, text.substring(word.length + 1))
+        : (null, text);
   }
 
   Widget _row(
@@ -189,14 +341,30 @@ class WaterfallRows extends StatelessWidget {
     double? to,
     Color color, {
     required bool unknown,
+    bool orphan = false,
+    double valueWidth = 78,
+    double? labelW,
   }) {
+    final (word, number) = _split(s, text);
+    final numberText = Text(
+      number,
+      textAlign: TextAlign.right,
+      maxLines: 1,
+      softWrap: false,
+      overflow: TextOverflow.visible,
+      style: ChartText.number(
+        12.5,
+        color: unknown ? p.muted : p.ink,
+        weight: FontWeight.w700,
+      ),
+    );
     final saldo = s.kind == WaterfallKind.saldo;
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 3),
       child: Row(
         children: [
           SizedBox(
-            width: labelWidth,
+            width: labelW ?? labelWidth,
             child: Text(
               s.label,
               maxLines: 2,
@@ -212,32 +380,38 @@ class WaterfallRows extends StatelessWidget {
           Expanded(
             child: SizedBox(
               height: 16,
-              child: CustomPaint(
-                painter: _StepPainter(
-                  from: from,
-                  to: to,
-                  color: color,
-                  move: s.kind == WaterfallKind.move,
-                  palette: p,
-                ),
-              ),
+              child: orphan
+                  ? null
+                  : CustomPaint(
+                      painter: _StepPainter(
+                        from: from,
+                        to: to,
+                        color: color,
+                        move: s.kind == WaterfallKind.move,
+                        bound: s.bound != null,
+                        palette: p,
+                      ),
+                    ),
             ),
           ),
           const SizedBox(width: 8),
           SizedBox(
-            width: 78,
-            child: Text(
-              text,
-              textAlign: TextAlign.right,
-              maxLines: 1,
-              softWrap: false,
-              overflow: TextOverflow.visible,
-              style: ChartText.number(
-                12.5,
-                color: unknown ? p.muted : p.ink,
-                weight: FontWeight.w700,
-              ),
-            ),
+            width: valueWidth,
+            child: word == null
+                ? numberText
+                : Column(
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        word,
+                        maxLines: 1,
+                        softWrap: false,
+                        style: _wordStyle(p),
+                      ),
+                      numberText,
+                    ],
+                  ),
           ),
         ],
       ),
@@ -252,12 +426,16 @@ class _StepPainter extends CustomPainter {
     required this.color,
     required this.move,
     required this.palette,
+    this.bound = false,
   });
 
   final double? from;
   final double? to;
   final Color color;
   final bool move;
+
+  /// Величина — граница: штриховка своего цвета с рамкой.
+  final bool bound;
   final ChartPalette palette;
 
   @override
@@ -291,6 +469,8 @@ class _StepPainter extends CustomPainter {
       // (`paintMoveHatch`): раньше здесь была своя копия с тем же фоном, и
       // правка одной молча расходилась бы с другой.
       paintMoveHatch(canvas, rrect, p, stripe: color);
+    } else if (bound) {
+      paintBoundHatch(canvas, rrect, p, color);
     } else {
       canvas.drawRRect(rrect, Paint()..color = color);
     }
@@ -302,5 +482,6 @@ class _StepPainter extends CustomPainter {
       old.to != to ||
       old.color != color ||
       old.move != move ||
+      old.bound != bound ||
       old.palette != palette;
 }

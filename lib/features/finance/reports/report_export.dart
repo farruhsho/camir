@@ -99,50 +99,56 @@ String exportMarks(ReportRow r) {
 
 bool _hasMarks(ReportTable t) =>
     t.rows.any((r) => r.voided || r.marks.isNotEmpty) ||
-    t.totals.partial.isNotEmpty;
+    t.totals.partial.isNotEmpty ||
+    t.totals.upper.isNotEmpty;
 
-/// Пометка к итогу: какие графы — «не менее» и почему.
+/// Пометка к итогу: какие графы — границы и почему. В Excel итог лежит
+/// числом (его складывают дальше), поэтому «не менее» / «не более» стоит в
+/// колонке «Пометки» той же строки; без неё «не более» вклада терялось бы
+/// в файле.
 ///
-/// Раньше причина была одна — «есть строки без суммы», — хотя итог бывает
-/// «не менее» и оттого, что раздел прочитан не весь, а строк с «—» нет
-/// вовсе. И в список попадали графы, чей итог «—» (неизвестен целиком), а
-/// не «не менее».
+/// Раньше причина «не менее» была одна — «есть строки без суммы», — хотя
+/// итог бывает «не менее» и оттого, что раздел прочитан не весь, а строк с
+/// «—» нет вовсе. И в список попадали графы, чей итог «—» (неизвестен
+/// целиком), а не граница.
 String _partialNote(ReportTotals t, List<ReportColumn> cols) {
-  final names = <String>[
+  final low = <String>[
     for (final c in cols)
       if (c.summable && t[c.key] != null && t.isPartial(c.key)) c.label,
   ];
-  if (names.isEmpty) return '';
-  return 'не менее: раздел прочитан не весь или есть строки без суммы '
-      '(${names.join(', ')})';
+  final high = <String>[
+    for (final c in cols)
+      if (c.summable && t[c.key] != null && t.isUpper(c.key)) c.label,
+  ];
+  return <String>[
+    if (low.isNotEmpty)
+      'не менее: раздел прочитан не весь или есть строки без суммы '
+          '(${low.join(', ')})',
+    if (high.isNotEmpty)
+      'не более: у части строк известна только верхняя граница '
+          '(${high.join(', ')})',
+  ].join('; ');
 }
 
-/// Строка сводки в PDF: цифра с «не менее» и оговоркой — как на листе
-/// «Параметры» Excel. Раньше PDF печатал «Уникальных пациентов: 5» и
-/// «Средний чек: 2 800 сом» без «не менее» и без «по неполным данным — может
-/// измениться в любую сторону»: файл уходит из системы, и нижняя граница в
-/// нём читалась точным числом, а общая плашка «суммы не меньше» о среднем
-/// говорила неправду (оно может сдвинуться в любую сторону).
+/// Строка сводки в PDF: цифра с «не менее» / «не более» и оговоркой — как
+/// на листе «Параметры» Excel. Раньше PDF печатал «Уникальных пациентов: 5»
+/// и «Средний чек: 2 800 сом» без «не менее» и без «по неполным данным —
+/// может измениться в любую сторону»: файл уходит из системы, и нижняя
+/// граница в нём читалась точным числом, а общая плашка «суммы не меньше»
+/// о среднем говорила неправду (оно может сдвинуться в любую сторону).
 @visibleForTesting
 String reportPdfSummaryLine(ReportFigure f) =>
     '${f.label}: ${_figureText(f)}${f.hint == null ? '' : ' (${f.hint})'}';
 
-/// Пометка к итогу с «не менее» — для выгрузки и тестов.
+/// Пометка к итогу с границами — для выгрузки и тестов.
 @visibleForTesting
 String reportPartialTotalsNote(ReportTotals t, List<ReportColumn> cols) =>
     _partialNote(t, cols);
 
-String _figureText(ReportFigure f) {
-  final v = f.value;
-  if (v == null) return '—';
-  final text = switch (f.type) {
-    ReportValueType.money => reportMoney(v, currency: true, signed: f.signed),
-    ReportValueType.percent => '${reportNumber(v)} %',
-    _ => reportNumber(v),
-  };
-  // Счёт по части данных — нижняя граница, как на плитке и в чипе.
-  return f.partial ? 'не менее $text' : text;
-}
+/// Цифра шапки выгрузки — с оговоркой у самого числа ([reportFigureText]:
+/// «не менее» / «не более», как на плитке и в чипе); не посчитано — «—».
+String _figureText(ReportFigure f) =>
+    f.value == null ? '—' : reportFigureText(f);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Excel

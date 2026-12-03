@@ -940,7 +940,7 @@ void main() {
     }
   });
 
-  test('каждый из 14 отчётов выгружается в Excel и PDF', () async {
+  test('каждый из 15 отчётов выгружается в Excel и PDF', () async {
     final bytes = File('fonts/GolosText.ttf').readAsBytesSync();
     final font = pw.Font.ttf(ByteData.view(bytes.buffer));
     for (final def in kFinanceReports) {

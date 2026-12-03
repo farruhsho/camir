@@ -15,9 +15,16 @@ class RankedItem {
     this.note,
     this.color,
     this.parts = const <num?>[],
+    this.previous,
   });
 
   final String label;
+
+  /// Значение прошлого периода — вертикальной чертой поперёк дорожки на той
+  /// же шкале (как линия прошлого периода у столбцов); `null` — отметки
+  /// нет. Шкала рейтинга учитывает и отметки: услуга, упавшая до нуля,
+  /// показывает, откуда упала.
+  final num? previous;
 
   /// `null` — сумма неизвестна: вместо полосы серая штриховка 28 px, вместо
   /// числа «—», и доли всего рейтинга не печатаются (см. [RankedBars]).
@@ -210,7 +217,9 @@ class _RankedBarsState extends State<RankedBars> {
     num maxV = 0;
     for (final i in shown) {
       if (i.value != null) maxV = math.max(maxV, i.value!);
+      if (i.previous != null) maxV = math.max(maxV, i.previous!);
     }
+    final anyPrevious = items.any((i) => i.previous != null);
     // «Прочие» полосой — только если хвост не длиннее первой строки: сумма
     // десяти мелких строк длиннее лидера сжала бы весь рейтинг и читалась
     // бы как «главная строка». Тогда «Прочие» — только числом.
@@ -239,6 +248,10 @@ class _RankedBarsState extends State<RankedBars> {
           share: share(it.value),
           note: it.note,
           frac: it.value == null || maxV <= 0 ? null : it.value! / maxV,
+          previous: it.value == null || it.previous == null || maxV <= 0
+              ? null
+              : it.previous! / maxV,
+          previousKey: ValueKey<String>('ranked-previous-$i'),
           unknown: it.value == null,
           color: it.color ?? widget.color,
           parts: it.parts,
@@ -271,6 +284,7 @@ class _RankedBarsState extends State<RankedBars> {
           widget.semanticLabel ??
           'Рейтинг: ${items.length} строк, первое место — '
               '${items.isEmpty ? 'нет' : items.first.label}.'
+              '${anyPrevious ? ' Черта поперёк полосы: отметка — прошлый период.' : ''}'
               '${noShares ? ' $hiddenNote' : ''}',
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -373,6 +387,8 @@ class _RankedBarsState extends State<RankedBars> {
     required String share,
     String? note,
     required double? frac,
+    double? previous,
+    Key? previousKey,
     bool unknown = false,
     required Color color,
     bool muted = false,
@@ -446,6 +462,8 @@ class _RankedBarsState extends State<RankedBars> {
                     // «Прочие» — серым, как всегда; строки рейтинга
                     // перемещений — штриховкой «моста».
                     hatched: widget.hatched && !muted,
+                    previous: previous,
+                    previousKey: previousKey,
                   ),
                 if (note != null) ...[
                   const SizedBox(height: 3),
@@ -488,12 +506,39 @@ class _RankedBarsState extends State<RankedBars> {
     List<num?> parts = const <num?>[],
     List<Color> partColors = const <Color>[],
     bool hatched = false,
+    double? previous,
+    Key? previousKey,
   }) => frac == null
       ? const SizedBox(height: 4)
       : SizedBox(
           height: 10,
           child: LayoutBuilder(
             builder: (context, c) {
+              // Отметка прошлого периода: черта 2 px поперёк дорожки,
+              // выше и ниже полосы на 3 px, с подложкой цвета фона — как
+              // линия прошлого периода у столбцов (серая черта на светлой
+              // заливке без подложки терялась бы).
+              final mark = previous == null
+                  ? null
+                  : Positioned(
+                      key: previousKey,
+                      left: (c.maxWidth * previous.clamp(0.0, 1.0) - 2).clamp(
+                        0.0,
+                        math.max(0.0, c.maxWidth - 4),
+                      ),
+                      top: -3,
+                      bottom: -3,
+                      width: 4,
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          color: p.surface,
+                          borderRadius: BorderRadius.circular(1),
+                        ),
+                        child: Center(
+                          child: Container(width: 2, color: p.previous),
+                        ),
+                      ),
+                    );
               final w = math.max(2.0, c.maxWidth * frac);
               final full = math.min(w, c.maxWidth);
               // Части — стопкой в длине полосы, между ними 2 px фона; доли —
@@ -540,6 +585,7 @@ class _RankedBarsState extends State<RankedBars> {
                 }
               }
               return Stack(
+                clipBehavior: Clip.none,
                 children: [
                   Positioned.fill(
                     child: DecoratedBox(
@@ -568,6 +614,7 @@ class _RankedBarsState extends State<RankedBars> {
                               ),
                             ),
                     ),
+                  ?mark,
                 ],
               );
             },
