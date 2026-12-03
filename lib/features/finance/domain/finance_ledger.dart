@@ -964,6 +964,12 @@ class FinanceLedger {
   }();
 
   final LedgerInput _input;
+
+  /// Вход расчёта — чтобы построить отчёт прошлого периода ТЕМ ЖЕ
+  /// определением (`ReportContext` требует вход: имена сотрудников, платежи
+  /// возвратов). Раньше наружу отдавался только итог, и сравнение в отчёте
+  /// пришлось бы считать своей формулой мимо определения отчёта.
+  LedgerInput get input => _input;
   final List<ShiftLine> _shiftBase;
   final Map<String, CashShift> _shiftsById;
   final Map<String, Set<String>> _patientsByDay;

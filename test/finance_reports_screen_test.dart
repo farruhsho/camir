@@ -193,8 +193,14 @@ void main() {
         expect(find.text('Итого (1)'), findsOneWidget);
       }
 
-      // Строка → расшифровка до операций.
+      // Строка → расшифровка до операций. Над строками теперь плитки и
+      // график: на телефоне строка списка строится только при прокрутке.
       final row = find.text(today);
+      await tester.scrollUntilVisible(
+        row,
+        300,
+        scrollable: find.byType(Scrollable).first,
+      );
       await tester.ensureVisible(row.first);
       await tester.pumpAndSettle();
       await tester.tap(row.first);

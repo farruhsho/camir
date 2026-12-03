@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 
 import '../../../../core/theme/app_colors.dart';
+import '../../../../core/theme/app_typography.dart';
 import '../finance_colors.dart';
 import '../../reports/report_engine.dart';
 
@@ -194,8 +195,10 @@ class _HeaderCell extends StatelessWidget {
         textAlign: _textAlign(column),
         maxLines: 3,
         style: TextStyle(
+          fontFamily: AppTypography.golos,
           fontSize: 12,
-          fontWeight: FontWeight.w800,
+          fontWeight: FontWeight.w700,
+          fontVariations: const <FontVariation>[FontVariation.weight(700)],
           color: context.fc.accentFg,
           height: 1.2,
         ),
@@ -750,12 +753,21 @@ class ReportCardsView extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = table;
     final lines = empty == null ? t.lines : const <ReportLine>[];
-    final lead = (header == null ? 0 : 1) + (empty == null ? 0 : 1);
+    // Шапка и сообщение «ничего не найдено» — ОДНИМ элементом списка, шапка
+    // всегда первым ребёнком колонки (поле поиска не теряет фокус). Раньше
+    // сообщение было отдельным элементом: под высокой шапкой с плитками и
+    // графиком список его не строил, и под полем поиска было пусто.
+    final lead = header == null ? (empty == null ? 0 : 1) : 1;
     return ListView.builder(
       padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
       itemCount: lines.length + lead,
       itemBuilder: (context, index) {
-        if (header != null && index == 0) return header!;
+        if (header != null && index == 0) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [header!, ?empty],
+          );
+        }
         if (empty != null && index == lead - 1) return empty!;
         final line = lines[index - lead];
         switch (line.kind) {

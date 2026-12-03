@@ -1,9 +1,11 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:printing/printing.dart';
 
+import '../../../../core/charts/chart_text.dart';
 import '../../../../core/export/xlsx_export.dart';
 import '../../../../core/pdf/pdf_brand.dart';
 import '../../../../core/pdf/pdf_fonts.dart';
@@ -14,15 +16,19 @@ import '../../../../core/utils/error_reporter.dart';
 import '../../../../core/utils/period_presets.dart' show periodLabel;
 import '../../../audit/data/audit_repository.dart';
 import '../../../auth/application/auth_controller.dart';
+import '../../application/finance_providers.dart' show refreshFinance;
 import '../../data/finance_load.dart' show FinanceUnavailable;
-import '../../domain/finance_ledger.dart' show LedgerCompleteness;
+import '../../domain/finance_ledger.dart'
+    show FinanceLedger, LedgerCompleteness;
 import '../../reports/report_context.dart';
 import '../../reports/report_definitions.dart';
 import '../../reports/report_engine.dart';
 import '../../reports/report_export.dart';
+import '../../reports/report_visuals.dart';
 import '../finance_states.dart';
 import '../operations_sheet.dart';
 import 'report_table.dart';
+import 'report_visual_view.dart';
 
 /// Контекст отчётов из данных вкладки: тот же расчёт, что у «Обзора».
 ReportContext reportContextOf(FinanceView v, {AuditPage? audit}) {
@@ -70,6 +76,8 @@ class ReportView extends ConsumerStatefulWidget {
     required this.onBack,
     this.initialState,
     this.onStateChanged,
+    this.initialVisualPrefs,
+    this.onVisualPrefsChanged,
   });
 
   final ReportDefinition def;
@@ -83,6 +91,11 @@ class ReportView extends ConsumerStatefulWidget {
 
   /// Вид отчёта изменился — сохранить его снаружи.
   final ValueChanged<ReportViewState>? onStateChanged;
+
+  /// Выбор на графиках («График | Таблица», вариант) — тоже снаружи, по
+  /// той же причине, что и [initialState].
+  final ReportVisualPrefs? initialVisualPrefs;
+  final ValueChanged<ReportVisualPrefs>? onVisualPrefsChanged;
 
   @override
   ConsumerState<ReportView> createState() => _ReportViewState();
@@ -102,6 +115,14 @@ class _ReportViewState extends ConsumerState<ReportView> {
   String? _memoKey;
   ReportData? _memoData;
 
+  // Отчёт прошлого периода — тем же определением с теми же фильтрами; только
+  // для отчётов, чей график сравнивает с прошлым.
+  FinanceLedger? _memoPrevLedger;
+  String? _memoPrevKey;
+  ReportComparison? _memoPrev;
+
+  ReportVisualPrefs _visualPrefs = const ReportVisualPrefs();
+
   @override
   void initState() {
     super.initState();
@@ -110,6 +131,7 @@ class _ReportViewState extends ConsumerState<ReportView> {
       _state = initial;
       _search.text = initial.query;
     }
+    _visualPrefs = widget.initialVisualPrefs ?? const ReportVisualPrefs();
   }
 
   @override
@@ -138,6 +160,70 @@ class _ReportViewState extends ConsumerState<ReportView> {
   void _set(ReportViewState s) {
     setState(() => _state = s);
     widget.onStateChanged?.call(s);
+  }
+
+  void _setVisual(ReportVisualPrefs p) {
+    setState(() => _visualPrefs = p);
+    widget.onVisualPrefsChanged?.call(p);
+  }
+
+  /// Тот же отчёт за прошлый период: то же определение, те же фильтры, без
+  /// поиска. Из его таблицы — линия сравнения и изменения в плитках; своей
+  /// формулы сравнения нет.
+  ReportComparison? _comparison(
+    ReportContext ctx,
+    Map<String, String?> values,
+  ) {
+    final v = widget.view;
+    final prev = v.previousLedger;
+    if (prev == null) return null;
+    final key = values.entries.map((e) => '${e.key}=${e.value}').join('&');
+    if (identical(_memoPrevLedger, prev) && _memoPrevKey == key) {
+      return _memoPrev;
+    }
+    final pctx = ReportContext(
+      ledger: prev,
+      input: prev.input,
+      periodLabel: periodLabel(prev.range, bare: true),
+      today: ctx.today,
+      clinicLabel: ctx.clinicLabel,
+      multiClinic: ctx.multiClinic,
+      cashOnHandApplies: false,
+      kkm: ctx.kkm,
+    );
+    final data = widget.def.build(pctx, values);
+    final cmp = data.isUnavailable
+        ? null
+        : ReportComparison(
+            data: data,
+            table: buildReportTable(
+              data,
+              ReportViewState(filters: _state.filters),
+            ),
+            range: prev.range,
+            completeness: prev.completeness,
+            label: v.period.previousLabel,
+            versus: v.period.versusLabel,
+          );
+    _memoPrevLedger = prev;
+    _memoPrevKey = key;
+    _memoPrev = cmp;
+    return cmp;
+  }
+
+  ReportPreviousState _previousState() {
+    final p = widget.view.previous;
+    if (p.valueOrNull != null) return ReportPreviousState.ready;
+    if (p.isLoading) return ReportPreviousState.loading;
+    if (p.hasError) return ReportPreviousState.failed;
+    return ReportPreviousState.off;
+  }
+
+  ReportRow? _rowById(ReportTable table, String id) {
+    for (final r in table.rows) {
+      if (r.id == id) return r;
+    }
+    return null;
   }
 
   void _reset() {
@@ -196,6 +282,57 @@ class _ReportViewState extends ConsumerState<ReportView> {
           );
         }
         final table = buildReportTable(data, _state);
+        final entry = reportVisualFor(def.id);
+        ReportVisual? visual;
+        if (entry != null) {
+          final state = entry.usesPrevious
+              ? _previousState()
+              : ReportPreviousState.off;
+          visual = entry.build(
+            ReportVisualInput(
+              data: data,
+              table: table,
+              ctx: ctx,
+              filters: values,
+              previous: entry.usesPrevious ? _comparison(ctx, values) : null,
+              previousState: state,
+            ),
+          );
+          if (visual != null && visual.isEmpty) visual = null;
+        }
+        final compact = !wide;
+        Widget? visualArea;
+        if (visual != null) {
+          final vis = visual;
+          visualArea = Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (vis.hero != null || vis.stats.isNotEmpty)
+                ReportFiguresView(
+                  visual: vis,
+                  summary: data.summary,
+                  compact: compact,
+                ),
+              for (final ch in vis.charts) ...[
+                SizedBox(height: compact ? 12 : 18),
+                ReportChartView(
+                  chart: ch,
+                  prefs: _visualPrefs,
+                  onPrefs: _setVisual,
+                  compact: compact,
+                  onRetry: () => refreshFinance(
+                    read: ref.read,
+                    invalidate: ref.invalidate,
+                  ),
+                  onDrill: (id) {
+                    final row = _rowById(table, id);
+                    if (row != null) _openRow(row);
+                  },
+                ),
+              ],
+            ],
+          );
+        }
         final canExport =
             ref.watch(authControllerProvider).user?.can('finance.export') ??
             false;
@@ -226,6 +363,7 @@ class _ReportViewState extends ConsumerState<ReportView> {
             compact: !wide,
           ),
           compact: !wide,
+          visualArea: visualArea,
         );
         final empty = table.isEmpty
             ? _EmptyReport(
@@ -238,6 +376,52 @@ class _ReportViewState extends ConsumerState<ReportView> {
               )
             : null;
 
+        if (wide && visualArea != null) {
+          // С графиком страница прокручивается целиком (как в макете):
+          // шапка, плитки, график, затем таблица. Таблица — своей высоты
+          // (не выше экрана), с закреплёнными шапкой и итогом, как раньше.
+          // Раньше всё над таблицей ужималось в 55 % высоты и прокручивалось
+          // отдельно — плитки и график там не поместились бы.
+          final est =
+              52.0 +
+              table.lines.length * 41.0 +
+              (table.hasSummable ? 48.0 : 0.0) +
+              4;
+          final tableH = math.max(220.0, math.min(est, box.maxHeight - 24));
+          return SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+            child: Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 1280),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    top,
+                    const SizedBox(height: 10),
+                    SizedBox(
+                      height: empty != null ? 280 : tableH,
+                      child: Container(
+                        clipBehavior: Clip.antiAlias,
+                        decoration: BoxDecoration(
+                          color: context.fc.surface,
+                          borderRadius: BorderRadius.circular(AppColors.rCard),
+                          border: Border.all(color: context.fc.line),
+                        ),
+                        child:
+                            empty ??
+                            ReportTableView(
+                              table: table,
+                              onSort: (c) => _set(_state.toggleSort(c)),
+                              onRowTap: _openRow,
+                            ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        }
         if (wide) {
           return Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -510,36 +694,42 @@ class _Header extends StatelessWidget {
           style: TextButton.styleFrom(
             visualDensity: VisualDensity.compact,
             padding: const EdgeInsets.symmetric(horizontal: 6),
+            textStyle: ChartText.body(
+              13,
+              color: context.fc.accentFg,
+              weight: FontWeight.w600,
+            ),
           ),
           onPressed: onBack,
           icon: const Icon(Icons.arrow_back, size: 18),
           label: const Text('Все отчёты'),
         ),
-        const SizedBox(height: 4),
+        SizedBox(height: compact ? 4 : 8),
+        // Как в макете: номер, крупное название Manrope, описание ниже;
+        // выгрузка — пилюлями справа.
         Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             ReportNumberBadge(number: def.number),
-            const SizedBox(width: 10),
+            const SizedBox(width: 12),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
                     def.title,
-                    style: TextStyle(
-                      fontSize: 18,
-                      fontWeight: FontWeight.w800,
+                    style: ChartText.title(
+                      compact ? 20 : 26,
                       color: context.fc.ink,
                     ),
                   ),
-                  const SizedBox(height: 2),
+                  const SizedBox(height: 4),
                   Text(
                     def.description,
-                    maxLines: compact ? 3 : null,
+                    maxLines: compact ? 2 : null,
                     overflow: compact ? TextOverflow.ellipsis : null,
-                    style: TextStyle(
-                      fontSize: 12.5,
+                    style: ChartText.body(
+                      compact ? 12.5 : 14,
                       color: context.fc.sub,
                       height: 1.3,
                     ),
@@ -572,7 +762,7 @@ class ReportNumberBadge extends StatelessWidget {
     ),
     child: Text(
       '$number',
-      style: TextStyle(fontWeight: FontWeight.w800, color: context.fc.accentFg),
+      style: ChartText.number(15, color: context.fc.accentFg),
     ),
   );
 }
@@ -629,8 +819,21 @@ class _ExportActions extends StatelessWidget {
       children: [
         for (final k in ReportExportKind.values)
           OutlinedButton.icon(
+            style: OutlinedButton.styleFrom(
+              minimumSize: const Size(0, 36),
+              padding: const EdgeInsets.symmetric(horizontal: 14),
+              shape: const StadiumBorder(),
+              side: BorderSide(color: context.fc.line),
+              backgroundColor: context.fc.surface,
+              foregroundColor: context.fc.ink,
+              textStyle: ChartText.body(
+                13,
+                color: context.fc.ink,
+                weight: FontWeight.w600,
+              ),
+            ),
             onPressed: () => onExport(k),
-            icon: Icon(_kExportIcons[k], size: 18),
+            icon: Icon(_kExportIcons[k], size: 17, color: context.fc.accentFg),
             label: Text(_kExportLabels[k]!),
           ),
       ],
@@ -654,12 +857,17 @@ class _TopPanel extends StatelessWidget {
     required this.onReset,
     required this.header,
     this.compact = false,
+    this.visualArea,
   });
 
   final ReportDefinition def;
   final ReportData data;
   final ReportTable table;
   final List<ReportFilter> filters;
+
+  /// Плитки и графики отчёта ([ReportVisual]); `null` — у отчёта их нет,
+  /// вид прежний (цифры чипами над отбором).
+  final Widget? visualArea;
 
   /// Телефон: отбор — одной прокручиваемой строкой, а не столбиком чипов.
   final bool compact;
@@ -700,7 +908,7 @@ class _TopPanel extends StatelessWidget {
             severe: data.failedSections.isNotEmpty,
           ),
         ],
-        if (data.summary.isNotEmpty) ...[
+        if (visualArea == null && data.summary.isNotEmpty) ...[
           const SizedBox(height: 10),
           Wrap(
             spacing: 8,
@@ -781,7 +989,14 @@ class _TopPanel extends StatelessWidget {
               ),
           ],
         ),
-        const SizedBox(height: 10),
+        // Отбор — над плитками и графиком: он задаёт и их, а не только
+        // таблицу. Поиск — у таблицы: он ищет её строки.
+        if (visualArea != null) ...[
+          SizedBox(height: compact ? 12 : 16),
+          visualArea!,
+          SizedBox(height: compact ? 14 : 18),
+        ] else
+          const SizedBox(height: 10),
         TextField(
           controller: search,
           onChanged: (q) => onChange(state.copyWith(query: q)),
@@ -1073,8 +1288,11 @@ class _MenuChip extends StatelessWidget {
             child: Text(text),
           ),
       ],
+      // Пилюля 36 px, как чипы макета: выбранное — бирюзовая рамка на
+      // светлой бирюзе.
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        height: 36,
+        padding: const EdgeInsets.symmetric(horizontal: 14),
         decoration: BoxDecoration(
           color: active ? context.fc.accentBg : context.fc.surface,
           borderRadius: BorderRadius.circular(AppColors.rPill),
@@ -1094,9 +1312,9 @@ class _MenuChip extends StatelessWidget {
               child: Text(
                 label,
                 overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 13,
-                  fontWeight: active ? FontWeight.w700 : FontWeight.w600,
+                style: ChartText.body(
+                  13,
+                  weight: FontWeight.w600,
                   color: active ? context.fc.accentFg : context.fc.ink,
                 ),
               ),

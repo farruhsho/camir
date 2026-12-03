@@ -11,6 +11,7 @@ import '../../reports/report_definitions.dart';
 import '../../reports/report_engine.dart';
 import '../finance_states.dart';
 import 'report_view.dart';
+import 'report_visual_view.dart' show ReportVisualPrefs;
 
 /// Вкладка «Отчёты» — центр бухгалтерских отчётов (PLAN.md §5).
 ///
@@ -43,6 +44,10 @@ class _FinanceReportsTabState extends ConsumerState<FinanceReportsTab>
   /// переходе на «Обзор» и обратно: вкладки в TabBarView строятся заново.
   /// Вкладка держится живой ([wantKeepAlive]), а вид отчётов — на её уровне.
   final Map<String, ReportViewState> _views = <String, ReportViewState>{};
+
+  /// Выбор на графиках каждого отчёта («График | Таблица», вариант) —
+  /// здесь же и по той же причине.
+  final Map<String, ReportVisualPrefs> _visuals = <String, ReportVisualPrefs>{};
 
   @override
   bool get wantKeepAlive => true;
@@ -85,6 +90,8 @@ class _FinanceReportsTabState extends ConsumerState<FinanceReportsTab>
             view: v,
             initialState: _views[id],
             onStateChanged: (s) => _views[id] = s,
+            initialVisualPrefs: _visuals[id],
+            onVisualPrefsChanged: (p) => _visuals[id] = p,
             onBack: () => setState(() => _open = null),
           );
         }
