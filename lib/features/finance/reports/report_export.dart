@@ -1,6 +1,7 @@
 import 'dart:typed_data';
 
 import 'package:excel/excel.dart' as xls;
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 
@@ -100,23 +101,47 @@ bool _hasMarks(ReportTable t) =>
     t.rows.any((r) => r.voided || r.marks.isNotEmpty) ||
     t.totals.partial.isNotEmpty;
 
+/// Пометка к итогу: какие графы — «не менее» и почему.
+///
+/// Раньше причина была одна — «есть строки без суммы», — хотя итог бывает
+/// «не менее» и оттого, что раздел прочитан не весь, а строк с «—» нет
+/// вовсе. И в список попадали графы, чей итог «—» (неизвестен целиком), а
+/// не «не менее».
 String _partialNote(ReportTotals t, List<ReportColumn> cols) {
   final names = <String>[
     for (final c in cols)
-      if (c.summable && t.isPartial(c.key)) c.label,
+      if (c.summable && t[c.key] != null && t.isPartial(c.key)) c.label,
   ];
   if (names.isEmpty) return '';
-  return 'не менее: есть строки без суммы (${names.join(', ')})';
+  return 'не менее: раздел прочитан не весь или есть строки без суммы '
+      '(${names.join(', ')})';
 }
+
+/// Строка сводки в PDF: цифра с «не менее» и оговоркой — как на листе
+/// «Параметры» Excel. Раньше PDF печатал «Уникальных пациентов: 5» и
+/// «Средний чек: 2 800 сом» без «не менее» и без «по неполным данным — может
+/// измениться в любую сторону»: файл уходит из системы, и нижняя граница в
+/// нём читалась точным числом, а общая плашка «суммы не меньше» о среднем
+/// говорила неправду (оно может сдвинуться в любую сторону).
+@visibleForTesting
+String reportPdfSummaryLine(ReportFigure f) =>
+    '${f.label}: ${_figureText(f)}${f.hint == null ? '' : ' (${f.hint})'}';
+
+/// Пометка к итогу с «не менее» — для выгрузки и тестов.
+@visibleForTesting
+String reportPartialTotalsNote(ReportTotals t, List<ReportColumn> cols) =>
+    _partialNote(t, cols);
 
 String _figureText(ReportFigure f) {
   final v = f.value;
   if (v == null) return '—';
-  return switch (f.type) {
+  final text = switch (f.type) {
     ReportValueType.money => reportMoney(v, currency: true, signed: f.signed),
     ReportValueType.percent => '${reportNumber(v)} %',
     _ => reportNumber(v),
   };
+  // Счёт по части данных — нижняя граница, как на плитке и в чипе.
+  return f.partial ? 'не менее $text' : text;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -311,7 +336,13 @@ xls.Excel buildReportWorkbook(ReportTable table, ReportExportMeta meta) {
     }
     row++;
   }
-  if (table.hasSummable) {
+  // Строк нет — итога нет, как в PDF («Строк нет.»). Раньше Excel писал
+  // «ИТОГО (строк: 0)» с числом 0 в суммовых графах — и при упавшем разделе
+  // (отчёт 6 по дням с отбором «Оплаты», платежи не загрузились) выходил 0
+  // там, где сумма неизвестна.
+  if (table.isEmpty) {
+    put(0, text('Строк нет.'), bold);
+  } else if (table.hasSummable) {
     totals(
       'ИТОГО (строк: ${table.totals.count}'
       '${table.totals.voidedCount > 0 ? ', погашенных вне итога: ${table.totals.voidedCount}' : ''})',
@@ -641,7 +672,7 @@ Future<Uint8List> buildReportPdf({
             children: <pw.Widget>[
               for (final f in meta.summary)
                 pw.Text(
-                  '${f.label}: ${_figureText(f)}',
+                  reportPdfSummaryLine(f),
                   style: pw.TextStyle(
                     fontSize: 9,
                     fontWeight: pw.FontWeight.bold,

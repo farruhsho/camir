@@ -6,6 +6,7 @@ import '../../../core/auth/clinic_types.dart';
 import '../../../core/auth/module_access.dart';
 import '../../../core/charts/charts.dart';
 import '../../../core/theme/app_colors.dart';
+import '../../../core/theme/app_typography.dart';
 import '../../../core/utils/date_range.dart';
 import '../../../core/utils/formatters.dart';
 import '../../../core/widgets/app_shell.dart' show allowedDestinations;
@@ -285,6 +286,7 @@ class _MoneyUnavailable extends StatelessWidget {
               style: TextStyle(
                 fontSize: 12.5,
                 fontWeight: FontWeight.w600,
+                fontVariations: AppTypography.weight(FontWeight.w600),
                 color: isDenied ? AppColors.sub : AppColors.red,
               ),
             ),
@@ -973,10 +975,11 @@ class _InventoryCard extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text(
+                Text(
                   'Склад',
                   style: TextStyle(
                     fontWeight: FontWeight.w700,
+                    fontVariations: AppTypography.weight(FontWeight.w700),
                     fontSize: 15,
                     color: AppColors.ink,
                   ),
@@ -1041,9 +1044,10 @@ class _FailedBanner extends StatelessWidget {
         'Не загрузилось: $named. Показатели по этим разделам помечены '
         'прочерком — это НЕ ноль. Обновите страницу; если прочерки остались, '
         'сообщите администратору.',
-        style: const TextStyle(
+        style: TextStyle(
           fontSize: 12.5,
           fontWeight: FontWeight.w600,
+          fontVariations: AppTypography.weight(FontWeight.w600),
           color: AppColors.red,
         ),
       ),

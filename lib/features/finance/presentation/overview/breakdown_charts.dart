@@ -102,16 +102,21 @@ class MethodsCard extends StatelessWidget {
     );
 
     Color color(String key) => p.tone(methodTone(key));
+    // Платежи прочитаны не все: суммы способов — нижние границы, а доли от
+    // неполного целого могли бы оказаться и больше, и меньше. Раньше полоса
+    // и строки печатали «27 %», «31 %», «43 %» рядом с «поступило не менее
+    // … · доли» — те же доли, которые отчёт 6 по тем же данным пишет «—».
     final partial = l.completeness.isPartial(kSecPayments);
 
     return card(
       subtitle:
           'поступило ${partial ? 'не менее ' : ''}'
-          '${financeMoney(total)} · доли',
+          '${financeMoney(total)}${partial ? '' : ' · доли'}',
       Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           SegmentedBar(
+            sharesHidden: partial,
             segments: <BarSegment>[
               for (final b in rows)
                 if (b.received! > 0)
@@ -119,7 +124,9 @@ class MethodsCard extends StatelessWidget {
                     b.label,
                     b.received,
                     color(b.key),
-                    text: chartPercent(b.received! / total * 100),
+                    text: partial
+                        ? null
+                        : chartPercent(b.received! / total * 100),
                   ),
             ],
           ),
@@ -128,14 +135,21 @@ class MethodsCard extends StatelessWidget {
             _MethodRow(
               bucket: rows[i],
               color: color(rows[i].key),
-              share: rows[i].received! > 0 ? rows[i].received! / total : null,
+              share: !partial && rows[i].received! > 0
+                  ? rows[i].received! / total
+                  : null,
+              partial: partial,
               last: i == rows.length - 1,
               onTap: () => open(rows[i]),
             ),
         ],
       ),
       footer: partial
-          ? const PartialNote('Платежи прочитаны не все — суммы не меньше.')
+          ? const PartialNote(
+              'Платежи прочитаны не все — суммы не меньше показанных, а '
+              'доли не посчитаны: от неполной суммы они могли бы оказаться '
+              'и больше, и меньше.',
+            )
           : null,
     );
   }
@@ -148,11 +162,15 @@ class _MethodRow extends StatelessWidget {
     required this.share,
     required this.onTap,
     required this.last,
+    this.partial = false,
   });
 
   final LedgerBucket bucket;
   final Color color;
   final double? share;
+
+  /// Платежи прочитаны не все: счёт платежей способа — «не менее».
+  final bool partial;
   final bool last;
   final VoidCallback onTap;
 
@@ -162,7 +180,7 @@ class _MethodRow extends StatelessWidget {
     final refunds = bucket.refunds ?? 0;
     final meta = <String>[
       if (share != null) chartPercent(share! * 100),
-      'платежей: ${bucket.payments}',
+      'платежей: ${partial ? 'не менее ' : ''}${bucket.payments}',
       if (refunds != 0) 'возвраты −${financeMoney(refunds)}',
     ].join(' · ');
     return InkWell(

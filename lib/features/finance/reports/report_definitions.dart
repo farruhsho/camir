@@ -2173,6 +2173,14 @@ ReportData _buildShifts(ReportContext ctx, Map<String, String?> f) {
             'снимком не проверена — это не значит, что расхождений нет.',
     ],
     failedSections: _failedLabels(c, _shiftSections),
+    // Платежи прочитаны не все — «Итого» «Поступило» «не менее», даже если у
+    // каждой смены нашёлся платёж. Раньше отчёт 5 этот столбец не помечал и
+    // печатал «2 700» точным, а отчёт 4 по тем же данным — «не менее 2 700».
+    // Усечённые смены отдельно не нужны: платежи недочитанной смены уходят в
+    // строку «не загружена», где «Поступило» и так «не менее» или «—».
+    partialColumns: _partialCols(c, const <String, List<String>>{
+      'received': <String>[kSecPayments],
+    }),
     notes: const <String>[
       '«Ожидалось по снимку» — что касса записала при закрытии; «Пересчёт '
           'системы» — то же по сегодняшним документам. Разница — повод '
@@ -2494,9 +2502,14 @@ ReportData _buildMethods(ReportContext ctx, Map<String, String?> f) {
       if (derived.isNotEmpty) _derivedPartialWarning(derived.join(' и ')),
     ],
     failedSections: _failedLabels(c, _methodSections),
-    partialColumns: _partialCols(c, const <String, List<String>>{
+    partialColumns: _partialCols(c, <String, List<String>>{
       'received': <String>[kSecPayments],
       'refunds': <String>[kSecRefunds],
+      // При отборе «Оплаты» и «Оплаты долгов» «Чистыми» — это «Поступило»
+      // (возвратов в отборе нет): раньше одна и та же сумма в соседних
+      // графах читалась «не менее 14 000» и точным «14 000». При обоих видах
+      // и при отборе «Возвраты» «Чистыми» по неполным данным уже «—».
+      if (showIn && !showOut) 'net': <String>[kSecPayments],
     }),
     notes: <String>[
       'Смешанная оплата разложена по способам: один чек попадает в две '
@@ -3796,6 +3809,10 @@ ReportData _buildClinics(ReportContext ctx, Map<String, String?> f) {
     failedSections: _failedLabels(c, _clinicSections),
     partialColumns: <String>{
       if (payP) 'received',
+      // «Платежей» — счёт найденных платежей: при усечённых платежах он
+      // «не менее», как в отчётах 1 и 12. Раньше его «Итого» было точным
+      // рядом с «Поступило не менее».
+      if (payP) 'checks',
       if (accP) 'accrued',
       if (refP) 'refunds',
       if (expP) 'expenses',

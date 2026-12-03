@@ -762,13 +762,16 @@ class _FlowColumnChartState extends State<FlowColumnChart> {
   int? _selected;
   FlowPart _selectedPart = FlowPart.result;
 
-  /// Сдвиг прокрутки вбок (0 — правый край): по нему прячутся подписи оси,
-  /// которые край окна резал бы пополам.
-  final ValueNotifier<double> _offset = ValueNotifier<double>(0);
+  /// Прокрутка вбок (сдвиг 0 — правый край): по её сдвигу прячутся подписи
+  /// оси, которые край окна резал бы пополам, и подсказка держится в окне.
+  /// Контроллер, а не сдвиг из уведомлений — как у ColumnChart: новая
+  /// прокрутка (30 дней → 7 → 30) открывается на нуле без уведомления, и
+  /// старый сдвиг резал подпись у края.
+  final ScrollController _scroll = ScrollController();
 
   @override
   void dispose() {
-    _offset.dispose();
+    _scroll.dispose();
     super.dispose();
   }
 
@@ -834,7 +837,7 @@ class _FlowColumnChartState extends State<FlowColumnChart> {
                         left: 0,
                         top: _top + geo.y(t) - tickH / 2,
                         child: Text(
-                          chartCompact(t),
+                          chartAxisCompact(t),
                           textAlign: TextAlign.right,
                           maxLines: 1,
                           softWrap: false,
@@ -865,20 +868,12 @@ class _FlowColumnChartState extends State<FlowColumnChart> {
                   axis,
                   Expanded(
                     child: scroll
-                        ? NotificationListener<ScrollNotification>(
-                            onNotification: (e) {
-                              if (e.depth == 0 &&
-                                  e.metrics.axis == Axis.horizontal) {
-                                _offset.value = e.metrics.pixels;
-                              }
-                              return false;
-                            },
-                            child: SingleChildScrollView(
-                              scrollDirection: Axis.horizontal,
-                              // Открывается на самых свежих датах.
-                              reverse: true,
-                              child: plot,
-                            ),
+                        ? SingleChildScrollView(
+                            controller: _scroll,
+                            scrollDirection: Axis.horizontal,
+                            // Открывается на самых свежих датах.
+                            reverse: true,
+                            child: plot,
                           )
                         : plot,
                   ),
@@ -959,10 +954,11 @@ class _FlowColumnChartState extends State<FlowColumnChart> {
             clipBehavior: Clip.none,
             children: [for (final l in labelBoxes) l.$1],
           )
-        : ValueListenableBuilder<double>(
-            valueListenable: _offset,
-            builder: (context, off, _) {
-              final visR = contentW - off;
+        : ListenableBuilder(
+            listenable: _scroll,
+            builder: (context, _) {
+              final visR =
+                  contentW - (_scroll.hasClients ? _scroll.offset : 0.0);
               final visL = visR - win;
               bool cut(double a, double b, double edge) =>
                   a < edge - 0.5 && b > edge + 0.5;
@@ -1200,20 +1196,22 @@ class _FlowColumnChartState extends State<FlowColumnChart> {
             ),
           ),
         ),
+        // Как у ColumnChart: в прокрутке — в видимом окне, закреплённая —
+        // не ниже графика, чтобы «Подробнее ›» было видно и нажимаемо.
         if (tip != null && hover != null)
-          Positioned(
-            top: 0,
-            left: (geo.x(hover) - tipW / 2).clamp(
-              0.0,
-              math.max(0.0, contentW - tipW),
-            ),
-            width: tipW,
-            child: pinned
+          chartTooltipLayer(
+            x: geo.x(hover),
+            contentW: contentW,
+            tipW: tipW,
+            window: window,
+            scroll: _scroll,
+            builder: (w) => pinned
                 ? Align(
                     alignment: Alignment.topCenter,
                     child: ChartTooltipBox(
                       tip: tip,
-                      maxWidth: tipW,
+                      maxWidth: w,
+                      maxHeight: widget.height,
                       actionLabel: ColumnChart.moreLabel,
                       onAction: () => open(hover, _selectedPart),
                     ),
@@ -1221,7 +1219,7 @@ class _FlowColumnChartState extends State<FlowColumnChart> {
                 : IgnorePointer(
                     child: Align(
                       alignment: Alignment.topCenter,
-                      child: ChartTooltipBox(tip: tip, maxWidth: tipW),
+                      child: ChartTooltipBox(tip: tip, maxWidth: w),
                     ),
                   ),
           ),

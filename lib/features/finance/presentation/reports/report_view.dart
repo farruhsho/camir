@@ -5,11 +5,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:printing/printing.dart';
 
+import '../../../../core/charts/chart_palette.dart';
 import '../../../../core/charts/chart_text.dart';
 import '../../../../core/export/xlsx_export.dart';
 import '../../../../core/pdf/pdf_brand.dart';
 import '../../../../core/pdf/pdf_fonts.dart';
 import '../../../../core/theme/app_colors.dart';
+import '../../../../core/theme/app_typography.dart';
 import '../finance_colors.dart';
 import '../../../../core/utils/error_messages.dart';
 import '../../../../core/utils/error_reporter.dart';
@@ -529,6 +531,9 @@ class _ReportViewState extends ConsumerState<ReportView> {
                             val,
                             style: TextStyle(
                               fontWeight: FontWeight.w600,
+                              fontVariations: AppTypography.weight(
+                                FontWeight.w600,
+                              ),
                               color: context.fc.ink,
                             ),
                           ),
@@ -1171,6 +1176,7 @@ class _ReportWarningsState extends State<ReportWarnings> {
                         : 'Данные отчёта неполные — проверьте пометки',
                     style: TextStyle(
                       fontWeight: FontWeight.w800,
+                      fontVariations: AppTypography.weight(FontWeight.w800),
                       color: context.fc.ink,
                     ),
                   ),
@@ -1245,19 +1251,25 @@ class _FigureChip extends StatelessWidget {
               figure.label,
               style: TextStyle(fontSize: 11.5, color: context.fc.sub),
             ),
+            // «не посчитано» и пояснение — цветом sub, как у чипа и плитки
+            // набора: бледный muted (#8C9C97, 2,9:1 на белом) читался с
+            // трудом, а это и есть слова о том, что цифры нет. Вес — и
+            // осью wght: без неё переменный шрифт рисовал 400 с
+            // дорисованной жирностью.
             Text(
               text,
               style: TextStyle(
                 fontSize: 14.5,
                 fontWeight: FontWeight.w800,
-                color: v == null ? context.fc.muted : context.fc.ink,
+                fontVariations: AppTypography.weight(FontWeight.w800),
+                color: v == null ? context.fc.sub : context.fc.ink,
                 fontFeatures: const [FontFeature.tabularFigures()],
               ),
             ),
             if (figure.hint != null)
               Text(
                 figure.hint!,
-                style: TextStyle(fontSize: 11, color: context.fc.muted),
+                style: TextStyle(fontSize: 11, color: context.fc.sub),
               ),
           ],
         ),
@@ -1523,7 +1535,13 @@ class _PinnedTotals extends StatelessWidget {
                     softWrap: false,
                     style: ChartText.number(
                       partial ? 16 : 20,
-                      color: partial ? AppColors.amber : context.fc.accentFg,
+                      // «не менее» — тёмным янтарём палитры (warnText), как в
+                      // таблице и листе «Итого»: раньше здесь был значковый
+                      // #E0962A — 2,2:1 на бирюзовом фоне полосы, главный
+                      // итог отчёта читался с трудом.
+                      color: partial
+                          ? ChartPalette.of(context).warnText
+                          : context.fc.accentFg,
                       tabular: false,
                     ),
                   ),
@@ -1561,6 +1579,7 @@ class _PinnedTotals extends StatelessWidget {
                     'Итого (${table.totals.count})',
                     style: TextStyle(
                       fontWeight: FontWeight.w800,
+                      fontVariations: AppTypography.weight(FontWeight.w800),
                       color: context.fc.accentFg,
                     ),
                   ),
@@ -1580,9 +1599,12 @@ class _PinnedTotals extends StatelessWidget {
                           formatReportTotal(table.totals, c),
                           style: TextStyle(
                             fontWeight: FontWeight.w800,
+                            fontVariations: AppTypography.weight(
+                              FontWeight.w800,
+                            ),
                             fontSize: 13,
                             color: table.totals.isPartial(c.key)
-                                ? AppColors.amber
+                                ? ChartPalette.of(context).warnText
                                 : context.fc.ink,
                             fontFeatures: const [FontFeature.tabularFigures()],
                           ),

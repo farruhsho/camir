@@ -126,9 +126,10 @@ const int _kMaxFigureCells = 6;
 /// нет среди плиток модели (показатели всей клиники: «Уникальных
 /// пациентов»), — тоже, с пометкой «вся клиника».
 ///
-/// Ряд — не больше [_kMaxFigureCells] клеток; плитки — своей высоты,
-/// прижаты кверху. Цифры, оставшиеся «хвостом» неполного последнего ряда
-/// (меньше половины ряда), — чипами под рядом ([FigureChip]).
+/// Ряд — не больше [_kMaxFigureCells] клеток; плитки ряда — одной высоты
+/// (по самой высокой), главная цифра — своей. Цифры, оставшиеся «хвостом»
+/// неполного последнего ряда (меньше половины ряда), — чипами под рядом
+/// ([FigureChip]).
 ///
 /// Раньше плитки тянулись до высоты главной цифры (пустые белые поля под
 /// числом), а «Уникальных пациентов» на 1280–1440 px уходили одинокой
@@ -573,7 +574,7 @@ double? reportAxisWidth(
         narrow: narrow,
         base: base,
         scaler: scaler,
-        axisFormat: money ? chartCompact : count,
+        axisFormat: money ? chartAxisCompact : count,
       );
     case LevelRangeSpec():
       return axisGutterFor(
@@ -1119,12 +1120,32 @@ class ReportChartView extends StatelessWidget {
           for (final s in spec.segments)
             BarSegment(s.label, s.value, p.tone(s.tone), move: s.move),
         ];
+        // Целое — нижняя граница: доли не печатают ни полоса, ни строки, а
+        // под ними сказано почему — как у рейтинга. Раньше полоса отчёта 6
+        // печатала «27 % · 2 700», а таблица под ней в «Доле» — «—».
+        final hidden = spec.sharesPartial;
         final bar = SegmentedBar(
           tall: spec.tall,
           format: _fmt(spec.valueType),
           segments: segments,
+          sharesHidden: hidden,
         );
-        if (!spec.rows) return bar;
+        final note = hidden && !segments.any((s) => s.value == null)
+            ? Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Text(
+                  RankedBars.partialSharesNote,
+                  style: ChartText.body(11.5, color: p.sub, height: 1.35),
+                ),
+              )
+            : null;
+        if (!spec.rows) {
+          if (note == null) return bar;
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [bar, note],
+          );
+        }
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -1135,7 +1156,9 @@ class ReportChartView extends StatelessWidget {
               notes: <String?>[for (final s in spec.segments) s.note],
               format: _fmt(spec.valueType),
               compact: compact,
+              sharesHidden: hidden,
             ),
+            ?note,
           ],
         );
       case LevelRangeSpec():
@@ -1320,7 +1343,7 @@ class ReportChartView extends StatelessWidget {
           left: left,
           marker: marker,
           format: _fmt(spec.valueType),
-          axisFormat: money ? chartCompact : chartCount,
+          axisFormat: money ? chartAxisCompact : chartCount,
           // Легенда — у карточки (иначе их две).
           showLegend: false,
           onTap: (i) {
@@ -1337,7 +1360,7 @@ class ReportChartView extends StatelessWidget {
           running: _runningSlots(spec),
           topN: spec.topN,
           format: _fmt(spec.valueType),
-          axisFormat: money ? chartCompact : chartCount,
+          axisFormat: money ? chartAxisCompact : chartCount,
           unit: money ? 'сом' : '',
           runningLabel: 'День ещё идёт',
           // Легенда состояний — у карточки.
@@ -1493,7 +1516,7 @@ class ReportChartView extends StatelessWidget {
       height: compact ? 196 : 290,
       minSlot: minSlot ?? (compact ? 26 : 22),
       labels: labels,
-      axisFormat: money ? chartCompact : count,
+      axisFormat: money ? chartAxisCompact : count,
       valueFormat: money ? chartCompact : count,
       tipOf: (i) => ChartTip(slots[i].title, <ChartTipLine>[
         for (final l in slots[i].tip) ChartTipLine(l.text, strong: l.strong),

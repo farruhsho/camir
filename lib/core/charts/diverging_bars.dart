@@ -157,7 +157,17 @@ class DivergingGeometry {
     }
     final base = ChartScale.of(lo, hi, ticks: ticks);
     if (base.isEmpty) return base;
-    return ChartScale(lo.toDouble(), hi.toDouble(), base.step);
+    // ChartScale берёт шаг от положительной стороны: клиника с приходом
+    // 5 000 и расходами 140 000 получала шаг 2 000 — 72 линии сетки
+    // «гребёнкой» под каждой строкой и сквозь подписи концов, а при
+    // (−2 000 000; 500) — десять тысяч линий на строку. Делений больше, чем
+    // просили, с запасом — шаг от всего размаха, как у столбцов
+    // ([columnScale]).
+    var step = base.step;
+    if ((hi - lo) / step > ticks + 2) {
+      step = chartNiceStep(hi - lo, ticks: ticks);
+    }
+    return ChartScale(lo.toDouble(), hi.toDouble(), step);
   }
 
   /// Геометрия с заданными полями [padLeft]/[padRight] слева и справа от
@@ -388,7 +398,7 @@ class DivergingBars extends StatelessWidget {
     this.left = const <DivergingSeries>[],
     this.marker,
     this.format = chartMoney,
-    this.axisFormat = chartCompact,
+    this.axisFormat = chartAxisCompact,
     this.thickness = 16,
     this.labelWidth = 168,
     this.showLegend = true,

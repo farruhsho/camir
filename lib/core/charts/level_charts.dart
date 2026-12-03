@@ -431,18 +431,19 @@ class _SlotFrameState extends State<_SlotFrame> {
             ),
           ),
         ),
+        // В прокрутке — в видимом окне, как у столбцов: раньше подсказка
+        // смены у края окна уходила за край и обрезалась.
         if (tip != null && hover != null)
-          Positioned(
-            top: 0,
-            left: (geo.x(hover) - tipW / 2).clamp(
-              0.0,
-              math.max(0.0, geo.width - tipW),
-            ),
-            width: tipW,
-            child: IgnorePointer(
+          chartTooltipLayer(
+            x: geo.x(hover),
+            contentW: geo.width,
+            tipW: tipW,
+            window: window,
+            scroll: controller,
+            builder: (w) => IgnorePointer(
               child: Align(
                 alignment: Alignment.topCenter,
-                child: ChartTooltipBox(tip: tip, maxWidth: tipW),
+                child: ChartTooltipBox(tip: tip, maxWidth: w),
               ),
             ),
           ),
@@ -544,7 +545,7 @@ class LevelRangeChart extends StatelessWidget {
     this.height = 260,
     this.minSlot = 26,
     this.maxBar = 18,
-    this.axisFormat = chartCompact,
+    this.axisFormat = chartAxisCompact,
     this.tipOf,
     this.onTap,
     this.semanticLabel,
@@ -563,7 +564,14 @@ class LevelRangeChart extends StatelessWidget {
   final void Function(int index)? onTap;
   final String? semanticLabel;
 
-  /// Шкала: все известные уровни.
+  /// Шкала: все известные уровни; делений — не больше шести ([columnScale],
+  /// как у столбцов и леденцов).
+  ///
+  /// Раньше — ChartScale.of: шаг брался от положительной стороны, и
+  /// пересчитанный остаток смены −127 000 (изъятие больше, чем было в ящике,
+  /// при ошибочном остатке на начало) при уровнях до 18 000 давал 31 деление
+  /// с шагом 5 000 — подписи оси на телефоне сливались в сплошной столбик.
+  /// Только положительные уровни (и небольшой минус) дают прежнюю шкалу.
   static ChartScale scaleOf(List<LevelDatum> data) {
     num lo = 0, hi = 0;
     for (final d in data) {
@@ -573,7 +581,7 @@ class LevelRangeChart extends StatelessWidget {
         hi = math.max(hi, v);
       }
     }
-    return ChartScale.of(lo, hi);
+    return columnScale(lo, hi, maxTicks: 6);
   }
 
   @override
@@ -742,7 +750,7 @@ class LollipopChart extends StatelessWidget {
     this.alertColor,
     this.height = 200,
     this.minSlot = 26,
-    this.axisFormat = chartCompact,
+    this.axisFormat = chartAxisCompact,
     this.valueFormat,
     this.tipOf,
     this.onTap,

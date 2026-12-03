@@ -10,6 +10,11 @@ import '../theme/app_typography.dart';
 /// Цвет передаётся всегда явно (чернила темы), а не берётся у ряда: текст
 /// цвета ряда на белом читается хуже, а для дальтоника ещё и «сливается» с
 /// соседним рядом.
+///
+/// Вес — всегда и осью `wght` ([AppTypography.weight]): шрифты переменные,
+/// и без оси «Manrope 800» главной цифры выходил обычным весом. Раньше у
+/// ChartText была своя копия этой функции — третье написание одного
+/// правила рядом с общим.
 class ChartText {
   const ChartText._();
 
@@ -29,7 +34,7 @@ class ChartText {
     color: color,
     height: height,
     letterSpacing: size >= 20 ? -0.02 * size : 0,
-    fontVariations: _weight(weight),
+    fontVariations: AppTypography.weight(weight),
     fontFeatures: tabular
         ? const <FontFeature>[FontFeature.tabularFigures()]
         : const <FontFeature>[],
@@ -48,7 +53,7 @@ class ChartText {
     fontWeight: weight,
     color: color,
     height: height,
-    fontVariations: _weight(weight),
+    fontVariations: AppTypography.weight(weight),
     fontFeatures: tabular
         ? const <FontFeature>[FontFeature.tabularFigures()]
         : const <FontFeature>[],
@@ -59,18 +64,11 @@ class ChartText {
     fontFamily: AppTypography.manrope,
     fontSize: size,
     fontWeight: FontWeight.w800,
-    fontVariations: _weight(FontWeight.w800),
+    fontVariations: AppTypography.weight(FontWeight.w800),
     color: color,
     letterSpacing: -0.02 * size,
     height: 1.2,
   );
-
-  /// Manrope и Golos Text подключены ПЕРЕМЕННЫМИ шрифтами (один файл на
-  /// все начертания): без оси `wght` движок рисует их по умолчанию тонкими,
-  /// и «Manrope 800» главной цифры выходил обычным весом.
-  static List<FontVariation> _weight(FontWeight w) => <FontVariation>[
-    FontVariation.weight(w.value.toDouble()),
-  ];
 }
 
 final NumberFormat _grouped = NumberFormat.decimalPattern('ru')
@@ -100,6 +98,26 @@ String chartCompact(num v) {
   if (a >= 1000000) return '$sign${trim(a / 1000000)} млн';
   if (a >= 1000) return '$sign${trim(a / 1000)} тыс';
   return '$sign${_grouped.format(a.round() == a ? a.round() : a)}';
+}
+
+/// Подпись ДЕЛЕНИЯ оси: как [chartCompact], но без округления, которое
+/// сдвигает само деление.
+///
+/// Шаг оси бывает 2,5 × 10ⁿ, и деление −1 250 000 подписывалось «−1,3 млн»
+/// — между «−1,5 млн» и «−1 млн», на 50 000 сом мимо своей линии. Число,
+/// точное в сотых долях тысячи (миллиона), но не в десятых, получает два
+/// знака: «−1,25 млн», «1,75 тыс». Всё остальное — как [chartCompact]
+/// («−50 тыс», «2,5 тыс», «612 тыс»), поэтому и сумма у конца полосы,
+/// подписанная этим же форматом, не обрастает лишними знаками.
+String chartAxisCompact(num v) {
+  final a = v.abs();
+  final unit = a >= 1000000 ? 1000000 : (a >= 1000 ? 1000 : 0);
+  if (unit == 0) return chartCompact(v);
+  final x = a / unit;
+  bool exact(double y) => (y - y.roundToDouble()).abs() < 1e-6;
+  if (!exact(x * 100) || exact(x * 10)) return chartCompact(v);
+  final s = x.toStringAsFixed(2).replaceAll('.', ',');
+  return '${v < 0 ? '−' : ''}$s ${unit == 1000000 ? 'млн' : 'тыс'}';
 }
 
 /// Процент с одним знаком: «12,5 %».
@@ -189,7 +207,20 @@ class ChartScale {
 /// Раньше жила в `column_chart.dart`, и графики уровней импортировали её
 /// оттуда; это общая шкала, её место — рядом с [ChartScale].
 ChartScale columnScale(num lo, num hi, {int maxTicks = 8}) {
-  final base = ChartScale.of(lo, hi);
+  var base = ChartScale.of(lo, hi);
+  // То же правило «под нулём есть деление», что и ниже, — и для шкалы без
+  // укрупнения. Раньше оно жило только в цикле: при минусе до целого шага
+  // ChartScale ставил низ на lo × 1,15 без деления, и возвраты 12 тыс при
+  // приходе 45 тыс (шаг 20 тыс) оставляли пятую часть графика под нулём без
+  // линии и подписи. Минус меньше полушага — по-прежнему без пустого
+  // деления (возвраты 2 500 при 60 тыс не тянут ось на −20 тыс).
+  if (lo < 0 && -lo > base.step / 2 && !base.ticks.any((t) => t < 0)) {
+    base = ChartScale(
+      ((lo / base.step).floor() * base.step).toDouble(),
+      base.max,
+      base.step,
+    );
+  }
   if (base.ticks.length <= maxTicks) return base;
   final span = hi - lo;
   var out = base;
@@ -255,7 +286,7 @@ double axisGutterFor({
   required List<num> ticks,
   required TextStyle style,
   required TextScaler scaler,
-  String Function(num v) axisFormat = chartCompact,
+  String Function(num v) axisFormat = chartAxisCompact,
   TextHeightBehavior? textHeightBehavior,
 }) {
   var widest = 0.0;

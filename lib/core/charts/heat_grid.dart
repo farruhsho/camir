@@ -152,23 +152,37 @@ class HeatGrid extends StatelessWidget {
     TextScaler textScaler = TextScaler.noScaling,
     TextStyle? inherited,
   }) {
+    var widest = 0.0;
+    for (final r in rows) {
+      widest = math.max(
+        widest,
+        rowLongestWord(r, textScaler: textScaler, inherited: inherited),
+      );
+    }
+    return math.min(maxHeaderWord, widest);
+  }
+
+  /// Самое длинное слово одной подписи строки (+2 px запаса), без потолка.
+  static double rowLongestWord(
+    String row, {
+    TextScaler textScaler = TextScaler.noScaling,
+    TextStyle? inherited,
+  }) {
     final own = rowStyle(const Color(0xFF000000));
     final style = inherited == null ? own : inherited.merge(own);
     var widest = 0.0;
-    for (final r in rows) {
-      for (final w in r.split(RegExp(r'\s+'))) {
-        if (w.isEmpty) continue;
-        final tp = TextPainter(
-          text: TextSpan(text: w, style: style),
-          textDirection: TextDirection.ltr,
-          textScaler: textScaler,
-          maxLines: 1,
-        )..layout();
-        widest = math.max(widest, tp.width);
-        tp.dispose();
-      }
+    for (final w in row.split(RegExp(r'\s+'))) {
+      if (w.isEmpty) continue;
+      final tp = TextPainter(
+        text: TextSpan(text: w, style: style),
+        textDirection: TextDirection.ltr,
+        textScaler: textScaler,
+        maxLines: 1,
+      )..layout();
+      widest = math.max(widest, tp.width);
+      tp.dispose();
     }
-    return math.min(maxHeaderWord, widest.ceilToDouble() + 2);
+    return widest.ceilToDouble() + 2;
   }
 
   @override
@@ -196,9 +210,13 @@ class HeatGrid extends StatelessWidget {
       ),
       headerWordWidth(columns, textScaler: scaler, inherited: inherited),
     );
+    final words = <double>[
+      for (final r in rows)
+        rowLongestWord(r, textScaler: scaler, inherited: inherited),
+    ];
     final labelW = math.max(
       rowLabelWidth,
-      rowWordWidth(rows, textScaler: scaler, inherited: inherited),
+      math.min(maxHeaderWord, words.fold<double>(0, math.max)),
     );
     final grid = LayoutBuilder(
       builder: (context, box) {
@@ -236,12 +254,26 @@ class HeatGrid extends StatelessWidget {
                     children: [
                       SizedBox(
                         width: labelW,
-                        child: Text(
-                          rows[r],
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: rowStyle(p.ink),
-                        ),
+                        // Слово шире подписи (потолок [maxHeaderWord]) —
+                        // одной строкой с многоточием. Раньше и такая
+                        // подпись шла в две строки и рвалась ПОСРЕДИ слова:
+                        // «Эзофагогастрод / уоденоскопия», а при крупном
+                        // шрифте — «Фиброэластомет / рия печени». Полное
+                        // название — в подсказке клетки и в таблице.
+                        child: words[r] > labelW
+                            ? Text(
+                                rows[r],
+                                maxLines: 1,
+                                softWrap: false,
+                                overflow: TextOverflow.ellipsis,
+                                style: rowStyle(p.ink),
+                              )
+                            : Text(
+                                rows[r],
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: rowStyle(p.ink),
+                              ),
                       ),
                       for (var c = 0; c < columns.length; c++)
                         Padding(

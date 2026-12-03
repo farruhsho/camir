@@ -734,9 +734,16 @@ final class SegmentsSpec extends ReportChartSpec {
     this.tall = true,
     this.valueType = ReportValueType.money,
     this.rows = false,
+    this.sharesPartial = false,
   });
 
   final List<SegmentSpec> segments;
+
+  /// Целое — нижняя граница (раздел частей прочитан не весь): доли не
+  /// печатаются, под полосой — `RankedBars.partialSharesNote`. Раньше так
+  /// было только у рейтинга ([RankedSpec.sharesPartial]), а полоса отчёта 6
+  /// печатала «27 % · 2 700» рядом с таблицей, где доля — «—».
+  final bool sharesPartial;
   final bool tall;
   final ReportValueType valueType;
 

@@ -68,6 +68,29 @@ Rect _inkRect(WidgetTester tester, Finder f) {
   return Rect.fromCenter(center: r.center, width: w, height: r.height);
 }
 
+/// Подписи оси «xNN.11», хоть чуть заходящие в окно [view] прокрутки.
+Set<String> _visibleAxisLabels(WidgetTester tester, Rect view) => <String>{
+  for (final e in find.textContaining(RegExp(r'^x\d')).evaluate())
+    if (_inkRect(tester, find.byWidget(e.widget)) case final r
+        when r.right > view.left && r.left < view.right)
+      (e.widget as Text).data!,
+};
+
+/// Ни одна видимая подпись оси не режется краем окна [view].
+void _expectAxisLabelsInside(WidgetTester tester, Rect view, String stage) {
+  for (final e in find.textContaining(RegExp(r'^x\d')).evaluate()) {
+    final r = _inkRect(tester, find.byWidget(e.widget));
+    if (r.right <= view.left || r.left >= view.right) continue;
+    expect(
+      r.left >= view.left - 0.5 && r.right <= view.right + 0.5,
+      isTrue,
+      reason:
+          '$stage: «${(e.widget as Text).data}» $r режется краем окна '
+          '$view',
+    );
+  }
+}
+
 void main() {
   // ── Линия прошлого периода: ноль — не «не посчитано» ─────────────────────
   // Сверщик: [100, 0, 100] и [100, null, 100] давали одинаковые куски линии
@@ -228,24 +251,74 @@ void main() {
           ),
         ),
       );
-      final view = tester.getRect(
-        find.descendant(
-          of: find.byType(ColumnChart),
-          matching: find.byType(SingleChildScrollView),
-        ),
+      final scroller = find.descendant(
+        of: find.byType(ColumnChart),
+        matching: find.byType(SingleChildScrollView),
       );
-      for (final e in find.textContaining(RegExp(r'^x\d')).evaluate()) {
-        final f = find.byWidget(e.widget);
-        final r = _inkRect(tester, f);
-        if (r.right <= view.left || r.left >= view.right) continue;
-        expect(
-          r.left >= view.left - 0.5 && r.right <= view.right + 0.5,
-          isTrue,
-          reason:
-              'n=$n: «${(e.widget as Text).data}» $r режется краем окна '
-              '$view',
-        );
-      }
+      final view = tester.getRect(scroller);
+      _expectAxisLabelsInside(tester, view, 'n=$n');
+      // Сверщик (R-4): проверка стояла только на открытии — и оставалась
+      // зелёной, даже когда сдвиг прокрутки не обновлялся вовсе. Обещано
+      // «пересчитывается при прокрутке» — значит, и после листания.
+      await tester.drag(scroller, const Offset(137, 0));
+      await tester.pumpAndSettle();
+      _expectAxisLabelsInside(tester, view, 'n=$n, после листания');
+    }
+  });
+
+  // ── Подписи оси X: прокрутка пропала и вернулась ────────────────────────
+  // Сверщик (R-3): сдвиг брался из уведомлений прокрутки. Листнули назад,
+  // переключили 30 дней → 7 (прокрутки нет) → 30: новая прокрутка
+  // открывается на нуле без уведомления, а проверка края брала старый сдвиг
+  // — прятала подпись посреди окна и показывала обрубок у края.
+  testWidgets('подписи оси X: прокрутка пропала и вернулась — сдвиг свежий', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    List<ColumnDatum> cols(int n) => <ColumnDatum>[
+      for (var i = 0; i < n; i++)
+        ColumnDatum(
+          label: 'x${(i + 10).toString().padLeft(2, '0')}.11',
+          above: <num?>[1000 + i * 10],
+        ),
+    ];
+    Widget chart(int n) => _host(
+      width: 340,
+      ColumnChart(
+        // Один ключ на все шаги: то же состояние, как на «Обзоре».
+        key: const ValueKey<String>('one'),
+        series: const <ColumnSeries>[
+          ColumnSeries('Поступило', ChartHex.income),
+        ],
+        height: 196,
+        minSlot: 26,
+        columns: cols(n),
+      ),
+    );
+    final scroller = find.descendant(
+      of: find.byType(ColumnChart),
+      matching: find.byType(SingleChildScrollView),
+    );
+    for (var n = 26; n <= 33; n++) {
+      await tester.pumpWidget(chart(n));
+      await tester.pumpAndSettle();
+      final fresh = _visibleAxisLabels(tester, tester.getRect(scroller));
+      await tester.drag(scroller, const Offset(137, 0));
+      await tester.pumpAndSettle();
+      await tester.pumpWidget(chart(5));
+      await tester.pumpAndSettle();
+      expect(scroller, findsNothing, reason: '5 столбцов не листаются');
+      await tester.pumpWidget(chart(n));
+      await tester.pumpAndSettle();
+      final view = tester.getRect(scroller);
+      _expectAxisLabelsInside(tester, view, 'n=$n, прокрутка вернулась');
+      expect(
+        _visibleAxisLabels(tester, view),
+        fresh,
+        reason: 'n=$n: вернулись к тому же окну — подписи те же',
+      );
     }
   });
 

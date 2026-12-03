@@ -9,6 +9,7 @@ import '../../../core/auth/module_access.dart';
 import '../../../core/charts/charts.dart';
 import '../../../core/export/xlsx_export.dart';
 import '../../../core/theme/app_colors.dart';
+import '../../../core/theme/app_typography.dart';
 import '../../finance/presentation/finance_colors.dart';
 import '../../finance/presentation/finance_states.dart' show financeMoney;
 import '../../../core/utils/date_range.dart';
@@ -245,9 +246,10 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
                       padding: const EdgeInsets.only(bottom: 2),
                       child: Text(
                         l,
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontSize: 12.5,
                           fontWeight: FontWeight.w600,
+                          fontVariations: AppTypography.weight(FontWeight.w600),
                           color: AppColors.red,
                         ),
                       ),
@@ -361,6 +363,7 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
                 style: TextStyle(
                   fontSize: 16,
                   fontWeight: FontWeight.w700,
+                  fontVariations: AppTypography.weight(FontWeight.w700),
                   color: context.fc.ink,
                 ),
               ),

@@ -700,7 +700,7 @@ class ColumnChart extends StatefulWidget {
     this.minSlot = 22,
     this.maxBar = 24,
     this.labels = ColumnLabels.selective,
-    this.axisFormat = chartCompact,
+    this.axisFormat = chartAxisCompact,
     this.valueFormat = chartCompact,
     this.previousColor,
     this.markerColor,
@@ -768,7 +768,7 @@ class ColumnChart extends StatefulWidget {
     required bool narrow,
     required TextStyle base,
     required TextScaler scaler,
-    String Function(num v) axisFormat = chartCompact,
+    String Function(num v) axisFormat = chartAxisCompact,
     TextHeightBehavior? textHeightBehavior,
   }) {
     final (lo, hi) = ColumnGeometry.domainOf(columns);
@@ -798,13 +798,23 @@ class _ColumnChartState extends State<ColumnChart> {
   /// Столбец, выбранный касанием: подсказка закреплена и с «Подробнее ›».
   int? _selected;
 
-  /// Сдвиг прокрутки вбок (0 — правый край): по нему прячутся подписи оси,
-  /// которые край окна резал бы пополам.
-  final ValueNotifier<double> _offset = ValueNotifier<double>(0);
+  /// Прокрутка вбок (сдвиг 0 — правый край): по её сдвигу прячутся подписи
+  /// оси, которые край окна резал бы пополам, и подсказка держится в окне.
+  ///
+  /// Контроллер, а не сдвиг из уведомлений прокрутки: раньше сдвиг
+  /// запоминался из ScrollNotification, и когда график переставал
+  /// прокручиваться и снова начинал (30 дней → 7 → 30 на «Обзоре», смена
+  /// ширины окна), новая прокрутка открывалась на нуле без уведомления, а
+  /// проверка края брала старый сдвиг — прятала подпись посреди окна и
+  /// показывала обрубок у края. Контроллер всегда отдаёт сдвиг текущей
+  /// прокрутки.
+  final ScrollController _scroll = ScrollController();
+
+  double get _scrollOffset => _scroll.hasClients ? _scroll.offset : 0.0;
 
   @override
   void dispose() {
-    _offset.dispose();
+    _scroll.dispose();
     super.dispose();
   }
 
@@ -970,21 +980,13 @@ class _ColumnChartState extends State<ColumnChart> {
                   axis,
                   Expanded(
                     child: scroll
-                        ? NotificationListener<ScrollNotification>(
-                            onNotification: (e) {
-                              if (e.depth == 0 &&
-                                  e.metrics.axis == Axis.horizontal) {
-                                _offset.value = e.metrics.pixels;
-                              }
-                              return false;
-                            },
-                            child: SingleChildScrollView(
-                              scrollDirection: Axis.horizontal,
-                              // reverse: начало прокрутки — правый край, т. е.
-                              // самые свежие даты видны сразу.
-                              reverse: true,
-                              child: plot,
-                            ),
+                        ? SingleChildScrollView(
+                            controller: _scroll,
+                            scrollDirection: Axis.horizontal,
+                            // reverse: начало прокрутки — правый край, т. е.
+                            // самые свежие даты видны сразу.
+                            reverse: true,
+                            child: plot,
                           )
                         : plot,
                   ),
@@ -1093,10 +1095,10 @@ class _ColumnChartState extends State<ColumnChart> {
             clipBehavior: Clip.none,
             children: [for (final l in xLabels) l.$1],
           )
-        : ValueListenableBuilder<double>(
-            valueListenable: _offset,
-            builder: (context, off, _) {
-              final visR = contentW - off;
+        : ListenableBuilder(
+            listenable: _scroll,
+            builder: (context, _) {
+              final visR = contentW - _scrollOffset;
               final visL = visR - window;
               bool cut(double a, double b, double edge) =>
                   a < edge - 0.5 && b > edge + 0.5;
@@ -1231,20 +1233,23 @@ class _ColumnChartState extends State<ColumnChart> {
             ),
           ),
         ),
+        // Подсказка — в видимом окне прокрутки, а закреплённая касанием — не
+        // ниже графика: «Подробнее ›» должно быть видно и нажимаемо (см.
+        // chartTooltipLayer и ChartTooltipBox.maxHeight).
         if (tip != null && active != null)
-          Positioned(
-            top: 0,
-            left: (geo.x(active) - tipW / 2).clamp(
-              0.0,
-              math.max(0.0, contentW - tipW),
-            ),
-            width: tipW,
-            child: pinned && widget.onTap != null
+          chartTooltipLayer(
+            x: geo.x(active),
+            contentW: contentW,
+            tipW: tipW,
+            window: window,
+            scroll: _scroll,
+            builder: (w) => pinned && widget.onTap != null
                 ? Align(
                     alignment: Alignment.topCenter,
                     child: ChartTooltipBox(
                       tip: tip,
-                      maxWidth: tipW,
+                      maxWidth: w,
+                      maxHeight: widget.height,
                       actionLabel: ColumnChart.moreLabel,
                       onAction: () => open(active),
                     ),
@@ -1252,7 +1257,7 @@ class _ColumnChartState extends State<ColumnChart> {
                 : IgnorePointer(
                     child: Align(
                       alignment: Alignment.topCenter,
-                      child: ChartTooltipBox(tip: tip, maxWidth: tipW),
+                      child: ChartTooltipBox(tip: tip, maxWidth: w),
                     ),
                   ),
           ),

@@ -52,9 +52,20 @@ class SegmentedBar extends StatelessWidget {
     this.tall = true,
     this.format = chartMoney,
     this.semanticLabel,
+    this.sharesHidden = false,
   });
 
   final List<BarSegment> segments;
+
+  /// Доли не печатать: целое — нижняя граница (раздел прочитан не весь).
+  ///
+  /// Раньше доли прятались только при неизвестной части. При усечённых
+  /// платежах суммы способов есть у всех, и полоса печатала «27 % · 2 700»
+  /// от неполного целого — а таблица под ней в колонке «Доля поступлений»
+  /// писала «—» и предупреждала, что по части платежей долю не посчитать:
+  /// недочитанный платёж может сдвинуть её в любую сторону. То же правило,
+  /// что у рейтинга ([RankedBars.sharesHidden]).
+  final bool sharesHidden;
   final bool tall;
   final String Function(num v) format;
   final String? semanticLabel;
@@ -75,17 +86,20 @@ class SegmentedBar extends StatelessWidget {
     ];
     final h = tall ? 28.0 : 8.0;
     final unknown = segments.any((s) => s.value == null);
+    // Долей нет ни при неизвестной части, ни при неполном целом; заглушка
+    // «—» — только у неизвестной части.
+    final noShares = unknown || sharesHidden;
     final parts = <String>[
       for (final s in segments)
         s.value == null
             ? '${s.label}: не посчитано'
             : '${s.label}: ${format(s.value!)}'
-                  '${total > 0 && !unknown ? ', ${chartPercent(s.value! / total * 100)}' : ''}',
+                  '${total > 0 && !noShares ? ', ${chartPercent(s.value! / total * 100)}' : ''}',
     ];
     final label =
         semanticLabel ??
         '${parts.join('; ')}'
-            '${unknown ? '. Доли не посчитаны: часть неизвестна' : ''}';
+            '${unknown ? '. Доли не посчитаны: часть неизвестна' : (sharesHidden ? '. Доли не посчитаны: данные прочитаны не все' : '')}';
     final radius = BorderRadius.circular(tall ? 4 : h / 2);
     Widget stub(double w) => SizedBox(
       width: w,
@@ -133,7 +147,7 @@ class SegmentedBar extends StatelessWidget {
                 if (i > 0) children.add(const SizedBox(width: 2));
                 final text =
                     s.text ??
-                    (unknown
+                    (noShares
                         ? format(s.value!)
                         : '${chartPercent(s.value! / total * 100)} · '
                               '${format(s.value!)}');
@@ -147,7 +161,10 @@ class SegmentedBar extends StatelessWidget {
                 final fits = tall && _width(text, style) + 18 <= w;
                 final short = chartPercent(s.value! / total * 100);
                 final fitsShort =
-                    tall && !fits && !unknown && _width(short, style) + 14 <= w;
+                    tall &&
+                    !fits &&
+                    !noShares &&
+                    _width(short, style) + 14 <= w;
                 final label = fits || fitsShort
                     ? Text(
                         fits ? text : short,

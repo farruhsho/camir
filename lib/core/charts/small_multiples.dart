@@ -197,7 +197,7 @@ class SmallMultiples extends StatelessWidget {
     this.running = const <int>{},
     this.topN = 5,
     this.format = chartMoney,
-    this.axisFormat = chartCompact,
+    this.axisFormat = chartAxisCompact,
     this.unit = 'сом',
     this.panelHeight = 96,
     this.minPanelWidth = 260,
@@ -260,7 +260,7 @@ class SmallMultiples extends StatelessWidget {
   /// Шкала словами — над сеткой.
   static String scaleCaption(
     ChartScale scale, {
-    String Function(num v) axisFormat = chartCompact,
+    String Function(num v) axisFormat = chartAxisCompact,
     String unit = 'сом',
   }) {
     if (scale.isEmpty) return 'Шкала у всех одна; известных значений нет.';

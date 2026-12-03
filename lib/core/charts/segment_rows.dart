@@ -13,8 +13,8 @@ import 'segmented_bar.dart';
 /// не читается: строки под полосой заменяют легенду и несут сами числа, так
 /// что подсказка — не единственный путь к значению.
 ///
-/// Часть неизвестна — у всех строк нет доли (она считалась бы от неполного
-/// целого), у неизвестной — «—».
+/// Часть неизвестна или целое неполно ([sharesHidden]) — у всех строк нет
+/// доли (она считалась бы от неполного целого), у неизвестной — «—».
 class SegmentRows extends StatelessWidget {
   const SegmentRows({
     super.key,
@@ -22,7 +22,12 @@ class SegmentRows extends StatelessWidget {
     this.notes = const <String?>[],
     this.format = chartMoney,
     this.compact = false,
+    this.sharesHidden = false,
   });
+
+  /// Доли не печатать: целое — нижняя граница (раздел прочитан не весь),
+  /// как [SegmentedBar.sharesHidden].
+  final bool sharesHidden;
 
   final List<BarSegment> segments;
 
@@ -106,7 +111,10 @@ class SegmentRows extends StatelessWidget {
                           color: segments[i].value == null ? p.muted : p.ink,
                         ),
                       ),
-                      if (!unknown && total > 0 && segments[i].value != null)
+                      if (!unknown &&
+                          !sharesHidden &&
+                          total > 0 &&
+                          segments[i].value != null)
                         TextSpan(
                           text:
                               ' · ${chartPercent(segments[i].value! / total * 100)}',

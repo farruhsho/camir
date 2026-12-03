@@ -1397,6 +1397,11 @@ List<ReportChart> _clinicMethods(
   }
 
   if (single) {
+    // Раздел графы прочитан не весь — доли способов от неполного целого не
+    // печатаются, и подзаголовок их не обещает. Раньше здесь стояло «доля
+    // от целого», а полоса печатала «27 % · 2 700» при усечённых платежах.
+    bool sharesPartial(_Measure m) =>
+        sectionsPartial(input.completeness, m.sections);
     return <ReportChart>[
       ReportChart(
         id: 'clinics-methods',
@@ -1405,8 +1410,9 @@ List<ReportChart> _clinicMethods(
             ReportChartVariant(
               label: m.label,
               title: '${m.label} по способам оплаты',
-              subtitle: 'сом · доля от целого',
+              subtitle: sharesPartial(m) ? 'сом' : 'сом · доля от целого',
               spec: SegmentsSpec(
+                sharesPartial: sharesPartial(m),
                 segments: <SegmentSpec>[
                   for (final r in rows)
                     SegmentSpec(

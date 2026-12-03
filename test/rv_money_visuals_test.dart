@@ -1398,7 +1398,10 @@ void main() {
       ).stats.firstWhere((s) => s.label == 'Средний чек');
       expect(part.value, isNotNull);
       expect(part.partial, isFalse);
-      expect(part.sub, contains('может измениться в любую сторону'));
+      // Видимая подпись — коротко (две строки плитки её не обрезают),
+      // полный текст оговорки — в подсказке и выгрузке.
+      expect(part.sub, contains('по неполным данным'));
+      expect(part.hint, contains('может измениться в любую сторону'));
     });
 
     test('сторнировано по неполным расходам — «не менее», не точное', () {

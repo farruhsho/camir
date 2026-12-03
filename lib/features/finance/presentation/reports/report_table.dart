@@ -209,7 +209,7 @@ TextStyle _headerStyle(BuildContext context) => TextStyle(
   fontFamily: AppTypography.golos,
   fontSize: 12,
   fontWeight: FontWeight.w700,
-  fontVariations: const <FontVariation>[FontVariation.weight(700)],
+  fontVariations: AppTypography.weight(FontWeight.w700),
   color: context.fc.accentFg,
   height: 1.2,
 );
@@ -303,6 +303,7 @@ class _LineRow extends StatelessWidget {
             '${line.label}  ·  строк: ${t.count + t.voidedCount}',
             style: TextStyle(
               fontWeight: FontWeight.w800,
+              fontVariations: AppTypography.weight(FontWeight.w800),
               color: context.fc.ink,
             ),
           ),
@@ -391,6 +392,9 @@ class _DataRow extends StatelessWidget {
                           style: TextStyle(
                             fontSize: 11,
                             fontWeight: FontWeight.w600,
+                            fontVariations: AppTypography.weight(
+                              FontWeight.w600,
+                            ),
                             // Текстовые ступени «предупреждения» и «плохо»
                             // палитры: раньше #E0962A (2,3:1 на светлом
                             // жёлтом) — пометка «закрыта до появления
@@ -457,6 +461,7 @@ TextStyle _signedColor(
   return base.copyWith(
     color: v < 0 ? p.badText : p.goodText,
     fontWeight: FontWeight.w700,
+    fontVariations: AppTypography.weight(FontWeight.w700),
   );
 }
 
@@ -477,9 +482,11 @@ class _TotalsRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final style = _cellStyleOf(
-      context,
-    ).copyWith(fontWeight: FontWeight.w800, fontSize: grand ? 13.5 : 12.5);
+    final style = _cellStyleOf(context).copyWith(
+      fontWeight: FontWeight.w800,
+      fontVariations: AppTypography.weight(FontWeight.w800),
+      fontSize: grand ? 13.5 : 12.5,
+    );
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12),
       decoration: BoxDecoration(
@@ -1094,6 +1101,7 @@ class ReportRowCard extends StatelessWidget {
                   reportCellText(r, primary),
                   style: TextStyle(
                     fontWeight: FontWeight.w800,
+                    fontVariations: AppTypography.weight(FontWeight.w800),
                     fontSize: 14.5,
                     color: r.voided ? context.fc.muted : context.fc.ink,
                     decoration: strike,
@@ -1106,6 +1114,7 @@ class ReportRowCard extends StatelessWidget {
                   reportCellText(r, lead, currency: true),
                   style: TextStyle(
                     fontWeight: FontWeight.w800,
+                    fontVariations: AppTypography.weight(FontWeight.w800),
                     fontSize: 14.5,
                     color: r.voided ? context.fc.muted : context.fc.ink,
                     decoration: strike,
@@ -1228,6 +1237,7 @@ class ReportRowCard extends StatelessWidget {
                   style: TextStyle(
                     fontSize: 11,
                     fontWeight: FontWeight.w700,
+                    fontVariations: AppTypography.weight(FontWeight.w700),
                     // См. строку таблицы: текстовые ступени палитры, не
                     // цвет значка (#E0962A на #FFF4E2 — 2,3:1).
                     color: r.voided
@@ -1429,6 +1439,7 @@ class ReportTotalsCard extends StatelessWidget {
             label,
             style: TextStyle(
               fontWeight: FontWeight.w800,
+              fontVariations: AppTypography.weight(FontWeight.w800),
               color: context.fc.ink,
             ),
           ),
@@ -1447,6 +1458,7 @@ class ReportTotalsCard extends StatelessWidget {
                     formatReportTotal(totals, c, currency: true),
                     style: _cellStyleOf(context).copyWith(
                       fontWeight: FontWeight.w800,
+                      fontVariations: AppTypography.weight(FontWeight.w800),
                       fontSize: 13,
                       color: totals.isPartial(c.key)
                           ? ChartPalette.of(context).warnText
@@ -1572,6 +1584,7 @@ class _ReportCardsViewState extends State<ReportCardsView> {
                 '${line.label}  ·  ${g.count + g.voidedCount}',
                 style: TextStyle(
                   fontWeight: FontWeight.w800,
+                  fontVariations: AppTypography.weight(FontWeight.w800),
                   fontSize: 13.5,
                   color: context.fc.accentFg,
                 ),

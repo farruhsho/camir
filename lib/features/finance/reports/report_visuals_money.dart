@@ -84,10 +84,14 @@ ReportFigureSpec? _averageCheck(ReportVisualInput input) {
     // Среднее «не менее» не бывает: по части платежей оно может сдвинуться
     // в любую сторону. Раньше здесь стояло partial — и плитка писала «не
     // менее 2 896», неправду о нижней границе. Теперь — само число и
-    // словами, что оно по неполным данным (подсказка определения).
-    sub: payPartial && f.hint != null
-        ? f.hint!
-        : 'прямые продажи без оплат долга',
+    // словами, что оно по неполным данным.
+    //
+    // Коротко и первой строкой: подпись плитки — две строки с многоточием,
+    // и полная подсказка определения («прямые продажи без оплат долга · по
+    // неполным данным — может измениться в любую сторону») обрезалась на
+    // «… по не…» и на телефоне, и на широком экране — среднее читалось
+    // точным. Полный текст — в подсказке (hint) и в выгрузке.
+    sub: payPartial ? 'по неполным данным' : 'прямые продажи без оплат долга',
     // Целым сомом, как на «Обзоре»: «2 896,2» у среднего — ложная точность.
     whole: true,
     scope: 'вся клиника, без отбора',
@@ -2221,8 +2225,13 @@ ReportVisual? methodsVisual(ReportVisualInput input) {
   final ReportFigureSpec hero;
   if (showIn) {
     final parts = <String>[
+      // Цифра сводки уходит сюда (usedSummary), и её чип не печатается —
+      // значит, «не менее» должно ехать вместе с числом. Раньше при
+      // усечённых платежах здесь стояло «5 платежей», единственный показ
+      // счёта на экране выглядел точным.
       if (payments?.value != null)
-        _plural(payments!.value!.toInt(), 'платёж', 'платежа', 'платежей'),
+        '${payments!.partial ? 'не менее ' : ''}'
+            '${_plural(payments.value!.toInt(), 'платёж', 'платежа', 'платежей')}',
       if (net != null && !netPartial)
         'чистыми ${reportMoney(net)} после возвратов',
     ];
@@ -2408,7 +2417,13 @@ ReportChart? _methodBar(ReportVisualInput input) {
         subtitle:
             'весь период · порядок способов всегда один: наличные, карта, '
             'перевод',
-        spec: SegmentsSpec(segments: segments, rows: true),
+        // Платежи (возвраты) прочитаны не все — доли способов от неполной
+        // суммы не печатаются: таблица в «Доле поступлений» пишет «—».
+        spec: SegmentsSpec(
+          segments: segments,
+          rows: true,
+          sharesPartial: sectionsPartial(c, sections),
+        ),
         problem: problem,
         notes: <ReportChartNote>[
           ..._plainNotes(c, const <String, String>{
@@ -2599,6 +2614,12 @@ ReportChart _methodDays(ReportVisualInput input) {
   final refundsOnly = input.filters['type'] == 'refund';
   final col = refundsOnly ? 'refunds' : 'received';
   final sections = refundsOnly ? _ref : _pay;
+  // Раздел ряда прочитан не весь: доля способа от неполной суммы дня может
+  // оказаться и больше, и меньше (таблица в «Доле поступлений» — «—»).
+  // Раньше подсказки «Сумм» печатали «Наличные: 2 000 сом · 25 %», а
+  // «Доли 100 %» рисовались как известные, если в каждый день нашлись все
+  // способы периода.
+  final sharesPartial = sectionsPartial(c, sections);
   String methodOf(ReportRow r) => r.id.split('|').first;
   final present = <String>{for (final r in input.liveRows) methodOf(r)}.toList()
     ..sort((a, b) => _methodIndex(a).compareTo(_methodIndex(b)));
@@ -2626,7 +2647,7 @@ ReportChart _methodDays(ReportVisualInput input) {
         for (final r in rows)
           ReportTipLine(
             '${cellText(r, 'name')}: ${tipMoney(cellNum(r, col))}'
-            '${sum == null || sum == 0 || cellNum(r, col) == null ? '' : ' · ${chartPercentText(cellNum(r, col)! / sum * 100)}'}',
+            '${sharesPartial || sum == null || sum == 0 || cellNum(r, col) == null ? '' : ' · ${chartPercentText(cellNum(r, col)! / sum * 100)}'}',
           ),
         if (s.running) const ReportTipLine('день ещё идёт'),
       ];
@@ -2695,10 +2716,11 @@ ReportChart _methodDays(ReportVisualInput input) {
         subtitle: 'сом · слои — способы в постоянном порядке',
         spec: TimeColumnsSpec(
           unit: ReportTimeUnit.day,
-          // Платежи прочитаны не все — столбцы «не менее».
+          // Раздел ряда прочитан не весь — столбцы «не менее». Раздел — свой
+          // у ряда: при отборе «Возвраты» раньше бралась неполнота платежей,
+          // и полные возвраты подписывались «не менее».
           above: <ReportSeries>[
-            for (final s in series)
-              s.series.withPartial(sectionsPartial(c, _pay)),
+            for (final s in series) s.series.withPartial(sharesPartial),
           ],
           slots: slots,
         ),
@@ -2715,7 +2737,19 @@ ReportChart _methodDays(ReportVisualInput input) {
           slots: shareSlots,
           valueType: ReportValueType.percent,
         ),
-        problem: problem,
+        problem:
+            problem ??
+            (sharesPartial
+                ? ReportChartProblem(
+                    kind: ReportProblemKind.partial,
+                    title: 'Доли по дням не посчитаны',
+                    message:
+                        '${refundsOnly ? 'Возвраты' : 'Платежи'} прочитаны '
+                        'не все — доля способа от неполной суммы дня могла '
+                        'бы оказаться и больше, и меньше. Суммы по дням — '
+                        'на «Суммах».',
+                  )
+                : null),
         notes: notes,
         footer:
             'Доля способа — от суммы этого дня. День без денег — пустой '
@@ -2780,7 +2814,11 @@ ReportVisual? refundsVisual(ReportVisualInput input) {
       ),
     );
   } else {
-    final kinds = _refundKindVariant(rows, notes);
+    final kinds = _refundKindVariant(
+      rows,
+      notes,
+      sharesPartial: sectionsPartial(input.completeness, _ref),
+    );
     if (kinds != null) variants.add(kinds);
     final days = _refundDayVariant(input);
     if (days != null) variants.add(days);
@@ -2822,8 +2860,9 @@ ReportVisual? refundsVisual(ReportVisualInput input) {
 
 ReportChartVariant? _refundKindVariant(
   List<ReportRow> rows,
-  List<ReportChartNote> notes,
-) {
+  List<ReportChartNote> notes, {
+  bool sharesPartial = false,
+}) {
   // По видам — сумма ячеек «Сумма возврата» строк каждого вида.
   final byKind = <String, List<ReportRow>>{};
   for (final r in rows) {
@@ -2842,6 +2881,9 @@ ReportChartVariant? _refundKindVariant(
     subtitle: 'сом · сумма и число возвратов каждого вида',
     spec: SegmentsSpec(
       rows: true,
+      // Возвраты прочитаны не все — доли видов от неполной суммы не
+      // печатаются («Итого» таблицы — «не менее»).
+      sharesPartial: sharesPartial,
       segments: <SegmentSpec>[
         for (final k in kinds)
           SegmentSpec(
@@ -2998,6 +3040,14 @@ ReportVisual? receivablesVisual(ReportVisualInput input) {
   // имени: все счета без карты — «Без карты», и три долга трёх людей
   // читались одним пациентом.
   final patients = <String>{for (final r in debt) _patientOf(r)};
+  // Долг без карты (нет ни карты, ни № карты) — отдельный «пациент»: свести
+  // два анонимных долга в одного было бы догадкой. Но и «3 пациента» без
+  // слов об этом читались точным числом людей — допущение говорим вслух.
+  final anonymous = debt.where(_anonymousDebt).length;
+  final anonymousNote = anonymous == 0
+      ? null
+      : 'без карты: ${_plural(anonymous, 'долг', 'долга', 'долгов')}, каждый '
+            '— отдельный пациент';
   final old = <String>{
     for (final r in debt)
       if (_keyOf(r, 'age') == 'a90+') _patientOf(r),
@@ -3043,7 +3093,10 @@ ReportVisual? receivablesVisual(ReportVisualInput input) {
   } else if (debt.isEmpty) {
     heroSub = filtered ? 'в отборе долгов нет' : 'долгов на дату нет';
   } else {
-    heroSub = 'пациентов: ${patients.length}';
+    heroSub = <String>[
+      'пациентов: ${patients.length}',
+      ?anonymousNote,
+    ].join(' · ');
   }
   final invSum = _cellSum(invoices, 'due');
   final visSum = _cellSum(visits, 'due');
@@ -3076,11 +3129,16 @@ ReportVisual? receivablesVisual(ReportVisualInput input) {
         value: failed ? null : patients.length,
         partial: recvPartial,
         type: ReportValueType.number,
-        sub: old.isNotEmpty
-            ? 'дольше 90 дней: ${old.length}'
-            : (filtered
-                  ? 'в отборе нет долгов дольше 90 дней'
-                  : 'никто не должен дольше 90 дней'),
+        // Допущение о долгах без карты — первым: подпись плитки — две
+        // строки с многоточием, и обрезаться должно пояснение, а не оно.
+        sub: <String>[
+          ?anonymousNote,
+          old.isNotEmpty
+              ? 'дольше 90 дней: ${old.length}'
+              : (filtered
+                    ? 'в отборе нет долгов дольше 90 дней'
+                    : 'никто не должен дольше 90 дней'),
+        ].join(' · '),
       ),
       if (paidUnmarked > 0)
         ReportFigureSpec(
@@ -3105,6 +3163,9 @@ String _patientOf(ReportRow r) {
   final k = r[kReceivablePatientKey];
   return k is String && k.isNotEmpty ? k : r.id;
 }
+
+/// Долг без карты: ключ пациента — сам документ (ни карты, ни № карты).
+bool _anonymousDebt(ReportRow r) => _patientOf(r) == r.id;
 
 ReportChart? _receivableAges(ReportVisualInput input, List<ReportRow> debt) {
   final recvPartial = sectionsPartial(input.completeness, _recv);
@@ -3233,6 +3294,8 @@ ReportChart? _receivableDebtors(ReportVisualInput input, List<ReportRow> debt) {
   // «не менее», как «Итого» таблицы.
   var unpricedWithKnown = 0;
   final items = <RankedEntry>[];
+  final anonymous = <bool>[];
+  final days = <String>[];
   for (final e in byPatient.entries) {
     final sum = _cellSum(e.value, 'due');
     final noPrice = e.value.where((r) => cellNum(r, 'due') == null).length;
@@ -3258,6 +3321,54 @@ ReportChart? _receivableDebtors(ReportVisualInput input, List<ReportRow> debt) {
         rowId: e.value.length == 1 ? e.value.first.id : null,
         note: note.isEmpty ? null : note.join(' · '),
       ),
+    );
+    anonymous.add(_anonymousDebt(e.value.first));
+    days.add(_textOf(e.value.first, 'day'));
+  }
+  // Одно имя у двух строк, и хоть одна — долг без карты: дописываем «без
+  // карты» и дату. Раньше в рейтинге стояли две одинаковые строки «Иванов
+  // Иван» — читалось как ошибка или как один человек дважды.
+  final byLabel = <String, int>{};
+  for (final it in items) {
+    byLabel[it.label] = (byLabel[it.label] ?? 0) + 1;
+  }
+  for (var i = 0; i < items.length; i++) {
+    final it = items[i];
+    if (!anonymous[i] || (byLabel[it.label] ?? 0) < 2) continue;
+    final day = days[i];
+    // «Без карты» / «Без имени» — уже подпись определения: второй раз
+    // «без карты» не пишем, только дату.
+    final named = it.label != 'Без карты' && it.label != 'Без имени';
+    final tail = <String>[
+      if (named) 'без карты',
+      if (day.isNotEmpty) reportDate(day),
+    ].join(', ');
+    items[i] = RankedEntry(
+      label: tail.isEmpty ? it.label : '${it.label} · $tail',
+      value: it.value,
+      rowId: it.rowId,
+      note: it.note,
+      tone: it.tone,
+      parts: it.parts,
+    );
+  }
+  // Тот же день — дата не различает: дописываем номер («(1)», «(2)»).
+  final seen = <String, int>{};
+  final total = <String, int>{};
+  for (final it in items) {
+    total[it.label] = (total[it.label] ?? 0) + 1;
+  }
+  for (var i = 0; i < items.length; i++) {
+    final it = items[i];
+    if (!anonymous[i] || (total[it.label] ?? 0) < 2) continue;
+    final k = seen[it.label] = (seen[it.label] ?? 0) + 1;
+    items[i] = RankedEntry(
+      label: '${it.label} ($k)',
+      value: it.value,
+      rowId: it.rowId,
+      note: it.note,
+      tone: it.tone,
+      parts: it.parts,
     );
   }
   return ReportChart(

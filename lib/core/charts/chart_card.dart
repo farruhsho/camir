@@ -1,4 +1,7 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderAbstractViewport;
 
 import 'chart_hatch.dart';
 import 'chart_palette.dart';
@@ -321,7 +324,10 @@ class ChartSegmented<T> extends StatelessWidget {
           for (var i = 0; i < options.length; i++) ...[
             if (i > 0) const SizedBox(width: 2),
             scroll
-                ? _segment(context, p, options[i])
+                ? _RevealWhenSelected(
+                    selected: options[i].$1 == value,
+                    child: _segment(context, p, options[i]),
+                  )
                 : Flexible(child: _segment(context, p, options[i])),
           ],
         ],
@@ -387,6 +393,69 @@ class ChartSegmented<T> extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Выбранный сегмент листаемого переключателя — в окне прокрутки.
+///
+/// Переключатель открывался на начале, и выбранный вариант справа («Кто
+/// оформил» в «Возвратах» на телефоне при крупном шрифте) был наполовину за
+/// краем: какой вариант на экране — не видно. Листается только своя
+/// прокрутка переключателя: [Scrollable.ensureVisible] листал бы и
+/// страницу, и экран прыгал бы к графику.
+class _RevealWhenSelected extends StatefulWidget {
+  const _RevealWhenSelected({required this.selected, required this.child});
+
+  final bool selected;
+  final Widget child;
+
+  @override
+  State<_RevealWhenSelected> createState() => _RevealWhenSelectedState();
+}
+
+class _RevealWhenSelectedState extends State<_RevealWhenSelected> {
+  @override
+  void initState() {
+    super.initState();
+    if (widget.selected) _reveal(Duration.zero);
+  }
+
+  @override
+  void didUpdateWidget(_RevealWhenSelected old) {
+    super.didUpdateWidget(old);
+    if (widget.selected && !old.selected) {
+      _reveal(const Duration(milliseconds: 160));
+    }
+  }
+
+  void _reveal(Duration duration) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final box = context.findRenderObject();
+      final position = Scrollable.maybeOf(context)?.position;
+      if (box == null || position == null || !position.hasContentDimensions) {
+        return;
+      }
+      final viewport = RenderAbstractViewport.maybeOf(box);
+      if (viewport == null) return;
+      // Наименьший сдвиг, при котором сегмент целиком в окне: между «конец
+      // сегмента у правого края» и «начало у левого».
+      final atEnd = viewport.getOffsetToReveal(box, 1).offset;
+      final atStart = viewport.getOffsetToReveal(box, 0).offset;
+      final target = position.pixels
+          .clamp(math.min(atEnd, atStart), math.max(atEnd, atStart))
+          .clamp(position.minScrollExtent, position.maxScrollExtent)
+          .toDouble();
+      if ((target - position.pixels).abs() < 0.5) return;
+      if (duration == Duration.zero) {
+        position.jumpTo(target);
+      } else {
+        position.animateTo(target, duration: duration, curve: Curves.easeOut);
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -588,12 +657,24 @@ class ChartTooltipBox extends StatelessWidget {
     super.key,
     required this.tip,
     this.maxWidth = 260,
+    this.maxHeight,
     this.actionLabel,
     this.onAction,
   });
 
   final ChartTip tip;
   final double maxWidth;
+
+  /// Не выше этого: строки подсказки прокручиваются внутри плашки, а полоса
+  /// действия остаётся внизу, в границах графика.
+  ///
+  /// ЗАЧЕМ. Закреплённая подсказка стоит вверху графика и свисала ниже его
+  /// низа, когда строк много (сегодняшний день с прошлым периодом и «не
+  /// менее»). Касание за пределами графика до неё не доходит — Flutter не
+  /// проверяет попадание вне рамки, — и «Подробнее ›» под графиком было не
+  /// нажать, а касание мимо закрывало подсказку. `null` — во весь рост
+  /// (подсказка мыши, она нажатий не принимает).
+  final double? maxHeight;
 
   /// Действие внизу подсказки («Подробнее ›») — для касания: на телефоне
   /// первое касание показывает подсказку, а расшифровка открывается отсюда.
@@ -605,8 +686,46 @@ class ChartTooltipBox extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = ChartPalette.of(context);
+    final head = <Widget>[
+      Text(tip.title, style: ChartText.body(12, color: p.tooltipSub)),
+      for (final l in tip.lines)
+        Padding(
+          padding: const EdgeInsets.only(top: 2),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (l.swatch != null) ...[
+                Container(
+                  width: 8,
+                  height: 8,
+                  decoration: BoxDecoration(
+                    color: l.swatch,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+                const SizedBox(width: 6),
+              ],
+              Flexible(
+                child: Text(
+                  l.text,
+                  style: ChartText.body(
+                    12,
+                    color: l.strong ? p.tooltipFg : p.tooltipMuted,
+                    weight: l.strong ? FontWeight.w700 : FontWeight.w400,
+                    tabular: true,
+                    height: 1.4,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+    ];
     return ConstrainedBox(
-      constraints: BoxConstraints(maxWidth: maxWidth),
+      constraints: BoxConstraints(
+        maxWidth: maxWidth,
+        maxHeight: maxHeight ?? double.infinity,
+      ),
       child: Container(
         padding: const EdgeInsets.fromLTRB(12, 9, 12, 10),
         decoration: BoxDecoration(
@@ -624,38 +743,11 @@ class ChartTooltipBox extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(tip.title, style: ChartText.body(12, color: p.tooltipSub)),
-            for (final l in tip.lines)
-              Padding(
-                padding: const EdgeInsets.only(top: 2),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (l.swatch != null) ...[
-                      Container(
-                        width: 8,
-                        height: 8,
-                        decoration: BoxDecoration(
-                          color: l.swatch,
-                          borderRadius: BorderRadius.circular(2),
-                        ),
-                      ),
-                      const SizedBox(width: 6),
-                    ],
-                    Flexible(
-                      child: Text(
-                        l.text,
-                        style: ChartText.body(
-                          12,
-                          color: l.strong ? p.tooltipFg : p.tooltipMuted,
-                          weight: l.strong ? FontWeight.w700 : FontWeight.w400,
-                          tabular: true,
-                          height: 1.4,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
+            if (maxHeight == null)
+              ...head
+            else
+              Flexible(
+                child: _TipScroll(color: p.tooltipSub, children: head),
               ),
             if (onAction != null) ...[
               // Черта отделяет действие от цифр: без неё «Подробнее ›»
@@ -695,6 +787,94 @@ class ChartTooltipBox extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Строки подсказки, которые не поместились в [ChartTooltipBox.maxHeight]:
+/// прокручиваются, и полоса прокрутки видна — иначе обрезанный хвост
+/// подсказки выглядел бы её концом.
+class _TipScroll extends StatefulWidget {
+  const _TipScroll({required this.color, required this.children});
+
+  final Color color;
+  final List<Widget> children;
+
+  @override
+  State<_TipScroll> createState() => _TipScrollState();
+}
+
+class _TipScrollState extends State<_TipScroll> {
+  final ScrollController _ctrl = ScrollController();
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => RawScrollbar(
+    controller: _ctrl,
+    thumbVisibility: true,
+    thickness: 3,
+    radius: const Radius.circular(2),
+    thumbColor: widget.color.withValues(alpha: 0.7),
+    child: SingleChildScrollView(
+      controller: _ctrl,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: widget.children,
+      ),
+    ),
+  );
+}
+
+/// Подсказка над точкой [x] области графика шириной [contentW] — слой для
+/// `Stack` области.
+///
+/// Без прокрутки ([window] — `null`) подсказка прижимается к краям области,
+/// как раньше. В прокрутке — к ВИДИМОМУ окну шириной [window] (сдвиг — из
+/// [scroll]; прокрутка развёрнута: сдвиг 0 — правый край). Раньше и в
+/// прокрутке она прижималась к краям всего содержимого: у столбцов у левого
+/// края окна (после прокрутки — и у правого) плашка уходила за край, окно её
+/// обрезало, и закреплённое касанием «Подробнее ›» было не прочитать и не
+/// нажать — на телефоне это единственный путь к операциям дня.
+Widget chartTooltipLayer({
+  required double x,
+  required double contentW,
+  required double tipW,
+  required Widget Function(double width) builder,
+  double? window,
+  ScrollController? scroll,
+}) {
+  if (window == null || scroll == null) {
+    return Positioned(
+      top: 0,
+      left: (x - tipW / 2).clamp(0.0, math.max(0.0, contentW - tipW)),
+      width: tipW,
+      child: builder(tipW),
+    );
+  }
+  return Positioned.fill(
+    child: ListenableBuilder(
+      listenable: scroll,
+      builder: (context, _) {
+        final off = scroll.hasClients ? scroll.offset : 0.0;
+        final visR = contentW - off;
+        final visL = visR - window;
+        final w = math.min(tipW, window);
+        final left = (x - w / 2)
+            .clamp(visL, math.max(visL, visR - w))
+            .toDouble();
+        return Stack(
+          clipBehavior: Clip.none,
+          children: [
+            Positioned(top: 0, left: left, width: w, child: builder(w)),
+          ],
+        );
+      },
+    ),
+  );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
