@@ -153,7 +153,7 @@ void main() {
   for (final size in <Size>[const Size(375, 812), const Size(1400, 900)]) {
     final w = size.width.toInt();
 
-    testWidgets('список 14 отчётов и открытый отчёт — $w px', (tester) async {
+    testWidgets('список 15 отчётов и открытый отчёт — $w px', (tester) async {
       _size(tester, size);
       await tester.pumpWidget(_app(_accountant));
       await tester.pumpAndSettle();
@@ -170,6 +170,8 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.text('Финансовые операции (реестр)'), findsOneWidget);
+      // 15-й отчёт (ТЗ «KPI по услугам») — в списке, в «Разрезах».
+      expect(find.text('Прибыльность услуг'), findsOneWidget);
       await tester.scrollUntilVisible(
         find.text('Доходы'),
         -300,

@@ -16,7 +16,7 @@ import 'report_visual_view.dart' show ReportVisualPrefs;
 
 /// Вкладка «Отчёты» — центр бухгалтерских отчётов (PLAN.md §5).
 ///
-/// Список из 14 отчётов карточками → открытый отчёт с отбором, поиском,
+/// Список из 15 отчётов карточками → открытый отчёт с отбором, поиском,
 /// сортировкой, группировкой, итогами, расшифровкой строки и выгрузкой в
 /// Excel, PDF и на печать. Период — общий для «Финансов» (полоса сверху):
 /// сменили период — пересчитались и список, и открытый отчёт.
@@ -65,11 +65,11 @@ class _FinanceReportsTabState extends ConsumerState<FinanceReportsTab>
       final perm = d.permission;
       final mod = d.module;
       if (perm != null && !(user?.can(perm) ?? false)) {
-        hidden.add('«${d.title}» — нет права на журнал изменений.');
+        hidden.add(reportHiddenReason(d, moduleOff: false));
         continue;
       }
       if (mod != null && !ref.watch(moduleOnProvider(mod))) {
-        hidden.add('«${d.title}» — у клиники выключен модуль журнала.');
+        hidden.add(reportHiddenReason(d, moduleOff: true));
         continue;
       }
       available.add(d);
@@ -107,6 +107,20 @@ class _FinanceReportsTabState extends ConsumerState<FinanceReportsTab>
   }
 }
 
+/// Почему отчёт [d] скрыт — его СВОИМИ словами ([ReportDefinition.deniedReason],
+/// [ReportDefinition.moduleOffReason]).
+///
+/// Раньше причина была зашита одна на всех: «нет права на журнал
+/// изменений» и «выключен модуль журнала» — правда только для «Аудита
+/// действий». Отчёт с другим правом или модулем получил бы чужую причину,
+/// и человек просил бы у администратора не то право.
+String reportHiddenReason(ReportDefinition d, {required bool moduleOff}) {
+  final why = moduleOff
+      ? (d.moduleOffReason ?? 'у клиники выключен модуль «${d.module}»')
+      : (d.deniedReason ?? 'нет права «${d.permission}»');
+  return '«${d.title}» — $why.';
+}
+
 class _ReportList extends StatelessWidget {
   const _ReportList({
     required this.view,
@@ -128,7 +142,7 @@ class _ReportList extends StatelessWidget {
         final w = box.maxWidth - 32;
         final perRow = w >= 1100 ? 3 : (w >= 680 ? 2 : 1);
         final cardW = (w - (perRow - 1) * 12) / perRow;
-        // Четырнадцать карточек — строим все сразу, а не лениво: список
+        // Пятнадцать карточек — строим все сразу, а не лениво: список
         // короткий, а поиск глазами (и тестом) по невидимой ещё карточке
         // иначе ничего бы не находил.
         return SingleChildScrollView(
@@ -258,7 +272,8 @@ String? _partialHint(String id, FinanceLedger l) {
   return switch (id) {
     'income' ||
     'performers' ||
-    'services' => l.isPartial(LedgerMetric.accrued) ? atLeast : null,
+    'services' ||
+    'service_kpi' => l.isPartial(LedgerMetric.accrued) ? atLeast : null,
     'expenses' => l.isPartial(LedgerMetric.expenses) ? atLeast : null,
     'methods' ||
     'cashiers' => l.isPartial(LedgerMetric.received) ? atLeast : null,
@@ -303,6 +318,10 @@ ReportFigure? _baseFigureOf(
           ? null
           : ReportFigure('Задолженность', t.receivablesTotal),
     'performers' || 'services' => ReportFigure('Начислено', t.accrued),
+    // Вклад на карточке не печатается: для него нужны нормы, цены и ставки,
+    // а они читаются, только когда отчёт открыт. Цифра карточки — то, что
+    // уже загружено: начислено, из которого вклад и считается.
+    'service_kpi' => ReportFigure('Начислено', t.accrued),
     'clinics' => ReportFigure(
       'Клиник',
       v.load.clinics.length,
@@ -377,6 +396,7 @@ IconData reportIcon(String id) => switch (id) {
   'cashiers' => Icons.badge_outlined,
   'registry' => Icons.receipt_long_outlined,
   'audit' => Icons.history,
+  'service_kpi' => Icons.savings_outlined,
   _ => Icons.insert_chart_outlined,
 };
 
@@ -384,7 +404,7 @@ IconData reportIcon(String id) => switch (id) {
 /// описание и ключевая цифра крупно.
 ///
 /// Раньше цифра стояла мелкой строкой «Начислено: …» под описанием, и
-/// четырнадцать карточек читались как оглавление. Цифра — та же
+/// четырнадцать карточек (теперь пятнадцать) читались как оглавление. Цифра — та же
 /// (`_figureOf`, из итогов того же расчёта); не посчитана — «не посчитано»
 /// словами, а не ноль.
 class _ReportCard extends StatelessWidget {

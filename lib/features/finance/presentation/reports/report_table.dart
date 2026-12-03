@@ -450,8 +450,15 @@ TextStyle _signedColor(
   ReportColumn c,
   TextStyle base,
 ) {
-  if (r.voided || !c.signed) return base;
+  if (r.voided) return base;
   final v = r[c.key];
+  // Граница («не более 46 190») — цветом предупреждения, как «не менее» в
+  // итоге: число в ней не окончательное, и зелёным/красным «хорошо/плохо»
+  // его красить нельзя.
+  if (v is ReportBound) {
+    return base.copyWith(color: ChartPalette.of(context).warnText);
+  }
+  if (!c.signed) return base;
   if (v is! num || v == 0) return base;
   final p = ChartPalette.of(context);
   return base.copyWith(
@@ -510,9 +517,12 @@ class _TotalsRow extends StatelessWidget {
                             ? formatReportTotal(totals, columns[i])
                             : ''),
                   textAlign: i == 0 ? TextAlign.start : _textAlign(columns[i]),
-                  // «не менее …» — текстовой ступенью предупреждения
-                  // (раньше #E0962A, 2,7:1 на белом).
-                  style: i > 0 && totals.isPartial(columns[i].key)
+                  // «не менее …» / «не более …» — текстовой ступенью
+                  // предупреждения (раньше #E0962A, 2,7:1 на белом).
+                  style:
+                      i > 0 &&
+                          (totals.isPartial(columns[i].key) ||
+                              totals.isUpper(columns[i].key))
                       ? style.copyWith(color: ChartPalette.of(context).warnText)
                       : style,
                 ),
@@ -846,6 +856,25 @@ const Map<String, ReportCardSummary> kReportCardSummaries =
           ReportCardFigure('who'),
         ],
       ),
+      // 15. Прибыльность услуг — вклад (граница печатается своей
+      // оговоркой: «не более 46 190 сом»); у остатков вклада нет — справа их
+      // чистая выручка. Ниже — выручка и изменение к прошлому периоду (нет
+      // колонки — маржинальность, число услуг). Под «Итого» — выручка и
+      // расходники: из них вклад и сложен.
+      'service_kpi': ReportCardSummary(
+        main: <String>['contribution', 'net'],
+        figures: <ReportCardFigure>[
+          ReportCardFigure('net', label: 'выручка'),
+          ReportCardFigure('contributionDiff', label: 'к прошлому'),
+          ReportCardFigure('margin', label: 'маржинальность'),
+          ReportCardFigure('qty', plural: _kServices, hideZero: true),
+        ],
+        totalFigures: <ReportCardFigure>[
+          ReportCardFigure('net', label: 'выручка'),
+          ReportCardFigure('materials', label: 'расходники'),
+          ReportCardFigure('percent', label: 'процент врачам'),
+        ],
+      ),
     };
 
 /// Сводка карточки отчёта [id]; `null` — карточка прежняя, со всеми
@@ -925,13 +954,18 @@ String _pluralWord(num n, (String, String, String) forms) {
 }
 
 /// Цифра текстом. [v] `null` — «поступило —»: значения нет, и это не ноль.
+/// Итог-граница — «не менее» ([partial]) или «не более» ([upper]); граница
+/// в ячейке ([ReportBound]) печатается своей оговоркой.
 String _figureText(
   ReportCardFigure f,
   ReportColumn c,
   Object? v, {
   bool partial = false,
+  bool upper = false,
 }) {
-  final pre = partial && v != null ? 'не менее ' : '';
+  final pre = v == null
+      ? ''
+      : (upper ? '$kReportAtMost ' : (partial ? '$kReportAtLeast ' : ''));
   final plural = f.plural;
   if (plural != null) {
     if (v is! num) return '${plural.$3} —';
@@ -991,7 +1025,15 @@ List<String> reportCardTotalFigureTexts(
     if (c == null || !c.summable || c == main) continue;
     final v = t[f.key];
     if (f.hideZero && v == 0 && !t.isPartial(f.key)) continue;
-    out.add(_figureText(f, c, v, partial: t.isPartial(f.key)));
+    out.add(
+      _figureText(
+        f,
+        c,
+        v,
+        partial: t.isPartial(f.key),
+        upper: t.isUpper(f.key),
+      ),
+    );
   }
   return out;
 }
@@ -1454,7 +1496,7 @@ class ReportTotalsCard extends StatelessWidget {
                     style: _cellStyleOf(context).copyWith(
                       fontWeight: FontWeight.w800,
                       fontSize: 13,
-                      color: totals.isPartial(c.key)
+                      color: totals.isPartial(c.key) || totals.isUpper(c.key)
                           ? ChartPalette.of(context).warnText
                           : context.fc.ink,
                     ),

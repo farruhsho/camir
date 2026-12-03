@@ -4,6 +4,7 @@ import '../../payments/domain/payment.dart';
 import '../data/finance_load.dart' show unnamedStaffLabel;
 import '../domain/cash_adjustment.dart';
 import '../domain/finance_ledger.dart';
+import '../domain/service_contribution.dart' show ServiceKpiSources;
 import '../domain/ledger_operation.dart';
 
 /// Состояние прошлого периода для сравнения.
@@ -76,6 +77,7 @@ class ReportContext {
     this.audit,
     this.kkm = true,
     this.previous = ReportPrevious.off,
+    this.serviceKpi,
   });
 
   final FinanceLedger ledger;
@@ -116,6 +118,13 @@ class ReportContext {
   /// не видят.
   final ReportPrevious previous;
 
+  /// Нормы расхода, цены склада, ставки и прайс — только для отчёта 15
+  /// «Прибыльность услуг», читаются лениво, когда он открыт
+  /// (`serviceKpiSourcesProvider`). `null` — не загружали: отчёт говорит
+  /// «не загружались», а не показывает ноль. Остальные отчёты поле не
+  /// читают.
+  final ServiceKpiSources? serviceKpi;
+
   DateRange get range => ledger.range;
   LedgerCompleteness get completeness => ledger.completeness;
   LedgerTotals get totals => ledger.totals;
@@ -140,6 +149,24 @@ class ReportContext {
     audit: page,
     kkm: kkm,
     previous: previous,
+    serviceKpi: serviceKpi,
+  );
+
+  /// Тот же контекст с источниками вклада [sources] (отчёт 15).
+  ReportContext withServiceKpi(ServiceKpiSources? sources) => ReportContext(
+    ledger: ledger,
+    input: input,
+    periodLabel: periodLabel,
+    today: today,
+    clinicLabel: clinicLabel,
+    multiClinic: multiClinic,
+    cashOnHandApplies: cashOnHandApplies,
+    cashOnHandByClinic: cashOnHandByClinic,
+    loadNotes: loadNotes,
+    audit: audit,
+    kkm: kkm,
+    previous: previous,
+    serviceKpi: sources,
   );
 
   /// Сотрудник по uid — по имени; без имени — «Сотрудник без имени · хвост»,

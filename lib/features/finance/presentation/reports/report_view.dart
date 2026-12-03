@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:printing/printing.dart';
 
+import '../../../../core/auth/clinic_scope.dart';
 import '../../../../core/charts/chart_text.dart';
 import '../../../../core/export/xlsx_export.dart';
 import '../../../../core/pdf/pdf_brand.dart';
@@ -18,12 +19,15 @@ import '../../../audit/data/audit_repository.dart';
 import '../../../auth/application/auth_controller.dart';
 import '../../application/finance_providers.dart' show refreshFinance;
 import '../../data/finance_load.dart' show FinanceUnavailable;
+import '../../data/service_kpi_load.dart';
+import '../../domain/service_contribution.dart' show ServiceKpiSources;
 import '../../domain/finance_ledger.dart'
     show FinanceLedger, LedgerCompleteness;
 import '../../reports/report_context.dart';
 import '../../reports/report_definitions.dart';
 import '../../reports/report_engine.dart';
 import '../../reports/report_export.dart';
+import '../../reports/report_service_kpi.dart' show kReportServiceKpi;
 import '../../reports/report_visuals.dart';
 import '../finance_states.dart';
 import '../operations_sheet.dart';
@@ -35,7 +39,15 @@ import 'report_visual_view.dart';
 /// Прошлый период ([ReportContext.previous]) — уже загруженный для
 /// сравнения `previousLedgerProvider`: новых чтений Firestore нет. Его
 /// читают графики «Доходов» и «Расходов» и колонки изменения отчёта 10.
-ReportContext reportContextOf(FinanceView v, {AuditPage? audit}) {
+///
+/// [serviceKpi] — нормы, цены и ставки отчёта 15; они ТЕКУЩИЕ и одни для
+/// обоих периодов, поэтому кладутся и в контекст прошлого периода (по нему
+/// считается «Δ вклада»).
+ReportContext reportContextOf(
+  FinanceView v, {
+  AuditPage? audit,
+  ServiceKpiSources? serviceKpi,
+}) {
   final load = v.load;
   final clinicLabel = load.isMultiClinic
       ? 'Все клиники (${load.clinics.length})'
@@ -56,6 +68,7 @@ ReportContext reportContextOf(FinanceView v, {AuditPage? audit}) {
         multiClinic: load.isMultiClinic,
         cashOnHandApplies: false,
         kkm: v.kkm,
+        serviceKpi: serviceKpi,
       ),
     );
   } else if (p.isLoading) {
@@ -84,8 +97,16 @@ ReportContext reportContextOf(FinanceView v, {AuditPage? audit}) {
     audit: audit,
     kkm: v.kkm,
     previous: previous,
+    serviceKpi: serviceKpi,
   );
 }
+
+/// Ключ ленивой загрузки отчёта 15 для вкладки [v]: клиника сессии и режим
+/// «все клиники» (в нём нормы и ставки не читаются).
+ServiceKpiQuery serviceKpiQueryOf(FinanceView v) => ServiceKpiQuery(
+  clinicId: ClinicScope.current ?? '',
+  allClinics: v.load.isMultiClinic,
+);
 
 /// Формат выгрузки отчёта.
 enum ReportExportKind { excel, pdf, print }
@@ -156,6 +177,8 @@ class _ReportViewState extends ConsumerState<ReportView> {
   // и после того, как прошлый период пришёл.
   Object? _memoPrevious;
   ReportPreviousState? _memoPreviousState;
+  // Нормы, цены и ставки отчёта 15: пришли — отчёт строится заново.
+  Object? _memoKpi;
 
   // Отчёт прошлого периода — тем же определением с теми же фильтрами; только
   // для отчётов, чей график сравнивает с прошлым.
@@ -191,6 +214,7 @@ class _ReportViewState extends ConsumerState<ReportView> {
         identical(_memoAudit, ctx.audit) &&
         identical(_memoPrevious, prevLedger) &&
         _memoPreviousState == ctx.previous.state &&
+        identical(_memoKpi, ctx.serviceKpi) &&
         _memoKey == key) {
       return cached;
     }
@@ -199,6 +223,7 @@ class _ReportViewState extends ConsumerState<ReportView> {
     _memoAudit = ctx.audit;
     _memoPrevious = prevLedger;
     _memoPreviousState = ctx.previous.state;
+    _memoKpi = ctx.serviceKpi;
     _memoKey = key;
     _memoData = data;
     return data;
@@ -281,9 +306,36 @@ class _ReportViewState extends ConsumerState<ReportView> {
       // нужен, а чтение журнала — это до полутора тысяч документов.
       audit = ref.watch(auditForPeriodProvider(v.current.range));
     }
+    AsyncValue<ServiceKpiSources>? kpi;
+    if (def.id == kReportServiceKpi.id) {
+      // Нормы, цены склада и ставки — только когда открыт отчёт 15 (как
+      // журнал у «Аудита»): остальным отчётам они не нужны, а партии склада
+      // и профили сотрудников — коллекции без даты.
+      kpi = ref.watch(serviceKpiSourcesProvider(serviceKpiQueryOf(v)));
+    }
     return LayoutBuilder(
       builder: (context, box) {
         final wide = box.maxWidth >= kReportTableBreakpoint;
+        if (kpi != null && kpi.valueOrNull == null) {
+          final k = kpi;
+          return ListView(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+            children: [
+              _Header(def: def, onBack: widget.onBack, actions: null),
+              const SizedBox(height: 12),
+              if (k.hasError && !k.isLoading)
+                FinanceSectionError(
+                  error: k.error!,
+                  title: 'Нормы расхода, цены и ставки',
+                  onRetry: () => ref.invalidate(
+                    serviceKpiSourcesProvider(serviceKpiQueryOf(v)),
+                  ),
+                )
+              else
+                const FinanceSkeleton(tiles: 4, chart: false, rows: 6),
+            ],
+          );
+        }
         if (audit != null && audit.valueOrNull == null) {
           final a = audit;
           return ListView(
@@ -303,7 +355,11 @@ class _ReportViewState extends ConsumerState<ReportView> {
             ],
           );
         }
-        final ctx = reportContextOf(v, audit: audit?.valueOrNull);
+        final ctx = reportContextOf(
+          v,
+          audit: audit?.valueOrNull,
+          serviceKpi: kpi?.valueOrNull,
+        );
         final filters = def.filtersOf(ctx);
         final values = effectiveFilterValues(filters, _state.filters);
         final data = _dataOf(ctx, values);
@@ -1274,22 +1330,9 @@ class _FigureChip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final v = figure.value;
-    // Счёт по неполным данным — «не менее» у самого числа, а не только в
-    // подсказке.
-    final low = v != null && figure.partial ? 'не менее ' : '';
-    final text = v == null
-        ? 'не посчитано'
-        : low +
-              switch (figure.type) {
-                ReportValueType.money => reportMoney(
-                  v,
-                  currency: true,
-                  signed: figure.signed,
-                ),
-                ReportValueType.percent => '${reportNumber(v)} %',
-                _ => reportNumber(v),
-              };
+    // Счёт по неполным данным — «не менее», верхняя граница — «не более»
+    // у самого числа, а не только в подсказке.
+    final text = reportFigureText(figure);
     return Tooltip(
       message: figure.hint ?? '',
       child: Container(
@@ -1311,7 +1354,7 @@ class _FigureChip extends StatelessWidget {
               style: TextStyle(
                 fontSize: 14.5,
                 fontWeight: FontWeight.w800,
-                color: v == null ? context.fc.muted : context.fc.ink,
+                color: figure.value == null ? context.fc.muted : context.fc.ink,
                 fontFeatures: const [FontFeature.tabularFigures()],
               ),
             ),

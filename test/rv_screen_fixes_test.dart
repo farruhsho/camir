@@ -445,7 +445,7 @@ void main() {
       );
     });
 
-    test('у каждого из 14 отчётов есть сводка карточки', () {
+    test('у каждого из 15 отчётов есть сводка карточки', () {
       for (final id in <String>[
         'income',
         'expenses',
@@ -461,6 +461,7 @@ void main() {
         'cashiers',
         'registry',
         'audit',
+        'service_kpi',
       ]) {
         expect(reportCardSummaryFor(id), isNotNull, reason: id);
       }

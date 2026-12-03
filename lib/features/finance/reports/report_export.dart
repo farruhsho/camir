@@ -98,26 +98,33 @@ String exportMarks(ReportRow r) {
 
 bool _hasMarks(ReportTable t) =>
     t.rows.any((r) => r.voided || r.marks.isNotEmpty) ||
-    t.totals.partial.isNotEmpty;
+    t.totals.partial.isNotEmpty ||
+    t.totals.upper.isNotEmpty;
 
+/// Оговорка строки итога: какие суммы — границы. В Excel итог лежит числом
+/// (его складывают дальше), поэтому «не менее» / «не более» стоит в колонке
+/// «Пометки» той же строки; без неё «не более» вклада терялось бы в файле.
 String _partialNote(ReportTotals t, List<ReportColumn> cols) {
-  final names = <String>[
+  final low = <String>[
     for (final c in cols)
       if (c.summable && t.isPartial(c.key)) c.label,
   ];
-  if (names.isEmpty) return '';
-  return 'не менее: есть строки без суммы (${names.join(', ')})';
+  final high = <String>[
+    for (final c in cols)
+      if (c.summable && t.isUpper(c.key)) c.label,
+  ];
+  return <String>[
+    if (low.isNotEmpty) 'не менее: есть строки без суммы (${low.join(', ')})',
+    if (high.isNotEmpty)
+      'не более: у части строк известна только верхняя граница '
+          '(${high.join(', ')})',
+  ].join('; ');
 }
 
-String _figureText(ReportFigure f) {
-  final v = f.value;
-  if (v == null) return '—';
-  return switch (f.type) {
-    ReportValueType.money => reportMoney(v, currency: true, signed: f.signed),
-    ReportValueType.percent => '${reportNumber(v)} %',
-    _ => reportNumber(v),
-  };
-}
+/// Цифра шапки выгрузки — с оговоркой у самого числа ([reportFigureText]);
+/// не посчитано — «—».
+String _figureText(ReportFigure f) =>
+    f.value == null ? '—' : reportFigureText(f);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Excel

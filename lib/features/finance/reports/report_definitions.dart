@@ -12,8 +12,10 @@ import '../domain/ledger_operation.dart';
 import 'report_context.dart';
 import 'report_engine.dart';
 import 'report_service_change.dart';
+import 'report_service_kpi.dart';
 
-/// Четырнадцать бухгалтерских отчётов (PLAN.md §5).
+/// Пятнадцать бухгалтерских отчётов (PLAN.md §5; 15-й — «Прибыльность
+/// услуг», ТЗ «KPI по услугам»).
 ///
 /// Каждый отчёт — функция над [ReportContext]: строки берутся из операций и
 /// разрезов [FinanceLedger], а не из своих формул. Расшифровка строки —
@@ -37,6 +39,8 @@ class ReportDefinition {
     required this.build,
     this.permission,
     this.module,
+    this.deniedReason,
+    this.moduleOffReason,
   });
 
   /// Устойчивый код: 'income', 'cashbook', 'audit'.
@@ -67,6 +71,18 @@ class ReportDefinition {
 
   /// Модуль клиники, без которого отчёт не показывается и не запрашивается.
   final String? module;
+
+  /// Почему отчёт скрыт без [permission] — словами для списка отчётов
+  /// («нет права на журнал изменений»). `null` — общая фраза с кодом права.
+  ///
+  /// ЗАЧЕМ ПОЛЕ. Причина была зашита в списке одна на всех: «нет права на
+  /// журнал изменений» и «выключен модуль журнала» — для ЛЮБОГО скрытого
+  /// отчёта. Пока скрываться мог только «Аудит действий», это было правдой;
+  /// любой следующий отчёт с правом или модулем получил бы чужую причину.
+  final String? deniedReason;
+
+  /// Почему отчёт скрыт без [module]; `null` — общая фраза.
+  final String? moduleOffReason;
 
   String get fullTitle => '$number. $title';
 }
@@ -3506,6 +3522,14 @@ final ReportDefinition kReportServices = ReportDefinition(
 /// формулы «что было раньше» нет, и строки сравниваются по id (service_id).
 /// Строится, только когда изменение можно посчитать: при неполных данных
 /// любой стороны оно «—», и прошлый отчёт был бы лишней работой.
+/// Разрез «по услугам» отчёта 10 БЕЗ колонок изменения — основа отчёта 15
+/// «Прибыльность услуг»: та же чистая выручка, то же количество, те же
+/// строки-остатки и те же правила неполных данных. Своей формулы выручки у
+/// отчёта 15 нет — поэтому его «Чистая выручка» не может разойтись с «За
+/// вычетом возвратов» отчёта 10.
+ReportData buildServicesSlice(ReportContext ctx, Map<String, String?> f) =>
+    _buildSlice(ctx, f, group: LedgerGroup.service);
+
 ReportData _buildServices(ReportContext ctx, Map<String, String?> f) {
   final data = _buildSlice(ctx, f, group: LedgerGroup.service);
   final prev = ctx.previous.ctx;
@@ -4462,6 +4486,8 @@ final ReportDefinition kReportAudit = ReportDefinition(
   sections: const <String>{},
   permission: 'audit.read',
   module: kModAudit,
+  deniedReason: 'нет права на журнал изменений',
+  moduleOffReason: 'у клиники выключен модуль журнала',
   filtersOf: (ctx) {
     final entries = <AuditEntry>[
       for (final e in ctx.audit?.entries ?? const <AuditEntry>[])
@@ -4582,7 +4608,8 @@ ReportData _buildAudit(ReportContext ctx, Map<String, String?> f) {
 // Реестр отчётов
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Все 14 отчётов в порядке PLAN.md §5.
+/// Все 15 отчётов в порядке PLAN.md §5; 15-й — «Прибыльность услуг» (ТЗ
+/// «KPI по услугам», этап 2).
 final List<ReportDefinition> kFinanceReports = <ReportDefinition>[
   kReportIncome,
   kReportExpenses,
@@ -4598,6 +4625,7 @@ final List<ReportDefinition> kFinanceReports = <ReportDefinition>[
   kReportCashiers,
   kReportRegistry,
   kReportAudit,
+  kReportServiceKpi,
 ];
 
 ReportDefinition? reportById(String id) {
