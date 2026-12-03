@@ -127,6 +127,8 @@ class ClinicsScreen extends ConsumerWidget {
                                 _editModules(context, ref, r.clinic),
                             onEditPaid: () =>
                                 _editPaidUntil(context, ref, r.clinic),
+                            onEditReceptionPayment: () =>
+                                _editReceptionPayment(context, ref, r.clinic),
                             onEdit: () => _editClinic(context, ref, r.clinic),
                           ),
                       ],
@@ -241,6 +243,27 @@ class ClinicsScreen extends ConsumerWidget {
     }
   }
 
+  /// «Оплата в Регистратуре» — проводит ли Регистратура оплату сразу при
+  /// регистрации платного приёма или приём ждёт оплаты (через кассу).
+  Future<void> _editReceptionPayment(
+    BuildContext context,
+    WidgetRef ref,
+    Clinic c,
+  ) async {
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (_) => _ReceptionPaymentDialog(clinic: c),
+    );
+    if (saved == true && context.mounted) {
+      _refreshAfterChange(ref, c);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Оплата в Регистратуре клиники «${c.name}» сохранена.'),
+        ),
+      );
+    }
+  }
+
   /// Перечитать реестр, а если правили СВОЮ клинику — и её документ: по нему
   /// сайдбар строит меню, а оболочка — баннер оплаты.
   void _refreshAfterChange(WidgetRef ref, Clinic c) {
@@ -321,6 +344,7 @@ class _ClinicTile extends StatelessWidget {
     required this.onAddAdmin,
     required this.onEditModules,
     required this.onEditPaid,
+    required this.onEditReceptionPayment,
     required this.onEdit,
     required this.onViewStaff,
     this.staffCount,
@@ -338,6 +362,7 @@ class _ClinicTile extends StatelessWidget {
   final VoidCallback onAddAdmin;
   final VoidCallback onEditModules;
   final VoidCallback onEditPaid;
+  final VoidCallback onEditReceptionPayment;
   final VoidCallback onEdit;
   final VoidCallback onViewStaff;
 
@@ -406,6 +431,14 @@ class _ClinicTile extends StatelessWidget {
                         Pill(label: 'Оплачено по ${_dmy(lastPaid)}'),
                       if (staffCount != null)
                         Pill(label: 'Сотрудников: $staffCount'),
+                      // Текущий режим виден на карточке: владелец не должен
+                      // открывать диалог, чтобы узнать, принимает ли
+                      // Регистратура клиники деньги сама.
+                      Pill(
+                        label:
+                            'Регистратура: оплата '
+                            '${receptionPaymentLabel(clinic.receptionPayment)}',
+                      ),
                     ],
                   ),
                 ],
@@ -418,6 +451,7 @@ class _ClinicTile extends StatelessWidget {
                 if (v == 'admin') onAddAdmin();
                 if (v == 'modules') onEditModules();
                 if (v == 'paid') onEditPaid();
+                if (v == 'reception_payment') onEditReceptionPayment();
                 if (v == 'edit') onEdit();
                 if (v == 'active') onToggleActive();
               },
@@ -429,6 +463,10 @@ class _ClinicTile extends StatelessWidget {
                 ),
                 const PopupMenuItem(value: 'modules', child: Text('Модули')),
                 const PopupMenuItem(value: 'paid', child: Text('Оплата')),
+                const PopupMenuItem(
+                  value: 'reception_payment',
+                  child: Text('Оплата в Регистратуре'),
+                ),
                 const PopupMenuItem(
                   value: 'edit',
                   child: Text('Переименовать / сменить тип'),
@@ -665,6 +703,10 @@ void _showClinicDetail(
       DetailRow('Специальность', c.subtitle),
       DetailRow('Доступ', _accessBadge(access).label, strong: true),
       DetailRow('Оплачено по', _paidLabel(c)),
+      DetailRow(
+        'Оплата в Регистратуре',
+        receptionPaymentLabel(c.receptionPayment),
+      ),
       DetailRow('Сотрудников', staffCount?.toString() ?? ''),
       DetailRow.section('Модули'),
       // По РАБОТАЮЩИМ модулям: «Долги» без «Кассы» в списке «Включены»
@@ -1435,6 +1477,129 @@ class _EditClinicDialogState extends ConsumerState<_EditClinicDialog> {
                 ),
               ],
             ),
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _saving ? null : () => Navigator.pop(context),
+          child: const Text('Отмена'),
+        ),
+        FilledButton(
+          onPressed: _saving ? null : _save,
+          child: _saving
+              ? const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Text('Сохранить'),
+        ),
+      ],
+    );
+  }
+}
+
+/// «Оплата в Регистратуре» клиники — два режима с объяснением.
+///
+/// Решение владельца платформы, а не настройка рабочего места: от него
+/// зависит, принимает ли Регистратура деньги сама. Поэтому живёт в
+/// документе клиники (`reception_payment`), а правила дают писать его только
+/// владельцу платформы.
+class _ReceptionPaymentDialog extends ConsumerStatefulWidget {
+  const _ReceptionPaymentDialog({required this.clinic});
+
+  final Clinic clinic;
+
+  @override
+  ConsumerState<_ReceptionPaymentDialog> createState() =>
+      _ReceptionPaymentDialogState();
+}
+
+class _ReceptionPaymentDialogState
+    extends ConsumerState<_ReceptionPaymentDialog> {
+  late String _mode = widget.clinic.receptionPayment;
+  bool _saving = false;
+
+  Future<void> _save() async {
+    setState(() => _saving = true);
+    try {
+      await ref
+          .read(clinicsRepositoryProvider)
+          .setReceptionPayment(
+            widget.clinic.id,
+            _mode == kReceptionPayAtRegistration,
+          );
+      if (mounted) Navigator.pop(context, true);
+    } catch (e) {
+      if (mounted) {
+        setState(() => _saving = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(friendlyError(e)),
+            backgroundColor: AppColors.red,
+          ),
+        );
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final hasCash = widget.clinic.has(kModPayments);
+    return AlertDialog(
+      title: const Text('Оплата в Регистратуре'),
+      content: SizedBox(
+        width: 440,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                widget.clinic.name,
+                style: const TextStyle(fontSize: 12.5, color: AppColors.sub),
+              ),
+              const SizedBox(height: 8),
+              RadioGroup<String>(
+                groupValue: _mode,
+                onChanged: (v) {
+                  if (_saving || v == null) return;
+                  setState(() => _mode = v);
+                },
+                child: const Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    RadioListTile<String>(
+                      value: kReceptionPayAtRegistration,
+                      contentPadding: EdgeInsets.zero,
+                      title: Text('При регистрации'),
+                      subtitle: Text(
+                        'Приём записывается и оплата проводится сразу, без '
+                        'отдельного подтверждения.',
+                      ),
+                    ),
+                    RadioListTile<String>(
+                      value: kReceptionPayCashier,
+                      contentPadding: EdgeInsets.zero,
+                      title: Text('Через кассу'),
+                      subtitle: Text('Приём ждёт оплаты в очереди.'),
+                    ),
+                  ],
+                ),
+              ),
+              if (!hasCash) ...[
+                const SizedBox(height: 6),
+                // Без «Кассы» денег в программе нет вовсе: режим сохранится,
+                // но заработает, только когда модуль включат.
+                const Text(
+                  'У клиники выключен модуль «Касса»: оплата в программе не '
+                  'принимается, и режим начнёт действовать после его '
+                  'включения.',
+                  style: TextStyle(fontSize: 12, color: AppColors.amber),
+                ),
+              ],
+            ],
           ),
         ),
       ),

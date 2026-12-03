@@ -161,62 +161,81 @@ class _MaterialsDialogState extends ConsumerState<_MaterialsDialog> {
     ),
   );
 
-  Widget _summary(ServiceCost cost) => Column(
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    children: [
-      Row(
-        children: [
-          const Expanded(
-            child: Text(
-              'Себестоимость по нормам',
-              style: TextStyle(fontWeight: FontWeight.w700),
+  Widget _summary(ServiceCost cost) {
+    final price = widget.service.price;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            const Expanded(
+              child: Text(
+                'Себестоимость по нормам',
+                style: TextStyle(fontWeight: FontWeight.w700),
+              ),
             ),
-          ),
-          Text(
-            formatMoney(cost.knownCost.toString()),
-            style: const TextStyle(fontWeight: FontWeight.w800),
-          ),
-        ],
-      ),
-      const SizedBox(height: 4),
-      Row(
-        children: [
-          const Expanded(
-            child: Text('Цена услуги', style: TextStyle(color: AppColors.sub)),
-          ),
-          Text(formatMoney(widget.service.price.toString())),
-        ],
-      ),
-      const SizedBox(height: 4),
-      Row(
-        children: [
-          const Expanded(
-            child: Text(
-              'Маржа на одном оказании',
-              style: TextStyle(color: AppColors.sub),
+            Text(
+              formatMoney(cost.knownCost.toString()),
+              style: const TextStyle(fontWeight: FontWeight.w800),
             ),
-          ),
-          Text(
-            formatMoney((widget.service.price - cost.knownCost).toString()),
-            style: TextStyle(
-              fontWeight: FontWeight.w700,
-              color: widget.service.price < cost.knownCost
-                  ? AppColors.red
-                  : AppColors.green,
-            ),
-          ),
-        ],
-      ),
-      if (!cost.complete) ...[
-        const SizedBox(height: 8),
-        Text(
-          'У ${cost.unpricedLines} позиций нет цены — себестоимость посчитана '
-          'НЕ полностью и на деле выше. Оприходуйте партии с ценой.',
-          style: const TextStyle(fontSize: 11.5, color: AppColors.amber),
+          ],
         ),
+        const SizedBox(height: 4),
+        Row(
+          children: [
+            const Expanded(
+              child: Text(
+                'Цена услуги',
+                style: TextStyle(color: AppColors.sub),
+              ),
+            ),
+            // Цены нет — так и пишем, а маржу не считаем: «цена 0 → маржа
+            // минус себестоимость» выглядела бы убытком услуги, которого нет.
+            Text(
+              price == null
+                  ? kServiceNoPriceLabel
+                  : formatMoney(price.toString()),
+              style: price == null
+                  ? const TextStyle(color: AppColors.amber)
+                  : null,
+            ),
+          ],
+        ),
+        const SizedBox(height: 4),
+        Row(
+          children: [
+            const Expanded(
+              child: Text(
+                'Маржа на одном оказании',
+                style: TextStyle(color: AppColors.sub),
+              ),
+            ),
+            Text(
+              price == null
+                  ? '—'
+                  : formatMoney((price - cost.knownCost).toString()),
+              style: TextStyle(
+                fontWeight: FontWeight.w700,
+                color: price == null
+                    ? AppColors.sub
+                    : price < cost.knownCost
+                    ? AppColors.red
+                    : AppColors.green,
+              ),
+            ),
+          ],
+        ),
+        if (!cost.complete) ...[
+          const SizedBox(height: 8),
+          Text(
+            'У ${cost.unpricedLines} позиций нет цены — себестоимость посчитана '
+            'НЕ полностью и на деле выше. Оприходуйте партии с ценой.',
+            style: const TextStyle(fontSize: 11.5, color: AppColors.amber),
+          ),
+        ],
       ],
-    ],
-  );
+    );
+  }
 
   Future<void> _add() async {
     final products =

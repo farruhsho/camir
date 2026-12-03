@@ -52,7 +52,6 @@ import 'cash_shift_line_card.dart';
 import 'cash_shift_screen.dart';
 import 'cash_ui_logic.dart';
 import 'payment_receipt_dialog.dart';
-import 'price_list_screen.dart';
 import 'receipt_print.dart';
 import 'receipt_settings_dialog.dart';
 
@@ -220,15 +219,14 @@ class PaymentsScreen extends ConsumerWidget {
       appBar: AppBar(
         title: const Text('Касса'),
         actions: [
+          // Прайс живёт на экране «Направления и услуги» ('/directions'):
+          // услуга принадлежит направлению, и править цену в отрыве от него
+          // значило бы снова завести прайс, которого Регистратура не видит.
           if (canManageServices)
             IconButton(
               tooltip: 'Прайс-лист',
               icon: const Icon(Icons.sell_outlined, size: 20),
-              onPressed: () => Navigator.of(context).push(
-                MaterialPageRoute<void>(
-                  builder: (_) => const PriceListScreen(),
-                ),
-              ),
+              onPressed: () => context.push('/directions'),
             ),
           if (canKkm)
             IconButton(
@@ -2214,11 +2212,13 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
     if (!mounted || chosen == null || chosen.isEmpty) return;
     setState(() {
       // service_id обязателен для позиции ИЗ ПРАЙСА: по нему считается выручка
-      // по услугам, и он переживает переименование позиции.
+      // по услугам, и он переживает переименование позиции. Услуга без цены
+      // в окне не отмечается; проверка здесь — чтобы «цены нет» не стало
+      // строкой чека на 0 сом, если окно когда-нибудь её пропустит.
       for (final c in chosen) {
-        _items.add(
-          PaymentItem(serviceId: c.id, service: c.name, price: c.price),
-        );
+        final price = c.price;
+        if (price == null) continue;
+        _items.add(PaymentItem(serviceId: c.id, service: c.name, price: price));
       }
       _syncDefaultSplit();
     });
@@ -3195,6 +3195,9 @@ class _ServicePickerDialogState extends ConsumerState<_ServicePickerDialog> {
   bool _isPicked(ServiceItem s) => _picked.any((x) => x.id == s.id);
 
   void _toggle(ServiceItem s) => setState(() {
+    // Цены нет — продать нельзя: раньше она читалась как 0, и строка чека
+    // уходила бесплатной.
+    if (!s.hasPrice) return;
     if (_isPicked(s)) {
       _picked.removeWhere((x) => x.id == s.id);
     } else {
@@ -3232,7 +3235,7 @@ class _ServicePickerDialogState extends ConsumerState<_ServicePickerDialog> {
       return;
     }
     final found = _filter(all);
-    if (found.length == 1) {
+    if (found.length == 1 && found.first.hasPrice) {
       setState(() {
         if (!_isPicked(found.first)) _picked.add(found.first);
         _q.clear();
@@ -3255,7 +3258,8 @@ class _ServicePickerDialogState extends ConsumerState<_ServicePickerDialog> {
             if (all.isEmpty) {
               return const Center(
                 child: Text(
-                  'Прайс-лист пуст. Добавьте услуги в «Прайс-лист».',
+                  'Прайс-лист пуст. Услуги заводят в разделе '
+                  '«Направления и услуги».',
                   textAlign: TextAlign.center,
                   style: TextStyle(color: AppColors.sub),
                 ),
@@ -3308,9 +3312,13 @@ class _ServicePickerDialogState extends ConsumerState<_ServicePickerDialog> {
                           itemBuilder: (_, i) {
                             final s = items[i];
                             final picked = _isPicked(s);
+                            final price = s.price;
                             return ListTile(
                               dense: true,
                               selected: picked,
+                              // Без цены — видна, но не выбирается: «цены
+                              // нет» не «бесплатно».
+                              enabled: price != null,
                               leading: Icon(
                                 picked
                                     ? Icons.check_box
@@ -3321,12 +3329,20 @@ class _ServicePickerDialogState extends ConsumerState<_ServicePickerDialog> {
                               subtitle: s.category != null
                                   ? Text(s.category!)
                                   : null,
-                              trailing: Text(
-                                _som(s.price),
-                                style: const TextStyle(
-                                  fontWeight: FontWeight.w700,
-                                ),
-                              ),
+                              trailing: price == null
+                                  ? const Text(
+                                      kServiceNoPriceLabel,
+                                      style: TextStyle(
+                                        fontWeight: FontWeight.w700,
+                                        color: AppColors.amber,
+                                      ),
+                                    )
+                                  : Text(
+                                      _som(price),
+                                      style: const TextStyle(
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
                               onTap: () => _toggle(s),
                             );
                           },

@@ -1,6 +1,9 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 
-/// Направления пациента при регистрации (куда его дальше отправить).
+// С префиксом: у карты есть свой геттер `referralLabel`, и без префикса вызов
+// общей функции внутри класса разрешился бы в него.
+import '../../referrals/domain/referral_kind.dart' as referrals;
+
 /// Пол пациента (значения поля `sex` в Firestore).
 ///
 /// Нужен НЕ для анкеты: почти все лабораторные референсы (гемоглобин,
@@ -50,16 +53,22 @@ const Map<String, String> kRhLabels = <String, String>{
 /// Персональный номер гражданина КР — ровно 14 цифр.
 const int kPinLength = 14;
 
+/// Ключи направлений, которые были в коде до справочника клиники
+/// (`referral_kinds`, lib/features/referrals). Остаются ради истории: ими
+/// подписаны старые карты и приёмы, и по ним ищется раздел после оплаты.
+/// [kReferralAnalyses] СНЯТ (решение владельца) — выбрать его нельзя, но
+/// старая запись по-прежнему показывает «Анализы».
 const String kReferralFibroscan = 'fibroscan';
 const String kReferralAnalyses = 'analyses';
 const String kReferralConsult = 'consultation';
 
-/// Значение направления → русская подпись (выпадашка регистратуры и карточка).
-const Map<String, String> kReferralLabels = <String, String>{
-  kReferralFibroscan: 'Фиброскан',
-  kReferralAnalyses: 'Анализы',
-  kReferralConsult: 'Консультация',
-};
+/// Подписи направлений ПРЕЖНИХ версий — только для истории.
+///
+/// НЕ список выбора: раньше Регистратура и карта строили выпадашку прямо из
+/// этой карты, и «Анализы» нельзя было убрать без выпуска программы. Список
+/// выбора — справочник клиники (`activeReferralKindsProvider`), подпись —
+/// [Patient.referralLabel] / `referralLabel()` из referral_kind.dart.
+const Map<String, String> kReferralLabels = referrals.kLegacyReferralLabels;
 
 /// Карточка пациента гематологического центра «Цадмир».
 ///
@@ -179,7 +188,8 @@ class Patient {
   /// Вид болезни (первичное направление гематолога).
   final String? disease;
 
-  /// Направление: [kReferralFibroscan] / [kReferralAnalyses] / [kReferralConsult].
+  /// Ключ направления (`ReferralKind.key`) при ПЕРВОЙ регистрации. Старые
+  /// карты могут нести снятое [kReferralAnalyses].
   final String? referral;
 
   /// Заметка консультации, оставленная при регистрации.
@@ -232,9 +242,18 @@ class Patient {
     return '$a$b'.toUpperCase();
   }
 
-  /// Русская подпись направления (или `null`, если не задано).
+  /// Русская подпись направления (или `null`, если не задано): подписи
+  /// прежних версий и стандартного набора, для неизвестного ключа —
+  /// «Направление «key»» (раньше выводился сам английский слаг).
   String? get referralLabel =>
-      referral == null ? null : (kReferralLabels[referral] ?? referral);
+      referralLabelIn(const <referrals.ReferralKind>[]);
+
+  /// То же, с поиском по справочнику клиники [kinds] (включая скрытые):
+  /// своё направление клиники подписывается её названием.
+  String? referralLabelIn(Iterable<referrals.ReferralKind> kinds) {
+    if (referral == null || referral!.trim().isEmpty) return null;
+    return referrals.referralLabel(referral, kinds);
+  }
 
   /// Русская подпись пола («Не указан» — для карт без поля).
   String get sexLabel => kSexLabels[sex] ?? 'Не указан';

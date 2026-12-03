@@ -37,6 +37,7 @@ import '../features/payroll/presentation/payroll_screen.dart';
 import '../features/reports/presentation/reports_screen.dart';
 import '../features/payments/presentation/payments_screen.dart';
 import '../features/reception/presentation/reception_screen.dart';
+import '../features/referrals/presentation/directions_screen.dart';
 import '../features/splash/splash_screen.dart';
 import '../features/staff/presentation/my_signature_screen.dart';
 import '../features/staff/presentation/staff_screen.dart';
@@ -222,6 +223,15 @@ final routerProvider = Provider<GoRouter>((ref) {
             onExit: confirmLeave,
             path: '/fibroscan-refs',
             builder: (_, _) => const FibroscanRefsScreen(),
+          ),
+          // Направления и услуги (services.manage): справочник направлений
+          // и прайс, разложенный по ним. Раньше прайс открывался только
+          // кнопкой из шапки «Кассы» через Navigator.push — без своего
+          // маршрута, и клиника без «Кассы» до него не добиралась.
+          GoRoute(
+            onExit: confirmLeave,
+            path: '/directions',
+            builder: (_, _) => const DirectionsScreen(),
           ),
         ],
       ),

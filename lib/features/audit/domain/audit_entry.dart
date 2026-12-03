@@ -61,6 +61,9 @@ const Map<String, String> kAuditModuleLabels = <String, String>{
   'inventory': 'Склад',
   'payments': 'Касса',
   'services': 'Прайс-лист',
+  // Справочник направлений клиники (lib/features/referrals): добавление,
+  // переименование, скрытие и порядок.
+  'referrals': 'Направления',
   'staff': 'Сотрудники',
   'catalog': 'Справочники',
   // Пишется из ClinicsRepository — без ключа в журнале выводилось «clinics».

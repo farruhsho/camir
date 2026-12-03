@@ -43,6 +43,9 @@ import '../../therapy/data/courses_repository.dart';
 import '../application/search_index_healer.dart';
 import '../domain/cohort.dart';
 import '../../icd/domain/icd_code.dart';
+import '../../reception/domain/reception_referrals.dart';
+import '../../referrals/data/referral_kinds_repository.dart';
+import '../../referrals/domain/referral_kind.dart';
 import '../data/patients_repository.dart';
 import '../domain/patient.dart';
 import 'birth_date_field.dart';
@@ -353,6 +356,12 @@ class _PatientsScreenState extends ConsumerState<PatientsScreen> {
   @override
   Widget build(BuildContext context) {
     final patients = ref.watch(patientsListProvider);
+    // Подпись направления в строке списка — по справочнику клиники: своё
+    // направление клиники («Свои услуги», переименованное) иначе
+    // подписалось бы стандартным именем или «Направление «key»».
+    _referralKinds =
+        ref.watch(allReferralKindsProvider).valueOrNull?.kinds ??
+        const <ReferralKind>[];
     // Не мигаем полноэкранным спиннером на каждый символ поиска: пока грузится
     // новый запрос, продолжаем показывать ранее загруженный список. Спиннер —
     // только на самую первую загрузку (когда прошлых данных ещё нет). Ошибки
@@ -898,8 +907,12 @@ class _PatientsScreenState extends ConsumerState<PatientsScreen> {
     );
   }
 
+  /// Справочник направлений для подписей строк (обновляется в [build]).
+  List<ReferralKind> _referralKinds = const <ReferralKind>[];
+
   Widget _patientTile(Patient p) {
     final age = p.age;
+    final referral = p.referralLabelIn(_referralKinds);
     final line = <String>[
       '№ ${p.mrn}',
       if (p.birthDisplay.isNotEmpty)
@@ -934,10 +947,10 @@ class _PatientsScreenState extends ConsumerState<PatientsScreen> {
               ],
             ),
           ),
-          if (p.referralLabel != null) ...[
+          if (referral != null) ...[
             const SizedBox(width: 8),
             Pill(
-              label: p.referralLabel!,
+              label: referral,
               color: AppColors.tealDark,
               bg: AppColors.tealBg,
             ),
@@ -1025,6 +1038,10 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
   Widget build(BuildContext context) {
     final user = ref.watch(authControllerProvider).user;
     final canEdit = user?.can('patients.update') ?? false;
+    // Для подписи направления в шапке карты (см. [_header]).
+    _referralKinds =
+        ref.watch(allReferralKindsProvider).valueOrNull?.kinds ??
+        const <ReferralKind>[];
     // Запись идёт через Регистратуру — нужны и право, и её модуль.
     final canBook =
         (user?.can('visits.create') ?? false) &&
@@ -1278,8 +1295,12 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
     ref.invalidate(patientEncountersProvider(_patient.id));
   }
 
+  /// Справочник направлений для подписи в шапке (обновляется в [build]).
+  List<ReferralKind> _referralKinds = const <ReferralKind>[];
+
   Widget _header() {
     final age = _patient.age;
+    final referral = _patient.referralLabelIn(_referralKinds);
     final chips = <Widget>[
       _infoChip(Icons.badge_outlined, '№ карты ${_patient.mrn}'),
       if (_patient.birthDisplay.isNotEmpty)
@@ -1304,8 +1325,7 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
         _infoChip(Icons.mail_outline, _patient.email!),
       if (_patient.phone != null)
         _infoChip(Icons.phone_outlined, _patient.phone!),
-      if (_patient.referralLabel != null)
-        _infoChip(Icons.alt_route_outlined, _patient.referralLabel!),
+      if (referral != null) _infoChip(Icons.alt_route_outlined, referral),
       if (_patient.registeredAt != null)
         _infoChip(
           Icons.event_available_outlined,
@@ -1864,21 +1884,98 @@ class _EmptyRow extends StatelessWidget {
   }
 }
 
-/// Пункты «Направления» в форме карты.
+/// Поле «Направление» в форме карты пациента.
 ///
-/// [referralOn] — подключены ли разделы, куда ведут направления (ключ —
-/// направление); направления без своего раздела в карту не входят и
-/// показываются всегда. Пункт выключенного раздела убирается: иначе
-/// регистратор направил бы пациента туда, где исследование не делают. Кроме
-/// значений из [keep] — записанного в карту и выбранного сейчас: первое — это
-/// история, а выпадашка, чьего значения нет среди пунктов, падает.
-List<MapEntry<String, String>> referralChoices({
-  required Map<String, bool> referralOn,
-  required Set<String?> keep,
-}) => <MapEntry<String, String>>[
-  for (final e in kReferralLabels.entries)
-    if ((referralOn[e.key] ?? true) || keep.contains(e.key)) e,
-];
+/// Тот же справочник клиники, что в Регистратуре, и тот же отбор
+/// ([selectableReferralKinds]): раньше карта «направление → модуль» была
+/// продублирована здесь, в одной из копий фильтровался только «Фиброскан», и
+/// клинике без «Лаборатории» форма карты предлагала «Анализы», хотя
+/// регистратура их скрывала.
+///
+/// Поле необязательное. Записанное в карту значение [stored], которое выбрать
+/// заново нельзя («Анализы» сняты, направление скрыто, раздел выключен),
+/// показано как «Анализы (архив)» и остаётся как есть, пока не выберут другое.
+/// Раньше такое поле было ПУСТЫМ на экране, а при сохранении молча
+/// переписывало старое значение: на экране «не указано», в базе «Анализы».
+class PatientReferralField extends ConsumerWidget {
+  const PatientReferralField({
+    super.key,
+    required this.stored,
+    required this.value,
+    required this.onChanged,
+  });
+
+  /// Направление, записанное в карту (до правки).
+  final String? stored;
+
+  /// Выбранное сейчас.
+  final String? value;
+  final ValueChanged<String?> onChanged;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final load = ref.watch(allReferralKindsProvider);
+    if (!load.hasValue) {
+      // Справочник не пришёл — показываем записанное как есть и не даём
+      // менять: выбор из неполного списка выглядел бы как «других нет».
+      final err = load.error;
+      final label = referralLabel(stored, const <ReferralKind>[]);
+      return InputDecorator(
+        decoration: InputDecoration(
+          labelText: 'Направление',
+          helperText: err == null ? 'Список направлений загружается…' : null,
+          errorText: err == null
+              ? null
+              : 'Список направлений не загрузился — направление останется '
+                    'прежним',
+          errorMaxLines: 2,
+        ),
+        child: Text(
+          label.isEmpty ? 'не указано' : label,
+          style: const TextStyle(color: AppColors.sub),
+        ),
+      );
+    }
+    final all = load.requireValue.kinds;
+    final unverified = referralsUnverified(load.requireValue);
+    final choices = referralChoices(
+      selectable: selectableReferralKinds(
+        all.where((k) => k.active),
+        (m) => ref.watch(moduleOnProvider(m)),
+      ),
+      all: all,
+      keep: <String?>[stored, value],
+    );
+    final current = value?.trim() ?? '';
+    return DropdownButtonFormField<String>(
+      key: const Key('patient-edit-referral'),
+      initialValue: current.isEmpty ? null : current,
+      isExpanded: true,
+      decoration: InputDecoration(
+        labelText: 'Направление',
+        // Как в Регистратуре: стандартный список из пустого кэша — не
+        // список клиники, и это сказано.
+        helperText: unverified ? kReferralsUnverified : null,
+        helperMaxLines: 2,
+        helperStyle: unverified
+            ? const TextStyle(color: AppColors.amber, fontSize: 12)
+            : null,
+      ),
+      items: [
+        for (final c in choices)
+          DropdownMenuItem(
+            value: c.key,
+            child: Text(
+              c.label,
+              overflow: TextOverflow.ellipsis,
+              style: c.retired ? const TextStyle(color: AppColors.sub) : null,
+            ),
+          ),
+      ],
+      onChanged: onChanged,
+    );
+  }
+}
 
 /// Диалог редактирования карты пациента (гейтинг — `patients.update`).
 /// Использует [PatientsRepository.update] и возвращает обновлённого [Patient].
@@ -2027,16 +2124,6 @@ class _PatientEditDialogState extends ConsumerState<_PatientEditDialog> {
 
   @override
   Widget build(BuildContext context) {
-    // Та же карта «направление → модуль», что в форме регистратуры. Раньше
-    // здесь фильтровался только «Фиброскан», и клинике без «Лаборатории»
-    // форма карты предлагала «Анализы», хотя регистратура их скрывает.
-    final referrals = referralChoices(
-      referralOn: <String, bool>{
-        kReferralAnalyses: ref.watch(moduleOnProvider(kModAnalyses)),
-        kReferralFibroscan: ref.watch(moduleOnProvider(kModFibroscan)),
-      },
-      keep: <String?>{widget.patient.referral, _referral},
-    );
     return AlertDialog(
       title: const Text('Редактирование карты'),
       content: SizedBox(
@@ -2292,18 +2379,9 @@ class _PatientEditDialogState extends ConsumerState<_PatientEditDialog> {
                   ),
                 ),
                 const SizedBox(height: 12),
-                DropdownButtonFormField<String>(
-                  // Защита от краша: если у карты направление вне справочника
-                  // (старые/чужие данные), не передаём его как initialValue.
-                  initialValue: referrals.any((e) => e.key == _referral)
-                      ? _referral
-                      : null,
-                  isExpanded: true,
-                  decoration: const InputDecoration(labelText: 'Направление'),
-                  items: [
-                    for (final e in referrals)
-                      DropdownMenuItem(value: e.key, child: Text(e.value)),
-                  ],
+                PatientReferralField(
+                  stored: widget.patient.referral,
+                  value: _referral,
                   onChanged: (v) => setState(() => _referral = v),
                 ),
                 const SizedBox(height: 12),

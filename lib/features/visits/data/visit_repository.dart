@@ -320,6 +320,9 @@ class VisitRepository {
         '${n.day.toString().padLeft(2, '0')}';
   }
 
+  /// [referral] — ключ направления (`ReferralKind.key`), [referralName] — его
+  /// название в этот момент (пишется снимком `referral_name`).
+  ///
   /// Создаёт приём в статусе `awaiting_payment`: атомарно выдаёт `queue_number`
   /// из счётчика `counters/{clinic_id}__queue-{день}` и пишет документ с денорм.
   /// полями пациента и выбранной услугой (`service_name`/`service_price`).
@@ -337,6 +340,7 @@ class VisitRepository {
     required int birthYear,
     String? phone,
     String? referral,
+    String? referralName,
     String? serviceId,
     String? serviceName,
     num? servicePrice,
@@ -382,6 +386,11 @@ class VisitRepository {
           'birth_year': birthYear,
           if (_clean(phone) != null) 'phone': _clean(phone),
           if (_clean(referral) != null) 'referral': _clean(referral),
+          // Снимок названия направления на момент записи — как service_name
+          // и service_price: переименование направления в справочнике не
+          // должно переписывать историю приёмов. Без ключа снимок не пишется.
+          if (_clean(referral) != null && _clean(referralName) != null)
+            'referral_name': _clean(referralName),
           if (_clean(serviceId) != null) 'service_id': _clean(serviceId),
           if (_clean(serviceName) != null) 'service_name': _clean(serviceName),
           'service_price': ?servicePrice,
