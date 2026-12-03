@@ -41,20 +41,25 @@ class ServiceMaterialsRepository {
   CollectionReference<Map<String, dynamic>> get _col =>
       _db.collection('service_materials');
 
+  /// Действующие нормы клиники — БЕЗ архивных: по этому списку считаются
+  /// себестоимость, маржа и автосписание. Архив отсеивается на клиенте, а не
+  /// фильтром запроса: `where('archived', isEqualTo: false)` молча потерял
+  /// бы все нормы, заведённые до появления поля.
   Future<List<ServiceMaterial>> list() async {
     final snap = await _col
         .where('clinic_id', isEqualTo: ClinicScope.current)
         .get();
-    return snap.docs.map(_map).toList()
+    return liveMaterials(snap.docs.map(_map))
       ..sort((a, b) => a.productName.compareTo(b.productName));
   }
 
+  /// Действующие нормы одной услуги (без архивных) — см. [list].
   Future<List<ServiceMaterial>> forService(String serviceId) async {
     final snap = await _col
         .where('clinic_id', isEqualTo: ClinicScope.current)
         .where('service_id', isEqualTo: serviceId)
         .get();
-    return snap.docs.map(_map).toList()
+    return liveMaterials(snap.docs.map(_map))
       ..sort((a, b) => a.productName.compareTo(b.productName));
   }
 
@@ -175,14 +180,33 @@ class ServiceMaterialsRepository {
     _invalidate();
   }
 
-  Future<void> remove(ServiceMaterial m) async {
-    await _col.doc(m.id).delete();
+  /// Убирает норму из состава услуги — в АРХИВ, с причиной.
+  ///
+  /// РАНЬШЕ здесь было `delete()`: норма исчезала без следа, и маржа услуги за
+  /// прошлые периоды молча пересчитывалась по другому составу. Правила теперь
+  /// удаление запрещают (фаза 0 «Ибн Сина»). Архивная норма остаётся в базе,
+  /// но из себестоимости и автосписания выбывает ([liveMaterials]).
+  Future<void> archive(ServiceMaterial m, {required String reason}) async {
+    final why = reason.trim();
+    if (why.isEmpty) {
+      throw const ServiceMaterialException('Укажите, почему норма убрана.');
+    }
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    await _col.doc(m.id).update(<String, dynamic>{
+      'archived': true,
+      'archive_reason': why,
+      'archived_by': uid,
+      'archived_at': FieldValue.serverTimestamp(),
+      'updated_by': uid,
+      'updated_at': FieldValue.serverTimestamp(),
+    });
     await logAudit(
       module: 'service_costing',
       entity: 'service_material',
       entityId: m.id,
-      action: 'delete',
-      summary: 'Удалена норма: ${m.productName}',
+      action: 'archive',
+      summary: 'Норма убрана в архив: ${m.productName} — $why',
+      changes: <String, dynamic>{'archived': true, 'archive_reason': why},
     );
     _invalidate();
   }
@@ -253,18 +277,8 @@ class ServiceMaterialsRepository {
     _ref.invalidate(warehouseStockProvider);
   }
 
-  ServiceMaterial _map(DocumentSnapshot<Map<String, dynamic>> doc) {
-    final d = doc.data() ?? const <String, dynamic>{};
-    return ServiceMaterial(
-      id: doc.id,
-      serviceId: (d['service_id'] as String?) ?? '',
-      productId: (d['product_id'] as String?) ?? '',
-      productName: (d['product_name'] as String?) ?? 'товар',
-      qtyPerService: (d['qty_per_service'] as num?) ?? 0,
-      unit: d['unit'] as String?,
-      note: d['note'] as String?,
-    );
-  }
+  ServiceMaterial _map(DocumentSnapshot<Map<String, dynamic>> doc) =>
+      ServiceMaterial.fromMap(doc.id, doc.data() ?? const <String, dynamic>{});
 }
 
 /// Ошибка справочника норм с готовым русским текстом (`friendlyError` отдаёт

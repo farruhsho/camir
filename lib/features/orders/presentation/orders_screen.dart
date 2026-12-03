@@ -226,7 +226,12 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
         selected: _status == null,
         onSelected: (_) => setState(() => _status = null),
       ),
-      for (final st in <String>[kOrderOrdered, kOrderPaid, kOrderInProgress])
+      for (final st in <String>[
+        kOrderOrdered,
+        kOrderCollected,
+        kOrderPaid,
+        kOrderInProgress,
+      ])
         // Выбранный фильтр остаётся и при нуле. Раньше, разобрав последнюю
         // оплаченную пробирку, лаборант терял чип «Оплачено» — фильтр
         // продолжал действовать невидимо, а экран писал «назначений нет»,
@@ -371,7 +376,9 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
               const SizedBox(height: 10),
               Row(
                 children: [
-                  if (o.canMoveTo(kOrderInProgress))
+                  // Из «назначено» репозиторий сам проходит «материал
+                  // взят»: в работу правила пускают только оттуда.
+                  if (o.canTakeInWork)
                     OutlinedButton.icon(
                       onPressed: busy ? null : () => _takeInWork(o),
                       icon: const Icon(Icons.play_arrow, size: 18),

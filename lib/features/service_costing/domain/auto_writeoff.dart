@@ -55,7 +55,8 @@ WriteOffPlan planWriteOff({
   }
   final lines = <WriteOffLine>[
     for (final m in materials)
-      if (m.serviceId == serviceId)
+      // Архивную норму не списываем: её убрали из состава услуги.
+      if (m.serviceId == serviceId && !m.archived)
         WriteOffLine(
           productId: m.productId,
           productName: m.productName,

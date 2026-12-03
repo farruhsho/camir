@@ -855,6 +855,8 @@ describe('Журнал аудита', () => {
         clinic_id: CLINIC_A,
         created_by: 'cashierA',
         action: 'create',
+        // Серверное время — чтобы отказ был именно из-за чужого автора.
+        created_at: serverTimestamp(),
       }),
     );
   });
@@ -978,15 +980,34 @@ describe('Реквизиты бланка в профиле', () => {
 });
 
 describe('Заказы исследований', () => {
+  // Назначение ссылается на ОПЛАЧЕННЫЙ приём того же пациента: без этого
+  // «материал взят» (collected) не пройдёт в клинике с «Кассой», а без
+  // collected назначение не попадёт в работу (фаза 0 «Ибн Сина»: хранимого
+  // «оплачено» больше нет).
   const order = (status = 'ordered') => ({
     clinic_id: CLINIC_A,
     patient_id: 'p-a',
     patient_name: 'Иванов И.',
+    visit_id: 'v-ord-paid',
     kind: 'analysis',
     analysis_type_name: 'ОАК (панель)',
     status,
     priority: 'routine',
     day: dayKey(),
+  });
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      await setDoc(doc(c.firestore(), 'visits', 'v-ord-paid'), {
+        clinic_id: CLINIC_A, patient_id: 'p-a', patient_name: 'Иванов И.',
+        status: 'paid', payment_id: 'pay-ord-paid', day: dayKey(), queue_number: 1,
+        mrn: '1', created_by: 'regA',
+      });
+      // Платёж приёма: «материал взят» читает и его (возвращённый не годится).
+      await setDoc(doc(c.firestore(), 'payments', 'pay-ord-paid'), {
+        clinic_id: CLINIC_A, visit_id: 'v-ord-paid', status: 'paid', total: 1000,
+      });
+    });
   });
 
   it('назначение создаётся только в статусе ordered', async () => {
@@ -997,6 +1018,10 @@ describe('Заказы исследований', () => {
     // лабораторию — то есть вписать в отчётность работу, которой не было.
     await assertFails(
       setDoc(doc(ctx('regA'), 'orders', 'o-cheat'), order('resulted')),
+    );
+    // И сразу «оплаченным» — тоже нет.
+    await assertFails(
+      setDoc(doc(ctx('regA'), 'orders', 'o-cheat2'), order('paid')),
     );
   });
 
@@ -1010,10 +1035,18 @@ describe('Заказы исследований', () => {
   });
 
   it('маршрут статусов соблюдается', async () => {
-    await assertSucceeds(
+    // «Оплачено» без денег — закрыто: об оплате говорит приём, а не заказ.
+    await assertFails(
       updateDoc(doc(ctx('regA'), 'orders', 'o-new'), { status: 'paid' }),
     );
-    // paid → resulted напрямую запрещён: результат вносится из «в работе».
+    // В работу — только после «материал взят».
+    await assertFails(
+      updateDoc(doc(ctx('regA'), 'orders', 'o-new'), { status: 'in_progress' }),
+    );
+    await assertSucceeds(
+      updateDoc(doc(ctx('regA'), 'orders', 'o-new'), { status: 'collected' }),
+    );
+    // collected → resulted напрямую запрещён: результат вносится из «в работе».
     await assertFails(
       updateDoc(doc(ctx('regA'), 'orders', 'o-new'), { status: 'resulted' }),
     );
@@ -1038,14 +1071,21 @@ describe('Заказы исследований', () => {
     });
     await assertFails(
       updateDoc(doc(ctx('regA'), 'orders', 'o-swap'), {
-        status: 'paid',
+        status: 'cancelled',
         patient_id: 'p-other',
       }),
     );
     await assertFails(
       updateDoc(doc(ctx('regA'), 'orders', 'o-swap'), {
-        status: 'paid',
+        status: 'cancelled',
         analysis_type_name: 'Фиброскан',
+      }),
+    );
+    // Зеркало: та же отмена без правки пациента и вида проходит.
+    await assertSucceeds(
+      updateDoc(doc(ctx('regA'), 'orders', 'o-swap'), {
+        status: 'cancelled',
+        cancel_reason: 'Назначено ошибочно',
       }),
     );
   });
@@ -5851,6 +5891,7 @@ describe('Продажа платформы: модули, приостанов�
       await assertSucceeds(
         setDoc(doc(ctx('gt_dir_lite'), 'audit', 'au-new-lite'), {
           clinic_id: 'gt-lite', created_by: 'gt_dir_lite', action: 'update',
+          created_at: serverTimestamp(),
         }),
       );
       await assertSucceeds(getDoc(doc(ctx('gt_dir_paid'), 'audit', 'au-gt-paid')));
@@ -6363,6 +6404,7 @@ describe('Продажа платформы: модули, приостанов�
       await assertSucceeds(
         setDoc(doc(ctx('gt_doc_late'), 'audit', 'au-gt-late'), {
           clinic_id: 'gt-late', created_by: 'gt_doc_late', action: 'print',
+          created_at: serverTimestamp(),
         }),
       );
       // Счётчик талонов — это уже новая запись приёма, он закрыт.
@@ -6485,7 +6527,12 @@ describe('Продажа платформы: модули, приостанов�
           disabled: true, updated_by: 'gt_root_paid', updated_at: serverTimestamp(),
         }),
       );
-      await assertSucceeds(deleteDoc(doc(ctx('gt_root_paid'), 'staff', 'gt_victim_paid3')));
+      // Удалить профиль нельзя НИКОМУ (фаза 0 «Ибн Сина»): ни рядового
+      // сотрудника, ни владельца. Раньше здесь стояло зеркало «рядового —
+      // может», и вместе с профилем из отчётов и журнала пропадало имя
+      // исполнителя. Увольнение — disabled (зеркало выше).
+      await assertFails(deleteDoc(doc(ctx('gt_root_paid'), 'staff', 'gt_victim_paid3')));
+      await assertFails(deleteDoc(doc(ctx('gt_platform_paid'), 'staff', 'gt_victim_paid3')));
     });
 
     it('…и при просрочке: исключение «отключить» владельца не касается', async () => {
@@ -9024,6 +9071,1220 @@ describe('Волна 8: направления, цена услуги, опла�
       await assertSucceeds(updateDoc(doc(db, 'visits', 'r8-v4'), {
         status: 'cancelled', cancel_reason: 'Ушёл',
       }));
+    });
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ФАЗА 0 «ИБН СИНА» (docs/ibn_sina/PLAN.md: «Фаза 0», 3.2, 3.5).
+//
+// До второй живой клиники закрываются дыры, через которые одна клиника могла
+// навредить другой или сама себе без следа: чужое зеркало исполнителей,
+// «оплаченное» назначение без денег, физическое удаление справочников, склада
+// и сотрудников, время журнала аудита от клиента. И доказывается изоляция:
+// каждая коллекция правил, каждая роль, обе стороны.
+//
+// Роли берутся ПРЯМО из lib/core/auth/role_catalog.dart, а не копией: тест,
+// роль которого разошлась с каталогом, проверяет несуществующего сотрудника
+// (references/checks.md, «Роль не та, что в названии»).
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** Строки без комментариев `// …` (в правилах и Dart-каталоге `//` вне
+ *  комментариев не встречается). */
+const stripLineComments = (t) => t
+  .split('\n')
+  .map((l) => { const i = l.indexOf('//'); return i < 0 ? l : l.slice(0, i); })
+  .join('\n');
+
+/** kRolePermissions из role_catalog.dart: «Название роли» → коды прав. */
+function parseRoleCatalog(text) {
+  const t = stripLineComments(text.replace(/\r\n/g, '\n'));
+  const names = {};
+  for (const m of t.matchAll(/const String (role\w+) = '([^']+)';/g)) names[m[1]] = m[2];
+  const start = t.indexOf('kRolePermissions = <String, List<String>>{');
+  if (start < 0) throw new Error('kRolePermissions не найден в role_catalog.dart');
+  const body = t.slice(start, t.indexOf('\n};', start));
+  const out = {};
+  for (const m of body.matchAll(/(role\w+):\s*<String>\[([\s\S]*?)\]/g)) {
+    if (!names[m[1]]) throw new Error(`роль ${m[1]} без названия в role_catalog.dart`);
+    out[names[m[1]]] = [...m[2].matchAll(/'([^']+)'/g)].map((x) => x[1]);
+  }
+  return out;
+}
+const CATALOG_ROLES = parseRoleCatalog(
+  readFileSync('../../lib/core/auth/role_catalog.dart', 'utf8'),
+);
+/** Все ключи модулей (kMod* из clinic_types.dart) — клиника «всё включено». */
+const ALL_MODULE_KEYS = [
+  ...readFileSync('../../lib/core/auth/clinic_types.dart', 'utf8')
+    .matchAll(/const String kMod\w+ = '([a-z_]+)';/g),
+].map((m) => m[1]);
+
+/** Коллекции, которые описывает firestore.rules: `match /имя/{…} {`. */
+function ruleCollections(rulesText) {
+  const t = stripLineComments(rulesText.replace(/\r\n/g, '\n'));
+  return [...t.matchAll(/match\s+\/(\w+)\/\{[^}]*\}\s*\{/g)].map((m) => m[1]);
+}
+const RULES_SRC = readFileSync('../../firestore.rules', 'utf8');
+
+/** Профиль сотрудника роли из каталога. */
+const catalogStaff = (clinic, role, extra = {}) => ({
+  clinic_id: clinic,
+  role,
+  full_name: `${role} ${clinic}`,
+  permissions: CATALOG_ROLES[role],
+  is_superuser: role === 'Супер-админ',
+  disabled: false,
+  ...extra,
+});
+
+describe('Фаза 0: разбор каталога ролей для фикстур', () => {
+  it('роли и права прочитаны из role_catalog.dart, а не придуманы', () => {
+    const roles = Object.keys(CATALOG_ROLES);
+    assert.ok(roles.length >= 10, `разобрано всего ${roles.length} ролей — сломан разбор`);
+    for (const r of ['Супер-админ', 'Регистратор', 'Кассир', 'Лаборант', 'Врач',
+      'Медсестра', 'Кладовщик', 'Ресепшен', 'Директор', 'Администратор',
+      'Главный бухгалтер']) {
+      assert.ok(r in CATALOG_ROLES, `нет роли «${r}»`);
+    }
+    assert.deepEqual(CATALOG_ROLES['Супер-админ'], []);
+    assert.ok(CATALOG_ROLES['Кассир'].includes('payments.create'));
+    assert.ok(!CATALOG_ROLES['Регистратор'].includes('payments.create'));
+    assert.ok(ALL_MODULE_KEYS.includes('payments') && ALL_MODULE_KEYS.includes('kkm'));
+  });
+});
+
+describe('Фаза 0 «Ибн Сина»: дыры правил закрыты до второй клиники', () => {
+  const A = 'p0-a';
+  const B = 'p0-b';
+  const N = 'p0-nocash';
+  const P0_STAFF = {
+    p0_superA: catalogStaff(A, 'Супер-админ'),
+    p0_superB: catalogStaff(B, 'Супер-админ'),
+    p0_doctorA: catalogStaff(A, 'Врач'),
+    p0_doctorB: catalogStaff(B, 'Врач'),
+    p0_nurseA: catalogStaff(A, 'Медсестра'),
+    p0_nurseB: catalogStaff(B, 'Медсестра'),
+    p0_labA: catalogStaff(A, 'Лаборант'),
+    p0_labN: catalogStaff(N, 'Лаборант'),
+    p0_regA: catalogStaff(A, 'Регистратор'),
+    p0_receptionA: catalogStaff(A, 'Ресепшен'),
+    p0_storeA: catalogStaff(A, 'Кладовщик'),
+    p0_cashierA: catalogStaff(A, 'Кассир'),
+    // Профиль в клинике A, а зеркало осталось за клиникой B (перевод
+    // владельцем без правки зеркала).
+    p0_movedA: catalogStaff(A, 'Врач'),
+    p0_platform: {
+      ...catalogStaff(A, 'Супер-админ'),
+      role: 'Владелец платформы', is_platform_admin: true,
+    },
+  };
+  const sv = serverTimestamp;
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      for (const [uid, data] of Object.entries(P0_STAFF)) {
+        await setDoc(doc(db, 'staff', uid), data);
+      }
+      for (const cl of [A, B]) {
+        await setDoc(doc(db, 'clinics', cl), {
+          name: `Клиника ${cl}`, active: true, modules_v: 2, modules: ALL_MODULE_KEYS,
+        });
+      }
+      await setDoc(doc(db, 'clinics', N), {
+        name: 'Без кассы', active: true, modules_v: 2,
+        modules: ALL_MODULE_KEYS.filter(
+          (m) => !['payments', 'debts', 'payroll', 'kkm', 'finance'].includes(m),
+        ),
+      });
+      // Зеркала исполнителей.
+      const mirror = (clinic, role) => ({
+        ...(clinic ? { clinic_id: clinic } : {}),
+        full_name: role, role, disabled: false,
+      });
+      await setDoc(doc(db, 'specialists', 'p0_doctorA'), mirror(A, 'Врач'));
+      await setDoc(doc(db, 'specialists', 'p0_doctorB'), mirror(B, 'Врач'));
+      // Старое зеркало без клиники — так его оставляли updateRole/setDisabled.
+      await setDoc(doc(db, 'specialists', 'p0_labA'), mirror(null, 'Лаборант'));
+      await setDoc(doc(db, 'specialists', 'p0_movedA'), mirror(B, 'Врач'));
+      // Приёмы для назначений.
+      // У оплаченного приёма — свой платёж (payment_id), как его пишет
+      // оплата приёма: «материал взят» сверяет и платёж (не возвращён ли).
+      const visit = (clinic, patient, status, payId) => ({
+        clinic_id: clinic, patient_id: patient, patient_name: 'Иванов',
+        mrn: '1', status, day: dayKey(), queue_number: 1, created_by: 'x',
+        ...(payId ? { payment_id: payId } : {}),
+      });
+      const visitPay = (clinic, visitId, status = 'paid', over = {}) => ({
+        clinic_id: clinic, visit_id: visitId, status, total: 1000,
+        refunded_amount: status === 'refunded' ? 1000 : 0, ...over,
+      });
+      await setDoc(doc(db, 'visits', 'p0-v-paid'), visit(A, 'pa1', 'paid', 'p0-pay-paid'));
+      await setDoc(doc(db, 'payments', 'p0-pay-paid'), visitPay(A, 'p0-v-paid'));
+      await setDoc(doc(db, 'visits', 'p0-v-done'), visit(A, 'pa1', 'done', 'p0-pay-done'));
+      await setDoc(doc(db, 'payments', 'p0-pay-done'), visitPay(A, 'p0-v-done'));
+      await setDoc(doc(db, 'visits', 'p0-v-wait'), visit(A, 'pa1', 'awaiting_payment'));
+      await setDoc(doc(db, 'visits', 'p0-v-other'), visit(A, 'pa2', 'paid', 'p0-pay-other'));
+      await setDoc(doc(db, 'payments', 'p0-pay-other'), visitPay(A, 'p0-v-other'));
+      await setDoc(doc(db, 'visits', 'p0-v-paidB'), visit(B, 'pa1', 'paid', 'p0-pay-paidB'));
+      await setDoc(doc(db, 'payments', 'p0-pay-paidB'), visitPay(B, 'p0-v-paidB'));
+      // Деньги за приём вернули полностью: платёж refunded, приём — paid/done
+      // (у приёма перехода «возвращён» нет).
+      await setDoc(doc(db, 'visits', 'p0-v-refunded'), visit(A, 'pa1', 'paid', 'p0-pay-refunded'));
+      await setDoc(doc(db, 'payments', 'p0-pay-refunded'), visitPay(A, 'p0-v-refunded', 'refunded'));
+      await setDoc(doc(db, 'visits', 'p0-v-done-refunded'), visit(A, 'pa1', 'done', 'p0-pay-done-refunded'));
+      await setDoc(doc(db, 'payments', 'p0-pay-done-refunded'), visitPay(A, 'p0-v-done-refunded', 'refunded'));
+      // Частичный возврат: статус платежа остаётся paid.
+      await setDoc(doc(db, 'visits', 'p0-v-partial'), visit(A, 'pa1', 'paid', 'p0-pay-partial'));
+      await setDoc(doc(db, 'payments', 'p0-pay-partial'), visitPay(A, 'p0-v-partial', 'paid', { refunded_amount: 300 }));
+      // Приём ссылается на ЧУЖОЙ платёж: другого приёма или другой клиники.
+      await setDoc(doc(db, 'visits', 'p0-v-wrongpay'), visit(A, 'pa1', 'paid', 'p0-pay-other'));
+      await setDoc(doc(db, 'visits', 'p0-v-foreignpay'), visit(A, 'pa1', 'paid', 'p0-pay-foreign'));
+      await setDoc(doc(db, 'payments', 'p0-pay-foreign'), visitPay(B, 'p0-v-foreignpay'));
+      // Приём «оплачен», а платежа нет вовсе (документ не найден).
+      await setDoc(doc(db, 'visits', 'p0-v-ghostpay'), visit(A, 'pa1', 'paid', 'p0-pay-ghost'));
+      const order = (clinic, visitId, status = 'ordered') => ({
+        clinic_id: clinic, patient_id: 'pa1', patient_name: 'Иванов',
+        kind: 'analysis', analysis_type_name: 'АЛТ', status, day: dayKey(),
+        ...(visitId ? { visit_id: visitId } : {}),
+      });
+      const orders = {
+        'p0-o-paid': order(A, 'p0-v-paid'),
+        'p0-o-done': order(A, 'p0-v-done'),
+        'p0-o-wait': order(A, 'p0-v-wait'),
+        'p0-o-novisit': order(A, null),
+        'p0-o-otherpat': order(A, 'p0-v-other'),
+        'p0-o-foreign': order(A, 'p0-v-paidB'),
+        'p0-o-repoint': order(A, 'p0-v-wait'),
+        'p0-o-refunded': order(A, 'p0-v-refunded'),
+        'p0-o-done-refunded': order(A, 'p0-v-done-refunded'),
+        'p0-o-partial': order(A, 'p0-v-partial'),
+        'p0-o-wrongpay': order(A, 'p0-v-wrongpay'),
+        'p0-o-foreignpay': order(A, 'p0-v-foreignpay'),
+        'p0-o-ghostpay': order(A, 'p0-v-ghostpay'),
+        'p0-o-legacy': order(A, 'p0-v-wait', 'paid'),
+        'p0-o-legacy2': order(A, null, 'paid'),
+        'p0-o-n1': order(N, null),
+      };
+      for (const [id, data] of Object.entries(orders)) {
+        await setDoc(doc(db, 'orders', id), data);
+      }
+      // Справочники и склад клиники A — для «удалить нельзя, архив можно».
+      const docs = {
+        products: { 'p0-prod': { clinic_id: A, name: 'Пробирка', stock: 3 } },
+        stock_movements: { 'p0-mv': { clinic_id: A, product_id: 'p0-prod', qty: 1, kind: 'in' } },
+        stock_batches: { 'p0-bt': { clinic_id: A, product_id: 'p0-prod', qty: 3, remaining: 3 } },
+        suppliers: { 'p0-sup': { clinic_id: A, name: 'ООО Реагент' } },
+        cabinets: { 'p0-cab': { clinic_id: A, name: 'Кабинет 1' } },
+        services: { 'p0-svc': { clinic_id: A, name: 'Приём', price: 1000, active: true } },
+        service_materials: {
+          'p0-sm': { clinic_id: A, service_id: 'p0-svc', product_id: 'p0-prod', qty_per_service: 1 },
+        },
+        analysis_types: { 'p0-at': { clinic_id: A, name: 'АЛТ', result_type: 'quantitative', active: true } },
+        icd_codes: { 'p0-icd': { clinic_id: A, code: 'B18.2', name: 'Хронический гепатит C' } },
+        product_categories: { 'p0-pc': { clinic_id: A, name: 'Реагенты' } },
+        expense_categories: { 'p0-ec': { clinic_id: A, name: 'Канцелярия' } },
+        fibroscan_refs: { 'p0-fr': { clinic_id: A, stage: 'F2', lsm_from: 7 } },
+      };
+      for (const [coll, byId] of Object.entries(docs)) {
+        for (const [id, data] of Object.entries(byId)) {
+          await setDoc(doc(db, coll, id), data);
+        }
+      }
+    });
+  });
+
+  describe('specialists: зеркало пишется только для СВОЕГО сотрудника', () => {
+    const mirror = (clinic, role, over = {}) => ({
+      clinic_id: clinic, full_name: role, role, disabled: false,
+      updated_at: sv(), ...over,
+    });
+
+    it('супер-админ клиники А не переписывает зеркало врача клиники Б (А→Б и Б→А)', async () => {
+      // Раньше правило сверяло только НОВЫЙ clinic_id: супер А одним
+      // set(merge) уводил врача Б в свою клинику.
+      await assertFails(setDoc(doc(ctx('p0_superA'), 'specialists', 'p0_doctorB'),
+        mirror(A, 'Врач', { full_name: 'Захвачен' }), { merge: true }));
+      await assertFails(updateDoc(doc(ctx('p0_superA'), 'specialists', 'p0_doctorB'),
+        { full_name: 'Захвачен' }));
+      await assertFails(setDoc(doc(ctx('p0_superB'), 'specialists', 'p0_doctorA'),
+        mirror(B, 'Врач', { full_name: 'Захвачен' }), { merge: true }));
+      await assertFails(updateDoc(doc(ctx('p0_superB'), 'specialists', 'p0_doctorA'),
+        { disabled: true }));
+      // Зеркало: свой супер правит своё — тем же документом.
+      await assertSucceeds(setDoc(doc(ctx('p0_superA'), 'specialists', 'p0_doctorA'),
+        mirror(A, 'Врач', { full_name: 'Врач А.' }), { merge: true }));
+      await assertSucceeds(updateDoc(doc(ctx('p0_superB'), 'specialists', 'p0_doctorB'),
+        { full_name: 'Врач Б.', updated_at: sv() }));
+    });
+
+    it('зеркало, числящееся за клиникой Б, супер А не перепишет даже у своего сотрудника', async () => {
+      // Проверка resource.data.clinic_id: существующая запись чужой
+      // клиники — не его, кто бы ни был в профиле. Такое расхождение
+      // разбирает владелец платформы.
+      await assertFails(setDoc(doc(ctx('p0_superA'), 'specialists', 'p0_movedA'),
+        mirror(A, 'Врач'), { merge: true }));
+      await assertSucceeds(setDoc(doc(ctx('p0_platform'), 'specialists', 'p0_movedA'),
+        mirror(A, 'Врач'), { merge: true }));
+    });
+
+    it('зеркало сотрудника чужой клиники не «занять» заранее', async () => {
+      // Без сверки с профилем staff супер А создавал зеркало медсестры Б
+      // в своей клинике — и супер Б потом не мог записать своё.
+      await assertFails(setDoc(doc(ctx('p0_superA'), 'specialists', 'p0_nurseB'),
+        mirror(A, 'Медсестра')));
+      await assertSucceeds(setDoc(doc(ctx('p0_superB'), 'specialists', 'p0_nurseB'),
+        mirror(B, 'Медсестра')));
+      await assertSucceeds(setDoc(doc(ctx('p0_superA'), 'specialists', 'p0_nurseA'),
+        mirror(A, 'Медсестра')));
+    });
+
+    it('зеркало несуществующего сотрудника не создаётся', async () => {
+      await assertFails(setDoc(doc(ctx('p0_superA'), 'specialists', 'p0_ghost'),
+        mirror(A, 'Врач')));
+    });
+
+    it('старое зеркало без клиники лечит свой супер, чужой — нет', async () => {
+      await assertFails(setDoc(doc(ctx('p0_superB'), 'specialists', 'p0_labA'),
+        mirror(B, 'Лаборант'), { merge: true }));
+      await assertSucceeds(setDoc(doc(ctx('p0_superA'), 'specialists', 'p0_labA'),
+        mirror(A, 'Лаборант'), { merge: true }));
+    });
+
+    it('владелец платформы ведёт зеркала любой клиники, как раньше', async () => {
+      await assertSucceeds(updateDoc(doc(ctx('p0_platform'), 'specialists', 'p0_doctorB'),
+        { full_name: 'Врач Б (владелец)', updated_at: sv() }));
+    });
+
+    it('зеркало не удаляет никто — уволенного отключают', async () => {
+      await assertFails(deleteDoc(doc(ctx('p0_superA'), 'specialists', 'p0_doctorA')));
+      await assertFails(deleteDoc(doc(ctx('p0_platform'), 'specialists', 'p0_doctorA')));
+      await assertSucceeds(updateDoc(doc(ctx('p0_superA'), 'specialists', 'p0_doctorA'),
+        { disabled: true, updated_at: sv() }));
+    });
+  });
+
+  describe('orders: «оплачено» — это оплаченный приём, а не слово в заказе', () => {
+    const move = (uid, id, patch) => updateDoc(doc(ctx(uid), 'orders', id), patch);
+
+    it('в «оплачено» не войти никому — ни лаборанту, ни супер-админу, ни владельцу', async () => {
+      for (const uid of ['p0_labA', 'p0_regA', 'p0_superA', 'p0_platform']) {
+        await assertFails(move(uid, 'p0-o-paid', { status: 'paid' }));
+      }
+    });
+
+    it('в работу — только через «материал взят»; оплату не пропустить', async () => {
+      await assertFails(move('p0_labA', 'p0-o-paid', { status: 'in_progress' }));
+      await assertSucceeds(move('p0_labA', 'p0-o-paid', { status: 'collected' }));
+      await assertSucceeds(move('p0_labA', 'p0-o-paid', { status: 'in_progress' }));
+      await assertSucceeds(move('p0_labA', 'p0-o-paid', {
+        status: 'resulted', result_id: 'an-p0',
+      }));
+    });
+
+    it('«материал взят» — только у оплаченного приёма того же пациента своей клиники', async () => {
+      await assertFails(move('p0_labA', 'p0-o-wait', { status: 'collected' }));
+      await assertFails(move('p0_labA', 'p0-o-novisit', { status: 'collected' }));
+      await assertFails(move('p0_labA', 'p0-o-otherpat', { status: 'collected' }));
+      await assertFails(move('p0_labA', 'p0-o-foreign', { status: 'collected' }));
+      // Владелец платформы и супер-админ оплату не обходят.
+      await assertFails(move('p0_platform', 'p0-o-wait', { status: 'collected' }));
+      await assertFails(move('p0_superA', 'p0-o-wait', { status: 'collected' }));
+      // Зеркало: приём уже завершён (после оплаты) — материал берут.
+      await assertSucceeds(move('p0_labA', 'p0-o-done', { status: 'collected' }));
+    });
+
+    it('деньги за приём вернули — материал не берут, хотя приём «оплачен»', async () => {
+      // Найдено проверкой фазы 0: правило смотрело только на статус приёма,
+      // а полный возврат меняет статус ПЛАТЕЖА (refunded), не приёма.
+      await assertFails(move('p0_labA', 'p0-o-refunded', { status: 'collected' }));
+      await assertFails(move('p0_labA', 'p0-o-done-refunded', { status: 'collected' }));
+      await assertFails(move('p0_superA', 'p0-o-refunded', { status: 'collected' }));
+      // Отмена такого назначения — по-прежнему можно.
+      await assertSucceeds(move('p0_labA', 'p0-o-done-refunded', {
+        status: 'cancelled', cancel_reason: 'Деньги возвращены',
+      }));
+      // Зеркало: частичный возврат статус платежа не меняет — материал берут
+      // (какие строки возвращены, станет известно с items[] возврата).
+      await assertSucceeds(move('p0_labA', 'p0-o-partial', { status: 'collected' }));
+    });
+
+    it('платёж приёма — того же приёма и своей клиники, и он существует', async () => {
+      // Приём ссылается на платёж ДРУГОГО приёма — им не «оплатить».
+      await assertFails(move('p0_labA', 'p0-o-wrongpay', { status: 'collected' }));
+      // Платёж чужой клиники.
+      await assertFails(move('p0_labA', 'p0-o-foreignpay', { status: 'collected' }));
+      // Платежа нет — ошибка вычисления, то есть отказ.
+      await assertFails(move('p0_labA', 'p0-o-ghostpay', { status: 'collected' }));
+    });
+
+    it('клиника без «Кассы»: материал берут сразу, приём не нужен', async () => {
+      await assertSucceeds(move('p0_labN', 'p0-o-n1', { status: 'collected' }));
+    });
+
+    it('приём, платёж и услугу назначения не перевесить', async () => {
+      // «Оплатить» заказ чужим оплаченным приёмом одним шагом нельзя и без
+      // закрепления: orderPaidUp смотрит приём ДО правки. Закрепление нужно,
+      // чтобы приём нельзя было подменить ни одним переходом вообще —
+      // иначе связь «назначение → приём» в отчётах переписывалась бы
+      // заодно с отменой.
+      await assertFails(move('p0_labA', 'p0-o-repoint', {
+        status: 'collected', visit_id: 'p0-v-paid',
+      }));
+      await assertFails(move('p0_labA', 'p0-o-repoint', {
+        status: 'cancelled', cancel_reason: 'Пациент ушёл', visit_id: 'p0-v-paid',
+      }));
+      await assertFails(move('p0_labA', 'p0-o-repoint', {
+        status: 'cancelled', payment_id: 'p0-pay-paid',
+      }));
+      await assertFails(move('p0_labA', 'p0-o-repoint', {
+        status: 'cancelled', service_id: 'svc-other',
+      }));
+      await assertSucceeds(move('p0_labA', 'p0-o-repoint', {
+        status: 'cancelled', cancel_reason: 'Пациент ушёл',
+      }));
+    });
+
+    it('старый статус «оплачено»: только выход по прежнему маршруту', async () => {
+      await assertFails(move('p0_labA', 'p0-o-legacy', { status: 'collected' }));
+      await assertFails(move('p0_labA', 'p0-o-legacy', { status: 'resulted' }));
+      await assertSucceeds(move('p0_labA', 'p0-o-legacy', { status: 'in_progress' }));
+      await assertSucceeds(move('p0_labA', 'p0-o-legacy2', {
+        status: 'cancelled', cancel_reason: 'Назначено ошибочно',
+      }));
+    });
+  });
+
+  describe('справочники, склад и сотрудники не удаляются — их архивируют', () => {
+    // [коллекция, документ, кто ведёт, правка-архив]
+    const CASES = [
+      ['products', 'p0-prod', 'p0_storeA', { archived: true }],
+      ['stock_movements', 'p0-mv', 'p0_superA', { note: 'Исправлено встречным движением' }],
+      ['stock_batches', 'p0-bt', 'p0_storeA', { remaining: 0 }],
+      ['suppliers', 'p0-sup', 'p0_storeA', { archived: true }],
+      ['cabinets', 'p0-cab', 'p0_receptionA', { active: false }],
+      ['services', 'p0-svc', 'p0_receptionA', { active: false }],
+      ['service_materials', 'p0-sm', 'p0_receptionA', {
+        archived: true, archive_reason: 'Норма заведена ошибочно',
+        archived_by: 'p0_receptionA', archived_at: serverTimestamp(),
+      }],
+      ['analysis_types', 'p0-at', 'p0_receptionA', {
+        archived: true, active: false, archive_reason: 'Дубликат вида',
+        archived_by: 'p0_receptionA', archived_at: serverTimestamp(),
+      }],
+      ['icd_codes', 'p0-icd', 'p0_receptionA', { active: false }],
+      ['product_categories', 'p0-pc', 'p0_storeA', { archived: true }],
+      ['expense_categories', 'p0-ec', 'p0_cashierA', { archived: true }],
+      ['staff', 'p0_nurseA', 'p0_superA', {
+        disabled: true, updated_by: 'p0_superA', updated_at: serverTimestamp(),
+      }],
+    ];
+    for (const [coll, id, manager, archive] of CASES) {
+      it(`${coll}: ни супер-админ, ни владелец, ни ведущий не удаляют; архив правкой — да`, async () => {
+        for (const uid of ['p0_superA', 'p0_platform', manager]) {
+          await assertFails(deleteDoc(doc(ctx(uid), coll, id)));
+        }
+        await assertSucceeds(updateDoc(doc(ctx(manager), coll, id), archive));
+      });
+    }
+
+    it('fibroscan_refs: удаление пока оставлено (решение «Проверки плана», п. 23)', async () => {
+      // Пороги считают стадию фиброза, поля active у них нет; архив, который
+      // не выбывает из расчёта, дал бы неверную стадию. Отдельная задача.
+      // Чужая клиника не удаляет и здесь.
+      await assertFails(deleteDoc(doc(ctx('p0_superB'), 'fibroscan_refs', 'p0-fr')));
+      await assertSucceeds(deleteDoc(doc(ctx('p0_receptionA'), 'fibroscan_refs', 'p0-fr')));
+    });
+  });
+
+  describe('журнал аудита: время записи — серверное', () => {
+    const entry = (who, clinic, over = {}) => ({
+      clinic_id: clinic, module: 'staff', entity: 'staff', entity_id: 'x',
+      action: 'update', summary: 'Права изменены', created_by: who, ...over,
+    });
+    const put = (uid, id, data) => setDoc(doc(ctx(uid), 'audit', id), data);
+
+    it('время клиента, строка или его отсутствие — отказ; серверное — да', async () => {
+      await assertFails(put('p0_nurseB', 'p0-au-past', entry('p0_nurseB', B, {
+        created_at: Timestamp.fromDate(new Date(Date.now() - 30 * DAY_MS)),
+      })));
+      await assertFails(put('p0_nurseB', 'p0-au-now', entry('p0_nurseB', B, {
+        created_at: Timestamp.now(),
+      })));
+      await assertFails(put('p0_nurseB', 'p0-au-str', entry('p0_nurseB', B, {
+        created_at: dayKey(),
+      })));
+      await assertFails(put('p0_nurseB', 'p0-au-none', entry('p0_nurseB', B)));
+      await assertSucceeds(put('p0_nurseB', 'p0-au-ok', entry('p0_nurseB', B, {
+        created_at: sv(),
+      })));
+    });
+
+    it('владелец платформы в журнал ЧУЖОЙ клиники — тоже только серверное время', async () => {
+      await assertFails(put('p0_platform', 'p0-au-pl-past', entry('p0_platform', B, {
+        created_at: Timestamp.fromDate(new Date(Date.now() - DAY_MS)),
+      })));
+      await assertSucceeds(put('p0_platform', 'p0-au-pl-ok', entry('p0_platform', B, {
+        created_at: sv(),
+      })));
+    });
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ИЗОЛЯЦИЯ ДВУХ КЛИНИК — сценарий 14 плана «Ибн Сина».
+//
+// Две клиники «всё включено» (iso-a — как «Цадмир (основная)», iso-b — как
+// «Ибн Сина»), в каждой — сотрудник КАЖДОЙ роли каталога. Для КАЖДОЙ
+// коллекции firestore.rules и в обе стороны:
+//  * любой сотрудник другой клиники не читает документ (get), не получает
+//    список (list по clinic_id), не создаёт документ этой клиники, не правит,
+//    не «уводит» к себе (clinic_id) и не удаляет;
+//  * сотрудник своей клиники читает, создаёт и правит ТЕМ ЖЕ запросом —
+//    зеркало, без которого отказ выше мог бы быть отказом «не по той
+//    причине» (неполная фикстура, references/checks.md).
+//
+// СТОРОЖ: список коллекций берётся из текста firestore.rules. Новая
+// коллекция без строки в таблице ISO роняет тест — «забыли проверить
+// изоляцию» нельзя пропустить молча. Владелец платформы сюда не входит: он
+// читает все клиники по замыслу (sameClinic() || isPlatform()), пишет только
+// в домашней — это проверяют свои тесты.
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Изоляция двух клиник: «Цадмир (основная)» ↔ «Ибн Сина» (сценарий 14)', () => {
+  const SIDES = { a: 'iso-a', b: 'iso-b' };
+  // Один экземпляр Firestore на сотрудника. ctx() заводит НОВОЕ приложение
+  // на каждый вызов, а здесь их тысячи (41 коллекция × 2 стороны × 11 ролей ×
+  // 6 запросов): без кэша прогон падал на нехватке памяти node.
+  const isoDbs = new Map();
+  const isoDb = (uid) => {
+    if (!isoDbs.has(uid)) isoDbs.set(uid, ctx(uid));
+    return isoDbs.get(uid);
+  };
+  const SIDE_NAME = { a: '«Цадмир»', b: '«Ибн Сина»' };
+  const sideOf = (c) => (c === SIDES.a ? 'a' : 'b');
+  const T = dayKey();
+  const ROLES = Object.keys(CATALOG_ROLES);
+  const SLUG = {
+    'Супер-админ': 'super', 'Ресепшен': 'reception', 'Директор': 'director',
+    'Главный бухгалтер': 'accountant', 'Администратор': 'admin',
+    'Регистратор': 'registrar', 'Кассир': 'cashier', 'Лаборант': 'lab',
+    'Врач': 'doctor', 'Медсестра': 'nurse', 'Кладовщик': 'store',
+  };
+  const uidOf = (side, role) => `iso_${side}_${SLUG[role] ?? `r${ROLES.indexOf(role)}`}`;
+  const uidIn = (c, role) => uidOf(sideOf(c), role);
+  const REG = (c) => `${c}__main`;
+  const SH = (c) => `${c}-sh`;
+  const inShift = (c) => ({ register_id: REG(c), shift_id: SH(c) });
+  const pid = (c) => `iso-pat-${c}`;
+  const sv = serverTimestamp;
+  const set = (coll, id, data, merge = false) => ({ op: 'set', coll, id, data, merge });
+  const upd = (coll, id, data) => ({ op: 'update', coll, id, data });
+
+  const refundDoc = (c, u, payId) => ({
+    clinic_id: c, payment_id: payId, amount: 100, cash_amount: 100,
+    card_amount: 0, transfer_amount: 0, reason: 'Ошибочно проведён',
+    refund_day: T, created_by: u, created_at: sv(), ...inShift(c),
+  });
+  const refundWrites = (c, u, payId, rid) => [
+    set('payment_refunds', rid, refundDoc(c, u, payId)),
+    upd('payments', payId, {
+      refunded_amount: 100, last_refund_id: rid, refunded_cash: 100,
+      refunded_card: 0, refunded_transfer: 0, refunded_by: u, refunded_at: sv(),
+    }),
+  ];
+  const openShiftWrites = (c, u, sid, rid) => [
+    set('cash_shifts', sid, {
+      clinic_id: c, register_id: rid, day: T, opening_amount: 0,
+      status: 'open', opened_by: u, opened_at: sv(),
+    }),
+    upd('cash_registers', rid, { open_shift_id: sid, updated_by: u, updated_at: sv() }),
+  ];
+  const kkmOpenWrites = (c, u, sid, rid, lockOp) => [
+    set('kkm_shifts', sid, {
+      clinic_id: c, register_id: rid, status: 'open', opened_at: sv(), opened_by: u,
+    }),
+    lockOp('kkm_locks', rid, {
+      clinic_id: c, open_kkm_shift_id: sid, updated_at: sv(), updated_by: u,
+    }),
+  ];
+  const storno = (u) => ({
+    voided: true, void_reason: 'Ошибочная запись', voided_by: u, voided_at: sv(),
+  });
+
+  // Коллекция → как её проверять. id — документ клиники (по умолчанию
+  // iso-<коллекция>-<клиника>), seed — его данные (null — заведён ниже как
+  // инфраструктура), reader — роль, которая читает и получает список, create /
+  // update — роль и записи (пакетом), которыми СВОЯ клиника работает; ровно
+  // эти записи, адресованные чужой клинике, пробует каждый сотрудник другой.
+  // list: false — у коллекции нет поля clinic_id или список закрыт всем
+  // сотрудникам клиник; steal: false — clinic_id нет в документе.
+  const ISO = {
+    patients: {
+      seed: (c) => ({ clinic_id: c, last_name: 'Иванов', first_name: 'Пётр' }),
+      reader: 'Регистратор',
+      create: { by: 'Регистратор', writes: (c) => [set('patients', `iso-pat-new-${c}`, {
+        clinic_id: c, last_name: 'Новый', first_name: 'Пациент',
+      })] },
+      update: { by: 'Регистратор', writes: (c) => [upd('patients', docId('patients', c), {
+        phone: '+996555000001',
+      })] },
+    },
+    visits: {
+      seed: (c) => ({
+        clinic_id: c, mrn: '1', patient_id: pid(c), patient_name: 'Иванов',
+        status: 'awaiting_payment', day: T, queue_number: 1, created_by: 'x',
+      }),
+      reader: 'Регистратор',
+      create: { by: 'Регистратор', writes: (c, u) => [set('visits', `iso-vis-new-${c}`, {
+        clinic_id: c, mrn: '2', patient_id: pid(c), patient_name: 'Петров',
+        status: 'awaiting_payment', day: T, queue_number: 2, created_by: u,
+      })] },
+      update: { by: 'Регистратор', writes: (c) => [upd('visits', docId('visits', c), {
+        status: 'cancelled', cancel_reason: 'Пациент ушёл',
+      })] },
+    },
+    encounters: {
+      seed: (c) => ({ clinic_id: c, status: 'draft', patient_id: pid(c), day: T, created_by: 'x' }),
+      reader: 'Врач',
+      create: { by: 'Врач', writes: (c, u) => [set('encounters', `iso-enc-new-${c}`, {
+        clinic_id: c, status: 'draft', patient_id: pid(c), day: T, created_by: u,
+      })] },
+      update: { by: 'Врач', writes: (c) => [upd('encounters', docId('encounters', c), {
+        complaints: 'Слабость',
+      })] },
+    },
+    attachments: {
+      seed: (c) => ({
+        clinic_id: c, patient_id: pid(c), storage_path: `clinics/${c}/a.pdf`,
+        deleted: false, file_name: 'a.pdf',
+      }),
+      reader: 'Врач',
+      create: { by: 'Регистратор', writes: (c) => [set('attachments', `iso-att-new-${c}`, {
+        clinic_id: c, patient_id: pid(c), storage_path: `clinics/${c}/b.pdf`,
+        deleted: false, file_name: 'b.pdf',
+      })] },
+      update: { by: 'Врач', writes: (c, u) => [upd('attachments', docId('attachments', c), {
+        deleted: true, deleted_reason: 'Загружено ошибочно', deleted_by: u, deleted_at: sv(),
+      })] },
+    },
+    orders: {
+      seed: (c) => ({
+        clinic_id: c, status: 'ordered', patient_id: pid(c), patient_name: 'Иванов',
+        visit_id: `iso-vpaid-${c}`, kind: 'analysis', analysis_type_name: 'АЛТ', day: T,
+      }),
+      reader: 'Лаборант',
+      create: { by: 'Врач', writes: (c) => [set('orders', `iso-ord-new-${c}`, {
+        clinic_id: c, status: 'ordered', patient_id: pid(c), patient_name: 'Иванов',
+        kind: 'analysis', analysis_type_name: 'АСТ', day: T,
+      })] },
+      update: { by: 'Лаборант', writes: (c) => [upd('orders', docId('orders', c), {
+        status: 'collected',
+      })] },
+    },
+    analyses: {
+      seed: (c) => ({ clinic_id: c, patient_id: pid(c), analysis_type_name: 'АЛТ', result: '40', date: T }),
+      reader: 'Лаборант',
+      create: { by: 'Лаборант', writes: (c) => [set('analyses', `iso-an-new-${c}`, {
+        clinic_id: c, patient_id: pid(c), analysis_type_name: 'АСТ', result: '30', date: T,
+      })] },
+      update: { by: 'Лаборант', writes: (c) => [upd('analyses', docId('analyses', c), { result: '41' })] },
+    },
+    fibroscan: {
+      seed: (c) => ({ clinic_id: c, patient_id: pid(c), lsm_kpa: 6.1 }),
+      reader: 'Врач',
+      create: { by: 'Врач', writes: (c) => [set('fibroscan', `iso-fib-new-${c}`, {
+        clinic_id: c, patient_id: pid(c), lsm_kpa: 7.2,
+      })] },
+      update: { by: 'Врач', writes: (c) => [upd('fibroscan', docId('fibroscan', c), { lsm_kpa: 6.2 })] },
+    },
+    products: {
+      seed: (c) => ({ clinic_id: c, name: 'Пробирка', stock: 10 }),
+      reader: 'Кладовщик',
+      create: { by: 'Кладовщик', writes: (c) => [set('products', `iso-prod-new-${c}`, {
+        clinic_id: c, name: 'Шприц',
+      })] },
+      update: { by: 'Кладовщик', writes: (c) => [upd('products', docId('products', c), {
+        name: 'Пробирка ЭДТА',
+      })] },
+    },
+    stock_movements: {
+      seed: (c) => ({ clinic_id: c, product_id: 'pr', qty: 1, kind: 'in', date: T }),
+      reader: 'Кладовщик',
+      create: { by: 'Кладовщик', writes: (c) => [set('stock_movements', `iso-mv-new-${c}`, {
+        clinic_id: c, product_id: 'pr', qty: 2, kind: 'in', date: T,
+      })] },
+      update: { by: 'Супер-админ', writes: (c) => [upd('stock_movements', docId('stock_movements', c), {
+        note: 'Исправлено',
+      })] },
+    },
+    stock_batches: {
+      seed: (c) => ({ clinic_id: c, product_id: 'pr', qty: 5, remaining: 5, date: T }),
+      reader: 'Кладовщик',
+      create: { by: 'Кладовщик', writes: (c) => [set('stock_batches', `iso-bt-new-${c}`, {
+        clinic_id: c, product_id: 'pr', qty: 3, remaining: 3, date: T,
+      })] },
+      update: { by: 'Кладовщик', writes: (c) => [upd('stock_batches', docId('stock_batches', c), {
+        remaining: 4,
+      })] },
+    },
+    payments: {
+      seed: (c) => ({
+        clinic_id: c, patient_name: 'Иванов',
+        items: [{ service: 'Приём', price: 1000, qty: 1 }], total: 1000,
+        method: 'cash', cash_amount: 1000, card_amount: 0, transfer_amount: 0,
+        status: 'paid', day: T, created_by: 'x', created_at: Timestamp.now(),
+        ...inShift(c),
+      }),
+      reader: 'Кассир',
+      create: { by: 'Кассир', writes: (c, u) => [set('payments', `iso-pay-new-${c}`, {
+        clinic_id: c, patient_name: 'Петров',
+        items: [{ service: 'Справка', price: 500, qty: 1 }], total: 500,
+        method: 'cash', cash_amount: 500, card_amount: 0, transfer_amount: 0,
+        status: 'paid', day: T, created_by: u, created_at: sv(), ...inShift(c),
+      })] },
+      // Единственная правка платежа — возврат, пакетом с документом возврата.
+      update: { by: 'Кассир', writes: (c, u) =>
+        refundWrites(c, u, docId('payments', c), `iso-rf-${c}`) },
+    },
+    payment_refunds: {
+      seed: (c) => ({
+        clinic_id: c, payment_id: `iso-pay-old-${c}`, amount: 50, cash_amount: 50,
+        card_amount: 0, transfer_amount: 0, reason: 'Ошибка', refund_day: T,
+        created_by: 'x', ...inShift(c),
+      }),
+      reader: 'Кассир',
+      create: { by: 'Кассир', writes: (c, u) =>
+        refundWrites(c, u, `iso-pay2-${c}`, `iso-rf2-${c}`) },
+      // Единственная правка возврата — номер чека ККМ (модуль «ККМ» включён).
+      update: { by: 'Кассир', writes: (c, u) => [upd('payment_refunds', docId('payment_refunds', c), {
+        fiscal_number: 'ФН-0001', fiscal_attached_by: u, fiscal_attached_at: sv(),
+      })] },
+    },
+    suppliers: {
+      seed: (c) => ({ clinic_id: c, name: 'ООО Реагент' }),
+      reader: 'Кладовщик',
+      create: { by: 'Кладовщик', writes: (c) => [set('suppliers', `iso-sup-new-${c}`, {
+        clinic_id: c, name: 'ИП Склад',
+      })] },
+      update: { by: 'Кладовщик', writes: (c) => [upd('suppliers', docId('suppliers', c), {
+        phone: '+996555000002',
+      })] },
+    },
+    devices: {
+      seed: (c) => ({ clinic_id: c, name: 'Анализатор' }),
+      reader: 'Кладовщик',
+      create: { by: 'Кладовщик', writes: (c) => [set('devices', `iso-dev-new-${c}`, {
+        clinic_id: c, name: 'Фиброскан',
+      })] },
+      update: { by: 'Кладовщик', writes: (c) => [upd('devices', docId('devices', c), { serial: 'SN-1' })] },
+    },
+    cabinets: {
+      seed: (c) => ({ clinic_id: c, name: 'Кабинет 1' }),
+      reader: 'Медсестра',
+      create: { by: 'Ресепшен', writes: (c) => [set('cabinets', `iso-cab-new-${c}`, {
+        clinic_id: c, name: 'Кабинет 2',
+      })] },
+      update: { by: 'Ресепшен', writes: (c) => [upd('cabinets', docId('cabinets', c), {
+        name: 'Кабинет 1А',
+      })] },
+    },
+    emergency_notices: {
+      seed: (c) => ({
+        clinic_id: c, status: 'draft', patient_id: pid(c), icd_code: 'B18.2',
+        detected_at: Timestamp.now(),
+      }),
+      reader: 'Врач',
+      create: { by: 'Врач', writes: (c) => [set('emergency_notices', `iso-en-new-${c}`, {
+        clinic_id: c, status: 'draft', patient_id: pid(c), icd_code: 'B17.1',
+        detected_at: Timestamp.now(),
+      })] },
+      update: { by: 'Врач', writes: (c) => [upd('emergency_notices', docId('emergency_notices', c), {
+        status: 'sent', sent_to_name: 'ЦГСЭН',
+      })] },
+    },
+    treatment_courses: {
+      seed: (c) => ({
+        clinic_id: c, status: 'planned', patient_id: pid(c), weeks: 12,
+        regimen: 'SOF/VEL', start_iso: T,
+      }),
+      reader: 'Врач',
+      create: { by: 'Врач', writes: (c) => [set('treatment_courses', `iso-tc-new-${c}`, {
+        clinic_id: c, status: 'planned', patient_id: pid(c), weeks: 12,
+        regimen: 'SOF/DCV', start_iso: T,
+      })] },
+      update: { by: 'Врач', writes: (c) => [upd('treatment_courses', docId('treatment_courses', c), {
+        status: 'active',
+      })] },
+    },
+    payroll_runs: {
+      id: (c) => `${c}__${uidIn(c, 'Врач')}__2026-08-01_2026-08-31`,
+      seed: (c) => ({
+        clinic_id: c, performer_id: uidIn(c, 'Врач'), from_iso: '2026-08-01',
+        to_iso: '2026-08-31', percent: 10, amount: 5000, created_by: 'x',
+      }),
+      reader: 'Главный бухгалтер',
+      create: { by: 'Главный бухгалтер', writes: (c, u) => [set('payroll_runs',
+        `${c}__${uidIn(c, 'Лаборант')}__2026-09-01_2026-09-30`, {
+          clinic_id: c, performer_id: uidIn(c, 'Лаборант'), from_iso: '2026-09-01',
+          to_iso: '2026-09-30', percent: 10, amount: 3000, created_by: u,
+        })] },
+      update: { by: 'Главный бухгалтер', writes: (c, u) => [upd('payroll_runs', docId('payroll_runs', c), {
+        paid_at: sv(), paid_by: u,
+      })] },
+    },
+    invoices: {
+      seed: (c) => ({
+        clinic_id: c, status: 'open', total: 900, items: [], day: T,
+        created_by: 'x', paid_amount: 0,
+      }),
+      reader: 'Кассир',
+      create: { by: 'Кассир', writes: (c, u) => [set('invoices', `iso-inv-new-${c}`, {
+        clinic_id: c, patient_name: 'Петров', items: [], total: 900, status: 'open',
+        day: T, created_by: u, created_at: sv(), paid_amount: 0, ...inShift(c),
+      })] },
+      // Аннулирование — под правом скидки (Администратор).
+      update: { by: 'Администратор', writes: (c, u) => [upd('invoices', docId('invoices', c), {
+        status: 'cancelled', cancel_reason: 'Выставлен ошибочно',
+        cancelled_by: u, cancelled_at: sv(),
+      })] },
+    },
+    services: {
+      seed: (c) => ({ clinic_id: c, name: 'Приём', price: 1000, active: true }),
+      reader: 'Регистратор',
+      create: { by: 'Ресепшен', writes: (c) => [set('services', `iso-svc-new-${c}`, {
+        clinic_id: c, name: 'УЗИ', price: 1500, active: true,
+      })] },
+      update: { by: 'Ресепшен', writes: (c) => [upd('services', docId('services', c), { price: 1100 })] },
+    },
+    service_materials: {
+      seed: (c) => ({ clinic_id: c, service_id: 's1', product_id: 'pr', qty_per_service: 1 }),
+      reader: 'Ресепшен',
+      create: { by: 'Ресепшен', writes: (c) => [set('service_materials', `iso-sm-new-${c}`, {
+        clinic_id: c, service_id: 's2', product_id: 'pr', qty_per_service: 2,
+      })] },
+      update: { by: 'Ресепшен', writes: (c) => [upd('service_materials', docId('service_materials', c), {
+        qty_per_service: 3,
+      })] },
+    },
+    cash_shifts: {
+      id: (c) => SH(c),
+      seed: null,
+      reader: 'Кассир',
+      // Открытие — только пакетом с замком кассы.
+      create: { by: 'Кассир', writes: (c, u) => openShiftWrites(c, u, `${c}-sh2`, `${c}__iso2`) },
+      // Закрытие той же смены — со снимком и освобождением замка.
+      update: { by: 'Кассир', writes: (c, u) => [
+        upd('cash_shifts', `${c}-sh2`, closeShiftPatch(u)),
+        upd('cash_registers', `${c}__iso2`, {
+          open_shift_id: null, last_counted: 0, last_closed_shift_id: `${c}-sh2`,
+          updated_by: u, updated_at: sv(),
+        }),
+      ] },
+    },
+    cash_registers: {
+      id: (c) => REG(c),
+      seed: null,
+      reader: 'Кассир',
+      // Вторую кассу заводит супер-админ.
+      create: { by: 'Супер-админ', writes: (c) => [set('cash_registers', `${c}__iso3`, {
+        clinic_id: c, name: 'Касса 3', open_shift_id: null,
+      })] },
+      // Правка кассы — только замок, пакетом с открытием смены.
+      update: { by: 'Кассир', writes: (c, u) => openShiftWrites(c, u, `${c}-sh4`, `${c}__iso4`) },
+    },
+    cash_adjustments: {
+      seed: (c) => ({
+        clinic_id: c, type: 'deposit', amount: 100, method: 'cash', reason: 'Размен',
+        day: T, created_by: 'x', ...inShift(c),
+      }),
+      reader: 'Кассир',
+      create: { by: 'Кассир', writes: (c, u) => [set('cash_adjustments', `iso-adj-new-${c}`, {
+        clinic_id: c, type: 'deposit', amount: 200, method: 'cash', reason: 'Размен денег',
+        day: T, created_by: u, created_at: sv(), ...inShift(c),
+      })] },
+      update: null, // неизменны для всех
+    },
+    kkm_shifts: {
+      seed: (c) => ({ clinic_id: c, register_id: `${c}__old`, status: 'open', opened_by: 'x' }),
+      reader: 'Кассир',
+      create: { by: 'Кассир', writes: (c, u) => kkmOpenWrites(c, u, `${c}-kkm`, REG(c), set) },
+      update: { by: 'Кассир', writes: (c, u) => [
+        upd('kkm_shifts', `${c}-kkm`, {
+          status: 'closed', closed_at: sv(), closed_by: u, z_number: '0001',
+          z_totals: { cash: 0, card: 0, refunds: 0 },
+        }),
+        upd('kkm_locks', REG(c), { open_kkm_shift_id: null, updated_at: sv(), updated_by: u }),
+      ] },
+    },
+    kkm_locks: {
+      id: (c) => `${c}__kl`,
+      seed: (c) => ({ clinic_id: c, open_kkm_shift_id: null, updated_by: 'x' }),
+      reader: 'Кассир',
+      create: { by: 'Кассир', writes: (c, u) => kkmOpenWrites(c, u, `${c}-kkm2`, `${c}__kl2`, set) },
+      update: { by: 'Кассир', writes: (c, u) => kkmOpenWrites(c, u, `${c}-kkm3`, `${c}__kl`, upd) },
+    },
+    cash_withdrawals: {
+      seed: (c) => ({
+        clinic_id: c, amount: 100, reason: 'Инкассация', day: T, created_by: 'x', ...inShift(c),
+      }),
+      reader: 'Кассир',
+      create: { by: 'Кассир', writes: (c, u) => [set('cash_withdrawals', `iso-wd-new-${c}`, {
+        clinic_id: c, amount: 50, reason: 'Инкассация', day: T, created_by: u,
+        created_at: sv(), ...inShift(c),
+      })] },
+      update: { by: 'Главный бухгалтер', writes: (c, u) => [upd('cash_withdrawals',
+        docId('cash_withdrawals', c), storno(u))] },
+    },
+    cash_expenses: {
+      seed: (c) => ({
+        clinic_id: c, amount: 100, category: 'Канцелярия', method: 'cash', day: T,
+        created_by: 'x', ...inShift(c),
+      }),
+      reader: 'Кассир',
+      create: { by: 'Кассир', writes: (c, u) => [set('cash_expenses', `iso-ex-new-${c}`, {
+        clinic_id: c, amount: 70, category: 'Хозтовары', method: 'cash', day: T,
+        created_by: u, created_at: sv(), ...inShift(c),
+      })] },
+      update: { by: 'Главный бухгалтер', writes: (c, u) => [upd('cash_expenses',
+        docId('cash_expenses', c), storno(u))] },
+    },
+    counters: {
+      id: (c) => `${c}__patients`,
+      seed: () => ({ seq: 10 }),
+      reader: 'Регистратор',
+      list: false,
+      steal: false,
+      create: { by: 'Регистратор', writes: (c) => [set('counters', `${c}__queue-iso`, { seq: 1 })] },
+      update: { by: 'Регистратор', writes: (c) => [upd('counters', `${c}__patients`, { seq: 11 })] },
+    },
+    specialists: {
+      id: (c) => uidIn(c, 'Врач'),
+      seed: (c) => ({ clinic_id: c, full_name: 'Врач', role: 'Врач', disabled: false }),
+      reader: 'Кассир',
+      create: { by: 'Супер-админ', writes: (c) => [set('specialists', uidIn(c, 'Медсестра'), {
+        clinic_id: c, full_name: 'Медсестра', role: 'Медсестра', disabled: false,
+      })] },
+      update: { by: 'Супер-админ', writes: (c) => [upd('specialists', uidIn(c, 'Врач'), {
+        full_name: 'Врач (обновлено)', updated_at: sv(),
+      })] },
+    },
+    document_issues: {
+      seed: (c) => ({ clinic_id: c, number: '2026-000001', issued_by: 'x', kind: 'analysis' }),
+      reader: 'Лаборант',
+      create: { by: 'Лаборант', writes: (c, u) => [set('document_issues', `iso-di-new-${c}`, {
+        clinic_id: c, number: '2026-000002', issued_by: u, kind: 'analysis', issued_at: sv(),
+      })] },
+      update: null,
+    },
+    client_errors: {
+      seed: (c) => ({ clinic_id: c, uid: 'x', message: 'boom' }),
+      reader: 'Супер-админ',
+      create: { by: 'Медсестра', writes: (c, u) => [set('client_errors', `iso-ce-new-${c}`, {
+        clinic_id: c, uid: u, message: 'Сбой экрана',
+      })] },
+      update: null,
+    },
+    staff: {
+      id: (c) => uidIn(c, 'Медсестра'),
+      seed: null,
+      reader: 'Супер-админ',
+      create: { by: 'Супер-админ', writes: (c) => [set('staff', `iso_${sideOf(c)}_new`, {
+        clinic_id: c, full_name: 'Новый сотрудник', role: 'Медсестра',
+        permissions: CATALOG_ROLES['Медсестра'], is_superuser: false, disabled: false,
+      })] },
+      update: { by: 'Супер-админ', writes: (c) => [upd('staff', uidIn(c, 'Медсестра'), {
+        full_name: 'Медсестра (обновлено)',
+      })] },
+    },
+    audit: {
+      seed: (c) => ({ clinic_id: c, created_by: 'x', action: 'create', created_at: Timestamp.now() }),
+      reader: 'Директор',
+      create: { by: 'Медсестра', writes: (c, u) => [set('audit', `iso-au-new-${c}`, {
+        clinic_id: c, module: 'patients', entity: 'patient', action: 'update',
+        created_by: u, created_at: sv(),
+      })] },
+      update: null,
+    },
+    analysis_types: {
+      seed: (c) => ({ clinic_id: c, name: 'АЛТ', result_type: 'quantitative', active: true }),
+      reader: 'Медсестра',
+      create: { by: 'Ресепшен', writes: (c) => [set('analysis_types', `iso-at-new-${c}`, {
+        clinic_id: c, name: 'АСТ', result_type: 'quantitative', active: true,
+      })] },
+      update: { by: 'Ресепшен', writes: (c) => [upd('analysis_types', docId('analysis_types', c), {
+        unit: 'Ед/л',
+      })] },
+    },
+    icd_codes: {
+      seed: (c) => ({ clinic_id: c, code: 'B18.2', name: 'Хронический вирусный гепатит C' }),
+      reader: 'Медсестра',
+      create: { by: 'Ресепшен', writes: (c) => [set('icd_codes', `iso-icd-new-${c}`, {
+        clinic_id: c, code: 'K74.6', name: 'Цирроз печени',
+      })] },
+      update: { by: 'Ресепшен', writes: (c) => [upd('icd_codes', docId('icd_codes', c), {
+        name: 'Хр. гепатит C',
+      })] },
+    },
+    referral_kinds: {
+      id: (c) => `${c}__iso`,
+      seed: (c) => ({
+        clinic_id: c, key: 'iso', name: 'Анализы', active: true, order: 0, created_by: 'x',
+      }),
+      reader: 'Медсестра',
+      create: { by: 'Ресепшен', writes: (c, u) => [set('referral_kinds', `${c}__iso2`, {
+        clinic_id: c, key: 'iso2', name: 'Вакцинация', active: true, order: 1,
+        created_by: u, created_at: sv(),
+      })] },
+      update: { by: 'Ресепшен', writes: (c, u) => [upd('referral_kinds', `${c}__iso`, {
+        name: 'Анализы крови', updated_by: u, updated_at: sv(),
+      })] },
+    },
+    fibroscan_refs: {
+      seed: (c) => ({ clinic_id: c, stage: 'F2', lsm_from: 7 }),
+      reader: 'Медсестра',
+      create: { by: 'Ресепшен', writes: (c) => [set('fibroscan_refs', `iso-fr-new-${c}`, {
+        clinic_id: c, stage: 'F3', lsm_from: 9.5,
+      })] },
+      update: { by: 'Ресепшен', writes: (c) => [upd('fibroscan_refs', docId('fibroscan_refs', c), {
+        lsm_from: 7.1,
+      })] },
+      // Единственный справочник, где удаление пока оставлено (п. 23 «Проверки
+      // плана»): своя клиника удаляет, чужая — нет.
+      del: 'Ресепшен',
+    },
+    product_categories: {
+      seed: (c) => ({ clinic_id: c, name: 'Реагенты' }),
+      reader: 'Медсестра',
+      create: { by: 'Кладовщик', writes: (c) => [set('product_categories', `iso-pc-new-${c}`, {
+        clinic_id: c, name: 'Расходники',
+      })] },
+      update: { by: 'Кладовщик', writes: (c) => [upd('product_categories',
+        docId('product_categories', c), { name: 'Реагенты и наборы' })] },
+    },
+    expense_categories: {
+      seed: (c) => ({ clinic_id: c, name: 'Канцелярия' }),
+      reader: 'Медсестра',
+      create: { by: 'Кассир', writes: (c) => [set('expense_categories', `iso-ec-new-${c}`, {
+        clinic_id: c, name: 'Хозтовары',
+      })] },
+      update: { by: 'Кассир', writes: (c) => [upd('expense_categories',
+        docId('expense_categories', c), { name: 'Канцтовары' })] },
+    },
+    clinics: {
+      id: (c) => c,
+      seed: null,
+      reader: 'Медсестра',
+      // Реестр клиник ведёт только владелец платформы; список закрыт всем
+      // сотрудникам клиник, своя клиника читает только свой документ.
+      list: false,
+      steal: false,
+      create: null,
+      update: null,
+    },
+  };
+  function docId(coll, c) {
+    return ISO[coll].id ? ISO[coll].id(c) : `iso-${coll}-${c}`;
+  }
+
+  /** Записи — одним пакетом (одиночная запись — пакет из одной). */
+  const commit = (uid, writes) => {
+    const db = isoDb(uid);
+    const b = writeBatch(db);
+    for (const w of writes) {
+      const ref = doc(db, w.coll, w.id);
+      if (w.op === 'set') b.set(ref, w.data, w.merge ? { merge: true } : {});
+      else b.update(ref, w.data);
+    }
+    return b.commit();
+  };
+  const denied = async (what, p) => {
+    try { await assertFails(p); } catch (e) {
+      throw new Error(`${what}: ожидался ОТКАЗ, а запрос прошёл (${e.message})`);
+    }
+  };
+  const allowed = async (what, p) => {
+    try { await assertSucceeds(p); } catch (e) {
+      throw new Error(`${what}: ожидалось «разрешено», а пришёл отказ (${e.message})`);
+    }
+  };
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (cx) => {
+      const db = cx.firestore();
+      for (const [side, c] of Object.entries(SIDES)) {
+        await setDoc(doc(db, 'clinics', c), {
+          name: `Изоляция ${side}`, active: true, modules_v: 2, modules: ALL_MODULE_KEYS,
+        });
+        for (const role of ROLES) {
+          await setDoc(doc(db, 'staff', uidOf(side, role)), catalogStaff(c, role));
+        }
+        // Касса с открытой сменой (на ней держатся деньги) и свободные кассы
+        // для открытия смены и фискальной смены.
+        await setDoc(doc(db, 'cash_shifts', SH(c)), {
+          clinic_id: c, register_id: REG(c), day: T, opening_amount: 0,
+          status: 'open', opened_by: 'x',
+        });
+        await setDoc(doc(db, 'cash_registers', REG(c)), {
+          clinic_id: c, name: 'Основная касса', open_shift_id: SH(c),
+          last_counted: null, last_closed_shift_id: null,
+        });
+        for (const r of ['iso2', 'iso4', 'kl', 'kl2']) {
+          await setDoc(doc(db, 'cash_registers', `${c}__${r}`), {
+            clinic_id: c, name: `Касса ${r}`, open_shift_id: null,
+            last_counted: null, last_closed_shift_id: null,
+          });
+        }
+        // Оплаченный приём — для «материал взят»; платёж — для возврата.
+        await setDoc(doc(db, 'visits', `iso-vpaid-${c}`), {
+          clinic_id: c, mrn: '1', patient_id: pid(c), patient_name: 'Иванов',
+          status: 'paid', payment_id: `iso-vpaid-pay-${c}`, day: T, queue_number: 9,
+          created_by: 'x',
+        });
+        await setDoc(doc(db, 'payments', `iso-vpaid-pay-${c}`), {
+          ...ISO.payments.seed(c), visit_id: `iso-vpaid-${c}`,
+        });
+        await setDoc(doc(db, 'payments', `iso-pay2-${c}`), ISO.payments.seed(c));
+        for (const [coll, spec] of Object.entries(ISO)) {
+          if (!spec.seed) continue;
+          await setDoc(doc(db, coll, docId(coll, c)), spec.seed(c));
+        }
+      }
+    });
+  });
+
+  it('сторож: в таблице изоляции — КАЖДАЯ коллекция firestore.rules', () => {
+    const inRules = ruleCollections(RULES_SRC);
+    assert.ok(inRules.length >= 40,
+      `разобрано всего ${inRules.length} коллекций правил — сломан разбор`);
+    const missing = inRules.filter((c) => !(c in ISO));
+    const extra = Object.keys(ISO).filter((c) => !inRules.includes(c));
+    assert.deepEqual(missing, [],
+      `нет проверки изоляции для: ${missing.join(', ')} — допишите строку в ISO `
+      + '(test/rules/rules.test.js), иначе новая коллекция уйдёт в прод непроверенной');
+    assert.deepEqual(extra, [],
+      `в ISO есть коллекции, которых нет в правилах: ${extra.join(', ')}`);
+  });
+
+  it('сторож видит то, что охраняет: новая коллекция без строки в таблице', () => {
+    const spoiled = RULES_SRC.replace('    match /clinics/{id} {',
+      '    match /new_things/{id} {\n      allow read: if isActive();\n    }\n'
+      + '    match /clinics/{id} {');
+    assert.notEqual(spoiled, RULES_SRC, 'фрагмент для порчи не найден');
+    const inSpoiled = ruleCollections(spoiled);
+    assert.ok(inSpoiled.includes('new_things'));
+    assert.ok(inSpoiled.filter((c) => !(c in ISO)).includes('new_things'));
+    // Закомментированный match коллекцией не считается.
+    assert.ok(!ruleCollections('// match /ghost/{id} {\n').includes('ghost'));
+  });
+
+  for (const coll of Object.keys(ISO).sort()) {
+    for (const [victimSide, attackerSide] of [['a', 'b'], ['b', 'a']]) {
+      const victim = SIDES[victimSide];
+      const thief = SIDES[attackerSide];
+      it(`${coll}: ${SIDE_NAME[attackerSide]} не видит и не пишет ${SIDE_NAME[victimSide]}, `
+        + `${SIDE_NAME[victimSide]} работает у себя`, async () => {
+        const spec = ISO[coll];
+        const id = docId(coll, victim);
+        const attackers = ROLES.map((r) => [r, uidOf(attackerSide, r)]);
+        const own = (role) => uidOf(victimSide, role);
+        const tag = (r, op) => `${coll} · ${SIDE_NAME[attackerSide]} «${r}» · ${op}`;
+
+        // 1. Чужие: чтение, список, удаление, создание.
+        await Promise.all(attackers.flatMap(([r, u]) => [
+          denied(tag(r, 'get'), getDoc(doc(isoDb(u), coll, id))),
+          ...(spec.list === false ? [] : [denied(tag(r, 'list'), getDocs(
+            query(collection(isoDb(u), coll), where('clinic_id', '==', victim))))]),
+          denied(tag(r, 'delete'), deleteDoc(doc(isoDb(u), coll, id))),
+          denied(tag(r, 'create'), commit(u, spec.create
+            ? spec.create.writes(victim, u)
+            : [set(coll, `iso-probe-${coll}-${victim}`, { clinic_id: victim, probe: 1 })])),
+        ]));
+
+        // 2. Своя клиника читает, получает список и создаёт.
+        await allowed(`${coll} · свой «${spec.reader}» · get`,
+          getDoc(doc(isoDb(own(spec.reader)), coll, id)));
+        if (spec.list !== false) {
+          await allowed(`${coll} · свой «${spec.reader}» · list`, getDocs(query(
+            collection(isoDb(own(spec.reader)), coll), where('clinic_id', '==', victim))));
+        }
+        if (spec.create) {
+          await allowed(`${coll} · свой «${spec.create.by}» · create`,
+            commit(own(spec.create.by), spec.create.writes(victim, own(spec.create.by))));
+        }
+
+        // 3. Чужие: правка тем же запросом и «увод» документа к себе.
+        await Promise.all(attackers.flatMap(([r, u]) => [
+          denied(tag(r, 'update'), commit(u, spec.update
+            ? spec.update.writes(victim, u)
+            : [upd(coll, id, { probe: 1 })])),
+          ...(spec.steal === false ? [] : [denied(tag(r, 'steal'),
+            commit(u, [upd(coll, id, { clinic_id: thief })]))]),
+        ]));
+
+        // 4. Своя клиника правит.
+        if (spec.update) {
+          await allowed(`${coll} · свой «${spec.update.by}» · update`,
+            commit(own(spec.update.by), spec.update.writes(victim, own(spec.update.by))));
+        }
+        // 5. Удаление — только там, где оно ещё оставлено, и только своим.
+        if (spec.del) {
+          await allowed(`${coll} · свой «${spec.del}» · delete`,
+            deleteDoc(doc(isoDb(own(spec.del)), coll, id)));
+        }
+      });
+    }
+  }
+
+  // Изоляция через ССЫЛКИ: документ своей клиники, указывающий на чужой.
+  describe('ссылки на чужую клинику', () => {
+    it('платёж своей клиники не проводится через кассу и смену чужой', async () => {
+      const u = uidOf('b', 'Кассир');
+      const pay = (shift) => ({
+        clinic_id: SIDES.b, patient_name: 'Петров',
+        items: [{ service: 'Справка', price: 300, qty: 1 }], total: 300,
+        method: 'cash', cash_amount: 300, card_amount: 0, transfer_amount: 0,
+        status: 'paid', day: T, created_by: u, created_at: serverTimestamp(), ...shift,
+      });
+      await assertFails(setDoc(doc(isoDb(u), 'payments', 'iso-xref-pay1'), pay(inShift(SIDES.a))));
+      await assertSucceeds(setDoc(doc(isoDb(u), 'payments', 'iso-xref-pay2'), pay(inShift(SIDES.b))));
+    });
+
+    it('начисление своей клиники на сотрудника чужой — отказ', async () => {
+      const u = uidOf('b', 'Главный бухгалтер');
+      const run = (performer) => setDoc(doc(isoDb(u), 'payroll_runs',
+        `${SIDES.b}__${performer}__2026-10-01_2026-10-31`), {
+        clinic_id: SIDES.b, performer_id: performer, from_iso: '2026-10-01',
+        to_iso: '2026-10-31', percent: 10, amount: 1000, created_by: u,
+      });
+      await assertFails(run(uidOf('a', 'Врач')));
+      await assertSucceeds(run(uidOf('b', 'Врач')));
+    });
+
+    it('назначение своей клиники не «оплачивается» приёмом чужой', async () => {
+      await testEnv.withSecurityRulesDisabled(async (cx) => {
+        const db = cx.firestore();
+        for (const [id, visitId] of [['iso-xref-o1', `iso-vpaid-${SIDES.a}`],
+          ['iso-xref-o2', 'iso-xref-vb']]) {
+          await setDoc(doc(db, 'orders', id), {
+            clinic_id: SIDES.b, status: 'ordered', patient_id: pid(SIDES.a),
+            patient_name: 'Иванов', visit_id: visitId, kind: 'analysis',
+            analysis_type_name: 'АЛТ', day: T,
+          });
+        }
+        // Тот же пациент записан и в клинике Б (зеркало: оплаченный приём Б).
+        await setDoc(doc(db, 'visits', 'iso-xref-vb'), {
+          clinic_id: SIDES.b, mrn: '1', patient_id: pid(SIDES.a), patient_name: 'Иванов',
+          status: 'paid', payment_id: 'iso-xref-vb-pay', day: T, queue_number: 9,
+          created_by: 'x',
+        });
+        await setDoc(doc(db, 'payments', 'iso-xref-vb-pay'), {
+          ...ISO.payments.seed(SIDES.b), visit_id: 'iso-xref-vb',
+        });
+      });
+      const lab = uidOf('b', 'Лаборант');
+      await assertFails(updateDoc(doc(isoDb(lab), 'orders', 'iso-xref-o1'), { status: 'collected' }));
+      await assertSucceeds(updateDoc(doc(isoDb(lab), 'orders', 'iso-xref-o2'), { status: 'collected' }));
     });
   });
 });

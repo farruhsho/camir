@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../auth/clinic_session.dart';
+import '../auth/clinic_types.dart' show clinicTodayIso;
 
 /// Сторож смены суток.
 ///
@@ -38,7 +39,7 @@ class DayRolloverGuard extends ConsumerStatefulWidget {
 
 class _DayRolloverGuardState extends ConsumerState<DayRolloverGuard>
     with WidgetsBindingObserver {
-  late String _day = isoToday();
+  late String _day = dayRolloverKey();
   Timer? _timer;
 
   /// Шаг проверки. Минута точности здесь не нужна: цена опоздания — несколько
@@ -65,7 +66,7 @@ class _DayRolloverGuardState extends ConsumerState<DayRolloverGuard>
   }
 
   void _check() {
-    final now = isoToday();
+    final now = dayRolloverKey();
     if (now == _day) return; // самый частый случай — ничего не делаем
     _day = now;
     // Полный сброс дневных срезов: подписки пересоздадутся с новым ключом дня.
@@ -76,10 +77,23 @@ class _DayRolloverGuardState extends ConsumerState<DayRolloverGuard>
   Widget build(BuildContext context) => widget.child;
 }
 
+/// Ключ суток для [DayRolloverGuard]: местный день устройства И день клиники
+/// по Бишкеку.
+///
+/// Дневные срезы бывают двух видов: деньги датируются местным днём
+/// устройства (`localTodayIso`), а приёмы, визиты врача и назначения —
+/// бишкекским ([clinicTodayIso]). На компьютере с поясом, отличным от UTC+6,
+/// эти сутки сменяются в разное время. Ключ только по дню устройства оставил
+/// бы список «Сегодня» в регистратуре на вчерашнем бишкекском дне до
+/// полуночи устройства — у машины с поясом UTC это шесть часов.
+String dayRolloverKey([DateTime? now]) =>
+    '${isoToday(now)}|${clinicTodayIso(now)}';
+
 /// Сегодняшняя дата в ISO `YYYY-MM-DD` — том же формате, в котором дневной ключ
-/// хранится в Firestore.
-String isoToday() {
-  final d = DateTime.now();
+/// хранится в Firestore. День — МЕСТНЫЙ день устройства, на какой бы пояс ни
+/// был выставлен [now].
+String isoToday([DateTime? now]) {
+  final d = (now ?? DateTime.now()).toLocal();
   return '${d.year.toString().padLeft(4, '0')}-'
       '${d.month.toString().padLeft(2, '0')}-'
       '${d.day.toString().padLeft(2, '0')}';

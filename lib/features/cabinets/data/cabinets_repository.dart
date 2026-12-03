@@ -3,6 +3,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/auth/clinic_scope.dart';
+import '../../../core/auth/clinic_types.dart' show clinicTodayIso;
 import '../../audit/data/audit_repository.dart';
 import '../../visits/domain/visit.dart';
 import '../domain/cabinet.dart';
@@ -116,8 +117,14 @@ class CabinetsRepository {
   /// Из документа приёма на табло берутся ТОЛЬКО номер талона и кабинет: имя
   /// пациента остаётся здесь, в приложении, и на экран в зале ожидания не
   /// попадает никогда.
+  ///
+  /// День — бишкекский ([clinicTodayIso]), тот же, которым регистратура
+  /// датирует приём (`VisitRepository.todayIso`). Раньше табло брало день
+  /// по поясу СВОЕГО устройства: телевизор в зале с другим поясом, чем у
+  /// регистратуры, около полуночи по Бишкеку искал вызовы не того дня и
+  /// показывал пустую ленту.
   Stream<List<BoardCall>> watchBoard() {
-    final today = _isoToday();
+    final today = clinicTodayIso();
     return _visits
         .where('clinic_id', isEqualTo: ClinicScope.current)
         .where('day', isEqualTo: today)
@@ -139,13 +146,6 @@ class CabinetsRepository {
           }
           return boardOrder(calls);
         });
-  }
-
-  String _isoToday() {
-    final d = DateTime.now();
-    return '${d.year.toString().padLeft(4, '0')}-'
-        '${d.month.toString().padLeft(2, '0')}-'
-        '${d.day.toString().padLeft(2, '0')}';
   }
 
   static String? _blank(String? v) {

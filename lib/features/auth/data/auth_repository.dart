@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -5,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/auth/clinic_scope.dart';
 import '../../../core/auth/role_catalog.dart';
 import '../domain/auth_user.dart';
+import '../domain/password_reset.dart';
 
 final authRepositoryProvider = Provider<AuthRepository>(
   (ref) => AuthRepository(FirebaseAuth.instance, FirebaseFirestore.instance),
@@ -15,10 +18,15 @@ final authRepositoryProvider = Provider<AuthRepository>(
 /// логинится напрямую, а роль читает из `staff/{uid}.role` и раскрывает в
 /// permission-коды через [permissionsForRole].
 class AuthRepository {
-  AuthRepository(this._auth, this._db);
+  AuthRepository(
+    this._auth,
+    this._db, {
+    Duration resetTimeout = kPasswordResetTimeout,
+  }) : _resetTimeout = resetTimeout;
 
   final FirebaseAuth _auth;
   final FirebaseFirestore _db;
+  final Duration _resetTimeout;
 
   CollectionReference<Map<String, dynamic>> get _staff =>
       _db.collection('staff');
@@ -54,6 +62,46 @@ class AuthRepository {
   Future<void> logout() async {
     ClinicScope.clear();
     await _auth.signOut();
+  }
+
+  /// «Забыли пароль?»: письмо со ссылкой для нового пароля на [rawEmail].
+  ///
+  /// Никогда не бросает: исход и слова для экрана — в [PasswordResetResult].
+  /// Ответ не выдаёт, есть ли сотрудник с таким адресом: «нет такого» и
+  /// «отправлено» — один и тот же текст (см. `password_reset.dart`).
+  ///
+  /// Язык письма — русский: шаблон Firebase берёт язык из `languageCode`
+  /// экземпляра, а без него письмо уходило бы на языке проекта по
+  /// умолчанию (английском). Не выставился язык (платформа не умеет) —
+  /// письмо всё равно отправляем: лучше английское письмо, чем никакого.
+  Future<PasswordResetResult> requestPasswordReset(String rawEmail) async {
+    final invalid = validateResetEmail(rawEmail);
+    if (invalid != null) {
+      return PasswordResetResult(PasswordResetOutcome.invalidEmail, invalid);
+    }
+    final email = rawEmail.trim();
+    try {
+      try {
+        await _auth.setLanguageCode('ru');
+      } catch (_) {
+        // Язык письма — удобство, не условие отправки.
+      }
+      await _auth.sendPasswordResetEmail(email: email).timeout(_resetTimeout);
+      return kPasswordResetSent;
+    } on TimeoutException {
+      return kPasswordResetTimedOut;
+    } on FirebaseAuthException catch (e) {
+      return passwordResetResultForCode(e.code);
+    } catch (e) {
+      // Не Firebase и не таймаут — всё равно словами, а не красным
+      // исключением: экран входа открыт до входа, и `reportError` писать
+      // некуда (журнал сбоев требует вошедшего сотрудника).
+      return PasswordResetResult(
+        PasswordResetOutcome.failed,
+        'Письмо не отправлено: непредвиденная ошибка ($e). Сообщите '
+        'администратору клиники.',
+      );
+    }
   }
 
   /// Собирает [AuthUser] из документа staff/{uid}. Понятная ошибка, если

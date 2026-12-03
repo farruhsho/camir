@@ -312,13 +312,14 @@ class VisitRepository {
   CollectionReference<Map<String, dynamic>> get _col =>
       _db.collection('visits');
 
-  /// Сегодняшняя дата в ISO `YYYY-MM-DD` (день приёма).
-  static String todayIso() {
-    final n = DateTime.now();
-    return '${n.year.toString().padLeft(4, '0')}-'
-        '${n.month.toString().padLeft(2, '0')}-'
-        '${n.day.toString().padLeft(2, '0')}';
-  }
+  /// День приёма `YYYY-MM-DD` — «сегодня» ПО БИШКЕКУ ([clinicTodayIso]).
+  ///
+  /// Раньше — по поясу устройства: компьютер регистратуры с чужим поясом
+  /// около полуночи по Бишкеку датировал приём соседним днём, пациент
+  /// пропадал из списка «Сегодня» у другого окна и с табло, а талон брался
+  /// из очереди чужого дня. Этим же днём строятся счётчик талонов
+  /// (`counters/{клиника}__queue-{день}`) и запрос [listToday]/[watchToday].
+  static String todayIso([DateTime? now]) => clinicTodayIso(now);
 
   /// [referral] — ключ направления (`ReferralKind.key`), [referralName] — его
   /// название в этот момент (пишется снимком `referral_name`).

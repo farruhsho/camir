@@ -6,10 +6,15 @@ import '../../../core/utils/error_messages.dart';
 import '../../../core/widgets/cadmir_logo.dart';
 import '../../desktop/desktop_install.dart';
 import '../application/auth_controller.dart';
+import 'password_reset_dialog.dart';
 
 /// Экран входа «Цадмир». Только вход по email + паролю — аккаунты создаёт
 /// владелец платформы через «Сотрудники»/«Клиники»; саморегистрации и
 /// тестовых кнопок быстрого входа нет (продакшен).
+///
+/// «Забыли пароль?» — письмо со ссылкой для нового пароля
+/// ([showPasswordResetDialog]). Раньше сброса не было вовсе, и забытый
+/// пароль означал новую учётную запись от владельца платформы.
 class LoginScreen extends ConsumerStatefulWidget {
   const LoginScreen({super.key});
 
@@ -163,6 +168,19 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                         controlAffinity: ListTileControlAffinity.leading,
                         contentPadding: EdgeInsets.zero,
                         dense: true,
+                      ),
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: TextButton(
+                          key: const Key('forgot-password'),
+                          onPressed: _loading
+                              ? null
+                              : () => showPasswordResetDialog(
+                                  context,
+                                  initialEmail: _email.text,
+                                ),
+                          child: const Text('Забыли пароль?'),
+                        ),
                       ),
                       if (_error != null) ...[
                         const SizedBox(height: 16),

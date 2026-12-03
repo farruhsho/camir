@@ -89,7 +89,12 @@ class DashboardRepository {
     final failed = <String>{};
     final now = DateTime.now();
     final todayStart = DateTime(now.year, now.month, now.day);
-    final todayIso = _iso(todayStart);
+    // День ПРИЁМА — бишкекский: им регистратура датирует приём и строит
+    // свой список «Сегодня» (VisitRepository.todayIso). Раньше дашборд брал
+    // день по поясу СВОЕГО устройства, и у директора с другим поясом около
+    // полуночи по Бишкеку «приёмы за сегодня» считались по соседнему дню —
+    // не по тем, что видит регистратура.
+    final visitsDay = clinicTodayIso();
     final startTs = Timestamp.fromDate(todayStart);
 
     // ── Приёмы за сегодня, по статусам ────────────────────────────────────────
@@ -101,7 +106,7 @@ class DashboardRepository {
         final vSnap = await _db
             .collection('visits')
             .where('clinic_id', isEqualTo: ClinicScope.current)
-            .where('day', isEqualTo: todayIso)
+            .where('day', isEqualTo: visitsDay)
             .get();
         for (final d in vSnap.docs) {
           final st = d.data()['status']?.toString() ?? kVisitAwaitingPayment;
@@ -245,12 +250,6 @@ class DashboardRepository {
 
   /// Потолок запасного подсчёта чтением.
   static const int kCountFallbackCeiling = 1000;
-
-  /// Дата → ISO `YYYY-MM-DD` (формат хранения `day` по всей кассе/складу).
-  static String _iso(DateTime d) =>
-      '${d.year.toString().padLeft(4, '0')}-'
-      '${d.month.toString().padLeft(2, '0')}-'
-      '${d.day.toString().padLeft(2, '0')}';
 }
 
 /// Денежная часть дашборда: посчитанные деньги ЛИБО причина, почему их нет.

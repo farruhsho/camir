@@ -7,6 +7,7 @@ import '../../../core/utils/error_messages.dart';
 import '../../../core/widgets/async_value_widget.dart';
 import '../../../core/widgets/confirm_dialog.dart';
 import '../../../core/widgets/koz_widgets.dart';
+import '../../../core/widgets/reason_dialog.dart';
 import '../../auth/application/auth_controller.dart';
 import '../data/analysis_types_repository.dart';
 import '../domain/analysis_type.dart';
@@ -65,6 +66,11 @@ class AnalysisTypesScreen extends ConsumerWidget {
             if (items.isEmpty) {
               return _EmptyState(onSeed: () => _seed(context, ref));
             }
+            // Архивные — отдельно и внизу: в выбор при вводе они не попадают,
+            // но остаются в справочнике, потому что по ним старые результаты
+            // находят единицу, норму и флаг.
+            final live = items.where((t) => !t.archived).toList();
+            final archived = items.where((t) => t.archived).toList();
             return ListView(
               padding: const EdgeInsets.fromLTRB(16, 16, 16, 96),
               children: [
@@ -72,17 +78,44 @@ class AnalysisTypesScreen extends ConsumerWidget {
                   child: ConstrainedBox(
                     constraints: const BoxConstraints(maxWidth: 720),
                     child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        for (final t in items)
+                        for (final t in live)
                           Padding(
                             padding: const EdgeInsets.only(bottom: 10),
                             child: _TypeCard(
                               type: t,
                               onTap: () => _edit(context, ref, t),
                               onActive: (v) => _setActive(context, ref, t, v),
-                              onDelete: () => _confirmDelete(context, ref, t),
+                              onArchive: () => _archive(context, ref, t),
+                              onRestore: () => _restore(context, ref, t),
                             ),
                           ),
+                        if (archived.isNotEmpty) ...[
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(4, 14, 4, 8),
+                            child: Text(
+                              'Архив · ${archived.length}. При вводе не '
+                              'предлагаются; старые результаты по ним '
+                              'читаются как прежде.',
+                              style: const TextStyle(
+                                fontSize: 12.5,
+                                color: AppColors.sub,
+                              ),
+                            ),
+                          ),
+                          for (final t in archived)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 10),
+                              child: _TypeCard(
+                                type: t,
+                                onTap: () => _edit(context, ref, t),
+                                onActive: (v) => _setActive(context, ref, t, v),
+                                onArchive: () => _archive(context, ref, t),
+                                onRestore: () => _restore(context, ref, t),
+                              ),
+                            ),
+                        ],
                       ],
                     ),
                   ),
@@ -132,24 +165,59 @@ class AnalysisTypesScreen extends ConsumerWidget {
     }
   }
 
-  Future<void> _confirmDelete(
+  /// «В архив» вместо «Удалить» (фаза 0 «Ибн Сина»).
+  ///
+  /// Раньше вид удалялся, и у его старых результатов пропадали единица,
+  /// норма и флаг: результат связан с видом по названию. Удаление теперь
+  /// запрещено правилами, а архив требует причину — она уходит в журнал.
+  Future<void> _archive(
+    BuildContext context,
+    WidgetRef ref,
+    AnalysisType t,
+  ) async {
+    final reason = await askReason(
+      context,
+      title: 'Вид анализа «${t.name}» — в архив',
+      message:
+          'Вид перестанет предлагаться при вводе результата. Уже сохранённые '
+          'результаты этого вида не изменятся и по-прежнему покажут норму и '
+          'флаг. Вернуть вид можно в любой момент.',
+      hint: 'дубликат, больше не делаем…',
+      confirmText: 'В архив',
+      minLength: 3,
+    );
+    if (reason == null) return;
+    try {
+      await ref
+          .read(analysisTypesRepositoryProvider)
+          .archive(t.id, name: t.name, reason: reason);
+      if (context.mounted) {
+        _refresh(ref);
+        _snack(context, 'Вид анализа отправлен в архив');
+      }
+    } catch (e) {
+      if (context.mounted) _snack(context, friendlyError(e), error: true);
+    }
+  }
+
+  Future<void> _restore(
     BuildContext context,
     WidgetRef ref,
     AnalysisType t,
   ) async {
     final ok = await confirmDialog(
       context,
-      title: 'Удалить вид анализа?',
-      message:
-          'Вид «${t.name}» будет удалён из справочника. '
-          'Уже сохранённые записи анализов не изменятся.',
+      title: 'Вернуть вид из архива?',
+      message: 'Вид «${t.name}» снова будет предлагаться при вводе результата.',
     );
     if (!ok) return;
     try {
-      await ref.read(analysisTypesRepositoryProvider).delete(t.id);
+      await ref
+          .read(analysisTypesRepositoryProvider)
+          .restore(t.id, name: t.name);
       if (context.mounted) {
         _refresh(ref);
-        _snack(context, 'Вид анализа удалён');
+        _snack(context, 'Вид анализа возвращён из архива');
       }
     } catch (e) {
       if (context.mounted) _snack(context, friendlyError(e), error: true);
@@ -230,19 +298,21 @@ class _EmptyState extends StatelessWidget {
 }
 
 /// Карточка вида анализа в списке: название, вид результата, единица/референс или
-/// варианты, переключатель активности и меню удаления.
+/// варианты, переключатель активности и меню (изменить, в архив / из архива).
 class _TypeCard extends StatelessWidget {
   const _TypeCard({
     required this.type,
     required this.onTap,
     required this.onActive,
-    required this.onDelete,
+    required this.onArchive,
+    required this.onRestore,
   });
 
   final AnalysisType type;
   final VoidCallback onTap;
   final ValueChanged<bool> onActive;
-  final VoidCallback onDelete;
+  final VoidCallback onArchive;
+  final VoidCallback onRestore;
 
   /// Вторая строка карточки: вид результата + детали (референс/единица/варианты).
   String get _subtitle {
@@ -287,7 +357,10 @@ class _TypeCard extends StatelessWidget {
                         ),
                       ),
                     ),
-                    if (!type.active) ...[
+                    if (type.archived) ...[
+                      const SizedBox(width: 8),
+                      const StatusBadge('В архиве', kind: BadgeKind.neutral),
+                    ] else if (!type.active) ...[
                       const SizedBox(width: 8),
                       const StatusBadge('Отключён', kind: BadgeKind.neutral),
                     ],
@@ -298,21 +371,37 @@ class _TypeCard extends StatelessWidget {
                   _subtitle,
                   style: const TextStyle(fontSize: 12.5, color: AppColors.sub),
                 ),
+                if (type.archived) ...[
+                  const SizedBox(height: 3),
+                  Text(
+                    type.archiveReason == null
+                        ? 'Причина архивации не записана'
+                        : 'Причина: ${type.archiveReason}',
+                    style: const TextStyle(fontSize: 12, color: AppColors.sub),
+                  ),
+                ],
               ],
             ),
           ),
           const SizedBox(width: 8),
-          Switch(value: type.active, onChanged: onActive),
+          // У архивного вида переключатель неактивен: вернуть его в выбор —
+          // это «Вернуть из архива», а не тумблер, иначе архив снимался бы
+          // одним касанием без следа причины.
+          Switch(
+            value: type.active,
+            onChanged: type.archived ? null : onActive,
+          ),
           PopupMenuButton<String>(
             tooltip: 'Действия',
             icon: const Icon(Icons.more_vert, size: 18, color: AppColors.sub),
             padding: EdgeInsets.zero,
             onSelected: (v) {
               if (v == 'edit') onTap();
-              if (v == 'delete') onDelete();
+              if (v == 'archive') onArchive();
+              if (v == 'restore') onRestore();
             },
-            itemBuilder: (_) => const [
-              PopupMenuItem(
+            itemBuilder: (_) => [
+              const PopupMenuItem(
                 value: 'edit',
                 child: ListTile(
                   dense: true,
@@ -321,18 +410,26 @@ class _TypeCard extends StatelessWidget {
                   title: Text('Изменить'),
                 ),
               ),
-              PopupMenuItem(
-                value: 'delete',
-                child: ListTile(
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
-                  leading: Icon(Icons.delete_outline, color: AppColors.red),
-                  title: Text(
-                    'Удалить',
-                    style: TextStyle(color: AppColors.red),
+              if (type.archived)
+                const PopupMenuItem(
+                  value: 'restore',
+                  child: ListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    leading: Icon(Icons.unarchive_outlined),
+                    title: Text('Вернуть из архива'),
+                  ),
+                )
+              else
+                const PopupMenuItem(
+                  value: 'archive',
+                  child: ListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    leading: Icon(Icons.archive_outlined),
+                    title: Text('В архив'),
                   ),
                 ),
-              ),
             ],
           ),
         ],

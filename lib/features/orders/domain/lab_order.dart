@@ -4,10 +4,19 @@ import '../../../core/widgets/koz_widgets.dart' show BadgeKind;
 
 /// Статусы заказа исследования.
 ///
-/// Поток: врач/регистратура НАЗНАЧАЕТ ([kOrderOrdered]) → касса проводит оплату
-/// ([kOrderPaid]) → лаборатория берёт в работу ([kOrderInProgress]) → результат
+/// Поток: врач/регистратура НАЗНАЧАЕТ ([kOrderOrdered]) → материал взят
+/// ([kOrderCollected]) → лаборатория в работе ([kOrderInProgress]) → результат
 /// внесён и связан с заказом ([kOrderResulted]). Ошибочный заказ закрывается
 /// отменой ([kOrderCancelled]) с обязательной причиной.
+///
+/// ХРАНИМОГО «ОПЛАЧЕНО» БОЛЬШЕ НЕТ (фаза 0 «Ибн Сина»). Раньше переход
+/// ordered → paid разрешался любому с `orders.write` — регистратору, врачу,
+/// лаборанту, у которых нет ни одного права кассы: назначение становилось
+/// «оплаченным» без единого платежа, а ordered → in_progress пропускал оплату
+/// вовсе. Теперь «материал взят» правила разрешают только у назначения,
+/// чей приём ОПЛАЧЕН (или в клинике без «Кассы»), а в работу — только из
+/// «материал взят». [kOrderPaid] остался ради старых документов: из него
+/// можно выйти, войти в него нельзя.
 ///
 /// Зачем это вообще. До сих пор запись в `analyses` была ОДНОВРЕМЕННО заказом и
 /// результатом: сущности «назначение» не существовало. Из-за этого нельзя было
@@ -16,6 +25,9 @@ import '../../../core/widgets/koz_widgets.dart' show BadgeKind;
 /// «Результат ожидается» вычислялся из пустого поля `result`, а единственным
 /// «направлением» была строка `referral` в карте, ни с чем не связанная.
 const String kOrderOrdered = 'ordered';
+const String kOrderCollected = 'collected';
+
+/// Устаревший хранимый статус (см. выше) — только для чтения старых записей.
 const String kOrderPaid = 'paid';
 const String kOrderInProgress = 'in_progress';
 const String kOrderResulted = 'resulted';
@@ -23,6 +35,7 @@ const String kOrderCancelled = 'cancelled';
 
 const Map<String, String> kOrderStatusLabels = <String, String>{
   kOrderOrdered: 'Назначено',
+  kOrderCollected: 'Материал взят',
   kOrderPaid: 'Оплачено',
   kOrderInProgress: 'В работе',
   kOrderResulted: 'Результат внесён',
@@ -31,6 +44,7 @@ const Map<String, String> kOrderStatusLabels = <String, String>{
 
 const Map<String, BadgeKind> kOrderStatusKind = <String, BadgeKind>{
   kOrderOrdered: BadgeKind.warning,
+  kOrderCollected: BadgeKind.info,
   kOrderPaid: BadgeKind.info,
   kOrderInProgress: BadgeKind.info,
   kOrderResulted: BadgeKind.success,
@@ -39,12 +53,16 @@ const Map<String, BadgeKind> kOrderStatusKind = <String, BadgeKind>{
 
 /// Разрешённые переходы статуса.
 ///
-/// Зеркалится в `firestore.rules`: клиент не должен быть единственным местом,
-/// где известно, что из `resulted` выхода нет. Оплату можно пропустить
-/// (`ordered → in_progress`) — так работают исследования по договору и
-/// доделки, когда оплата уже проведена одним чеком за пакет.
+/// Зеркалится в `firestore.rules` (orderStepOk): клиент не должен быть
+/// единственным местом, где известно, что из `resulted` выхода нет. Оплату
+/// пропустить нельзя: раньше здесь стояло «ordered → in_progress — так
+/// работают исследования по договору», и именно этим путём назначение уходило
+/// в работу без денег. Условие «приём оплачен» у ordered → collected
+/// проверяют правила (клиенту-лаборанту приём недоступен для чтения).
 const Map<String, Set<String>> kOrderTransitions = <String, Set<String>>{
-  kOrderOrdered: <String>{kOrderPaid, kOrderInProgress, kOrderCancelled},
+  kOrderOrdered: <String>{kOrderCollected, kOrderCancelled},
+  kOrderCollected: <String>{kOrderInProgress, kOrderCancelled},
+  // Старый «оплачено» — только выход.
   kOrderPaid: <String>{kOrderInProgress, kOrderCancelled},
   kOrderInProgress: <String>{kOrderResulted, kOrderCancelled},
   kOrderResulted: <String>{},
@@ -53,6 +71,41 @@ const Map<String, Set<String>> kOrderTransitions = <String, Set<String>>{
 
 bool canTransitionOrder(String from, String to) =>
     kOrderTransitions[from]?.contains(to) ?? false;
+
+/// Ошибка перехода заказа с готовым русским текстом: `toString()` —
+/// сообщение как есть.
+///
+/// Раньше здесь бросался `StateError`, и [friendlyError] показывал
+/// лаборанту «Bad state: Материал … взять нельзя» — тот же дефект, ради
+/// которого у приёма заведён `VisitException`.
+class OrderException implements Exception {
+  const OrderException(this.message);
+
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
+/// Отказ правил «нет прав» — по коду ошибки ИЛИ по тексту.
+///
+/// На Flutter web ошибка Firestore иногда приходит не типизированной
+/// (обёртка JS-Future, см. запасную ветку [friendlyError]): `on
+/// FirebaseException` её не ловит, и лаборант вместо «приём не оплачен»
+/// видел общее «Недостаточно прав». Поэтому смотрим и на текст.
+bool isPermissionDenied(Object error) {
+  if (error is FirebaseException) return error.code == 'permission-denied';
+  final lower = error.toString().toLowerCase();
+  return lower.contains('permission-denied') ||
+      lower.contains('insufficient permission');
+}
+
+/// Текст для лаборанта, когда правила не дали отметить «материал взят»
+/// (приём назначения не оплачен, возвращён или назначение без приёма).
+String orderCollectDeniedMessage(String analysisTypeName) =>
+    'Материал по назначению «$analysisTypeName» взять нельзя: приём '
+    'назначения не оплачен (или оплата возвращена), либо назначение не '
+    'связано с приёмом. Сначала оплата в кассе.';
 
 /// Вид исследования — определяет, куда ведёт заказ и чем закрывается.
 const String kOrderKindAnalysis = 'analysis';
@@ -140,11 +193,16 @@ class LabOrder {
   bool get isCito => priority == kOrderCito;
   bool get isOpen => status != kOrderResulted && status != kOrderCancelled;
 
-  /// Ждёт оплаты — это и есть «потерянные деньги», если заказ повис.
+  /// Материал ещё не взят. Оплачен ли приём, отсюда не видно: это решают
+  /// правила по приёму назначения, и экран не должен утверждать «не
+  /// оплачено» по статусу заказа.
   bool get awaitsPayment => status == kOrderOrdered;
 
-  /// Готов к выполнению лабораторией.
-  bool get readyForWork => status == kOrderPaid || status == kOrderOrdered;
+  /// Можно ли взять в работу — сразу или через «материал взят».
+  bool get canTakeInWork =>
+      status == kOrderOrdered ||
+      status == kOrderCollected ||
+      status == kOrderPaid;
 
   bool canMoveTo(String next) => canTransitionOrder(status, next);
 

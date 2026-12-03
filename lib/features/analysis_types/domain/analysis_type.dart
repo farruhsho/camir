@@ -48,6 +48,8 @@ class AnalysisType {
     this.refHigh,
     this.components = const <AnalysisComponent>[],
     this.active = true,
+    this.archived = false,
+    this.archiveReason,
   });
 
   final String id;
@@ -75,6 +77,22 @@ class AnalysisType {
 
   /// Активен ли вид в справочнике (неактивные не предлагаются при вводе).
   final bool active;
+
+  /// Вид в АРХИВЕ — вместо удаления (фаза 0 «Ибн Сина»).
+  ///
+  /// Раньше вид удаляли, а результат анализа связан с видом ПО НАЗВАНИЮ
+  /// ([findAnalysisType]): у всех старых результатов удалённого вида молча
+  /// пропадали единица, норма и флаг «выше/ниже нормы». Теперь правила
+  /// удаление запрещают, а вид уходит в архив с причиной: в выпадашках его
+  /// нет ([pickable]), а старые записи по-прежнему его находят.
+  final bool archived;
+
+  /// Почему вид отправили в архив (`null` — не в архиве или причина не
+  /// записана). Показывается на карточке архивного вида.
+  final String? archiveReason;
+
+  /// Предлагать ли вид при вводе нового результата: включён и не в архиве.
+  bool get pickable => active && !archived;
 
   /// Тип количественный (число + единица + референс).
   bool get isQuantitative => resultType == kResultQuantitative;
@@ -158,6 +176,9 @@ class AnalysisType {
                 .toList()
           : const <AnalysisComponent>[],
       active: readBool(map['active']),
+      // Только явное `true`: у старых документов поля нет — они не в архиве.
+      archived: map['archived'] == true,
+      archiveReason: str(map['archive_reason']),
     );
   }
 
@@ -173,8 +194,17 @@ class AnalysisType {
     if (components.isNotEmpty)
       'components': components.map((c) => c.toMap()).toList(),
     'active': active,
+    if (archived) 'archived': true,
+    if (archived && archiveReason != null) 'archive_reason': archiveReason,
   };
 }
+
+/// Виды, которые предлагаются при вводе результата: включённые и не в архиве.
+///
+/// Архивные НЕ выбрасываются из справочника вообще — их по-прежнему находит
+/// [findAnalysisType] для старых записей; убираются они только из выбора.
+List<AnalysisType> pickableAnalysisTypes(Iterable<AnalysisType> all) =>
+    all.where((t) => t.pickable).toList();
 
 /// Классифицирует количественный результат относительно референсных границ.
 ///

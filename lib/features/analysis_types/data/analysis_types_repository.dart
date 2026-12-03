@@ -19,7 +19,9 @@ final analysisTypesProvider = FutureProvider<List<AnalysisType>>(
   (ref) => ref.watch(analysisTypesRepositoryProvider).list(),
 );
 
-/// Только активные виды (для выпадашки при вводе результата в модуле «Анализы»).
+/// Только виды для выбора (включённые и не в архиве) — для выпадашки при вводе
+/// результата в модуле «Анализы». Архивные остаются в [analysisTypesProvider]:
+/// по нему старые записи находят свой вид.
 final activeAnalysisTypesProvider = FutureProvider<List<AnalysisType>>(
   (ref) => ref.watch(analysisTypesRepositoryProvider).list(activeOnly: true),
 );
@@ -43,16 +45,17 @@ class AnalysisTypesRepository {
   /// uid текущего сотрудника для штампов `created_by` / `updated_by`.
   static String? get _uid => FirebaseAuth.instance.currentUser?.uid;
 
-  /// Список видов анализов (по названию). [activeOnly] отфильтровывает
-  /// отключённые записи (фильтр на клиенте — не требует композитного индекса).
+  /// Список видов анализов (по названию). [activeOnly] оставляет только виды
+  /// для выбора — включённые и не в архиве (фильтр на клиенте — не требует
+  /// композитного индекса). Без него в списке и архивные: по ним старые
+  /// результаты находят единицу, норму и флаг.
   Future<List<AnalysisType>> list({bool activeOnly = false}) async {
     final snap = await _col
         .where('clinic_id', isEqualTo: ClinicScope.current)
         .orderBy('name')
         .get();
-    var items = _parseDocs(snap.docs);
-    if (activeOnly) items = items.where((t) => t.active).toList();
-    return items;
+    final items = _parseDocs(snap.docs);
+    return activeOnly ? pickableAnalysisTypes(items) : items;
   }
 
   /// Добавляет вид анализа. Возвращает id созданного документа.
@@ -140,15 +143,61 @@ class AnalysisTypesRepository {
     );
   }
 
-  /// Удаляет вид анализа из справочника.
-  Future<void> delete(String id) async {
-    await _col.doc(id).delete();
+  /// Отправляет вид анализа в АРХИВ — вместо удаления.
+  ///
+  /// РАНЬШЕ здесь было `delete()`: вид исчезал, а результаты связаны с ним по
+  /// названию — у всех старых записей этого вида пропадали единица, норма и
+  /// флаг «выше/ниже нормы». Теперь правила удаление запрещают (фаза 0
+  /// «Ибн Сина»), а вид уходит в архив с причиной: из выбора при вводе он
+  /// пропадает, для старых записей остаётся. `active: false` пишется тоже —
+  /// вкладка прежней сборки, не знающая про archived, всё равно не предложит
+  /// архивный вид при вводе.
+  Future<void> archive(
+    String id, {
+    required String name,
+    required String reason,
+  }) async {
+    final why = reason.trim();
+    if (why.isEmpty) {
+      throw ArgumentError.value(reason, 'reason', 'Укажите причину архивации');
+    }
+    await _col.doc(id).update(<String, dynamic>{
+      'archived': true,
+      'active': false,
+      'archive_reason': why,
+      'archived_by': _uid,
+      'archived_at': FieldValue.serverTimestamp(),
+      'updated_by': _uid,
+      'updated_at': FieldValue.serverTimestamp(),
+    });
     await logAudit(
       module: 'analysis_types',
       entity: 'analysis_type',
       entityId: id,
-      action: 'delete',
-      summary: 'Удалён вид анализа',
+      action: 'archive',
+      summary: 'Вид анализа «${name.trim()}» отправлен в архив: $why',
+      changes: <String, dynamic>{'archived': true, 'archive_reason': why},
+    );
+  }
+
+  /// Возвращает вид анализа из архива (снова предлагается при вводе).
+  Future<void> restore(String id, {required String name}) async {
+    await _col.doc(id).update(<String, dynamic>{
+      'archived': false,
+      'active': true,
+      'archive_reason': FieldValue.delete(),
+      'archived_by': FieldValue.delete(),
+      'archived_at': FieldValue.delete(),
+      'updated_by': _uid,
+      'updated_at': FieldValue.serverTimestamp(),
+    });
+    await logAudit(
+      module: 'analysis_types',
+      entity: 'analysis_type',
+      entityId: id,
+      action: 'status_change',
+      summary: 'Вид анализа «${name.trim()}» возвращён из архива',
+      changes: <String, dynamic>{'archived': false},
     );
   }
 

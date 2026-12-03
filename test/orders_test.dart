@@ -1,4 +1,8 @@
+import 'dart:io';
+
+import 'package:cadmir/core/utils/error_messages.dart';
 import 'package:cadmir/features/orders/domain/lab_order.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 LabOrder _order({
@@ -20,12 +24,63 @@ LabOrder _order({
 
 void main() {
   group('Маршрут статусов заказа', () {
-    test('ordered ведёт в оплату, в работу или в отмену', () {
-      expect(canTransitionOrder(kOrderOrdered, kOrderPaid), isTrue);
-      // Оплату можно пропустить: пакет мог быть оплачен одним чеком.
-      expect(canTransitionOrder(kOrderOrdered, kOrderInProgress), isTrue);
+    test('ordered ведёт только в «материал взят» или в отмену', () {
+      expect(canTransitionOrder(kOrderOrdered, kOrderCollected), isTrue);
       expect(canTransitionOrder(kOrderOrdered, kOrderCancelled), isTrue);
+      // Хранимого «оплачено» больше нет (фаза 0 «Ибн Сина»): переход давал
+      // «оплаченное» назначение без платежа любому с orders.write.
+      expect(canTransitionOrder(kOrderOrdered, kOrderPaid), isFalse);
+      // Оплату не пропустить: в работу — только через «материал взят».
+      expect(canTransitionOrder(kOrderOrdered, kOrderInProgress), isFalse);
       expect(canTransitionOrder(kOrderOrdered, kOrderResulted), isFalse);
+    });
+
+    test('«материал взят» ведёт в работу или в отмену', () {
+      expect(canTransitionOrder(kOrderCollected, kOrderInProgress), isTrue);
+      expect(canTransitionOrder(kOrderCollected, kOrderCancelled), isTrue);
+      expect(canTransitionOrder(kOrderCollected, kOrderResulted), isFalse);
+      expect(canTransitionOrder(kOrderCollected, kOrderPaid), isFalse);
+    });
+
+    test('в «оплачено» не входит ни один статус — из старого только выход', () {
+      for (final from in kOrderTransitions.keys) {
+        expect(canTransitionOrder(from, kOrderPaid), isFalse, reason: from);
+      }
+      expect(canTransitionOrder(kOrderPaid, kOrderInProgress), isTrue);
+      expect(canTransitionOrder(kOrderPaid, kOrderCancelled), isTrue);
+    });
+
+    test('маршрут клиента совпадает с orderStepOk в firestore.rules', () {
+      // Правила — граница; клиент проверяет маршрут ДО записи, чтобы вместо
+      // «недостаточно прав» прийти с понятной ошибкой. Разойдутся — кнопка
+      // будет вести в отказ, или правило пропустит то, чего клиент не
+      // покажет. Сверяем пары (из → в), выписанные в правилах.
+      final rules = File(
+        'firestore.rules',
+      ).readAsStringSync().replaceAll('\r\n', '\n');
+      final body = RegExp(
+        r'function orderStepOk\(was, now\)\s*\{(.*?)\n    \}',
+        dotAll: true,
+      ).firstMatch(rules)?.group(1);
+      expect(body, isNotNull, reason: 'orderStepOk не найдена в правилах');
+      // Каждая ветка — «(was == 'из' && … 'в' …)»: всё, что в кавычках до
+      // следующего «was ==», — статусы, в которые из неё можно перейти.
+      final pairs = <String>{};
+      for (final chunk in body!.split("was == '").skip(1)) {
+        final q = chunk.indexOf("'");
+        final from = chunk.substring(0, q);
+        for (final to in RegExp(
+          r"'([a-z_]+)'",
+        ).allMatches(chunk.substring(q + 1))) {
+          pairs.add('$from→${to.group(1)}');
+        }
+      }
+      final client = <String>{
+        for (final e in kOrderTransitions.entries)
+          for (final to in e.value) '${e.key}→$to',
+      };
+      expect(pairs.length, greaterThan(5), reason: 'сломан разбор правил');
+      expect(client, pairs);
     });
 
     test('результат вносится только из «в работе»', () {
@@ -37,19 +92,27 @@ void main() {
       // Иначе по одному назначению можно было бы выдать второй результат.
       for (final to in <String>[
         kOrderOrdered,
+        kOrderCollected,
         kOrderPaid,
         kOrderInProgress,
         kOrderCancelled,
       ]) {
         expect(canTransitionOrder(kOrderResulted, to), isFalse, reason: to);
       }
-      for (final to in <String>[kOrderOrdered, kOrderPaid, kOrderInProgress]) {
+      for (final to in <String>[
+        kOrderOrdered,
+        kOrderCollected,
+        kOrderPaid,
+        kOrderInProgress,
+      ]) {
         expect(canTransitionOrder(kOrderCancelled, to), isFalse, reason: to);
       }
     });
 
     test('обратных переходов нет', () {
       expect(canTransitionOrder(kOrderPaid, kOrderOrdered), isFalse);
+      expect(canTransitionOrder(kOrderCollected, kOrderOrdered), isFalse);
+      expect(canTransitionOrder(kOrderInProgress, kOrderCollected), isFalse);
       expect(canTransitionOrder(kOrderInProgress, kOrderPaid), isFalse);
     });
 
@@ -60,7 +123,23 @@ void main() {
     test('canMoveTo согласован с таблицей переходов', () {
       expect(_order(status: kOrderPaid).canMoveTo(kOrderInProgress), isTrue);
       expect(_order(status: kOrderPaid).canMoveTo(kOrderResulted), isFalse);
+      expect(_order().canMoveTo(kOrderInProgress), isFalse);
+      expect(_order().canMoveTo(kOrderCollected), isTrue);
     });
+
+    test(
+      'в работу можно взять из «назначено», «материал взят» и старого «оплачено»',
+      () {
+        // Кнопка «В работу» и скан пробирки: из «назначено» репозиторий сам
+        // проходит «материал взят».
+        expect(_order().canTakeInWork, isTrue);
+        expect(_order(status: kOrderCollected).canTakeInWork, isTrue);
+        expect(_order(status: kOrderPaid).canTakeInWork, isTrue);
+        expect(_order(status: kOrderInProgress).canTakeInWork, isFalse);
+        expect(_order(status: kOrderResulted).canTakeInWork, isFalse);
+        expect(_order(status: kOrderCancelled).canTakeInWork, isFalse);
+      },
+    );
   });
 
   group('Предикаты заказа', () {
@@ -80,6 +159,7 @@ void main() {
     test('у каждого статуса есть подпись и цвет', () {
       for (final st in <String>[
         kOrderOrdered,
+        kOrderCollected,
         kOrderPaid,
         kOrderInProgress,
         kOrderResulted,
@@ -88,6 +168,49 @@ void main() {
         expect(kOrderStatusLabels[st], isNotNull, reason: st);
         expect(kOrderStatusKind[st], isNotNull, reason: st);
       }
+    });
+  });
+
+  group('Отказ «материал взят» — понятным текстом', () {
+    // Найдено проверкой фазы 0: отказ бросался как StateError, и лаборант
+    // читал «Bad state: Материал …». А на web ошибка Firestore приходит и
+    // без типа — тогда ветка `on FirebaseException` не срабатывала вовсе, и
+    // вместо «приём не оплачен» выходило общее «Недостаточно прав».
+    test('сообщение без «Bad state»', () {
+      final e = OrderException(orderCollectDeniedMessage('АЛТ'));
+      expect(e.toString(), startsWith('Материал по назначению «АЛТ»'));
+      expect(friendlyError(e), e.message);
+      expect(friendlyError(e), isNot(contains('Bad state')));
+    });
+
+    test('отказ правил узнаётся и по коду, и по тексту', () {
+      expect(
+        isPermissionDenied(
+          FirebaseException(
+            plugin: 'cloud_firestore',
+            code: 'permission-denied',
+          ),
+        ),
+        isTrue,
+      );
+      expect(
+        isPermissionDenied(
+          FirebaseException(plugin: 'cloud_firestore', code: 'unavailable'),
+        ),
+        isFalse,
+      );
+      // Не типизированная ошибка web.
+      expect(
+        isPermissionDenied(
+          Exception(
+            'Dart exception thrown from converted Future: '
+            '[cloud_firestore/permission-denied] Missing or insufficient '
+            'permissions.',
+          ),
+        ),
+        isTrue,
+      );
+      expect(isPermissionDenied(Exception('network down')), isFalse);
     });
   });
 

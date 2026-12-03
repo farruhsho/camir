@@ -788,16 +788,38 @@ service cloud.firestore {
     }
 
     // ---- заказы исследований (назначения) ----
-    // Замыкают цепочку «назначил → оплатили → выполнили → выдали».
-    // Правка — ТОЛЬКО смена статуса по разрешённому маршруту (паритет с
-    // payments и visits):
-    //   ordered     → paid | in_progress | cancelled
-    //   paid        → in_progress | cancelled
+    // Замыкают цепочку «назначил → оплатили → взяли материал → выполнили →
+    // выдали». Правка — ТОЛЬКО смена статуса по разрешённому маршруту
+    // (паритет с payments и visits):
+    //   ordered     → collected (только у оплаченного приёма или в клинике
+    //                 без «Кассы», см. orderPaidUp) | cancelled
+    //   collected   → in_progress | cancelled
     //   in_progress → resulted | cancelled
+    //   paid        → in_progress | cancelled   (только ВЫХОД из старого
+    //                 статуса, см. ниже)
     // Из resulted и cancelled выхода нет: закрытый заказ не «воскрешается»,
     // иначе по нему можно было бы выдать второй результат.
-    // Пациент, вид исследования и день назначения неизменны — иначе заказ
-    // можно было бы переписать на другого пациента уже после оплаты.
+    //
+    // ХРАНИМОГО «ОПЛАЧЕНО» БОЛЬШЕ НЕТ. Раньше переход ordered → paid
+    // требовал только orders.write — его держат регистратор, врач и
+    // лаборант, у которых нет ни одного права кассы. Назначение становилось
+    // «оплаченным» без единого платежа (та же дыра, что когда-то была у
+    // приёма, см. visitStatusOk), а ordered → in_progress пропускал оплату
+    // вовсе. Теперь об оплате говорит не слово в заказе, а сам приём:
+    // «материал взят» (collected) — только если приём назначения оплачен
+    // (paid/done) или у клиники нет «Кассы»; в работу — только из collected.
+    // Старые документы со статусом paid (клиент его больше не пишет)
+    // выходят по прежнему маршруту, войти в paid нельзя никому.
+    //
+    // ЗАКРЕПЛЕНО при любой смене статуса: пациент, вид исследования, день,
+    // приём, платёж и услуга. Пациент/вид/день — чтобы заказ не переписали
+    // на другого пациента уже после оплаты. Приём — потому что по нему
+    // правило решает, оплачено ли: перевесив заказ на чужой оплаченный
+    // приём, «оплатили» бы его без денег. Услуга — по ней идёт автосписание
+    // расходников. Закрепление — затронутыми ключами, а не сравнением
+    // значений: сравнение `a == b` по отсутствующему полю — ошибка
+    // вычисления, а запись поля, которого не было, сравнение через .get()
+    // не замечает.
     match /orders/{id} {
       allow read: if hasPerm('orders.read') && moduleOn('orders')
         && (sameClinic() || isPlatform());
@@ -808,20 +830,59 @@ service cloud.firestore {
         && createSameClinic();
       allow update: if hasPerm('orders.write') && moduleOn('orders')
         && sameClinic() && createSameClinic()
-        && ((resource.data.status == 'ordered'
-              && request.resource.data.status in ['paid', 'in_progress', 'cancelled'])
-            || (resource.data.status == 'paid'
-              && request.resource.data.status in ['in_progress', 'cancelled'])
-            || (resource.data.status == 'in_progress'
-              && request.resource.data.status in ['resulted', 'cancelled']))
-        && request.resource.data.patient_id == resource.data.patient_id
-        && request.resource.data.day == resource.data.day
-        && request.resource.data.analysis_type_name
-             == resource.data.analysis_type_name;
+        && !touched().hasAny(['patient_id', 'day', 'analysis_type_name',
+                              'visit_id', 'payment_id', 'service_id'])
+        && orderStepOk(resource.data.status, request.resource.data.status);
       // УДАЛЕНИЕ ЗАКРЫТО ВСЕМ. Раньше супер-админ удалял любое назначение,
       // в том числе оплаченное, — оно исчезало бесследно. Ошибочное
       // назначение отменяют переходом в cancelled (маршрут выше).
       allow delete: if false;
+    }
+    function orderStepOk(was, now) {
+      return (was == 'ordered'
+               && (now == 'cancelled' || (now == 'collected' && orderPaidUp())))
+        || (was == 'collected' && now in ['in_progress', 'cancelled'])
+        || (was == 'paid' && now in ['in_progress', 'cancelled'])
+        || (was == 'in_progress' && now in ['resulted', 'cancelled']);
+    }
+    // Назначение оплачено: его приём (visit_id) — своей клиники, того же
+    // пациента и оплачен (paid или уже done), а платёж приёма не возвращён.
+    // Приём ЧУЖОГО пациента не годится: иначе один оплаченный приём
+    // «оплачивал» бы назначения всей клиники. Клиника без «Кассы» денег не
+    // принимает вовсе — у неё материал берут сразу. Модуль — САМОЙ клиники
+    // (clinicHasModule, не moduleOn): владелец платформы в клинике с кассой
+    // тоже не обходит оплату (как у приёма в visitStatusOk). Нет приёма или
+    // его документа — ошибка вычисления в первой ветке; в клинике с кассой
+    // это отказ.
+    //
+    // ПЛАТЁЖ ПРИЁМА. Полный возврат меняет статус ПЛАТЕЖА (paid → refunded),
+    // а у приёма перехода «возвращён» нет: он остаётся paid/done. Первая
+    // версия этого правила смотрела только на приём, и материал брали по
+    // назначению, деньги за которое уже вернули (найдено проверкой фазы 0).
+    // Теперь платёж приёма (payment_id) читается и должен быть тем же, что
+    // пишет оплата приёма: этого приёма, своей клиники, статус paid
+    // (paysVisit). Частичный возврат статус платежа не меняет — какие строки
+    // возвращены, станет известно с items[] возврата (фаза 4 плана).
+    //
+    // Это путь назначения, а не денежный, поэтому лишние get здесь допустимы
+    // (предел в 1000 выражений тесен на оплате приёма, а не тут).
+    function orderPaidUp() {
+      let vid = resource.data.get('visit_id', '');
+      return (vid is string && vid != ''
+              && visitPaidFor(
+                   get(/databases/$(database)/documents/visits/$(vid)).data,
+                   resource.data, vid))
+        || !clinicHasModule(myClinic(), 'payments');
+    }
+    function visitPaidFor(v, o, vid) {
+      let pid = v.get('payment_id', '');
+      return v.get('clinic_id', '') == o.clinic_id
+        && v.get('status', '') in ['paid', 'done']
+        && v.get('patient_id', '') == o.patient_id
+        && pid is string && pid != ''
+        && paysVisit(
+             get(/databases/$(database)/documents/payments/$(pid)).data,
+             vid, o.clinic_id);
     }
 
     // Ключи мягкого гашения результата исследования. Гасят одним переходом:
@@ -896,7 +957,12 @@ service cloud.firestore {
           || (hasPerm('inventory.write_off')
               && request.resource.data.diff(resource.data).affectedKeys()
                    .hasOnly(['stock', 'updated_by', 'updated_at'])));
-      allow delete: if isSuper() && moduleOn('inventory') && sameClinic();
+      // УДАЛЕНИЕ ЗАКРЫТО ВСЕМ (фаза 0 «Ибн Сина»). Раньше супер-админ
+      // удалял товар, а движения, партии и нормы расхода оставались со
+      // ссылкой product_id в никуда: себестоимость услуги и история прихода
+      // переставали объясняться. Клиент товары не удаляет — их выводят из
+      // оборота обычной правкой.
+      allow delete: if false;
     }
 
     // ---- склад: движения (приход/списание) ----
@@ -909,7 +975,11 @@ service cloud.firestore {
         && createSameClinic();
       allow update: if isSuper() && moduleOn('inventory')
         && sameClinic() && createSameClinic();
-      allow delete: if isSuper() && moduleOn('inventory') && sameClinic();
+      // УДАЛЕНИЕ ЗАКРЫТО ВСЕМ: движение — факт прихода или списания. Раньше
+      // супер-админ мог стереть списание, и остаток товара (stock) переставал
+      // сходиться с журналом движений без следа. Ошибку исправляют встречным
+      // движением. Клиент движений не удаляет.
+      allow delete: if false;
     }
 
     // ---- склад: партии (приход со своей ценой и своим сроком годности) ----
@@ -932,7 +1002,10 @@ service cloud.firestore {
           || (hasPerm('inventory.write_off')
               && request.resource.data.diff(resource.data).affectedKeys()
                    .hasOnly(['remaining', 'updated_at'])));
-      allow delete: if isSuper() && moduleOn('inventory') && sameClinic();
+      // УДАЛЕНИЕ ЗАКРЫТО ВСЕМ: по партии считается себестоимость (цена
+      // единицы) и срок годности. Удалённая партия молча меняла себестоимость
+      // услуг задним числом. Клиент партий не удаляет.
+      allow delete: if false;
     }
 
     // ---- касса: платежи (append-only; возврат = единственная правка) ----
@@ -1422,7 +1495,10 @@ service cloud.firestore {
         // создала бы расхождение между справочником и историей приходов.
         // Ошибочное название убирают архивом и заводят верное.
         && request.resource.data.name == resource.data.name;
-      allow delete: if isSuper() && moduleOn('inventory') && sameClinic();
+      // УДАЛЕНИЕ ЗАКРЫТО ВСЕМ: на поставщика ссылаются партии прихода.
+      // Комментарий выше давно обещал «убирают архивом», а правило при этом
+      // разрешало супер-админу стереть запись. Клиент поставщиков не удаляет.
+      allow delete: if false;
     }
 
     // ---- реестр оборудования (поверка и ТО) ----
@@ -1455,7 +1531,10 @@ service cloud.firestore {
         && createSameClinic();
       allow update: if hasPerm('services.manage') && moduleOn('cabinets')
         && sameClinic() && createSameClinic();
-      allow delete: if isSuper() && moduleOn('cabinets') && sameClinic();
+      // УДАЛЕНИЕ ЗАКРЫТО ВСЕМ: на кабинет ссылаются вызовы в приёмах
+      // (cabinet_id), и удалённый кабинет оставлял их без названия. Клиент
+      // кабинетов не удаляет — ненужный скрывают правкой.
+      allow delete: if false;
     }
 
     // ---- экстренные извещения (ф. 058/у) ----
@@ -1869,7 +1948,11 @@ service cloud.firestore {
         && sameClinic() && createSameClinic()
         && serviceFieldsOk(request.resource.data,
              request.resource.data.diff(resource.data).affectedKeys());
-      allow delete: if isSuper() && moduleOn('payments') && sameClinic();
+      // УДАЛЕНИЕ ЗАКРЫТО ВСЕМ: на услугу ссылаются приёмы (service_id),
+      // платежи, назначения и нормы расхода. Удалённая услуга выпадала из
+      // отчётов «по услугам», а её нормы оставались сиротами. Услугу выводят
+      // из продажи полем active: false — это обычная правка (serviceFieldsOk).
+      allow delete: if false;
     }
 
     // ---- нормы расхода на услугу (себестоимость и маржа) ----
@@ -1901,10 +1984,15 @@ service cloud.firestore {
         && request.resource.data.product_id == resource.data.product_id
         && request.resource.data.qty_per_service is number
         && request.resource.data.qty_per_service > 0;
-      // Норму можно удалить: в отличие от медицинских записей это настройка,
-      // а не факт о пациенте. Удаление пишется в аудит.
-      allow delete: if hasPerm('services.manage') && moduleOn('service_costing')
-        && sameClinic();
+      // УДАЛЕНИЯ БОЛЬШЕ НЕТ (фаза 0 «Ибн Сина»). Раньше здесь стояло «норму
+      // можно удалить: это настройка, а не факт о пациенте», и держатель
+      // services.manage стирал её одним нажатием: себестоимость и маржа
+      // услуги за прошлые периоды пересчитывались по другому составу, а в
+      // базе не оставалось даже следа, что норма была. Теперь норму
+      // АРХИВИРУЮТ правкой (archived: true + причина, клиент —
+      // ServiceMaterialsRepository.archive): архивная норма выбывает из
+      // себестоимости и автосписания, но остаётся в базе.
+      allow delete: if false;
     }
 
     // ---- касса: смены (открытие/закрытие; учёт append-only) ----
@@ -2694,9 +2782,30 @@ service cloud.firestore {
       allow read: if (hasPerm('payments.create') || hasPerm('dashboard.view')
             || hasPerm('finance.view') || hasPerm('payroll.manage'))
         && (sameClinic() || isPlatform());
-      allow write: if (isSuper() || isPlatform())
-        && (request.resource.data.get('clinic_id', myClinic()) == myClinic()
-            || isPlatform());
+      // ЗАПИСЬ — ТОЛЬКО ЗЕРКАЛО СВОЕГО СОТРУДНИКА (фаза 0 «Ибн Сина»).
+      // Раньше здесь стоял один `allow write`, и он сверял только НОВОЕ
+      // значение clinic_id. Супер-админ клиники А, зная uid врача клиники Б,
+      // одним set(merge) переписывал его зеркало на клинику А: врач пропадал
+      // из списка исполнителей кассы Б, а в клинике А появлялся чужой
+      // человек. Тот же путь позволял «занять» зеркало сотрудника Б раньше,
+      // чем его заведёт супер Б, — и тогда супер Б уже не мог его записать.
+      // Теперь супер пишет зеркало, только если:
+      //  * существующее зеркало — его клиники (или без клиники: такие
+      //    оставляли updateRole/setDisabled, когда зеркала ещё не было);
+      //  * профиль staff/{uid} — сотрудник ЕГО клиники. Зеркало и есть
+      //    отражение профиля, поэтому его хозяина определяет профиль, а не
+      //    то, что записано в самом зеркале.
+      // Владелец платформы — как раньше: ведёт персонал любой клиники.
+      allow create: if isPlatform()
+        || (isSuper() && mirrorOfMyStaff(uid));
+      allow update: if isPlatform()
+        || (isSuper()
+            && resource.data.get('clinic_id', myClinic()) == myClinic()
+            && mirrorOfMyStaff(uid));
+      // Удаление закрыто всем: зеркало — список исполнителей, по которому
+      // отчёты «по врачам» и «по кассирам» называют людей. Уволенный
+      // остаётся в нём с disabled: true.
+      allow delete: if false;
       // Зеркало ОТКЛЮЧЕНИЯ — то же узкое исключение режима «только
       // просмотр», что у staff ниже. Без него при истёкшей оплате запись
       // staff/{uid} {disabled: true} проходила, а зеркало получало отказ
@@ -2705,8 +2814,8 @@ service cloud.firestore {
       // услугу и процент, пока супер не откроет «Сотрудники» и самолечение
       // зеркала не сработает. Узко: своя клиника, только disabled → true и
       // отметка времени; включить обратно, переименовать или сменить роль
-      // этим путём нельзя. Отдельный allow update, а не ИЛИ в allow write: на
-      // delete request.resource нет.
+      // этим путём нельзя. Отдельный allow update: основная ветка выше идёт
+      // через isSuper(), а он при истёкшей оплате ложен.
       allow update: if staffOk()
         && staffData().get('is_superuser', false) == true
         && clinicEnabled()
@@ -2714,6 +2823,15 @@ service cloud.firestore {
         && request.resource.data.get('disabled', false) == true
         && request.resource.data.diff(resource.data).affectedKeys()
              .hasOnly(['disabled', 'updated_at']);
+    }
+    // Записываемое зеркало specialists/{uid} — своей клиники, и профиль
+    // staff/{uid} — сотрудник этой же клиники. Профиля нет — ошибка
+    // вычисления, то есть отказ: зеркало несуществующего сотрудника
+    // никому не нужно. uid в пути — id документа зеркала, «/» в нём нет.
+    function mirrorOfMyStaff(uid) {
+      return request.resource.data.get('clinic_id', myClinic()) == myClinic()
+        && get(/databases/$(database)/documents/staff/$(uid)).data
+             .get('clinic_id', '') == myClinic();
     }
 
     // ---- журнал выдачи печатных бланков ----
@@ -2770,9 +2888,10 @@ service cloud.firestore {
     // Самостоятельная регистрация ЗАПРЕЩЕНА: аккаунты заводит только
     // платформенный владелец (isPlatform) или клинический супер-админ — строго
     // в свою клинику и без платформенного флага. Клинический супер-админ
-    // заводит/правит/удаляет сотрудников ТОЛЬКО своей клиники и НЕ может ни
+    // заводит и правит сотрудников ТОЛЬКО своей клиники и НЕ может ни
     // выдать is_platform_admin, ни «увести» сотрудника в другую клинику —
-    // это закрывает самоэскалацию и межклиничные вмешательства.
+    // это закрывает самоэскалацию и межклиничные вмешательства. Удалить
+    // профиль не может никто (см. allow delete ниже): увольнение — disabled.
     match /staff/{uid} {
       allow read: if request.auth.uid == uid
         || isPlatform()
@@ -2856,10 +2975,16 @@ service cloud.firestore {
             && request.resource.data.get('disabled', false) == true
             && request.resource.data.diff(resource.data).affectedKeys()
                  .hasOnly(['disabled', 'updated_at', 'updated_by']));
-      allow delete: if isPlatform()
-        || (isSuper()
-            && resource.data.clinic_id == myClinic()
-            && resource.data.get('is_platform_admin', false) != true);
+      // УДАЛЕНИЕ ЗАКРЫТО ВСЕМ, включая владельца платформы (фаза 0 «Ибн
+      // Сина»). Раньше супер-админ удалял профиль сотрудника своей клиники,
+      // а владелец — любой. На uid сотрудника ссылаются платежи и приёмы
+      // (created_by), подписи бланков, начисления процента (performer_id —
+      // правило начисления читает staff/{uid}) и журнал аудита: после
+      // удаления «Кто» в журнале и исполнитель в отчётах становились
+      // безымянными, а начислить уволенному за отработанный период было уже
+      // нельзя. Клиент профили не удаляет — увольнение это disabled: true
+      // (ветки update выше), и вход закрывается так же надёжно.
+      allow delete: if false;
     }
 
     // ---- аудит (append-only) ----
@@ -2890,6 +3015,15 @@ service cloud.firestore {
       // тогда клиент пишет uid. Врать можно только ЧУЖИМ именем.
       allow create: if clinicOpen()
         && request.resource.data.created_by == request.auth.uid
+        // Время записи — СЕРВЕРНОЕ (фаза 0 «Ибн Сина»). Раньше created_at
+        // присылал клиент, и правила его не сверяли: запись «кто аннулировал
+        // счёт» можно было датировать прошлым месяцем или завтрашним днём, а
+        // журнал по периоду (forPeriod) — единственное место, где директор
+        // видит, кто что сделал, — показывал её не там, где она случилась.
+        // Клиент (logAudit) всегда пишет FieldValue.serverTimestamp(), то
+        // есть ровно request.time. Отсутствующее поле — тоже отказ. Действует
+        // и на владельца платформы, пишущего в журнал чужой клиники.
+        && request.resource.data.get('created_at', null) == request.time
         // Сравниваем с ОБРЕЗАННЫМ именем: клиент пишет `full_name.trim()`
         // (audit_repository), а в профиле строка может лежать с пробелами по
         // краям — тогда посимвольное сравнение не сходилось и КАЖДАЯ запись
@@ -2925,8 +3059,14 @@ service cloud.firestore {
         && createSameClinic();
       allow update: if hasPerm('catalog.manage') && moduleOn('analyses')
         && sameClinic() && createSameClinic();
-      allow delete: if hasPerm('catalog.manage') && moduleOn('analyses')
-        && sameClinic();
+      // УДАЛЕНИЕ ЗАКРЫТО ВСЕМ (фаза 0 «Ибн Сина»). Раньше держатель
+      // catalog.manage удалял вид анализа, а результаты связаны с видом ПО
+      // НАЗВАНИЮ (findAnalysisType): у всех старых результатов этого вида
+      // молча пропадали единица, норма и флаг «выше/ниже нормы» — и на
+      // экране, и в журнале PDF. Вид теперь АРХИВИРУЮТ правкой (archived:
+      // true + причина, AnalysisTypesRepository.archive): в выпадашках его
+      // нет, а старые записи по-прежнему находят его и читаются как раньше.
+      allow delete: if false;
     }
 
     // ---- справочник МКБ-10 (каталог, свой на клинику) ----
@@ -2937,7 +3077,10 @@ service cloud.firestore {
       allow create: if hasPerm('catalog.manage') && createSameClinic();
       allow update: if hasPerm('catalog.manage')
         && sameClinic() && createSameClinic();
-      allow delete: if hasPerm('catalog.manage') && sameClinic();
+      // УДАЛЕНИЕ ЗАКРЫТО ВСЕМ: код МКБ стоит в картах, приёмах и извещениях
+      // ф.058/у, и удалённый код оставлял их без расшифровки. Клиент коды не
+      // удаляет — устаревший скрывают правкой.
+      allow delete: if false;
     }
 
     // ---- справочник направлений пациента (свой на клинику) ----
@@ -3002,6 +3145,15 @@ service cloud.firestore {
 
     // ---- справочник референсов фиброскана (каталог, свой на клинику) ----
     // Правка — под модулем «Фиброскан» (справочник следует за модулем).
+    //
+    // УДАЛЕНИЕ ЗДЕСЬ ПОКА ОСТАВЛЕНО — единственный справочник, где оно есть,
+    // и это решение, а не забывчивость (docs/ibn_sina/PLAN.md, «Проверка
+    // плана», п. 23). Пороги считают стадию фиброза F0–F4 у «Цадмир», поля
+    // active у них нет, а «Восстановить стандартные» (setDefaults) удаляет
+    // их пакетом. Архив, который не выбывает из расчёта стадии, дал бы
+    // неверную стадию — это отдельная задача с тестом расчёта. Сторож
+    // test/rules_modules_guard_test.dart держит этот справочник в списке
+    // исключений: новая коллекция с удалением его не пройдёт.
     match /fibroscan_refs/{id} {
       allow read: if isActive() && (sameClinic() || isPlatform());
       allow create: if hasPerm('catalog.manage') && moduleOn('fibroscan')
@@ -3022,8 +3174,9 @@ service cloud.firestore {
         && createSameClinic();
       allow update: if hasPerm('inventory.manage') && moduleOn('inventory')
         && sameClinic() && createSameClinic();
-      allow delete: if hasPerm('inventory.manage') && moduleOn('inventory')
-        && sameClinic();
+      // УДАЛЕНИЕ ЗАКРЫТО ВСЕМ: категория — подпись товаров в отчётах склада;
+      // удалённая оставляла товары без группы. Клиент категории не удаляет.
+      allow delete: if false;
     }
 
     // ---- касса: справочник категорий расходов (каталог, свой на клинику) ----
@@ -3036,7 +3189,10 @@ service cloud.firestore {
         && createSameClinic();
       allow update: if hasPerm('payments.create') && moduleOn('payments')
         && sameClinic() && createSameClinic();
-      allow delete: if isSuper() && moduleOn('payments') && sameClinic();
+      // УДАЛЕНИЕ ЗАКРЫТО ВСЕМ: по статье группируются расходы кассы в
+      // «Финансах»; удалённая статья рвала отчёт за прошлые периоды. Клиент
+      // статьи не удаляет.
+      allow delete: if false;
     }
 
     // ---- клиники (реестр тенантов) ----

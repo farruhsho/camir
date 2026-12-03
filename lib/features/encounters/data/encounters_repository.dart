@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/auth/clinic_scope.dart';
+import '../../../core/auth/clinic_types.dart' show clinicTodayIso;
 import '../../../core/utils/date_range.dart';
 import '../../audit/data/audit_repository.dart';
 import '../domain/encounter.dart';
@@ -35,12 +36,14 @@ class EncountersRepository {
 
   static String? get _uid => FirebaseAuth.instance.currentUser?.uid;
 
-  static String todayIso() {
-    final n = DateTime.now();
-    return '${n.year.toString().padLeft(4, '0')}-'
-        '${n.month.toString().padLeft(2, '0')}-'
-        '${n.day.toString().padLeft(2, '0')}';
-  }
+  /// День врачебного приёма `YYYY-MM-DD` — «сегодня» ПО БИШКЕКУ
+  /// ([clinicTodayIso]), как у приёма регистратуры.
+  ///
+  /// Раньше — по поясу устройства: приём, открытый на компьютере с чужим
+  /// поясом около полуночи по Бишкеку, датировался соседним днём, и в карте
+  /// пациента визит врача расходился по дате с записью в регистратуре, по
+  /// которой он пришёл.
+  static String todayIso([DateTime? now]) => clinicTodayIso(now);
 
   /// Открывает приём (черновик).
   Future<Encounter> create({

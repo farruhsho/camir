@@ -359,6 +359,77 @@ void main() {
     );
   });
 
+  test('физическое удаление закрыто везде, кроме решённых исключений', () {
+    final problems = deleteGateProblems(rules);
+    expect(problems, isEmpty, reason: problems.join('\n'));
+  });
+
+  test('сторож удаления видит то, что охраняет', () {
+    String spoil(String from, String to) {
+      expect(rules, contains(from), reason: 'Фрагмент для порчи не найден.');
+      return rules.replaceFirst(from, to);
+    }
+
+    // 1) Сотрудника снова можно удалить.
+    expect(
+      deleteGateProblems(
+        spoil(
+          '      // (ветки update выше), и вход закрывается так же надёжно.\n'
+              '      allow delete: if false;',
+          '      allow delete: if isSuper();',
+        ),
+      ),
+      isNotEmpty,
+    );
+    // 2) Удаление спряталось в `allow write`.
+    expect(
+      deleteGateProblems(
+        spoil(
+          '      allow create: if isPlatform()\n'
+              '        || (isSuper() && mirrorOfMyStaff(uid));',
+          '      allow write: if isPlatform()\n'
+              '        || (isSuper() && mirrorOfMyStaff(uid));',
+        ),
+      ),
+      isNotEmpty,
+    );
+    // 3) Новая коллекция с удалением.
+    expect(
+      deleteGateProblems(
+        spoil(
+          '    match /clinics/{id} {',
+          '    match /new_things/{id} {\n'
+              '      allow read, delete: if isActive();\n'
+              '    }\n'
+              '    match /clinics/{id} {',
+        ),
+      ),
+      isNotEmpty,
+    );
+    // 4) Безусловное `allow delete;` — без `: if`, то есть всем.
+    expect(
+      deleteGateProblems(
+        spoil(
+          '      // (ветки update выше), и вход закрывается так же надёжно.\n'
+              '      allow delete: if false;',
+          '      allow delete;',
+        ),
+      ),
+      isNotEmpty,
+    );
+    // 5) Исключение закрыли — список сторожа устарел, его надо сократить.
+    expect(
+      deleteGateProblems(
+        spoil(
+          "      allow delete: if hasPerm('catalog.manage') && moduleOn('fibroscan')\n"
+              '        && sameClinic();',
+          '      allow delete: if false;',
+        ),
+      ),
+      isNotEmpty,
+    );
+  });
+
   test('«ККМ» — модуль своих коллекций и требует «Кассу»', () {
     // Сторож выше сверяет правила с каталогом; здесь — что каталог и
     // список сторожа говорят про ККМ то, что решено (docs/finance/PLAN.md,
@@ -822,6 +893,74 @@ List<String> moduleGateProblems(String rulesText) {
   return problems;
 }
 
+/// Коллекции, где физическое удаление ПОКА оставлено, — с причиной.
+///
+/// ЗАЧЕМ СТОРОЖ. Медицинские, денежные записи и справочники не удаляют —
+/// архивируют (п. 3 принципов проекта). Фаза 0 «Ибн Сина» закрыла удаление у
+/// сотрудников, зеркала исполнителей, склада и справочников: раньше супер-
+/// админ стирал вид анализа, и у старых результатов молча пропадали норма и
+/// флаг, а удалённый профиль сотрудника делал безымянными его платежи и
+/// записи журнала. Новая коллекция с `allow delete` (или с `allow write`,
+/// который включает удаление) повторила бы это без единого красного теста:
+/// эмулятор проверяет только то, о чём тест спросили.
+const Map<String, String> _deleteAllowed = <String, String>{
+  // Пороги стадии фиброза: поля active нет, «Восстановить стандартные»
+  // удаляет их пакетом, а архив, не выбывающий из расчёта стадии, дал бы
+  // неверную стадию. Отдельная задача (docs/ibn_sina/PLAN.md, «Проверка
+  // плана», п. 23).
+  'fibroscan_refs': 'пороги стадии фиброза — отдельная задача',
+};
+
+/// Нарушения правила «удаления нет» (пусто — всё в порядке).
+List<String> deleteGateProblems(String rulesText) {
+  final problems = <String>[];
+  final text = _stripComments(_lf(rulesText));
+  final blocks = _matchBlocks(text);
+  if (blocks.length < 30) {
+    problems.add(
+      'Разобрано всего ${blocks.length} match-блоков — сломан разбор',
+    );
+  }
+  for (final MapEntry(key: name, value: body) in blocks.entries) {
+    // Безусловный `allow delete;` (без `: if`) язык правил тоже принимает —
+    // и разрешает удаление всем. Разбор `_allows` ищет только `: if`, поэтому
+    // такие операторы собираются отдельно: найдено проверкой фазы 0 — сторож
+    // молчал на `allow delete;`, хотя правила с ним компилировались и
+    // удаление проходило.
+    final deleting =
+        <({List<String> ops, String condition})>[
+          ..._allows(body),
+          ..._bareAllows(body),
+        ].where(
+          (a) =>
+              a.condition.trim() != 'false' &&
+              a.ops.any((o) => o == 'delete' || o == 'write'),
+        );
+    if (_deleteAllowed.containsKey(name)) {
+      if (deleting.isEmpty) {
+        problems.add(
+          '$name: удаление уже закрыто — уберите коллекцию из _deleteAllowed '
+          '(test/rules_modules_guard_test.dart)',
+        );
+      }
+      continue;
+    }
+    for (final a in deleting) {
+      problems.add(
+        '$name: allow ${a.ops.join(', ')} открывает физическое удаление — '
+        'нужен `allow delete: if false` и архив правкой (или решение в '
+        '_deleteAllowed с причиной)',
+      );
+    }
+  }
+  for (final name in _deleteAllowed.keys) {
+    if (!blocks.containsKey(name)) {
+      problems.add('$name: в _deleteAllowed есть, в правилах match нет');
+    }
+  }
+  return problems;
+}
+
 /// Убирает комментарии `// …` (в правилах `//` вне комментариев не бывает:
 /// пути пишутся с одиночной косой).
 String _stripComments(String s) => s
@@ -859,6 +998,15 @@ List<({List<String> ops, String condition})> _allows(String body) => [
     (
       ops: m.group(1)!.split(',').map((e) => e.trim()).toList(),
       condition: m.group(2)!,
+    ),
+];
+
+/// Безусловные операторы `allow <ops>;` — без `: if`, то есть «всем».
+List<({List<String> ops, String condition})> _bareAllows(String body) => [
+  for (final m in RegExp(r'allow\s+([a-z,\s]+?)\s*;').allMatches(body))
+    (
+      ops: m.group(1)!.split(',').map((e) => e.trim()).toList(),
+      condition: 'true',
     ),
 ];
 

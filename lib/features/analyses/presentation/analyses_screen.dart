@@ -397,7 +397,9 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
     // Те же недостающие шаги, что в closeWithResult: лаборант вносит
     // результат, не нажимая «В работу», а маршрут статусов проверяют правила.
     var current = order;
-    if (current.status == kOrderOrdered || current.status == kOrderPaid) {
+    // takeInWork сам проходит «материал взят» (фаза 0: хранимого «оплачено»
+    // нет, в работу — только из collected).
+    if (current.canTakeInWork) {
       await repo.takeInWork(current);
       current = LabOrder.fromMap({
         ...current.toMap(),
@@ -2057,15 +2059,16 @@ class _EditAnalysisDialogState extends ConsumerState<_EditAnalysisDialog> {
 
   @override
   Widget build(BuildContext context) {
-    // Для правки берём все виды (запись может ссылаться на отключённый вид).
+    // Для правки берём все виды, кроме архивных (запись может ссылаться на
+    // отключённый вид); архивный — только если на него ссылается сама
+    // запись. Повторы названий убраны: см. editableAnalysisTypeNames.
     final allTypes =
         ref.watch(analysisTypesProvider).valueOrNull ?? const <AnalysisType>[];
-    final names = allTypes.isNotEmpty
-        ? allTypes.map((t) => t.name).toList()
-        : List<String>.from(kAnalysisTypes);
-    if (_analysisType != null && !names.contains(_analysisType)) {
-      names.add(_analysisType!);
-    }
+    final names = editableAnalysisTypeNames(
+      allTypes,
+      _analysisType,
+      fallback: kAnalysisTypes,
+    );
     final selectedType = findAnalysisType(allTypes, _analysisType);
 
     return AlertDialog(

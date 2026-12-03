@@ -22,7 +22,24 @@ class ServiceMaterial {
     required this.qtyPerService,
     this.unit,
     this.note,
+    this.archived = false,
   });
+
+  /// Норма из документа `service_materials` (ключи snake_case).
+  ///
+  /// [archived] — только явное `true`: у норм, заведённых до архива, поля
+  /// нет, и они действующие.
+  factory ServiceMaterial.fromMap(String id, Map<String, dynamic> d) =>
+      ServiceMaterial(
+        id: id,
+        serviceId: (d['service_id'] as String?) ?? '',
+        productId: (d['product_id'] as String?) ?? '',
+        productName: (d['product_name'] as String?) ?? 'товар',
+        qtyPerService: (d['qty_per_service'] as num?) ?? 0,
+        unit: d['unit'] as String?,
+        note: d['note'] as String?,
+        archived: d['archived'] == true,
+      );
 
   final String id;
   final String serviceId;
@@ -38,7 +55,22 @@ class ServiceMaterial {
 
   final String? unit;
   final String? note;
+
+  /// Норма в АРХИВЕ — вместо удаления (фаза 0 «Ибн Сина»).
+  ///
+  /// Раньше норму удаляли одним нажатием: себестоимость и маржа услуги за
+  /// прошлые периоды пересчитывались по другому составу, а в базе не
+  /// оставалось следа, что норма была. Теперь правила удаление запрещают;
+  /// архивная норма лежит в базе с причиной, но в себестоимость
+  /// ([costOfService]) и автосписание (planWriteOff) НЕ входит — так же, как
+  /// удалённая раньше.
+  final bool archived;
 }
+
+/// Действующие нормы — без архивных. Всё, что считает деньги или списывает
+/// склад, работает только с ними.
+List<ServiceMaterial> liveMaterials(Iterable<ServiceMaterial> all) =>
+    all.where((m) => !m.archived).toList();
 
 /// Себестоимость одной услуги по нормам.
 class ServiceCost {
@@ -90,7 +122,11 @@ ServiceCost costOfService({
   required List<ServiceMaterial> materials,
   required num? Function(String productId) unitCostOf,
 }) {
-  final lines = materials.where((m) => m.serviceId == serviceId).toList();
+  // Архивная норма в себестоимость не входит, даже если её передали:
+  // иначе отправленная в архив норма продолжала бы «стоить» в отчёте.
+  final lines = materials
+      .where((m) => m.serviceId == serviceId && !m.archived)
+      .toList();
   num cost = 0;
   var priced = 0;
   var unpriced = 0;

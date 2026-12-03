@@ -4,7 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
 import '../../../core/utils/formatters.dart';
-import '../../../core/widgets/confirm_dialog.dart';
+import '../../../core/widgets/reason_dialog.dart';
 import '../../inventory/data/warehouse_repository.dart';
 import '../../inventory/domain/stock_math.dart';
 import '../../inventory/domain/warehouse_product.dart';
@@ -153,9 +153,9 @@ class _MaterialsDialogState extends ConsumerState<_MaterialsDialog> {
           style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
         ),
         IconButton(
-          tooltip: 'Удалить норму',
-          icon: const Icon(Icons.close, size: 18),
-          onPressed: () => _remove(m),
+          tooltip: 'Убрать норму (в архив)',
+          icon: const Icon(Icons.archive_outlined, size: 18),
+          onPressed: () => _archive(m),
         ),
       ],
     ),
@@ -267,17 +267,25 @@ class _MaterialsDialogState extends ConsumerState<_MaterialsDialog> {
     }
   }
 
-  Future<void> _remove(ServiceMaterial m) async {
-    final ok = await confirmDialog(
+  /// Норму не удаляют, а убирают в архив с причиной (фаза 0 «Ибн Сина»):
+  /// раньше она исчезала без следа, и маржа прошлых периодов молча
+  /// пересчитывалась по другому составу услуги.
+  Future<void> _archive(ServiceMaterial m) async {
+    final reason = await askReason(
       context,
-      title: 'Убрать норму?',
+      title: 'Убрать норму «${m.productName}»',
       message:
-          'Расходник «${m.productName}» перестанет учитываться в '
-          'себестоимости этой услуги.',
+          'Расходник перестанет учитываться в себестоимости и автосписании '
+          'этой услуги. Норма останется в базе в архиве с причиной.',
+      hint: 'больше не расходуется, заведена ошибочно…',
+      confirmText: 'В архив',
+      minLength: 3,
     );
-    if (!ok) return;
+    if (reason == null) return;
     try {
-      await ref.read(serviceMaterialsRepositoryProvider).remove(m);
+      await ref
+          .read(serviceMaterialsRepositoryProvider)
+          .archive(m, reason: reason);
       _reload();
     } catch (e) {
       if (mounted) setState(() => _error = friendlyError(e));

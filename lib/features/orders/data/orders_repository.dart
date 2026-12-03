@@ -4,6 +4,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/auth/clinic_scope.dart';
+import '../../../core/auth/clinic_types.dart' show clinicTodayIso;
 import '../../../core/utils/date_range.dart';
 import '../../audit/data/audit_repository.dart';
 import '../../service_costing/data/service_materials_repository.dart';
@@ -41,12 +42,13 @@ class OrdersRepository {
 
   static String? get _uid => FirebaseAuth.instance.currentUser?.uid;
 
-  static String todayIso() {
-    final n = DateTime.now();
-    return '${n.year.toString().padLeft(4, '0')}-'
-        '${n.month.toString().padLeft(2, '0')}-'
-        '${n.day.toString().padLeft(2, '0')}';
-  }
+  /// День назначения `YYYY-MM-DD` — «сегодня» ПО БИШКЕКУ ([clinicTodayIso]),
+  /// как у приёма, к которому оно относится.
+  ///
+  /// Раньше — по поясу устройства: назначение с компьютера с чужим поясом
+  /// около полуночи по Бишкеку получало соседний день и расходилось по дате
+  /// с приёмом, к которому относится.
+  static String todayIso([DateTime? now]) => clinicTodayIso(now);
 
   /// Назначает исследование. Возвращает созданный заказ.
   Future<LabOrder> create({
@@ -113,9 +115,16 @@ class OrdersRepository {
       .where('clinic_id', isEqualTo: ClinicScope.current)
       // Открытые статусы перечисляем явно: `whereNotIn` по двум закрытым
       // статусам стоил бы дороже и требовал бы отдельного индекса.
+      // collected — «материал взят», paid — устаревший статус старых
+      // документов (выйти из него можно, войти нельзя).
       .where(
         'status',
-        whereIn: <String>[kOrderOrdered, kOrderPaid, kOrderInProgress],
+        whereIn: <String>[
+          kOrderOrdered,
+          kOrderCollected,
+          kOrderPaid,
+          kOrderInProgress,
+        ],
       )
       // Свежие сверху: при упоре в потолок отрезается ХВОСТ — самые старые
       // брошенные назначения, а не сегодняшняя работа. Клиент затем
@@ -193,18 +202,31 @@ class OrdersRepository {
     required String summary,
   }) async {
     if (!order.canMoveTo(next)) {
-      throw StateError(
+      throw OrderException(
         'Из статуса «${order.statusLabel}» перейти в '
         '«${kOrderStatusLabels[next] ?? next}» нельзя.',
       );
     }
-    await _col.doc(order.id).update(<String, dynamic>{
-      'status': next,
-      ...extra,
-      'clinic_id': ClinicScope.current,
-      'updated_by': _uid,
-      'updated_at': FieldValue.serverTimestamp(),
-    });
+    try {
+      await _col.doc(order.id).update(<String, dynamic>{
+        'status': next,
+        ...extra,
+        'clinic_id': ClinicScope.current,
+        'updated_by': _uid,
+        'updated_at': FieldValue.serverTimestamp(),
+      });
+    } catch (e) {
+      // «Материал взят» правила пропускают только у оплаченного (и не
+      // возвращённого) приёма или в клинике без «Кассы». Лаборант приём
+      // прочитать не может, поэтому проверить заранее нечем — а голое
+      // «недостаточно прав» читалось бы как поломка, а не как «пациент ещё
+      // не оплатил». Код смотрим и по тексту (isPermissionDenied): на web
+      // ошибка бывает не типизированной.
+      if (next == kOrderCollected && isPermissionDenied(e)) {
+        throw OrderException(orderCollectDeniedMessage(order.analysisTypeName));
+      }
+      rethrow;
+    }
     await logAudit(
       module: 'orders',
       entity: 'order',
@@ -215,20 +237,38 @@ class OrdersRepository {
     );
   }
 
-  /// Отмечает заказ оплаченным и связывает с платежом.
-  Future<void> markPaid(LabOrder order, {required String paymentId}) => _move(
+  // markPaid удалён (фаза 0 «Ибн Сина»): хранимого «оплачено» больше нет,
+  // правила этот переход отклоняют. Об оплате говорит приём назначения.
+
+  /// Материал взят (пробирка у лаборатории). Правила пропускают, только если
+  /// приём назначения оплачен или у клиники нет «Кассы».
+  Future<void> collect(LabOrder order) => _move(
     order,
-    kOrderPaid,
-    extra: <String, dynamic>{'payment_id': paymentId},
-    summary: 'Заказ оплачен: ${order.analysisTypeName}',
+    kOrderCollected,
+    summary: 'Материал взят: ${order.analysisTypeName}',
   );
 
   /// Лаборатория взяла заказ в работу.
-  Future<void> takeInWork(LabOrder order) => _move(
-    order,
-    kOrderInProgress,
-    summary: 'Взято в работу: ${order.analysisTypeName}',
-  );
+  ///
+  /// Из «назначено» — через «материал взят»: в работу правила пускают только
+  /// оттуда. Пробирка в руках у лаборанта и есть взятый материал, поэтому
+  /// отдельного нажатия не требуется; в журнале остаются оба события.
+  Future<void> takeInWork(LabOrder order) async {
+    var current = order;
+    if (current.status == kOrderOrdered) {
+      await collect(current);
+      current = LabOrder.fromMap({
+        ...current.toMap(),
+        'id': current.id,
+        'status': kOrderCollected,
+      });
+    }
+    await _move(
+      current,
+      kOrderInProgress,
+      summary: 'Взято в работу: ${order.analysisTypeName}',
+    );
+  }
 
   /// Закрывает заказ внесённым результатом.
   ///
@@ -257,7 +297,7 @@ class OrdersRepository {
     required String resultId,
   }) async {
     var current = order;
-    if (current.status == kOrderOrdered || current.status == kOrderPaid) {
+    if (current.canTakeInWork) {
       await takeInWork(current);
       current = LabOrder.fromMap({
         ...current.toMap(),
