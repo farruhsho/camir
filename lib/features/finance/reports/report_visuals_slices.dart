@@ -14,6 +14,7 @@ import '../domain/finance_ledger.dart'
         kLedgerSectionLabels;
 import '../domain/ledger_operation.dart' show LedgerOpType, kLedgerOpTypeLabels;
 import 'report_engine.dart';
+import 'report_service_change.dart';
 import 'report_visuals.dart';
 
 /// Наглядная часть отчётов-разрезов и журналов (PLAN.md §5, отчёты 9–14):
@@ -471,9 +472,12 @@ ReportVisual? _sliceVisual(ReportVisualInput input, {required bool byService}) {
   final cross = input.filters['view'] == 'cross';
   final rows = input.liveRows.toList();
   final found = input.searching ? 'по найденным строкам' : null;
+  // Услуга, по которой в этом периоде начислений нет (строка изменения к
+  // прошлому периоду), — не «вид услуг» этого периода.
   final entities = <String>{
     for (final r in rows)
-      if (!_residualKey(cross ? _pairOf(r.id).$1 : r.id))
+      if (!_residualKey(cross ? _pairOf(r.id).$1 : r.id) &&
+          !isGoneServiceRow(r))
         cross ? _pairOf(r.id).$1 : r.id,
   }.length;
   final entityWord = byService
@@ -587,6 +591,25 @@ _SliceChart _sliceRank(
     for (final r in rows)
       if (!_residualKey(r.id)) r,
   ];
+  // Отчёт «По услугам» со сравнением: отметка прошлого периода у каждой
+  // полосы — из ячеек строки (значение минус изменение), как линия
+  // прошлого периода у «Доходов» — из прошлой таблицы. Нет колонки
+  // изменения или в ней «—» — нет и отметки: сравнение по неполным данным
+  // показало бы рост или падение, которых может не быть.
+  final change = byService
+      ? serviceChangeStatus(input.ctx, input.filters['accrual'])
+      : ServiceChangeStatus.off;
+  final hasChange =
+      byService && input.table.columns.any((x) => x.key == kChangeAccruedDiff);
+  final prevCtx = input.ctx.previous.ctx;
+  final previousLabel =
+      hasChange && change == ServiceChangeStatus.ready && prevCtx != null
+      ? previousMarkerLabel(prevCtx.range, input.ctx.range)
+      : null;
+  String diffKeyOf(String col) =>
+      col == 'qty' ? kChangeQtyDiff : kChangeAccruedDiff;
+  String pctKeyOf(String col) =>
+      col == 'qty' ? kChangeQtyPct : kChangeAccruedPct;
   final rest = <ReportRow>[
     for (final r in rows)
       if (_residualKey(r.id)) r,
@@ -611,6 +634,11 @@ _SliceChart _sliceRank(
     }
     final ref = cellNum(r, 'refunds');
     if (ref != null && ref > 0) parts.add('возвраты −${reportMoney(ref)}');
+    if (hasChange) {
+      if (isGoneServiceRow(r)) parts.add('в этом периоде не было');
+      final ch = changeNoteOf(r, pctKeyOf(col), diffKeyOf(col));
+      if (ch != null) parts.add(ch);
+    }
     return parts.isEmpty ? null : parts.join(' · ');
   }
 
@@ -621,6 +649,9 @@ _SliceChart _sliceRank(
         value: cellNum(r, col),
         rowId: r.id,
         note: noteOf(r, col),
+        previous: previousLabel == null
+            ? null
+            : previousValueOf(r, col, diffKeyOf(col)),
       ),
   ]);
 
@@ -712,7 +743,22 @@ _SliceChart _sliceRank(
     }
   }
 
-  final notes = _sliceNotes(input, byService: byService);
+  final changeNote = hasChange ? serviceChangeChartNote(change) : null;
+  final notes = <ReportChartNote>[
+    ..._sliceNotes(input, byService: byService),
+    if (changeNote != null)
+      ReportChartNote(
+        changeNote,
+        kind:
+            change == ServiceChangeStatus.currentInexact ||
+                change == ServiceChangeStatus.previousInexact
+            ? ReportNoteKind.partial
+            : ReportNoteKind.info,
+      ),
+  ];
+  const previousFooter =
+      ' Отметка поперёк полосы — прошлый период той же услуги (по '
+      'service_id, а не по названию).';
   const emptyTitle = 'За период начислений нет';
   final accrued = ReportChartVariant(
     label: 'Сумма',
@@ -729,6 +775,7 @@ _SliceChart _sliceRank(
       residual: accruedResidual,
       topN: byService ? 10 : 8,
       sharesPartial: sharesPartial,
+      previousLabel: previousLabel,
     ),
     problem: main.isEmpty && rest.isEmpty
         ? _problemOf(
@@ -754,7 +801,7 @@ _SliceChart _sliceRank(
         : 'Группа ABC — вклад ${byService ? 'услуги' : 'исполнителя'} '
               'нарастающим итогом: A — первые 80 %, B — следующие 15 %, C — '
               'остальное; остатки в группы не входят. Доли — от всего '
-              'начисленного.',
+              'начисленного.${previousLabel == null ? '' : previousFooter}',
   );
 
   // Количество при сбое продаж или счетов — неизвестно, как и начисленное:
@@ -779,6 +826,7 @@ _SliceChart _sliceRank(
       ],
       valueType: ReportValueType.number,
       topN: byService ? 10 : 8,
+      previousLabel: previousLabel,
     ),
     problem: main.isEmpty && rest.isEmpty
         ? _problemOf(

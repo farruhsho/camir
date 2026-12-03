@@ -11,6 +11,7 @@ import '../domain/finance_ledger.dart';
 import '../domain/ledger_operation.dart';
 import 'report_context.dart';
 import 'report_engine.dart';
+import 'report_service_change.dart';
 
 /// Четырнадцать бухгалтерских отчётов (PLAN.md §5).
 ///
@@ -3488,13 +3489,38 @@ final ReportDefinition kReportServices = ReportDefinition(
   number: 10,
   title: 'По услугам',
   description:
-      'Количество, начислено, средняя цена и возвраты по каждой услуге '
-      'прайса — итогом или в разрезе «услуга × врач».',
+      'Количество, начислено, средняя цена, возвраты и изменение к '
+      'прошлому периоду по каждой услуге прайса — итогом или в разрезе '
+      '«услуга × врач».',
   group: kReportGroupSlices,
   sections: _sliceSections,
   filtersOf: (ctx) => _sliceFilters(ctx, LedgerGroup.service),
-  build: (ctx, f) => _buildSlice(ctx, f, group: LedgerGroup.service),
+  build: _buildServices,
 );
+
+/// Отчёт 10: разрез по услугам и — в разрезе «Итого по услуге» при
+/// включённом сравнении — изменение каждой услуги к прошлому периоду
+/// ([withServiceChange]).
+///
+/// Прошлый период строится ЭТИМ ЖЕ разрезом с теми же отборами: своей
+/// формулы «что было раньше» нет, и строки сравниваются по id (service_id).
+/// Строится, только когда изменение можно посчитать: при неполных данных
+/// любой стороны оно «—», и прошлый отчёт был бы лишней работой.
+ReportData _buildServices(ReportContext ctx, Map<String, String?> f) {
+  final data = _buildSlice(ctx, f, group: LedgerGroup.service);
+  final prev = ctx.previous.ctx;
+  final ready =
+      f['view'] != 'cross' &&
+      serviceChangeStatus(ctx, f['accrual']) == ServiceChangeStatus.ready;
+  return withServiceChange(
+    data,
+    ctx: ctx,
+    filters: f,
+    previous: ready && prev != null
+        ? _buildSlice(prev, f, group: LedgerGroup.service)
+        : null,
+  );
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 11. По клиникам (филиалам)

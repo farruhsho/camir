@@ -765,12 +765,18 @@ const Map<String, ReportCardSummary> kReportCardSummaries =
           ReportCardFigure('share', label: 'доля', hideZero: true),
         ],
       ),
+      // У «По услугам» со сравнением — ещё изменение к прошлому периоду
+      // (колонка `accruedDiff`): на телефоне таблицы нет, и без этой цифры
+      // в карточке изменение было бы видно только отметкой на графике.
+      // Неизвестное («—») показывается, как всегда; колонки нет (сравнение
+      // выключено, разрез «услуга × врач», остатки) — цифра пропускается.
       'services': ReportCardSummary(
         main: <String>['accrued'],
         mainOf: _refundsResidualMain,
         negativeMain: <String>{'refunds'},
         figures: <ReportCardFigure>[
           ReportCardFigure('cross'),
+          ReportCardFigure('accruedDiff', label: 'к прошлому'),
           ReportCardFigure('qty', plural: _kServices, hideZero: true),
           ReportCardFigure(
             'refunds',

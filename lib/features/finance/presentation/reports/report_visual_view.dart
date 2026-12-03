@@ -878,11 +878,26 @@ class ReportChartView extends StatelessWidget {
                 : ChartLegendItem(s.label, p.tone(s.tone)),
         ];
       case RankedSpec():
-        if (spec.parts.length < 2) return const <ChartLegendItem>[];
+        // Отметка прошлого периода — вертикальной чертой, как на полосах;
+        // рядом — квадрат самого ряда («Начислено»): две метки разного
+        // вида, и легенда называет обе.
+        final previous = <ChartLegendItem>[
+          if (spec.hasPrevious) ...<ChartLegendItem>[
+            if (spec.parts.length < 2)
+              ChartLegendItem(spec.seriesLabel, p.tone(spec.tone)),
+            ChartLegendItem(
+              spec.previousLabel!,
+              p.previous,
+              kind: ChartLegendKind.tick,
+            ),
+          ],
+        ];
+        if (spec.parts.length < 2) return previous;
         final colors = RankedBars.defaultPartColors(p.tone(spec.tone), p);
         return <ChartLegendItem>[
           for (var i = 0; i < spec.parts.length; i++)
             ChartLegendItem(spec.parts[i].label, colors[i % colors.length]),
+          ...previous,
         ];
       case LevelRangeSpec():
         return <ChartLegendItem>[
@@ -1083,6 +1098,7 @@ class ReportChartView extends StatelessWidget {
                 note: e.note,
                 color: e.tone == null ? null : p.tone(e.tone!),
                 parts: spec.parts.length < 2 ? const <num?>[] : e.parts,
+                previous: spec.previousLabel == null ? null : e.previous,
               ),
           ],
           color: p.tone(spec.tone),

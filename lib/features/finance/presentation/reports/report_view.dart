@@ -31,22 +31,59 @@ import 'report_table.dart';
 import 'report_visual_view.dart';
 
 /// Контекст отчётов из данных вкладки: тот же расчёт, что у «Обзора».
+///
+/// Прошлый период ([ReportContext.previous]) — уже загруженный для
+/// сравнения `previousLedgerProvider`: новых чтений Firestore нет. Его
+/// читают графики «Доходов» и «Расходов» и колонки изменения отчёта 10.
 ReportContext reportContextOf(FinanceView v, {AuditPage? audit}) {
   final load = v.load;
+  final clinicLabel = load.isMultiClinic
+      ? 'Все клиники (${load.clinics.length})'
+      : load.clinics.first.clinicName;
+  final p = v.previous;
+  final prev = p.valueOrNull;
+  final ReportPrevious previous;
+  if (prev != null) {
+    previous = ReportPrevious(
+      state: ReportPreviousState.ready,
+      label: v.period.previousLabel,
+      ctx: ReportContext(
+        ledger: prev,
+        input: prev.input,
+        periodLabel: periodLabel(prev.range, bare: true),
+        today: load.today,
+        clinicLabel: clinicLabel,
+        multiClinic: load.isMultiClinic,
+        cashOnHandApplies: false,
+        kkm: v.kkm,
+      ),
+    );
+  } else if (p.isLoading) {
+    previous = ReportPrevious(
+      state: ReportPreviousState.loading,
+      label: v.period.previousLabel,
+    );
+  } else if (p.hasError) {
+    previous = ReportPrevious(
+      state: ReportPreviousState.failed,
+      label: v.period.previousLabel,
+    );
+  } else {
+    previous = ReportPrevious.off;
+  }
   return ReportContext(
     ledger: v.current,
     input: load.input,
     periodLabel: periodLabel(v.current.range, bare: true),
     today: load.today,
-    clinicLabel: load.isMultiClinic
-        ? 'Все клиники (${load.clinics.length})'
-        : load.clinics.first.clinicName,
+    clinicLabel: clinicLabel,
     multiClinic: load.isMultiClinic,
     cashOnHandApplies: load.cashOnHandApplies,
     cashOnHandByClinic: load.cashOnHandByClinic,
     loadNotes: load.allNotes,
     audit: audit,
     kkm: v.kkm,
+    previous: previous,
   );
 }
 
@@ -114,6 +151,11 @@ class _ReportViewState extends ConsumerState<ReportView> {
   Object? _memoAudit;
   String? _memoKey;
   ReportData? _memoData;
+  // Прошлый период входит в отчёт 10 (колонки изменения): его загрузка —
+  // тоже смена данных. Без этого колонки остались бы «—» («загружается»)
+  // и после того, как прошлый период пришёл.
+  Object? _memoPrevious;
+  ReportPreviousState? _memoPreviousState;
 
   // Отчёт прошлого периода — тем же определением с теми же фильтрами; только
   // для отчётов, чей график сравнивает с прошлым.
@@ -143,15 +185,20 @@ class _ReportViewState extends ConsumerState<ReportView> {
   ReportData _dataOf(ReportContext ctx, Map<String, String?> values) {
     final key = values.entries.map((e) => '${e.key}=${e.value}').join('&');
     final cached = _memoData;
+    final prevLedger = ctx.previous.ctx?.ledger;
     if (cached != null &&
         identical(_memoLedger, ctx.ledger) &&
         identical(_memoAudit, ctx.audit) &&
+        identical(_memoPrevious, prevLedger) &&
+        _memoPreviousState == ctx.previous.state &&
         _memoKey == key) {
       return cached;
     }
     final data = widget.def.build(ctx, values);
     _memoLedger = ctx.ledger;
     _memoAudit = ctx.audit;
+    _memoPrevious = prevLedger;
+    _memoPreviousState = ctx.previous.state;
     _memoKey = key;
     _memoData = data;
     return data;
@@ -175,22 +222,15 @@ class _ReportViewState extends ConsumerState<ReportView> {
     Map<String, String?> values,
   ) {
     final v = widget.view;
-    final prev = v.previousLedger;
-    if (prev == null) return null;
+    // Контекст прошлого периода — тот же, что видит таблица
+    // ([reportContextOf]): одна сборка, а не две.
+    final pctx = ctx.previous.ctx;
+    if (pctx == null) return null;
+    final prev = pctx.ledger;
     final key = values.entries.map((e) => '${e.key}=${e.value}').join('&');
     if (identical(_memoPrevLedger, prev) && _memoPrevKey == key) {
       return _memoPrev;
     }
-    final pctx = ReportContext(
-      ledger: prev,
-      input: prev.input,
-      periodLabel: periodLabel(prev.range, bare: true),
-      today: ctx.today,
-      clinicLabel: ctx.clinicLabel,
-      multiClinic: ctx.multiClinic,
-      cashOnHandApplies: false,
-      kkm: ctx.kkm,
-    );
     final data = widget.def.build(pctx, values);
     final cmp = data.isUnavailable
         ? null
@@ -555,6 +595,7 @@ class _ReportViewState extends ConsumerState<ReportView> {
     List<ReportFilter> filters,
     Map<String, String?> values,
     ReportTable table,
+    ReportData data,
   ) {
     final out = <(String, String)>[
       for (final f in filters)
@@ -565,9 +606,12 @@ class _ReportViewState extends ConsumerState<ReportView> {
     if (q.isNotEmpty) out.add(('Поиск', '«$q»'));
     final sort = table.columns.where((c) => c.key == _state.sortKey);
     if (sort.isNotEmpty) {
+      // Названный порядок — его именем: в файле «Падают сильнее всего»
+      // понятнее, чем «Изм. начисленного, сом — по возрастанию».
+      final preset = data.sortPresetOf(_state);
       out.add((
         'Сортировка',
-        '${sort.first.label} — '
+        '${preset == null ? '' : '«${preset.label}»: '}${sort.first.label} — '
             '${_state.ascending ? 'по возрастанию' : 'по убыванию'}',
       ));
     }
@@ -597,7 +641,7 @@ class _ReportViewState extends ConsumerState<ReportView> {
       period: ctx.periodLabel,
       generatedAt: DateTime.now(),
       generatedBy: who,
-      filters: _metaFilters(filters, values, table),
+      filters: _metaFilters(filters, values, table, data),
       warnings: <String>{...data.warnings, ...ctx.loadNotes}.toList(),
       notes: data.notes,
       summary: data.summary,
@@ -904,6 +948,17 @@ class _TopPanel extends StatelessWidget {
         filters.any((f) => !f.isChoice && values[f.key] != null) ||
         filters.any((f) => f.isChoice && values[f.key] != f.defaultValue);
     final sortCol = cols.where((c) => c.key == state.sortKey).firstOrNull;
+    // Названные порядки («Растут сильнее всего») — первыми; их пары
+    // «колонка ↑/↓» в меню не повторяются.
+    String sortValue(String key, bool asc) => '$key|${asc ? 'asc' : 'desc'}';
+    final presets = <ReportSortPreset>[
+      for (final p in data.sortPresets)
+        if (sortable.any((c) => c.key == p.key)) p,
+    ];
+    final presetValues = <String>{
+      for (final p in presets) sortValue(p.key, p.ascending),
+    };
+    final preset = sortCol == null ? null : data.sortPresetOf(state);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -961,20 +1016,26 @@ class _TopPanel extends StatelessWidget {
               _MenuChip(
                 label: sortCol == null
                     ? 'Порядок: как в отчёте'
-                    : 'Порядок: ${sortCol.label} '
-                          '${state.ascending ? '↑' : '↓'}',
+                    : (preset != null
+                          ? 'Порядок: ${preset.label}'
+                          : 'Порядок: ${sortCol.label} '
+                                '${state.ascending ? '↑' : '↓'}'),
                 icon: Icons.sort,
                 active: sortCol != null,
                 options: <(String?, String)>[
                   (null, 'Как в отчёте'),
+                  for (final p in presets)
+                    (sortValue(p.key, p.ascending), p.label),
                   for (final c in sortable) ...<(String?, String)>[
-                    ('${c.key}|asc', '${c.label} ↑'),
-                    ('${c.key}|desc', '${c.label} ↓'),
+                    if (!presetValues.contains(sortValue(c.key, true)))
+                      (sortValue(c.key, true), '${c.label} ↑'),
+                    if (!presetValues.contains(sortValue(c.key, false)))
+                      (sortValue(c.key, false), '${c.label} ↓'),
                   ],
                 ],
                 selected: sortCol == null
                     ? null
-                    : '${sortCol.key}|${state.ascending ? 'asc' : 'desc'}',
+                    : sortValue(sortCol.key, state.ascending),
                 onSelected: (val) {
                   if (val == null) {
                     onChange(state.copyWith(sortKey: () => null));

@@ -285,6 +285,7 @@ class ReportData {
     this.failedSections = const <String>[],
     this.emptyText = 'За период строк нет',
     this.partialColumns = const <String>{},
+    this.sortPresets = const <ReportSortPreset>[],
   });
 
   /// Отчёт показать нельзя в принципе (модуль выключен, нет права) — текст.
@@ -297,7 +298,8 @@ class ReportData {
       unavailable = message,
       failedSections = const <String>[],
       emptyText = '',
-      partialColumns = const <String>{};
+      partialColumns = const <String>{},
+      sortPresets = const <ReportSortPreset>[];
 
   final List<ReportColumn> columns;
   final List<ReportRow> rows;
@@ -331,7 +333,19 @@ class ReportData {
   /// менее». Выгрузка уносила «точный» итог из неполных данных.
   final Set<String> partialColumns;
 
+  /// Порядки строк, названные словами («Растут сильнее всего»): в меню
+  /// «Порядок» — первыми, до «колонка ↑/↓».
+  final List<ReportSortPreset> sortPresets;
+
   bool get isUnavailable => unavailable != null;
+
+  /// Названный порядок, совпадающий с выбранным в [view]; `null` — нет.
+  ReportSortPreset? sortPresetOf(ReportViewState view) {
+    for (final p in sortPresets) {
+      if (p.key == view.sortKey && p.ascending == view.ascending) return p;
+    }
+    return null;
+  }
 
   ReportColumn? column(String key) {
     for (final c in columns) {
@@ -339,6 +353,23 @@ class ReportData {
     }
     return null;
   }
+}
+
+/// Порядок строк, названный словами: «Растут сильнее всего» — это
+/// «изменение начисленного по убыванию».
+///
+/// ЗАЧЕМ. Меню «Порядок» предлагало только «колонка ↑/↓»: чтобы увидеть
+/// падающие услуги, бухгалтеру надо было догадаться, что это «Изм.
+/// начисленного, сом ↑». Названный порядок — тот же ключ сортировки, но
+/// словами задачи, и в выгрузку уходит его имя.
+class ReportSortPreset {
+  const ReportSortPreset(this.label, this.key, {this.ascending = false});
+
+  final String label;
+
+  /// Колонка сортировки.
+  final String key;
+  final bool ascending;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -692,6 +723,10 @@ String reportMoney(num v, {bool currency = false, bool signed = false}) {
   return '$sign$abs${currency ? ' сом' : ''}';
 }
 
+/// Число со знаком: «+1», «−33,3», «0».
+String _signedNumber(num v) =>
+    '${v > 0 ? '+' : (v < 0 ? '−' : '')}${_num.format(v.abs())}';
+
 /// ISO-день → «ДД.ММ.ГГГГ»; иначе как есть.
 String reportDate(String iso) {
   final m = RegExp(r'^(\d{4})-(\d{2})-(\d{2})').firstMatch(iso);
@@ -711,10 +746,18 @@ String formatReportValue(Object? v, ReportColumn c, {bool currency = false}) {
       return v is num
           ? reportMoney(v, currency: currency, signed: c.signed)
           : v.toString();
+    // Количество и проценты со знаком — изменения к прошлому периоду
+    // («+1», «−100 %»). Без знака «−700» печаталось через дефис-минус
+    // NumberFormat, а рост — без «+», и «33,3 %» роста не отличалось от
+    // доли.
     case ReportValueType.number:
-      return v is num ? reportNumber(v) : v.toString();
+      return v is num
+          ? (c.signed ? _signedNumber(v) : reportNumber(v))
+          : v.toString();
     case ReportValueType.percent:
-      return v is num ? '${reportNumber(v)} %' : v.toString();
+      return v is num
+          ? '${c.signed ? _signedNumber(v) : reportNumber(v)} %'
+          : v.toString();
     case ReportValueType.date:
       return reportDate(v.toString());
     case ReportValueType.text:

@@ -6,6 +6,56 @@ import '../domain/cash_adjustment.dart';
 import '../domain/finance_ledger.dart';
 import '../domain/ledger_operation.dart';
 
+/// Состояние прошлого периода для сравнения.
+///
+/// Жило в `report_visuals.dart` (оттуда же и реэкспортируется): прошлый
+/// период был нужен только графикам. Теперь его читает и таблица отчёта 10
+/// «По услугам» (колонки изменения к прошлому периоду), поэтому состояние —
+/// часть [ReportContext].
+enum ReportPreviousState {
+  /// Сравнение выключено.
+  off,
+
+  /// Прошлый период ещё загружается.
+  loading,
+
+  /// Прошлый период не загрузился.
+  failed,
+
+  /// Прошлый период посчитан — [ReportPrevious.ctx] задан.
+  ready,
+}
+
+/// Прошлый период отчёта: состояние загрузки и — когда посчитан — его
+/// контекст (тот же расчёт, из которого «Доходы» рисуют линию сравнения).
+///
+/// ЗАЧЕМ В КОНТЕКСТЕ. Изменение к прошлому периоду по каждой услуге — это
+/// колонки ТАБЛИЦЫ: они уходят в Excel и PDF, их сортируют («Растут
+/// сильнее всего»). Раньше прошлый период видели только графики
+/// (`ReportComparison`), и колонку изменения пришлось бы считать на экране
+/// своей формулой — выгрузка унесла бы таблицу без неё. Новых чтений
+/// Firestore нет: это уже загруженный `previousLedgerProvider`.
+class ReportPrevious {
+  const ReportPrevious({
+    this.state = ReportPreviousState.off,
+    this.ctx,
+    this.label = '',
+  }) : assert(ctx == null || state == ReportPreviousState.ready);
+
+  /// Сравнение выключено.
+  static const ReportPrevious off = ReportPrevious();
+
+  final ReportPreviousState state;
+
+  /// Контекст прошлого периода; `null`, пока он не посчитан.
+  final ReportContext? ctx;
+
+  /// «прошлый месяц (ноябрь 2026)» — `PeriodSelection.previousLabel`.
+  final String label;
+
+  bool get isOff => state == ReportPreviousState.off;
+}
+
 /// Всё, из чего строятся отчёты: единый расчёт периода, его вход и журнал.
 ///
 /// Отчёты НЕ читают Firestore сами и не пересчитывают показатели своими
@@ -25,6 +75,7 @@ class ReportContext {
     this.loadNotes = const <String>[],
     this.audit,
     this.kkm = true,
+    this.previous = ReportPrevious.off,
   });
 
   final FinanceLedger ledger;
@@ -60,6 +111,11 @@ class ReportContext {
   /// хватило», а из нулей — как «все чеки пробиты».
   final bool kkm;
 
+  /// Прошлый период — для колонок изменения в таблице ([ReportPrevious]).
+  /// По умолчанию сравнение выключено: отчёты, которым оно не нужно, его
+  /// не видят.
+  final ReportPrevious previous;
+
   DateRange get range => ledger.range;
   LedgerCompleteness get completeness => ledger.completeness;
   LedgerTotals get totals => ledger.totals;
@@ -83,6 +139,7 @@ class ReportContext {
     loadNotes: loadNotes,
     audit: page,
     kkm: kkm,
+    previous: previous,
   );
 
   /// Сотрудник по uid — по имени; без имени — «Сотрудник без имени · хвост»,

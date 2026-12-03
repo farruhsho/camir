@@ -44,6 +44,11 @@ enum ChartLegendKind {
   /// пунктом [dot] — «линия с точкой», — а на графике линии нет: метка
   /// легенды не совпадала с меткой графика.
   point,
+
+  /// Короткая ВЕРТИКАЛЬНАЯ черта: отметка прошлого периода поперёк полосы
+  /// рейтинга («По услугам»). Горизонтальная [line] здесь не годится — на
+  /// графике такой линии нет, и метка легенды не совпала бы с меткой.
+  tick,
 }
 
 /// Пункт легенды.
@@ -71,6 +76,7 @@ class ChartLegendItem {
     ChartLegendKind.rangeBar => 'range',
     ChartLegendKind.dot || ChartLegendKind.point => 'dot',
     ChartLegendKind.line => 'line',
+    ChartLegendKind.tick => 'tick',
     ChartLegendKind.move => 'hatch',
     ChartLegendKind.ring => 'ring',
     ChartLegendKind.running || ChartLegendKind.unknown => null,
@@ -233,6 +239,8 @@ class ChartLegend extends StatelessWidget {
         return HatchSwatch(background: chartMoveBackground(p), stripe: p.muted);
       case ChartLegendKind.line:
         return Container(width: 16, height: 2, color: i.color);
+      case ChartLegendKind.tick:
+        return Container(width: 2, height: 13, color: i.color);
       case ChartLegendKind.running:
         return HatchSwatch(background: p.runningTint(i.color), stripe: i.color);
       case ChartLegendKind.unknown:

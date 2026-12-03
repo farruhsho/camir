@@ -5,9 +5,17 @@ import '../domain/finance_ledger.dart'
     show LedgerCompleteness, kLedgerSectionLabels;
 import 'report_context.dart';
 import 'report_definitions.dart' show reportMonthOf, reportWeekOf;
+import 'report_delta.dart';
 import 'report_engine.dart';
 import 'report_visuals_money.dart';
 import 'report_visuals_slices.dart';
+
+// Состояние прошлого периода и изменение к нему переехали к таблице
+// (контекст отчёта и `report_delta.dart`): их теперь читает и определение
+// отчёта 10. Реэкспорт — чтобы построители графиков и тесты не меняли
+// импортов.
+export 'report_context.dart' show ReportPreviousState;
+export 'report_delta.dart';
 
 /// Наглядная часть отчёта: главная цифра, плитки показателей и графики.
 ///
@@ -31,21 +39,6 @@ import 'report_visuals_slices.dart';
 // ─────────────────────────────────────────────────────────────────────────────
 // Вход
 // ─────────────────────────────────────────────────────────────────────────────
-
-/// Состояние прошлого периода для сравнения.
-enum ReportPreviousState {
-  /// Сравнение выключено.
-  off,
-
-  /// Прошлый период ещё загружается.
-  loading,
-
-  /// Прошлый период не загрузился.
-  failed,
-
-  /// Прошлый период посчитан — [ReportVisualInput.previous] задан.
-  ready,
-}
 
 /// Тот же отчёт за прошлый период — построенный ТЕМ ЖЕ определением с теми
 /// же фильтрами (без поиска): линия прошлого периода и изменения в плитках
@@ -154,69 +147,6 @@ class ReportVisualInput {
 // ─────────────────────────────────────────────────────────────────────────────
 // Плитки
 // ─────────────────────────────────────────────────────────────────────────────
-
-/// Изменение к прошлому периоду.
-class ReportDelta {
-  const ReportDelta({
-    required this.diff,
-    required this.versus,
-    this.percent,
-    this.upIsGood,
-  });
-
-  final num diff;
-
-  /// В процентах к прошлому; `null` — прошлое было нулём.
-  final double? percent;
-  final String versus;
-
-  /// Хорош ли рост; `null` — нейтрально.
-  final bool? upIsGood;
-
-  int get direction => diff > 0 ? 1 : (diff < 0 ? -1 : 0);
-
-  /// Хорошо ли это изменение: `null` — нейтрально или без изменений.
-  bool? get good =>
-      upIsGood == null || direction == 0 ? null : (direction > 0) == upIsGood;
-
-  /// «+9,7 % к прошлому», без процента — «+6 500 сом к прошлому».
-  String text(ReportValueType type, {bool withAmount = false}) {
-    final amount = switch (type) {
-      ReportValueType.money => '${reportMoney(diff, signed: true)} сом',
-      _ =>
-        '${diff > 0 ? '+' : (diff < 0 ? '−' : '')}${reportNumber(diff.abs())}',
-    };
-    if (direction == 0) return 'без изменений $versus';
-    final p = percent;
-    if (p == null) return '$amount $versus';
-    final pct =
-        '${p > 0 ? '+' : (p < 0 ? '−' : '')}'
-        '${reportNumber(double.parse(p.abs().toStringAsFixed(1)))} %';
-    return withAmount ? '$amount ($pct) $versus' : '$pct $versus';
-  }
-}
-
-/// Изменение [current] к [previous]. Неизвестное или неполное с любой
-/// стороны — `null`: сравнение «не менее X» с «не менее Y» нарисовало бы
-/// рост или падение, которых может не быть.
-ReportDelta? reportDelta(
-  num? current,
-  num? previous, {
-  required String versus,
-  bool currentPartial = false,
-  bool previousPartial = false,
-  bool? upIsGood = true,
-}) {
-  if (current == null || previous == null) return null;
-  if (currentPartial || previousPartial) return null;
-  final diff = current - previous;
-  return ReportDelta(
-    diff: diff,
-    percent: previous == 0 ? null : diff / previous.abs() * 100,
-    versus: versus,
-    upIsGood: upIsGood,
-  );
-}
 
 /// Цифра плитки (главной или обычной).
 class ReportFigureSpec {
@@ -566,12 +496,18 @@ class RankedEntry {
     this.note,
     this.tone,
     this.parts = const <num?>[],
+    this.previous,
   });
 
   final String label;
   final num? value;
   final String? rowId;
   final String? note;
+
+  /// Значение прошлого периода той же строки — отметкой поперёк полосы;
+  /// `null` — отметки нет (сравнение выключено или не посчитано). Берётся
+  /// из ячеек строки таблицы, а не из прошлого отчёта напрямую.
+  final num? previous;
 
   /// Свой цвет (цвет следует сущности); `null` — общий цвет рейтинга.
   final ChartTone? tone;
@@ -621,7 +557,16 @@ final class RankedSpec extends ReportChartSpec {
     this.parts = const <ReportSeries>[],
     this.sharesPartial = false,
     this.move = false,
+    this.previousLabel,
   });
+
+  /// Подпись отметок прошлого периода в легенде («Прошлый период
+  /// (21.11–30.11)»); `null` — отметок нет.
+  final String? previousLabel;
+
+  /// Отметки прошлого периода есть хотя бы у одной строки.
+  bool get hasPrevious =>
+      previousLabel != null && items.any((i) => i.previous != null);
 
   /// Ряд — перемещение (изъятия, внесения): полосы серой штриховкой
   /// «моста», как в отчётах 3–4 и полосе реестра, а не заливкой [tone].
