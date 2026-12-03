@@ -13,7 +13,11 @@ import 'package:cadmir/core/update/build_id.dart';
 import 'package:cadmir/core/update/reload_plan.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-String _read(String path) => File(path).readAsStringSync();
+/// Текст файла с переводами строк LF. В репозитории core.autocrlf=true, и
+/// рабочая копия бывает выписана в CRLF; тогда поиск `'\n}\n'` давал −1 и
+/// сторож падал с RangeError при верном коде.
+String _read(String path) =>
+    File(path).readAsStringSync().replaceAll('\r\n', '\n');
 
 /// Строки скрипта без комментариев и без текста heredoc (`<<EOF` … `EOF`):
 /// сторож судит по командам, а не по словам в пояснениях. Иначе команда

@@ -30,6 +30,7 @@ class ColumnDatum {
     this.below = const <num?>[],
     this.previous,
     this.running = false,
+    this.marker,
   });
 
   /// Подпись под столбцом (короткая: «27.11», «дек»).
@@ -40,6 +41,12 @@ class ColumnDatum {
   /// Значение прошлого периода — ступенька линии на ТОЙ ЖЕ оси; `null` —
   /// линии здесь нет (прошлый период короче или не посчитан).
   final num? previous;
+
+  /// Точка со знаком на ТОЙ ЖЕ оси (сальдо дня: приход над нулём минус
+  /// расход под нулём). Не столбец и не вторая ось: вторая ось заставила бы
+  /// сравнивать несравнимое. `null` — точки нет (сальдо не посчитано), и
+  /// линия между соседними точками рвётся.
+  final num? marker;
 
   /// Ещё идёт (сегодня, текущая неделя): столбец заштрихован — цифра вырастет.
   final bool running;
@@ -144,6 +151,10 @@ class ColumnGeometry {
       hi = math.max(hi, c.aboveKnown);
       if (c.previous != null) hi = math.max(hi, c.previous!);
       lo = math.min(lo, -c.belowKnown);
+      if (c.marker != null) {
+        hi = math.max(hi, c.marker!);
+        lo = math.min(lo, c.marker!);
+      }
     }
     final scale = ChartScale.of(lo, hi);
     final n = math.max(columns.length, 1);
@@ -346,12 +357,17 @@ class ColumnChart extends StatefulWidget {
     this.axisFormat = chartCompact,
     this.valueFormat = chartCompact,
     this.previousColor,
+    this.markerColor,
     this.tipOf,
     this.onTap,
     this.semanticLabel,
   });
 
   final List<ColumnSeries> series;
+
+  /// Цвет точек [ColumnDatum.marker] и линии между ними; `null` — точки не
+  /// рисуются.
+  final Color? markerColor;
   final List<ColumnSeries> below;
   final List<ColumnDatum> columns;
   final double height;
@@ -521,6 +537,62 @@ class _ColumnChartState extends State<ColumnChart> {
         ),
       );
     }
+    // Подписи чисел — по центру СВОЕГО столбца; у края области сдвигаются
+    // внутрь, а не обрезаются. Раньше подпись у правого края прижималась
+    // вправо в той же 80-пиксельной рамке, что и подпись последнего
+    // столбца: число предпоследнего (максимума) вставало над ЧУЖИМ
+    // столбцом, а при близких значениях две подписи печатались одна поверх
+    // другой. Наезжают — остаётся подпись большего значения (при
+    // «максимум и последний» — максимума); остальное — в подсказке и
+    // таблице.
+    final valueStyle = ChartText.body(
+      narrow ? 10.5 : 11,
+      color: p.ink,
+      weight: FontWeight.w700,
+      tabular: true,
+    );
+    final byValue = List<int>.of(geo.labelled)
+      ..sort((a, b) => cols[b].aboveKnown.compareTo(cols[a].aboveKnown));
+    final placed = <Rect>[];
+    final valueLabels = <Widget>[];
+    final scaler = MediaQuery.textScalerOf(context);
+    for (final i in byValue) {
+      final text = widget.valueFormat(cols[i].aboveKnown);
+      final tp = TextPainter(
+        text: TextSpan(text: text, style: valueStyle),
+        textDirection: TextDirection.ltr,
+        textScaler: scaler,
+        maxLines: 1,
+      )..layout();
+      final w = tp.width.ceilToDouble() + 1;
+      final h = tp.height;
+      tp.dispose();
+      final left = (geo.x(i) - w / 2)
+          .clamp(0.0, math.max(0.0, contentW - w))
+          .toDouble();
+      final rect = Rect.fromLTWH(
+        left,
+        top + geo.y(cols[i].aboveKnown) - 17,
+        w,
+        h,
+      );
+      if (placed.any((r) => r.inflate(2).overlaps(rect))) continue;
+      placed.add(rect);
+      valueLabels.add(
+        Positioned(
+          left: rect.left,
+          top: rect.top,
+          width: w,
+          child: Text(
+            text,
+            maxLines: 1,
+            softWrap: false,
+            overflow: TextOverflow.visible,
+            style: valueStyle,
+          ),
+        ),
+      );
+    }
     final hover = _hover;
     final tip = hover == null ? null : widget.tipOf?.call(hover);
     const tipW = 230.0;
@@ -546,32 +618,12 @@ class _ColumnChartState extends State<ColumnChart> {
               below: <Color>[for (final s in widget.below) s.color],
               palette: p,
               previous: widget.previousColor ?? p.previous,
+              marker: widget.markerColor,
               top: top,
             ),
           ),
         ),
-        // Подпись у края не обрезается: прижимается к краю области.
-        for (final i in geo.labelled)
-          Positioned(
-            left: (geo.x(i) - 40).clamp(0.0, math.max(0.0, contentW - 80)),
-            width: 80,
-            top: top + geo.y(cols[i].aboveKnown) - 17,
-            child: Text(
-              widget.valueFormat(cols[i].aboveKnown),
-              textAlign: geo.x(i) + 40 > contentW
-                  ? TextAlign.right
-                  : (geo.x(i) - 40 < 0 ? TextAlign.left : TextAlign.center),
-              maxLines: 1,
-              softWrap: false,
-              overflow: TextOverflow.visible,
-              style: ChartText.body(
-                narrow ? 10.5 : 11,
-                color: p.ink,
-                weight: FontWeight.w700,
-                tabular: true,
-              ),
-            ),
-          ),
+        ...valueLabels,
         for (var i = 0; i < n; i++)
           if (cols[i].aboveUnknown)
             Positioned(
@@ -646,6 +698,7 @@ class _ColumnPainter extends CustomPainter {
     required this.palette,
     required this.previous,
     required this.top,
+    this.marker,
   });
 
   final ColumnGeometry geo;
@@ -654,6 +707,7 @@ class _ColumnPainter extends CustomPainter {
   final List<Color> below;
   final ChartPalette palette;
   final Color previous;
+  final Color? marker;
   final double top;
 
   @override
@@ -757,6 +811,39 @@ class _ColumnPainter extends CustomPainter {
       path.lineTo(x1, y);
     }
     if (path != null) canvas.drawPath(path, line);
+    // Точки на той же оси (сальдо дня): линия 2 px между соседними
+    // известными, точка 8 px с кольцом цвета фона — видна поверх столбца.
+    final mc = marker;
+    if (mc != null) {
+      final stroke = Paint()
+        ..color = mc
+        ..strokeWidth = 2
+        ..style = PaintingStyle.stroke
+        ..strokeJoin = StrokeJoin.round;
+      Path? mp;
+      for (var i = 0; i < columns.length; i++) {
+        final v = columns[i].marker;
+        if (v == null) {
+          if (mp != null) canvas.drawPath(mp, stroke);
+          mp = null;
+          continue;
+        }
+        final o = Offset(geo.x(i), geo.y(v));
+        if (mp == null) {
+          mp = Path()..moveTo(o.dx, o.dy);
+        } else {
+          mp.lineTo(o.dx, o.dy);
+        }
+      }
+      if (mp != null) canvas.drawPath(mp, stroke);
+      for (var i = 0; i < columns.length; i++) {
+        final v = columns[i].marker;
+        if (v == null) continue;
+        final o = Offset(geo.x(i), geo.y(v));
+        canvas.drawCircle(o, 6, Paint()..color = p.surface);
+        canvas.drawCircle(o, 4, Paint()..color = mc);
+      }
+    }
     canvas.restore();
   }
 
@@ -765,5 +852,6 @@ class _ColumnPainter extends CustomPainter {
       old.geo != geo ||
       old.palette != palette ||
       old.previous != previous ||
+      old.marker != marker ||
       old.top != top;
 }

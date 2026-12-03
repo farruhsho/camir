@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
 
-import '../../../../core/theme/app_colors.dart';
+import '../../../../core/charts/charts.dart';
 import '../../../../core/utils/date_range.dart';
 import '../../../../core/utils/formatters.dart';
 import '../../../payments/domain/payment.dart' show sameMoney;
@@ -9,7 +9,6 @@ import '../../domain/ledger_operation.dart';
 import '../finance_states.dart';
 import '../operations_sheet.dart';
 import 'overview_data.dart';
-import 'overview_palette.dart';
 
 /// Карточки показателей PLAN.md §3 с дельтой к прошлому периоду.
 ///
@@ -206,44 +205,63 @@ String receivablesAsOf(DateRange range, DateTime today) {
   return DateRange.dmy(r.to.isAfter(t) ? t : r.to);
 }
 
-/// Сетка карточек: на телефоне две колонки, шире — три и четыре. Карточки
-/// одного ряда одной высоты, чтобы дельты стояли на одной линии.
-class KpiGridView extends StatelessWidget {
-  const KpiGridView({super.key, required this.cards});
+/// Сетка из [units] равных долей: элемент занимает свою долю (главная
+/// цифра — две). Не помещается в ряд — переносится. Плитки ряда — одной
+/// высоты: дельты и спарклайны стоят на одной линии.
+///
+/// [stretchLast] — неполный последний ряд растягивается на всю ширину:
+/// одинокая плитка «Финансовый результат» рядом с пустым местом читалась
+/// как недогруженный экран.
+class KpiSpanGrid extends StatelessWidget {
+  const KpiSpanGrid({
+    super.key,
+    required this.units,
+    required this.items,
+    this.stretchLast = false,
+  });
 
-  final List<Widget> cards;
+  final int units;
+  final List<(Widget, int)> items;
+  final bool stretchLast;
 
   static const double gap = 12;
-
-  /// Колонок при ширине [width].
-  static int columnsFor(double width) {
-    if (width >= 1100) return 4;
-    if (width >= 760) return 3;
-    if (width >= 330) return 2;
-    return 1;
-  }
 
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, c) {
-      final cols = columnsFor(c.maxWidth);
-      final rows = <Widget>[];
-      for (var i = 0; i < cards.length; i += cols) {
-        final slice = cards.sublist(
-          i,
-          i + cols > cards.length ? cards.length : i + cols,
-        );
-        if (rows.isNotEmpty) rows.add(const SizedBox(height: gap));
-        rows.add(
+      final unitW = (c.maxWidth - gap * (units - 1)) / units;
+      double width(int span) => unitW * span + gap * (span - 1);
+      final rows = <List<(Widget, int)>>[];
+      var row = <(Widget, int)>[];
+      var used = 0;
+      for (final (w, span0) in items) {
+        final span = span0.clamp(1, units);
+        if (used + span > units) {
+          rows.add(row);
+          row = <(Widget, int)>[];
+          used = 0;
+        }
+        row.add((w, span));
+        used += span;
+      }
+      if (row.isNotEmpty) rows.add(row);
+      final out = <Widget>[];
+      for (var k = 0; k < rows.length; k++) {
+        final r = rows[k];
+        final taken = r.fold<int>(0, (s, e) => s + e.$2);
+        final stretch = stretchLast && k == rows.length - 1 && taken < units;
+        if (out.isNotEmpty) out.add(const SizedBox(height: gap));
+        out.add(
           IntrinsicHeight(
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                for (var j = 0; j < cols; j++) ...[
+                for (var j = 0; j < r.length; j++) ...[
                   if (j > 0) const SizedBox(width: gap),
-                  Expanded(
-                    child: j < slice.length ? slice[j] : const SizedBox(),
-                  ),
+                  if (stretch)
+                    Expanded(flex: r[j].$2, child: r[j].$1)
+                  else
+                    SizedBox(width: width(r[j].$2), child: r[j].$1),
                 ],
               ],
             ),
@@ -252,7 +270,7 @@ class KpiGridView extends StatelessWidget {
       }
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: rows,
+        children: out,
       );
     },
   );
@@ -268,12 +286,141 @@ class KpiNote {
   final int severity;
 }
 
+/// Сумма с единицей — «1 073 500» и «сом» разным кеглем, но ОДНИМ текстом:
+/// поиск и чтение с экрана видят «1 073 500 сом», как и раньше.
+(String, String) _splitUnit(String text) {
+  const unit = ' сом';
+  if (text.endsWith(unit)) {
+    return (text.substring(0, text.length - unit.length), unit);
+  }
+  return (text, '');
+}
+
+/// Спарклайн показателя по шагам разреза по времени того же расчёта
+/// (шаг — как у графиков: по дням до месяца, по неделям до квартала…).
+///
+/// Своих сумм здесь нет: точка — значение строки `LedgerBucket`. Строка
+/// без значения (раздел не загрузился) — `null`, и линия рвётся, а не падает
+/// в ноль. Показатели «на сейчас» (остаток, задолженность) и производные
+/// (средний чек, услуги) спарклайна не имеют: у них нет ряда по времени.
+List<num?>? kpiSparkline(LedgerMetric m, FinanceLedger l) {
+  num? Function(LedgerBucket b)? of = switch (m) {
+    LedgerMetric.received => (b) => b.received,
+    LedgerMetric.accrued => (b) => b.accrued,
+    LedgerMetric.refunds => (b) => b.refunds,
+    LedgerMetric.netReceipts => (b) => b.net,
+    LedgerMetric.expenses => (b) => b.expenses,
+    LedgerMetric.result => (b) => b.result,
+    LedgerMetric.patients => (b) => b.patients,
+    _ => null,
+  };
+  if (of == null) return null;
+  final buckets = l.buckets(defaultTimeGroup(l.range));
+  if (buckets.length < 2) return null;
+  return <num?>[for (final b in buckets) of(b)];
+}
+
+/// Цвет спарклайна — цвет сущности, как на графиках.
+Color _sparkColor(LedgerMetric m, ChartPalette p) => switch (m) {
+  LedgerMetric.accrued => p.accrued,
+  LedgerMetric.refunds => p.refunds,
+  LedgerMetric.expenses => p.expense,
+  LedgerMetric.result => p.result,
+  LedgerMetric.patients => p.accrued,
+  _ => p.income,
+};
+
+/// Строка дельты: стрелка и слова; цвет — смысловой (рост расходов —
+/// плохо), но только вместе со стрелкой и текстом.
+Widget? _deltaLine(
+  KpiSpec spec,
+  LedgerDelta? d,
+  String? deltaState,
+  String versus,
+  ChartPalette p, {
+  bool onDark = false,
+}) {
+  if (d != null) {
+    final a = d.absolute;
+    final tone = a == null ? KpiTone.flat : kpiTone(spec.trend, a);
+    final color = switch (tone) {
+      KpiTone.good => onDark ? ChartHex.heroAccent : p.goodText,
+      KpiTone.bad => onDark ? const Color(0xFFF59E96) : p.badText,
+      KpiTone.flat => onDark ? ChartHex.heroLabel : p.sub,
+    };
+    final icon = a == null || sameMoney(a, 0)
+        ? Icons.remove
+        : (a > 0 ? Icons.arrow_upward : Icons.arrow_downward);
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(top: 1),
+          child: Icon(icon, size: 13, color: color),
+        ),
+        const SizedBox(width: 3),
+        Flexible(
+          child: Text(
+            kpiDeltaText(spec, d, versus: versus),
+            style: ChartText.body(
+              12,
+              color: color,
+              weight: tone == KpiTone.flat ? FontWeight.w500 : FontWeight.w700,
+              tabular: true,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+  if (deltaState != null) {
+    return Text(
+      deltaState,
+      style: ChartText.body(12, color: onDark ? ChartHex.heroLabel : p.sub),
+    );
+  }
+  return null;
+}
+
+/// Пометка под числом: значок по серьёзности и слова. Текст — чернилами, а
+/// не янтарём: янтарь на белом не читается, цвет несёт значок.
+Widget _noteLine(KpiNote n, ChartPalette p, {bool onDark = false}) {
+  final textColor = onDark
+      ? ChartHex.heroLabel
+      : (n.severity > 0 ? p.ink : p.sub);
+  final text = Text(
+    n.text,
+    style: ChartText.body(
+      12,
+      height: 1.3,
+      color: textColor,
+      weight: n.severity > 0 ? FontWeight.w600 : FontWeight.w400,
+    ),
+  );
+  if (n.severity == 0) return text;
+  return Row(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      Padding(
+        padding: const EdgeInsets.only(top: 1, right: 4),
+        child: Icon(
+          n.severity >= 2 ? Icons.report_outlined : Icons.error_outline,
+          size: 14,
+          color: n.severity >= 2 ? ChartHex.bad : p.warn,
+        ),
+      ),
+      Expanded(child: text),
+    ],
+  );
+}
+
 /// Карточка показателя.
 ///
 /// [note] — что сказать под числом (неполнота словами, дата задолженности);
 /// [delta] — `null`, если сравнение выключено; [deltaState] — текст вместо
 /// дельты, когда сравнить нельзя («загружается», «не загрузился»);
-/// [onTap] — расшифровка; `null` — расшифровывать нечего (не посчитано).
+/// [onTap] — расшифровка; `null` — расшифровывать нечего (не посчитано);
+/// [sparkline] — ряд по времени того же показателя (`null` — нет ряда).
 class KpiCard extends StatelessWidget {
   const KpiCard({
     super.key,
@@ -284,6 +431,8 @@ class KpiCard extends StatelessWidget {
     this.deltaState,
     this.onTap,
     this.deltaVersus = 'к прошлому',
+    this.sparkline,
+    this.compact = false,
   });
 
   final KpiSpec spec;
@@ -295,57 +444,22 @@ class KpiCard extends StatelessWidget {
 
   /// К чему дельта: «к прошлому» или «к тем же дням прошлого месяца».
   final String deltaVersus;
+  final List<num?>? sparkline;
+
+  /// Плитка «на сейчас» второй группы — число чуть меньше.
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
-    final p = FinancePalette.of(context);
+    final p = ChartPalette.of(context);
     final text = kpiValueText(spec, value);
+    final (number, unit) = _splitUnit(text);
     final n = note;
-    final d = delta;
-    Widget? deltaLine;
-    if (d != null) {
-      final a = d.absolute;
-      final tone = a == null ? KpiTone.flat : kpiTone(spec.trend, a);
-      final color = switch (tone) {
-        KpiTone.good => p.good,
-        KpiTone.bad => p.bad,
-        KpiTone.flat => p.sub,
-      };
-      final icon = a == null || sameMoney(a, 0)
-          ? Icons.remove
-          : (a > 0 ? Icons.arrow_upward : Icons.arrow_downward);
-      deltaLine = Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Padding(
-            padding: const EdgeInsets.only(top: 1),
-            child: Icon(icon, size: 13, color: color),
-          ),
-          const SizedBox(width: 3),
-          Expanded(
-            child: Text(
-              kpiDeltaText(spec, d, versus: deltaVersus),
-              style: TextStyle(
-                fontSize: 11.5,
-                color: color,
-                fontWeight: tone == KpiTone.flat
-                    ? FontWeight.w500
-                    : FontWeight.w700,
-              ),
-            ),
-          ),
-        ],
-      );
-    } else if (deltaState != null) {
-      deltaLine = Text(
-        deltaState!,
-        style: TextStyle(fontSize: 11.5, color: p.sub),
-      );
-    }
-
+    final deltaLine = _deltaLine(spec, delta, deltaState, deltaVersus, p);
+    final spark = sparkline;
     final body = Container(
-      padding: const EdgeInsets.fromLTRB(14, 12, 10, 12),
-      decoration: p.card(),
+      padding: const EdgeInsets.fromLTRB(16, 14, 12, 12),
+      decoration: p.cardDecoration(),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -355,10 +469,10 @@ class KpiCard extends StatelessWidget {
               Expanded(
                 child: Text(
                   spec.label,
-                  style: TextStyle(
-                    fontSize: 12.5,
+                  style: ChartText.body(
+                    12.5,
                     color: p.sub,
-                    fontWeight: FontWeight.w700,
+                    weight: FontWeight.w600,
                   ),
                 ),
               ),
@@ -369,51 +483,65 @@ class KpiCard extends StatelessWidget {
                 preferBelow: true,
                 child: Padding(
                   padding: const EdgeInsets.only(left: 4),
-                  child: Icon(Icons.info_outline, size: 16, color: p.muted),
+                  child: Icon(Icons.info_outline, size: 15, color: p.muted),
                 ),
               ),
             ],
           ),
-          const SizedBox(height: 6),
+          const SizedBox(height: 4),
           FittedBox(
             fit: BoxFit.scaleDown,
             alignment: Alignment.centerLeft,
-            child: Text(
-              text,
-              style: TextStyle(
-                fontSize: 21,
-                fontWeight: FontWeight.w800,
-                color: value == null ? p.muted : p.ink,
-                fontFeatures: const [FontFeature.tabularFigures()],
+            child: Text.rich(
+              TextSpan(
+                children: [
+                  TextSpan(
+                    text: number,
+                    style: ChartText.number(
+                      compact ? 21 : 23,
+                      color: value == null ? p.muted : p.ink,
+                    ),
+                  ),
+                  if (unit.isNotEmpty)
+                    TextSpan(
+                      text: unit,
+                      style: ChartText.number(
+                        13,
+                        color: p.sub,
+                        weight: FontWeight.w700,
+                      ),
+                    ),
+                ],
               ),
+              maxLines: 1,
             ),
           ),
           if (n != null)
             Padding(
               padding: const EdgeInsets.only(top: 2),
-              child: Text(
-                n.text,
-                style: TextStyle(
-                  fontSize: 11.5,
-                  height: 1.25,
-                  color: switch (n.severity) {
-                    2 => p.bad,
-                    1 => p.warn,
-                    _ => p.sub,
-                  },
-                  fontWeight: n.severity > 0
-                      ? FontWeight.w600
-                      : FontWeight.w400,
-                ),
-              ),
+              child: _noteLine(n, p),
             ),
           const Spacer(),
-          if (deltaLine != null)
-            Padding(padding: const EdgeInsets.only(top: 6), child: deltaLine),
-          if (onTap != null)
-            Align(
-              alignment: Alignment.centerRight,
-              child: Icon(Icons.chevron_right, size: 18, color: p.muted),
+          if (spark != null && spark.whereType<num>().length >= 2)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Sparkline(
+                values: spark,
+                color: _sparkColor(spec.metric, p),
+                height: 26,
+              ),
+            ),
+          if (deltaLine != null || onTap != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  Expanded(child: deltaLine ?? const SizedBox()),
+                  if (onTap != null)
+                    Icon(Icons.chevron_right, size: 18, color: p.muted),
+                ],
+              ),
             ),
         ],
       ),
@@ -427,7 +555,7 @@ class KpiCard extends StatelessWidget {
     return Material(
       color: Colors.transparent,
       child: InkWell(
-        borderRadius: BorderRadius.circular(AppColors.rCard),
+        borderRadius: BorderRadius.circular(18),
         onTap: onTap,
         child: semantics,
       ),
@@ -435,11 +563,234 @@ class KpiCard extends StatelessWidget {
   }
 }
 
-/// Строит карточки по расчёту периода [current] и прошлого [previous].
+/// Главная цифра «Обзора» — одна на экран: тёмная плитка, крупное число
+/// пропорциональными цифрами, изменение пилюлей, спарклайн.
 ///
-/// [context] нужен для расшифровок. [periodLabel] — подзаголовок
-/// расшифровок. Остальное — входы пометок.
-List<Widget> buildKpiCards(
+/// ЗАЧЕМ. Двенадцать одинаковых плиток не говорили, на что смотреть первым:
+/// «Чистые поступления» терялись между «Возвратами» и «Расходами». Теперь
+/// она — первая и крупная; остальные плитки — вторым планом. Число то же
+/// (`FinanceLedger.totals`), нажатие — та же расшифровка, пометки неполноты
+/// — словами под числом.
+class KpiHeroCard extends StatelessWidget {
+  const KpiHeroCard({
+    super.key,
+    required this.spec,
+    required this.value,
+    this.note,
+    this.delta,
+    this.deltaState,
+    this.onTap,
+    this.deltaVersus = 'к прошлому',
+    this.sparkline,
+    this.caption,
+  });
+
+  final KpiSpec spec;
+  final num? value;
+  final KpiNote? note;
+  final LedgerDelta? delta;
+  final String? deltaState;
+  final VoidCallback? onTap;
+  final String deltaVersus;
+  final List<num?>? sparkline;
+
+  /// Пояснение под числом: «за 30 дней: 04.11.2026 – 03.12.2026».
+  final String? caption;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = ChartPalette.of(context);
+    final text = kpiValueText(spec, value);
+    final (number, unit) = _splitUnit(text);
+    final narrow = MediaQuery.sizeOf(context).width < 760;
+    final d = delta;
+    Widget? pill;
+    if (d != null) {
+      final a = d.absolute;
+      final tone = a == null ? KpiTone.flat : kpiTone(spec.trend, a);
+      final (fg, bg) = switch (tone) {
+        KpiTone.good => (ChartHex.heroAccent, const Color(0x2934D3BE)),
+        KpiTone.bad => (const Color(0xFFF59E96), const Color(0x2EE0564F)),
+        KpiTone.flat => (ChartHex.heroLabel, const Color(0x249FC4BC)),
+      };
+      final arrow = a == null || sameMoney(a, 0) ? '→' : (a > 0 ? '↑' : '↓');
+      pill = Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+        decoration: BoxDecoration(
+          color: bg,
+          borderRadius: BorderRadius.circular(999),
+        ),
+        child: Text(
+          '$arrow ${kpiDeltaText(spec, d, versus: deltaVersus)}',
+          style: ChartText.body(12.5, color: fg, weight: FontWeight.w700),
+        ),
+      );
+    }
+    final spark = sparkline;
+    final body = Ink(
+      padding: narrow
+          ? const EdgeInsets.fromLTRB(18, 16, 14, 16)
+          : const EdgeInsets.fromLTRB(22, 20, 16, 18),
+      decoration: BoxDecoration(
+        gradient: const LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: <Color>[ChartHex.heroTop, ChartHex.heroBottom],
+        ),
+        borderRadius: BorderRadius.circular(18),
+        border: p.dark ? Border.all(color: p.border) : null,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: Text(
+                  spec.label,
+                  style: ChartText.body(
+                    13,
+                    color: ChartHex.heroLabel,
+                    weight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              Tooltip(
+                message: spec.definition,
+                triggerMode: TooltipTriggerMode.tap,
+                showDuration: const Duration(seconds: 8),
+                child: const Padding(
+                  padding: EdgeInsets.only(left: 4),
+                  child: Icon(
+                    Icons.info_outline,
+                    size: 16,
+                    color: ChartHex.heroLabel,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          FittedBox(
+            fit: BoxFit.scaleDown,
+            alignment: Alignment.centerLeft,
+            child: Text.rich(
+              TextSpan(
+                children: [
+                  TextSpan(
+                    text: number,
+                    style: value == null
+                        ? ChartText.body(
+                            narrow ? 30 : 36,
+                            color: ChartHex.heroLabel,
+                            weight: FontWeight.w700,
+                          )
+                        : ChartText.number(
+                            narrow ? 36 : 44,
+                            color: Colors.white,
+                            tabular: false,
+                            height: 1.05,
+                          ),
+                  ),
+                  if (unit.isNotEmpty)
+                    TextSpan(
+                      text: unit,
+                      style: ChartText.number(
+                        narrow ? 18 : 22,
+                        color: ChartHex.heroLabel,
+                        tabular: false,
+                      ),
+                    ),
+                ],
+              ),
+              maxLines: 1,
+            ),
+          ),
+          if (pill != null || deltaState != null || caption != null) ...[
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 10,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                ?pill,
+                if (pill == null && deltaState != null)
+                  Text(
+                    deltaState!,
+                    style: ChartText.body(12.5, color: ChartHex.heroLabel),
+                  ),
+                if (caption != null)
+                  Text(
+                    caption!,
+                    style: ChartText.body(12.5, color: ChartHex.heroLabel),
+                  ),
+              ],
+            ),
+          ],
+          if (note != null) ...[
+            const SizedBox(height: 6),
+            _noteLine(note!, p, onDark: true),
+          ],
+          const Spacer(),
+          if (spark != null && spark.whereType<num>().length >= 2) ...[
+            const SizedBox(height: 10),
+            Sparkline(
+              values: spark,
+              color: ChartHex.heroAccent,
+              height: narrow ? 30 : 40,
+            ),
+          ],
+        ],
+      ),
+    );
+    final semantics = Semantics(
+      button: onTap != null,
+      label: '${spec.label}: $text',
+      child: body,
+    );
+    return Material(
+      type: MaterialType.transparency,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(18),
+        onTap: onTap,
+        child: semantics,
+      ),
+    );
+  }
+}
+
+/// Главная цифра «Обзора».
+const LedgerMetric kOverviewHero = LedgerMetric.netReceipts;
+
+/// Плитки группы «Деньги» — рядом с главной цифрой.
+const List<LedgerMetric> kOverviewMoneyTiles = <LedgerMetric>[
+  LedgerMetric.received,
+  LedgerMetric.accrued,
+  LedgerMetric.refunds,
+  LedgerMetric.expenses,
+  LedgerMetric.result,
+];
+
+/// Плитки группы «Долги, касса и пациенты» — величины «на сейчас» и
+/// счётчики: у них нет общей оси с деньгами периода.
+const List<LedgerMetric> kOverviewOtherTiles = <LedgerMetric>[
+  LedgerMetric.cashOnHand,
+  LedgerMetric.receivables,
+  LedgerMetric.unpaidServices,
+  LedgerMetric.patients,
+  LedgerMetric.averageCheck,
+  LedgerMetric.paidServices,
+];
+
+KpiSpec _spec(LedgerMetric m) => kOverviewKpis.firstWhere((s) => s.metric == m);
+
+/// Карточки показателей «Обзора» двумя группами: «Деньги» (главная цифра и
+/// пять денежных плиток со спарклайнами) и «Долги, касса и пациенты».
+///
+/// Все двенадцать показателей на месте — с теми же ключами `kpi-<metric>`,
+/// пометками, дельтами и расшифровками; поменялись только порядок и вес.
+Widget buildKpiView(
   BuildContext context, {
   required FinanceLedger current,
   required KpiInputs inputs,
@@ -448,19 +799,86 @@ List<Widget> buildKpiCards(
   required String periodLabel,
   String deltaVersus = 'к прошлому',
 }) {
-  return <Widget>[
-    for (final s in kOverviewKpis)
-      KpiCard(
-        key: ValueKey<String>('kpi-${s.metric.name}'),
+  Widget tile(LedgerMetric m, {bool hero = false, bool compact = false}) {
+    final s = _spec(m);
+    final key = ValueKey<String>('kpi-${m.name}');
+    final value = kpiValue(s, current, inputs);
+    final note = kpiNote(s, current, inputs);
+    final delta = _deltaFor(s, current, previous);
+    final state = _deltaStateFor(s, previous, deltaState);
+    final tap = kpiTap(context, s, current, inputs, periodLabel);
+    final spark = kpiSparkline(m, current);
+    if (hero) {
+      return KpiHeroCard(
+        key: key,
         spec: s,
-        value: kpiValue(s, current, inputs),
-        note: kpiNote(s, current, inputs),
-        delta: _deltaFor(s, current, previous),
-        deltaState: _deltaStateFor(s, previous, deltaState),
-        onTap: kpiTap(context, s, current, inputs, periodLabel),
+        value: value,
+        note: note,
+        delta: delta,
+        deltaState: state,
+        onTap: tap,
         deltaVersus: deltaVersus,
-      ),
-  ];
+        sparkline: spark,
+        caption: s.definition,
+      );
+    }
+    return KpiCard(
+      key: key,
+      spec: s,
+      value: value,
+      note: note,
+      delta: delta,
+      deltaState: state,
+      onTap: tap,
+      deltaVersus: deltaVersus,
+      sparkline: spark,
+      compact: compact,
+    );
+  }
+
+  final p = ChartPalette.of(context);
+  Widget caption(String text) => Padding(
+    padding: const EdgeInsets.only(bottom: 8, left: 2),
+    child: Text(
+      text,
+      style: ChartText.body(12, color: p.sub, weight: FontWeight.w800),
+    ),
+  );
+
+  return LayoutBuilder(
+    builder: (context, c) {
+      final w = c.maxWidth;
+      // «Деньги»: главная цифра на две доли и две плитки в первом ряду, три
+      // плитки — во втором. Семь долей в один ряд пробовали: плитки по
+      // 190 px, и дельта «+110 200 сом (+11,3%) к прошлому» ломалась в три
+      // строки.
+      final moneyUnits = w >= 760 ? 4 : (w >= 330 ? 2 : 1);
+      final otherUnits = w >= 1100 ? 6 : (w >= 760 ? 3 : (w >= 330 ? 2 : 1));
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          caption('Деньги'),
+          KpiSpanGrid(
+            units: moneyUnits,
+            stretchLast: true,
+            items: <(Widget, int)>[
+              (tile(kOverviewHero, hero: true), 2),
+              for (final m in kOverviewMoneyTiles) (tile(m), 1),
+            ],
+          ),
+          const SizedBox(height: 18),
+          caption('Долги, касса и пациенты'),
+          KpiSpanGrid(
+            units: otherUnits,
+            stretchLast: true,
+            items: <(Widget, int)>[
+              for (final m in kOverviewOtherTiles) (tile(m, compact: true), 1),
+            ],
+          ),
+        ],
+      );
+    },
+  );
 }
 
 /// Число на карточке: показатель расчёта, а у «Остатка наличных» при

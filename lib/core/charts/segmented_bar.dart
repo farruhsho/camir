@@ -2,6 +2,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import 'chart_hatch.dart';
 import 'chart_palette.dart';
 import 'chart_text.dart';
 
@@ -27,6 +28,11 @@ class BarSegment {
 ///
 /// Подпись, которая не помещается в блок, не печатается: значение остаётся
 /// в легенде-строках под полосой и в таблице.
+///
+/// Часть неизвестна (`null`) — в конце полосы серая штриховка с «—», а доли
+/// не печатаются: раньше они считались от ИЗВЕСТНОЙ суммы, и «Наличные
+/// 53 %» при неизвестной части было неправдой (от целого — меньше), а сама
+/// неизвестная часть на полосе ничем не отмечалась.
 class SegmentedBar extends StatelessWidget {
   const SegmentedBar({
     super.key,
@@ -56,16 +62,38 @@ class SegmentedBar extends StatelessWidget {
         if (s.value != null && s.value! > 0) s,
     ];
     final h = tall ? 28.0 : 8.0;
+    final unknown = segments.any((s) => s.value == null);
+    final parts = <String>[
+      for (final s in segments)
+        s.value == null
+            ? '${s.label}: не посчитано'
+            : '${s.label}: ${format(s.value!)}'
+                  '${total > 0 && !unknown ? ', ${chartPercent(s.value! / total * 100)}' : ''}',
+    ];
     final label =
         semanticLabel ??
-        segments
-            .map(
-              (s) => s.value == null
-                  ? '${s.label}: не посчитано'
-                  : '${s.label}: ${format(s.value!)}'
-                        '${total > 0 ? ', ${chartPercent(s.value! / total * 100)}' : ''}',
-            )
-            .join('; ');
+        '${parts.join('; ')}'
+            '${unknown ? '. Доли не посчитаны: часть неизвестна' : ''}';
+    final radius = BorderRadius.circular(tall ? 4 : h / 2);
+    Widget stub(double w) => SizedBox(
+      width: w,
+      height: h,
+      child: CustomPaint(
+        painter: _UnknownPartPainter(p, radius),
+        child: tall
+            ? Center(
+                child: Text(
+                  '—',
+                  style: ChartText.body(
+                    12.5,
+                    color: p.sub,
+                    weight: FontWeight.w700,
+                  ),
+                ),
+              )
+            : null,
+      ),
+    );
     return Semantics(
       container: true,
       label: label,
@@ -75,15 +103,17 @@ class SegmentedBar extends StatelessWidget {
           child: LayoutBuilder(
             builder: (context, c) {
               if (drawn.isEmpty || total <= 0) {
+                if (unknown) return stub(c.maxWidth);
                 return DecoratedBox(
                   decoration: BoxDecoration(
                     color: p.track,
-                    borderRadius: BorderRadius.circular(tall ? 4 : h / 2),
+                    borderRadius: radius,
                   ),
                 );
               }
-              final gaps = (drawn.length - 1) * 2.0;
-              final avail = math.max(0.0, c.maxWidth - gaps);
+              final stubW = unknown ? (tall ? 34.0 : 16.0) : 0.0;
+              final gaps = (drawn.length - 1) * 2.0 + (unknown ? 2.0 : 0.0);
+              final avail = math.max(0.0, c.maxWidth - gaps - stubW);
               final children = <Widget>[];
               for (var i = 0; i < drawn.length; i++) {
                 final s = drawn[i];
@@ -91,7 +121,10 @@ class SegmentedBar extends StatelessWidget {
                 if (i > 0) children.add(const SizedBox(width: 2));
                 final text =
                     s.text ??
-                    '${chartPercent(s.value! / total * 100)} · ${format(s.value!)}';
+                    (unknown
+                        ? format(s.value!)
+                        : '${chartPercent(s.value! / total * 100)} · '
+                              '${format(s.value!)}');
                 final style = ChartText.body(
                   12.5,
                   color: p.onFill(s.color),
@@ -101,7 +134,7 @@ class SegmentedBar extends StatelessWidget {
                 final fits = tall && _width(text, style) + 18 <= w;
                 final short = chartPercent(s.value! / total * 100);
                 final fitsShort =
-                    tall && !fits && _width(short, style) + 14 <= w;
+                    tall && !fits && !unknown && _width(short, style) + 14 <= w;
                 children.add(
                   Container(
                     width: w,
@@ -110,7 +143,7 @@ class SegmentedBar extends StatelessWidget {
                     padding: EdgeInsets.only(left: fits ? 10 : 7),
                     decoration: BoxDecoration(
                       color: s.color,
-                      borderRadius: BorderRadius.circular(tall ? 4 : h / 2),
+                      borderRadius: radius,
                     ),
                     child: fits || fitsShort
                         ? Text(
@@ -123,6 +156,11 @@ class SegmentedBar extends StatelessWidget {
                         : null,
                   ),
                 );
+              }
+              if (unknown) {
+                children
+                  ..add(const SizedBox(width: 2))
+                  ..add(stub(stubW));
               }
               return Row(children: children);
             },
@@ -142,4 +180,27 @@ class SegmentedBar extends StatelessWidget {
     tp.dispose();
     return w;
   }
+}
+
+/// Неизвестная часть полосы: серая штриховка по фону с рамкой — как
+/// «не загрузилось» у столбцов.
+class _UnknownPartPainter extends CustomPainter {
+  _UnknownPartPainter(this.p, this.radius);
+
+  final ChartPalette p;
+  final BorderRadius radius;
+
+  @override
+  void paint(Canvas canvas, Size size) => paintHatch(
+    canvas,
+    radius.toRRect(Offset.zero & size),
+    background: p.unknownBg,
+    stripe: p.unknownStripe,
+    stripeWidth: 1.5,
+    border: p.unknownStripe,
+  );
+
+  @override
+  bool shouldRepaint(_UnknownPartPainter old) =>
+      old.p != p || old.radius != radius;
 }

@@ -342,17 +342,101 @@ class ReportChartView extends StatelessWidget {
             ReportTimeUnit.week => 'Неделя ещё идёт',
             ReportTimeUnit.month => 'Месяц ещё идёт',
           },
+          marker: spec.marker,
+          unknownLabel: spec.unknownLabel,
         );
       case BucketColumnsSpec():
-        return _columnLegend(p, spec.above, spec.below, spec.slots);
+        return _columnLegend(
+          p,
+          spec.above,
+          spec.below,
+          spec.slots,
+          unknownLabel: spec.unknownLabel,
+        );
       case SegmentsSpec():
+        // Строки под полосой сами называют части — легенда была бы повтором.
+        if (spec.rows) return const <ChartLegendItem>[];
         return <ChartLegendItem>[
           for (final s in spec.segments)
             ChartLegendItem(s.label, p.tone(s.tone)),
         ];
-      case WaterfallSpec():
       case RankedSpec():
+        if (spec.parts.length < 2) return const <ChartLegendItem>[];
+        final colors = RankedBars.defaultPartColors(p.tone(spec.tone), p);
+        return <ChartLegendItem>[
+          for (var i = 0; i < spec.parts.length; i++)
+            ChartLegendItem(spec.parts[i].label, colors[i % colors.length]),
+        ];
+      case LevelRangeSpec():
+        return <ChartLegendItem>[
+          ChartLegendItem(spec.rangeLabel, p.income),
+          if (spec.slots.any((s) => s.dot != null))
+            ChartLegendItem(spec.dotLabel, p.ink, kind: ChartLegendKind.dot),
+          if (spec.slots.any((s) => s.running))
+            ChartLegendItem(
+              'Смена ещё открыта',
+              p.income,
+              kind: ChartLegendKind.running,
+            ),
+          if (spec.slots.any((s) => s.from != null && s.to == null))
+            ChartLegendItem(
+              'На конец не посчитано — не ноль',
+              p.unknownStripe,
+              kind: ChartLegendKind.unknown,
+            ),
+        ];
+      case LollipopSpec():
+        final known = spec.points.where(
+          (x) => x.state == ReportPointState.value && x.value != null,
+        );
+        return <ChartLegendItem>[
+          if (known.any((x) => x.alert))
+            ChartLegendItem(
+              spec.alertLabel,
+              p.badText,
+              kind: ChartLegendKind.dot,
+            ),
+          if (spec.zeroLabel != null && known.any((x) => !x.alert))
+            ChartLegendItem(
+              spec.zeroLabel!,
+              p.muted,
+              kind: ChartLegendKind.dot,
+            ),
+        ];
+      case WaterfallSpec():
+        // Легенда «моста» — по видам шагов первой панели (у всех панелей шаги
+        // одни и те же), перемещения — серой штриховкой, как на полосах.
+        final seen = <String>{};
+        final items = <ChartLegendItem>[];
+        var move = false, unknown = false;
+        for (final (_, list) in spec.panels) {
+          for (final s in list) {
+            if (s.value == null) unknown = true;
+            if (s.kind == ReportWaterfallKind.move) {
+              move = true;
+              continue;
+            }
+            if (s.tone == null || !seen.add(s.key)) continue;
+            items.add(ChartLegendItem(s.label, p.tone(s.tone!)));
+          }
+        }
+        return <ChartLegendItem>[
+          ...items,
+          if (move)
+            ChartLegendItem(
+              'Перемещения (изъятия, внесения)',
+              p.muted,
+              kind: ChartLegendKind.running,
+            ),
+          if (unknown)
+            ChartLegendItem(
+              'Не посчитано — не ноль',
+              p.unknownStripe,
+              kind: ChartLegendKind.unknown,
+            ),
+        ];
       case HeatSpec():
+      case StatusStripSpec():
         return const <ChartLegendItem>[];
     }
   }
@@ -364,14 +448,34 @@ class ReportChartView extends StatelessWidget {
     List<ColumnSlotSpec> slots, {
     String? previous,
     String running = 'Ещё идёт',
+    ReportSeries? marker,
+    String? unknownLabel,
   }) {
     final anyUnknown = slots.any(
       (s) => s.above.contains(null) || s.below.contains(null),
     );
     final anyRunning = slots.any((s) => s.running);
-    return <ChartLegendItem>[
-      for (final s in above) ChartLegendItem(s.label, p.tone(s.tone)),
-      for (final s in below) ChartLegendItem(s.label, p.tone(s.tone)),
+    // В легенде — только ряды, которые нарисованы хоть где-то: ряд-заглушка
+    // «цена не указана» (одни «—») или корзина без долга иначе висели бы
+    // пустыми квадратами рядом со штриховкой, которая их и объясняет.
+    bool drawn(int i, bool isBelow) => slots.any((s) {
+      final list = isBelow ? s.below : s.above;
+      final v = i < list.length ? list[i] : null;
+      return v != null && v > 0;
+    });
+    final items = <ChartLegendItem>[
+      for (var i = 0; i < above.length; i++)
+        if (drawn(i, false))
+          ChartLegendItem(above[i].label, p.tone(above[i].tone)),
+      for (var i = 0; i < below.length; i++)
+        if (drawn(i, true))
+          ChartLegendItem(below[i].label, p.tone(below[i].tone)),
+      if (marker != null && slots.any((s) => s.marker != null))
+        ChartLegendItem(
+          marker.label,
+          p.tone(marker.tone),
+          kind: ChartLegendKind.dot,
+        ),
       if (previous != null)
         ChartLegendItem(previous, p.previous, kind: ChartLegendKind.line),
       if (anyRunning && above.isNotEmpty)
@@ -382,10 +486,17 @@ class ReportChartView extends StatelessWidget {
         ),
       if (anyUnknown)
         ChartLegendItem(
-          'Не загрузилось — не ноль',
+          unknownLabel ?? 'Не загрузилось — не ноль',
           p.unknownStripe,
           kind: ChartLegendKind.unknown,
         ),
+    ];
+    // Ряды с одной подписью и цветом (внесения над нулём и изъятия под ним
+    // — «Изъятия и внесения») — одним пунктом.
+    final seen = <String>{};
+    return <ChartLegendItem>[
+      for (final i in items)
+        if (seen.add('${i.label}|${i.color.toARGB32()}|${i.kind.name}')) i,
     ];
   }
 
@@ -398,7 +509,11 @@ class ReportChartView extends StatelessWidget {
           spec.below,
           spec.slots,
           spec.valueType,
-          ColumnLabels.selective,
+          // У долей 100 % каждый столбец — «100 %»: подписывать нечего.
+          spec.valueType == ReportValueType.percent
+              ? ColumnLabels.none
+              : ColumnLabels.selective,
+          marker: spec.marker,
         );
       case BucketColumnsSpec():
         return _columns(
@@ -412,7 +527,14 @@ class ReportChartView extends StatelessWidget {
         );
       case RankedSpec():
         final fmt = _fmt(spec.valueType);
+        // База долей — сумма ряда ВМЕСТЕ с остатками, входящими в итог
+        // («не разложено по прайсу»), то есть «Итого» таблицы. Раньше базой
+        // была сумма одних строк рейтинга: при 9 000 «не разложено» из
+        // 13 700 услуга на 2 500 показывалась как 53 % вместо 18 %, и доли
+        // расходились с колонкой «Доля начисленного» отчёта «По услугам».
+        final base = spec.sumOf(spec.seriesKey);
         return RankedBars(
+          total: base.known == 0 ? null : base.value,
           items: <RankedItem>[
             for (final e in spec.items)
               RankedItem(
@@ -420,6 +542,7 @@ class ReportChartView extends StatelessWidget {
                 value: e.value,
                 note: e.note,
                 color: e.tone == null ? null : p.tone(e.tone!),
+                parts: spec.parts.length < 2 ? const <num?>[] : e.parts,
               ),
           ],
           color: p.tone(spec.tone),
@@ -447,13 +570,107 @@ class ReportChartView extends StatelessWidget {
           },
         );
       case SegmentsSpec():
-        return SegmentedBar(
+        final segments = <BarSegment>[
+          for (final s in spec.segments)
+            BarSegment(s.label, s.value, p.tone(s.tone)),
+        ];
+        final bar = SegmentedBar(
           tall: spec.tall,
           format: _fmt(spec.valueType),
-          segments: <BarSegment>[
-            for (final s in spec.segments)
-              BarSegment(s.label, s.value, p.tone(s.tone)),
+          segments: segments,
+        );
+        if (!spec.rows) return bar;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            bar,
+            const SizedBox(height: 14),
+            SegmentRows(
+              segments: segments,
+              notes: <String?>[for (final s in spec.segments) s.note],
+              format: _fmt(spec.valueType),
+              compact: compact,
+            ),
           ],
+        );
+      case LevelRangeSpec():
+        return LevelRangeChart(
+          color: p.income,
+          height: compact ? 200 : 260,
+          minSlot: compact ? 26 : 22,
+          data: <LevelDatum>[
+            for (final s in spec.slots)
+              LevelDatum(
+                label: s.axisLabel,
+                from: s.from,
+                to: s.to,
+                dot: s.dot,
+                running: s.running,
+              ),
+          ],
+          tipOf: (i) => ChartTip(spec.slots[i].title, <ChartTipLine>[
+            for (final l in spec.slots[i].tip)
+              ChartTipLine(l.text, strong: l.strong),
+          ]),
+          onTap: (i) {
+            final id = spec.slots[i].rowId;
+            if (id != null) onDrill(id);
+          },
+        );
+      case LollipopSpec():
+        return LollipopChart(
+          height: compact ? 170 : 200,
+          minSlot: compact ? 26 : 22,
+          data: <LollipopDatum>[
+            for (final x in spec.points)
+              LollipopDatum(
+                label: x.axisLabel,
+                value: x.value,
+                alert: x.alert,
+                kind: switch (x.state) {
+                  ReportPointState.value => LollipopKind.value,
+                  ReportPointState.unknown => LollipopKind.unknown,
+                  ReportPointState.none => LollipopKind.none,
+                },
+              ),
+          ],
+          tipOf: (i) => ChartTip(spec.points[i].title, <ChartTipLine>[
+            for (final l in spec.points[i].tip)
+              ChartTipLine(l.text, strong: l.strong),
+          ]),
+          onTap: (i) {
+            final id = spec.points[i].rowId;
+            if (id != null) onDrill(id);
+          },
+        );
+      case StatusStripSpec():
+        StripStatus strip(ReportStatus s) => switch (s) {
+          ReportStatus.ok => StripStatus.ok,
+          ReportStatus.problem => StripStatus.problem,
+          ReportStatus.warning => StripStatus.warning,
+          ReportStatus.attention => StripStatus.attention,
+          ReportStatus.running => StripStatus.running,
+          ReportStatus.unknown => StripStatus.unknown,
+        };
+        return StatusStrip(
+          compact: compact,
+          labels: <StripStatus, String>{
+            for (final e in spec.labels.entries) strip(e.key): e.value,
+          },
+          cells: <StripCell>[
+            for (final c in spec.cells)
+              StripCell(
+                label: c.axisLabel,
+                status: strip(c.status),
+                tip: ChartTip(c.title, <ChartTipLine>[
+                  for (final l in c.tip) ChartTipLine(l.text, strong: l.strong),
+                ]),
+              ),
+          ],
+          onTap: (i) {
+            final id = spec.cells[i].rowId;
+            if (id != null) onDrill(id);
+          },
         );
       case WaterfallSpec():
         final steps = <List<WaterfallStep>>[
@@ -480,30 +697,70 @@ class ReportChartView extends StatelessWidget {
           lo = math.min(lo, a);
           hi = math.max(hi, b);
         }
-        return Wrap(
-          spacing: 22,
-          runSpacing: 18,
-          children: [
-            for (var i = 0; i < steps.length; i++)
-              ConstrainedBox(
-                constraints: const BoxConstraints(minWidth: 280, maxWidth: 420),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Text(
-                      spec.panels[i].$1,
-                      style: ChartText.body(
-                        15,
-                        color: p.ink,
-                        weight: FontWeight.w700,
-                      ),
+        // Как в макете: равные колонки от 300 px на всю ширину карточки, в
+        // шапке панели — способ и его сальдо. Раньше панели были не шире
+        // 420 px, и три способа на 1280 px ломались «два + один» с пустой
+        // половиной карточки.
+        return LayoutBuilder(
+          builder: (context, box) {
+            const gap = 22.0;
+            final n = steps.length;
+            final cols = math.max(
+              1,
+              math.min(n, ((box.maxWidth + gap) / (300 + gap)).floor()),
+            );
+            final w = (box.maxWidth - gap * (cols - 1)) / cols;
+            return Wrap(
+              spacing: gap,
+              runSpacing: 18,
+              children: [
+                for (var i = 0; i < n; i++)
+                  SizedBox(
+                    width: w,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.only(bottom: 8),
+                          margin: const EdgeInsets.only(bottom: 6),
+                          decoration: BoxDecoration(
+                            border: Border(bottom: BorderSide(color: p.border)),
+                          ),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.baseline,
+                            textBaseline: TextBaseline.alphabetic,
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  spec.panels[i].$1,
+                                  style: ChartText.body(
+                                    15,
+                                    color: p.ink,
+                                    weight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                              if (steps[i].isNotEmpty &&
+                                  steps[i].last.kind == WaterfallKind.saldo)
+                                Text(
+                                  steps[i].last.value == null
+                                      ? '—'
+                                      : chartMoney(
+                                          steps[i].last.value!,
+                                          signed: true,
+                                        ),
+                                  style: ChartText.number(17, color: p.ink),
+                                ),
+                            ],
+                          ),
+                        ),
+                        WaterfallRows(steps: steps[i], domain: (lo, hi)),
+                      ],
                     ),
-                    const SizedBox(height: 6),
-                    WaterfallRows(steps: steps[i], domain: (lo, hi)),
-                  ],
-                ),
-              ),
-          ],
+                  ),
+              ],
+            );
+          },
         );
       case HeatSpec():
         return HeatGrid(
@@ -537,9 +794,14 @@ class ReportChartView extends StatelessWidget {
     ReportValueType type,
     ColumnLabels labels, {
     double? minSlot,
+    ReportSeries? marker,
   }) {
     final money = type == ReportValueType.money;
+    // Доли 100 % — со знаком процента на оси и в подписях.
+    String count(num v) =>
+        type == ReportValueType.percent ? '${chartCount(v)} %' : chartCount(v);
     return ColumnChart(
+      markerColor: marker == null ? null : p.tone(marker.tone),
       series: <ColumnSeries>[
         for (final s in above) ColumnSeries(s.label, p.tone(s.tone)),
       ],
@@ -554,13 +816,14 @@ class ReportChartView extends StatelessWidget {
             below: s.below,
             previous: s.previous,
             running: s.running,
+            marker: marker == null ? null : s.marker,
           ),
       ],
       height: compact ? 196 : 290,
       minSlot: minSlot ?? (compact ? 26 : 22),
       labels: labels,
-      axisFormat: money ? chartCompact : chartCount,
-      valueFormat: money ? chartCompact : chartCount,
+      axisFormat: money ? chartCompact : count,
+      valueFormat: money ? chartCompact : count,
       tipOf: (i) => ChartTip(slots[i].title, <ChartTipLine>[
         for (final l in slots[i].tip) ChartTipLine(l.text, strong: l.strong),
       ]),

@@ -21,6 +21,10 @@ enum ChartLegendKind {
 
   /// Серая штриховка «не загрузилось».
   unknown,
+
+  /// Точка с линией (сальдо дня, пересчитано): метка на той же оси, что и
+  /// столбцы, — не отдельный ряд-столбец.
+  dot,
 }
 
 /// Пункт легенды.
@@ -77,7 +81,9 @@ class ChartLegend extends StatelessWidget {
             children: [
               _mark(i, p),
               const SizedBox(width: 6),
-              Text(i.label, style: style),
+              // Длинная подпись («Цена не указана — сумма неизвестна») на
+              // телефоне переносится, а не вылезает за край карточки.
+              Flexible(child: Text(i.label, style: style)),
             ],
           ),
       ],
@@ -104,6 +110,26 @@ class ChartLegend extends StatelessWidget {
           background: p.unknownBg,
           stripe: p.unknownStripe,
           border: p.unknownStripe,
+        );
+      case ChartLegendKind.dot:
+        return SizedBox(
+          width: 16,
+          height: 10,
+          child: Stack(
+            alignment: Alignment.center,
+            children: [
+              Container(width: 16, height: 2, color: i.color),
+              Container(
+                width: 9,
+                height: 9,
+                decoration: BoxDecoration(
+                  color: i.color,
+                  shape: BoxShape.circle,
+                  border: Border.all(color: p.surface, width: 1.5),
+                ),
+              ),
+            ],
+          ),
         );
     }
   }

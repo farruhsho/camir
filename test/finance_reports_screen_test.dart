@@ -23,14 +23,14 @@ class _FakeAuth extends AuthController {
   AuthState build() => AuthState(AuthStatus.authenticated, user);
 }
 
-FinanceLoad _load() {
+FinanceLoad _load({bool paymentsTruncated = false}) {
   final now = DateTime.now();
   final range = PeriodSelection.of(PeriodPreset.thisMonth).range;
   final day = DateRange.iso(now);
   final raw = ClinicRaw(
     clinicId: 'c1',
     clinicName: 'Цадмир',
-    payments: RawSection(<RawDoc>[
+    payments: RawSection(truncated: paymentsTruncated, <RawDoc>[
       (
         id: 'p1',
         data: <String, dynamic>{
@@ -106,8 +106,8 @@ FinanceLoad _load() {
   );
 }
 
-Widget _app(AuthUser user) {
-  final load = _load();
+Widget _app(AuthUser user, {bool paymentsTruncated = false}) {
+  final load = _load(paymentsTruncated: paymentsTruncated);
   final ledger = load.compute();
   return ProviderScope(
     overrides: [
@@ -279,5 +279,44 @@ void main() {
     expect(find.text('PDF'), findsNothing);
     expect(find.text('Печать'), findsNothing);
     expect(find.byTooltip('Выгрузить отчёт'), findsNothing);
+  });
+
+  // Проверка сверщика: цифра карточки стала крупной (Manrope 20), а по
+  // усечённым платежам печаталась без оговорки — «1 120 600 сом» читалось
+  // как полный итог. Оговорка «не менее» едет вместе с цифрой.
+  testWidgets('платежи усечены — цифра карточки «не менее», а не итог', (
+    tester,
+  ) async {
+    _size(tester, const Size(1400, 900));
+    await tester.pumpWidget(_app(_accountant, paymentsTruncated: true));
+    await tester.pumpAndSettle();
+    final card = find.ancestor(
+      of: find.text('Доходы'),
+      matching: find.byType(InkWell),
+    );
+    expect(
+      find.descendant(
+        of: card.first,
+        matching: find.textContaining('не менее'),
+      ),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('полные данные — без оговорки «не менее»', (tester) async {
+    _size(tester, const Size(1400, 900));
+    await tester.pumpWidget(_app(_accountant));
+    await tester.pumpAndSettle();
+    final card = find.ancestor(
+      of: find.text('Доходы'),
+      matching: find.byType(InkWell),
+    );
+    expect(
+      find.descendant(
+        of: card.first,
+        matching: find.textContaining('не менее'),
+      ),
+      findsNothing,
+    );
   });
 }

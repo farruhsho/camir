@@ -1,11 +1,11 @@
 import 'package:flutter/material.dart';
 
+import '../../../../core/charts/charts.dart';
 import '../../../../core/utils/date_range.dart';
 import '../../../payments/domain/payment.dart' show sameMoney;
 import '../../domain/finance_ledger.dart';
 import 'kpi_cards.dart';
 import 'overview_data.dart';
-import 'overview_palette.dart';
 import 'overview_widgets.dart';
 
 /// Показатели, которые сравниваются в блоке «Этот период vs прошлый».
@@ -25,7 +25,38 @@ const List<LedgerMetric> kComparedMetrics = <LedgerMetric>[
   LedgerMetric.unpaidServices,
 ];
 
+/// Группы строк блока сравнения: деньги периода, долги «на дату», счётчики.
+const List<(String, List<LedgerMetric>)> kComparedGroups =
+    <(String, List<LedgerMetric>)>[
+      (
+        'Деньги',
+        <LedgerMetric>[
+          LedgerMetric.accrued,
+          LedgerMetric.received,
+          LedgerMetric.refunds,
+          LedgerMetric.netReceipts,
+          LedgerMetric.expenses,
+          LedgerMetric.result,
+          LedgerMetric.averageCheck,
+        ],
+      ),
+      (
+        'Долги',
+        <LedgerMetric>[LedgerMetric.receivables, LedgerMetric.unpaidServices],
+      ),
+      (
+        'Пациенты и услуги',
+        <LedgerMetric>[LedgerMetric.patients, LedgerMetric.paidServices],
+      ),
+    ];
+
 /// Блок «Этот период vs прошлый».
+///
+/// Суммы и счётчики в одной таблице на общую ось не положить, поэтому это
+/// таблица — но у каждой строки короткая полоса изменения в процентах
+/// (до ±100 %, дальше — стрелка за краем): рост и падение видно, не читая
+/// чисел. Цвет полосы — смысловой (рост расходов — плохо) и всегда вместе со
+/// стрелкой и словами.
 ///
 /// [previous] — расчёт прошлого периода; [state] — что сказать, если его нет
 /// («сравнение выключено», «загружается», «не загрузился»); [onEnable] —
@@ -62,7 +93,7 @@ class ComparisonCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final p = FinancePalette.of(context);
+    final p = ChartPalette.of(context);
     final prev = previous;
     Widget body;
     if (prev == null) {
@@ -71,7 +102,7 @@ class ComparisonCard extends StatelessWidget {
         children: [
           Text(
             state ?? 'Сравнение выключено.',
-            style: TextStyle(color: p.sub, height: 1.3),
+            style: ChartText.body(13, color: p.sub, height: 1.35),
           ),
           if (onEnable != null) ...[
             const SizedBox(height: 10),
@@ -92,13 +123,23 @@ class ComparisonCard extends StatelessWidget {
         ],
       );
     } else {
+      final cp = p;
       final rows = <Widget>[
-        for (final m in kComparedMetrics)
-          _CompareRow(
-            spec: kOverviewKpis.firstWhere((s) => s.metric == m),
-            current: current,
-            previous: prev,
+        for (final (title, metrics) in kComparedGroups) ...[
+          Padding(
+            padding: const EdgeInsets.only(top: 12, bottom: 4),
+            child: Text(
+              title,
+              style: ChartText.body(12, color: cp.sub, weight: FontWeight.w800),
+            ),
           ),
+          for (final m in metrics)
+            _CompareRow(
+              spec: kOverviewKpis.firstWhere((s) => s.metric == m),
+              current: current,
+              previous: prev,
+            ),
+        ],
       ];
       body = LayoutBuilder(
         builder: (context, c) {
@@ -114,11 +155,17 @@ class ComparisonCard extends StatelessWidget {
                       const Expanded(flex: 4, child: SizedBox()),
                       _Head('Этот период', flex: 3),
                       _Head('Прошлый', flex: 3),
-                      _Head('Разница', flex: 4),
+                      _Head('Разница', flex: 5),
+                      const SizedBox(width: _kDeltaBarW + 10),
                     ],
                   ),
                 ),
-              for (final r in rows) ...[Divider(height: 1, color: p.line), r],
+              for (final r in rows)
+                if (r is _CompareRow) ...[
+                  Divider(height: 1, color: p.grid),
+                  r,
+                ] else
+                  r,
             ],
           );
         },
@@ -127,7 +174,7 @@ class ComparisonCard extends StatelessWidget {
     return OverviewCard(
       key: const ValueKey<String>('compare-block'),
       title: 'Этот период vs прошлый',
-      subtitle: '$periodLabel ↔ $previousLabel',
+      subtitle: '$periodLabel · $previousLabel',
       footer: prev != null && running
           ? PartialNote(
               sameDays
@@ -156,14 +203,17 @@ class _Head extends StatelessWidget {
     child: Text(
       text,
       textAlign: TextAlign.right,
-      style: TextStyle(
-        fontSize: 11.5,
-        fontWeight: FontWeight.w700,
-        color: FinancePalette.of(context).sub,
+      style: ChartText.body(
+        11.5,
+        color: ChartPalette.of(context).sub,
+        weight: FontWeight.w700,
       ),
     ),
   );
 }
+
+/// Ширина полосы изменения в строке сравнения.
+const double _kDeltaBarW = 72;
 
 class _CompareRow extends StatelessWidget {
   const _CompareRow({
@@ -178,13 +228,13 @@ class _CompareRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final p = FinancePalette.of(context);
+    final p = ChartPalette.of(context);
     final d = current.delta(spec.metric, previous);
     final a = d.absolute;
     final tone = a == null ? KpiTone.flat : kpiTone(spec.trend, a);
     final color = switch (tone) {
-      KpiTone.good => p.good,
-      KpiTone.bad => p.bad,
+      KpiTone.good => p.goodText,
+      KpiTone.bad => p.badText,
       KpiTone.flat => p.sub,
     };
     final pct = d.percent;
@@ -198,22 +248,27 @@ class _CompareRow extends StatelessWidget {
         current.isPartial(spec.metric) || previous.isPartial(spec.metric);
     final cur = kpiValueText(spec, d.current);
     final prev = kpiValueText(spec, d.previous);
-    final numStyle = TextStyle(
-      fontSize: 13,
-      color: p.ink,
-      fontFeatures: const [FontFeature.tabularFigures()],
-    );
+    final numStyle = ChartText.body(13, color: p.ink, tabular: true);
     final label = Text(
       partial ? '${spec.label} *' : spec.label,
-      style: TextStyle(fontWeight: FontWeight.w600, color: p.ink, fontSize: 13),
+      style: ChartText.body(13, color: p.ink, weight: FontWeight.w600),
     );
+    // Стрелка — в том же тексте: отдельный значок при переносе строки
+    // уезжал к соседней колонке.
+    final arrow = a == null || sameMoney(a, 0) ? '' : (a > 0 ? '↑ ' : '↓ ');
     final delta = Text(
-      deltaText,
+      '$arrow$deltaText',
       textAlign: TextAlign.right,
       style: numStyle.copyWith(
         color: color,
         fontWeight: tone == KpiTone.flat ? FontWeight.w500 : FontWeight.w700,
       ),
+    );
+    // Полоса — только когда процент есть и данные полные: по неполным
+    // данным длина полосы утверждала бы точность, которой нет.
+    final bar = _DeltaBar(
+      percent: partial || a == null || sameMoney(a, 0) ? null : pct,
+      tone: tone,
     );
     return Tooltip(
       message: partial
@@ -243,7 +298,9 @@ class _CompareRow extends StatelessWidget {
                       style: numStyle.copyWith(color: p.sub),
                     ),
                   ),
-                  Expanded(flex: 4, child: delta),
+                  Expanded(flex: 5, child: delta),
+                  const SizedBox(width: 10),
+                  bar,
                 ],
               ),
             );
@@ -268,10 +325,12 @@ class _CompareRow extends StatelessWidget {
                     Expanded(
                       child: Text(
                         'было $prev',
-                        style: TextStyle(fontSize: 12, color: p.sub),
+                        style: ChartText.body(12, color: p.sub, tabular: true),
                       ),
                     ),
                     Flexible(child: delta),
+                    const SizedBox(width: 8),
+                    bar,
                   ],
                 ),
               ],
@@ -281,4 +340,118 @@ class _CompareRow extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Полоса изменения в процентах: от середины вправо — рост, влево —
+/// падение; до ±100 %, дальше — шеврон за краем. `null` — полосы нет (нет
+/// данных, без изменений, было 0 или данные неполные).
+class _DeltaBar extends StatelessWidget {
+  const _DeltaBar({required this.percent, required this.tone});
+
+  final double? percent;
+  final KpiTone tone;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = ChartPalette.of(context);
+    final pct = percent;
+    final color = switch (tone) {
+      KpiTone.good => ChartHex.good,
+      KpiTone.bad => ChartHex.bad,
+      KpiTone.flat => p.muted,
+    };
+    return SizedBox(
+      width: _kDeltaBarW,
+      height: 14,
+      child: CustomPaint(
+        painter: _DeltaBarPainter(
+          percent: pct,
+          color: color,
+          zero: p.zero,
+          track: p.track,
+        ),
+      ),
+    );
+  }
+}
+
+class _DeltaBarPainter extends CustomPainter {
+  _DeltaBarPainter({
+    required this.percent,
+    required this.color,
+    required this.zero,
+    required this.track,
+  });
+
+  final double? percent;
+  final Color color;
+  final Color zero;
+  final Color track;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final mid = size.width / 2;
+    final cy = size.height / 2;
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        Rect.fromLTWH(0, cy - 3, size.width, 6),
+        const Radius.circular(3),
+      ),
+      Paint()..color = track,
+    );
+    final pct = percent;
+    if (pct != null) {
+      final over = pct.abs() > 100;
+      final room = mid - (over ? 6 : 1);
+      final len = (pct.abs().clamp(0, 100) / 100 * room).clamp(2.0, room);
+      final left = pct >= 0 ? mid : mid - len;
+      final rect = Rect.fromLTWH(left, cy - 4, len.toDouble(), 8);
+      canvas.drawRRect(
+        pct >= 0
+            ? RRect.fromRectAndCorners(
+                rect,
+                topRight: const Radius.circular(4),
+                bottomRight: const Radius.circular(4),
+              )
+            : RRect.fromRectAndCorners(
+                rect,
+                topLeft: const Radius.circular(4),
+                bottomLeft: const Radius.circular(4),
+              ),
+        Paint()..color = color,
+      );
+      if (over) {
+        // Шеврон «дальше края»: +250 % не влезает и не должен сжимать
+        // остальные строки.
+        final x = pct >= 0 ? size.width - 4 : 4.0;
+        final dir = pct >= 0 ? 1 : -1;
+        final path = Path()
+          ..moveTo(x - 3 * dir, cy - 4)
+          ..lineTo(x, cy)
+          ..lineTo(x - 3 * dir, cy + 4);
+        canvas.drawPath(
+          path,
+          Paint()
+            ..color = color
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 1.6
+            ..strokeCap = StrokeCap.round,
+        );
+      }
+    }
+    canvas.drawLine(
+      Offset(mid, 0),
+      Offset(mid, size.height),
+      Paint()
+        ..color = zero
+        ..strokeWidth = 1,
+    );
+  }
+
+  @override
+  bool shouldRepaint(_DeltaBarPainter old) =>
+      old.percent != percent ||
+      old.color != color ||
+      old.zero != zero ||
+      old.track != track;
 }

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../../../core/charts/chart_palette.dart';
 import '../../../../core/theme/app_colors.dart';
 
 /// Палитра «Обзора»: поверхности и текст — из темы приложения, цвета рядов
@@ -12,6 +13,13 @@ import '../../../../core/theme/app_colors.dart';
 /// слепоте, контраст к поверхности) отдельно для каждой темы. Цвет следует
 /// СУЩНОСТИ, а не знаку и не месту в рейтинге: «Результат» фиолетовый и в
 /// плюсе, и в минусе — знак показывает ось, а не краска.
+///
+/// Цвета рядов — те же утверждённые константы, что у общего набора графиков
+/// (`ChartHex`/`ChartHexDark`). Раньше здесь жили свои: «Расходы» были
+/// янтарными `#D9822B` — тем же тоном, что пометка «данные неполные», и
+/// директор читал расходы как предупреждение; «Перевод» на кольце способов
+/// оплаты красился тем же янтарём, что и расходы. Теперь расходы —
+/// терракота, перевод — охра, как в отчётах и на дашборде.
 @immutable
 class FinancePalette {
   const FinancePalette._({
@@ -27,6 +35,8 @@ class FinancePalette {
     required this.result,
     required this.patients,
     required this.previous,
+    required this.transfer,
+    required this.other,
     required this.tooltipBg,
     required this.tooltipFg,
     required this.good,
@@ -50,12 +60,14 @@ class FinancePalette {
       sub: cs.onSurfaceVariant,
       muted: cs.outline,
       line: cs.outlineVariant,
-      income: dark ? const Color(0xFF13B3A1) : const Color(0xFF0F9D8F),
-      accrued: dark ? const Color(0xFF5FA2E0) : const Color(0xFF3E7CC4),
-      expense: dark ? const Color(0xFFC98A2E) : const Color(0xFFD9822B),
-      result: dark ? const Color(0xFF9D8CE0) : const Color(0xFF7B68C8),
-      patients: dark ? const Color(0xFF5FA2E0) : const Color(0xFF3E7CC4),
-      previous: dark ? const Color(0xFF4F625D) : const Color(0xFFB3C1BC),
+      income: dark ? ChartHexDark.income : ChartHex.income,
+      accrued: dark ? ChartHexDark.accrued : ChartHex.accrued,
+      expense: dark ? ChartHexDark.expense : ChartHex.expense,
+      result: dark ? ChartHexDark.result : ChartHex.result,
+      patients: dark ? ChartHexDark.accrued : ChartHex.accrued,
+      previous: dark ? ChartHexDark.previous : ChartHex.previous,
+      transfer: dark ? ChartHexDark.transfer : ChartHex.transfer,
+      other: dark ? ChartHexDark.other : ChartHex.other,
       tooltipBg: dark ? const Color(0xFF2A3A37) : AppColors.ink,
       tooltipFg: dark ? AppColors.darkInk : Colors.white,
       good: AppColors.green,
@@ -97,6 +109,12 @@ class FinancePalette {
   /// Прошлый период — нейтральный серый, всегда с подписью в легенде.
   final Color previous;
 
+  /// Способ «Перевод».
+  final Color transfer;
+
+  /// «Прочие» и «способ не распознан» — нейтральный серый.
+  final Color other;
+
   final Color tooltipBg;
   final Color tooltipFg;
 
@@ -110,13 +128,14 @@ class FinancePalette {
   final Color infoBg;
   final Color info;
 
-  /// Цвета способов оплаты на кольце — в постоянном порядке (наличные,
-  /// карта, перевод), а «способ не распознан» — нейтральным серым.
+  /// Цвета способов оплаты — в постоянном порядке (наличные, карта,
+  /// перевод), а «способ не распознан» — нейтральным серым. Те же, что у
+  /// `methodTone` общего набора: «Перевод» раньше был цвета расходов.
   Color method(String key) => switch (key) {
     'cash' => income,
     'card' => result,
-    'transfer' => expense,
-    _ => muted,
+    'transfer' => transfer,
+    _ => other,
   };
 
   /// Рамка карточки.

@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../../core/charts/chart_palette.dart';
 import '../../../../core/utils/period_presets.dart';
 import '../../application/finance_providers.dart';
 import '../../data/finance_load.dart';
@@ -11,7 +12,6 @@ import '../finance_states.dart';
 import 'breakdown_charts.dart';
 import 'comparison_card.dart';
 import 'kpi_cards.dart';
-import 'overview_palette.dart';
 import 'overview_sheets.dart';
 import 'time_charts.dart';
 
@@ -76,7 +76,7 @@ class _OverviewBody extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final v = view;
-    final p = FinancePalette.of(context);
+    final p = ChartPalette.of(context);
     final compare = ref.watch(financeCompareProvider);
     final current = v.current;
     final period = v.period;
@@ -170,16 +170,14 @@ class _OverviewBody extends ConsumerWidget {
             notes: v.load.allNotes,
             info: v.load.info,
           ),
-          KpiGridView(
-            cards: buildKpiCards(
-              context,
-              current: current,
-              inputs: inputs,
-              previous: previous,
-              deltaState: deltaState,
-              periodLabel: periodText,
-              deltaVersus: period.versusLabel,
-            ),
+          buildKpiView(
+            context,
+            current: current,
+            inputs: inputs,
+            previous: previous,
+            deltaState: deltaState,
+            periodLabel: periodText,
+            deltaVersus: period.versusLabel,
           ),
           if (current.operations.isEmpty)
             FinanceEmpty(completeness: current.completeness),
@@ -189,12 +187,17 @@ class _OverviewBody extends ConsumerWidget {
               previous: previous,
               periodLabel: periodText,
               previousLabel: previousText,
+              today: v.load.today,
             ),
             MethodsCard(current: current, periodLabel: periodText),
             fa: 2,
           ),
           pair(
-            FlowTimeCard(current: current, periodLabel: periodText),
+            FlowTimeCard(
+              current: current,
+              periodLabel: periodText,
+              today: v.load.today,
+            ),
             ComparisonCard(
               current: current,
               previous: previous,

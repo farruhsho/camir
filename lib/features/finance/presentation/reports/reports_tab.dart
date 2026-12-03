@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../../core/auth/module_access.dart';
-import '../../../../core/theme/app_colors.dart';
+import '../../../../core/charts/charts.dart';
 import '../finance_colors.dart';
 import '../../../../core/utils/period_presets.dart' show periodLabel;
 import '../../../auth/application/auth_controller.dart';
@@ -220,12 +220,63 @@ class _ReportList extends StatelessWidget {
 }
 
 /// Ключевая цифра карточки — из итогов того же расчёта. `null` в значении —
-/// «не посчитано», и карточка так и пишет.
+/// «не посчитано», и карточка так и пишет. Посчитана по неполным данным —
+/// оговорка в `hint` ([_partialHint]) едет вместе с цифрой.
 ReportFigure? _figureOf(ReportDefinition d, FinanceLedger l, FinanceView v) {
+  final f = _baseFigureOf(d, l, v);
+  if (f == null || f.value == null) return f;
+  final hint = _partialHint(d.id, l);
+  return hint == null
+      ? f
+      : ReportFigure(
+          f.label,
+          f.value,
+          type: f.type,
+          signed: f.signed,
+          hint: hint,
+        );
+}
+
+/// Оговорка к цифре карточки, посчитанной по неполным данным; `null` —
+/// данные полные.
+///
+/// ЗАЧЕМ. Цифра карточки стала крупной, а при усечённых платежах
+/// печаталась без оговорки — «1 120 600 сом» читалось как полный итог, и
+/// только полоса над списком говорила, что это не так. Суммы и счётчики по
+/// неполным данным — «не менее»; разности (чистые поступления, движение
+/// наличных) по неполным данным сдвигаются в любую сторону.
+String? _partialHint(String id, FinanceLedger l) {
+  const atLeast = 'не менее — данные неполные';
+  const approx = 'по неполным данным — может измениться';
+  final c = l.completeness;
+  return switch (id) {
+    'income' ||
+    'performers' ||
+    'services' => l.isPartial(LedgerMetric.accrued) ? atLeast : null,
+    'expenses' => l.isPartial(LedgerMetric.expenses) ? atLeast : null,
+    'methods' ||
+    'cashiers' => l.isPartial(LedgerMetric.received) ? atLeast : null,
+    'refunds' => l.isPartial(LedgerMetric.refunds) ? atLeast : null,
+    'receivables' => l.isPartial(LedgerMetric.receivables) ? atLeast : null,
+    'cashflow' => l.isPartial(LedgerMetric.netReceipts) ? approx : null,
+    'cashbook' => l.isPartial(LedgerMetric.cashMovement) ? approx : null,
+    'shifts' => c.isPartial(kSecShifts) ? atLeast : null,
+    'registry' => c.isComplete ? null : atLeast,
+    _ => null,
+  };
+}
+
+ReportFigure? _baseFigureOf(
+  ReportDefinition d,
+  FinanceLedger l,
+  FinanceView v,
+) {
   final t = l.totals;
   return switch (d.id) {
     'income' => ReportFigure('Начислено', t.accrued),
-    'expenses' => ReportFigure('Расходы', t.expensesTotal),
+    // Подпись цифры не повторяет название карточки: цифра теперь стоит
+    // отдельной строкой, и «Расходы» над «Расходы» читались бы как дубль.
+    'expenses' => ReportFigure('Сумма расходов', t.expensesTotal),
     'cashflow' => ReportFigure('Чистые поступления', t.netReceipts),
     'cashbook' => ReportFigure(
       'Движение наличных',
@@ -240,7 +291,7 @@ ReportFigure? _figureOf(ReportDefinition d, FinanceLedger l, FinanceView v) {
       type: ReportValueType.number,
     ),
     'methods' => ReportFigure('Поступило', t.receivedTotal),
-    'refunds' => ReportFigure('Возвраты', t.refundsTotal),
+    'refunds' => ReportFigure('Возвращено', t.refundsTotal),
     'receivables' =>
       v.load.input.receivables == null
           ? null
@@ -265,6 +316,41 @@ ReportFigure? _figureOf(ReportDefinition d, FinanceLedger l, FinanceView v) {
   };
 }
 
+/// Цвет группы отчётов — категориальные слоты общего набора в постоянном
+/// порядке групп: «Деньги» — бирюза, «Касса» — терракота, «Расчёты с
+/// пациентами» — синий, «Разрезы» — малиновый, «Журналы» — зелёный. Цвет
+/// здесь только узнаётся (значок карточки), смысла «хорошо/плохо» в нём нет.
+Color reportGroupColor(String group, ChartPalette p) {
+  final i = kReportGroups.indexOf(group);
+  return p.tone(categoricalTone(i < 0 ? 8 : i));
+}
+
+/// Значок отчёта — по тому, о чём он.
+IconData reportIcon(String id) => switch (id) {
+  'income' => Icons.trending_up,
+  'expenses' => Icons.shopping_cart_outlined,
+  'cashflow' => Icons.swap_vert,
+  'cashbook' => Icons.account_balance_wallet_outlined,
+  'shifts' => Icons.schedule,
+  'methods' => Icons.credit_card,
+  'refunds' => Icons.undo,
+  'receivables' => Icons.request_quote_outlined,
+  'performers' => Icons.medical_services_outlined,
+  'services' => Icons.list_alt,
+  'clinics' => Icons.apartment,
+  'cashiers' => Icons.badge_outlined,
+  'registry' => Icons.receipt_long_outlined,
+  'audit' => Icons.history,
+  _ => Icons.insert_chart_outlined,
+};
+
+/// Карточка отчёта в списке: значок цвета группы, название, номер,
+/// описание и ключевая цифра крупно.
+///
+/// Раньше цифра стояла мелкой строкой «Начислено: …» под описанием, и
+/// четырнадцать карточек читались как оглавление. Цифра — та же
+/// (`_figureOf`, из итогов того же расчёта); не посчитана — «не посчитано»
+/// словами, а не ноль.
 class _ReportCard extends StatelessWidget {
   const _ReportCard({required this.def, required this.onTap, this.figure});
 
@@ -274,6 +360,7 @@ class _ReportCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final p = ChartPalette.of(context);
     final f = figure;
     String? value;
     if (f != null) {
@@ -284,82 +371,147 @@ class _ReportCard extends StatelessWidget {
                 ? reportMoney(x, currency: true, signed: f.signed)
                 : reportNumber(x));
     }
+    final accent = reportGroupColor(def.group, p);
+    // Тень — на внешней рамке под непрозрачной поверхностью: тень на самой
+    // карточке без заливки просвечивала сквозь неё серым пятном.
     return Semantics(
       button: true,
-      child: Material(
-        color: context.fc.surface,
-        borderRadius: BorderRadius.circular(AppColors.rCard),
-        child: InkWell(
-          borderRadius: BorderRadius.circular(AppColors.rCard),
-          onTap: onTap,
-          hoverColor: context.fc.accentBg,
-          child: Container(
-            constraints: const BoxConstraints(minHeight: 132),
-            padding: const EdgeInsets.fromLTRB(14, 14, 14, 12),
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(AppColors.rCard),
-              border: Border.all(color: context.fc.line),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    ReportNumberBadge(number: def.number),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Text(
-                        def.title,
-                        style: TextStyle(
-                          fontWeight: FontWeight.w800,
-                          fontSize: 15,
-                          color: context.fc.ink,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(18),
+          boxShadow: p.shadow,
+        ),
+        child: Material(
+          color: context.fc.surface,
+          borderRadius: BorderRadius.circular(18),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(18),
+            onTap: onTap,
+            hoverColor: context.fc.accentBg,
+            child: Container(
+              constraints: const BoxConstraints(minHeight: 150),
+              padding: const EdgeInsets.fromLTRB(16, 16, 12, 14),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(18),
+                border: Border.all(color: context.fc.line),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Container(
+                        width: 38,
+                        height: 38,
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: accent.withValues(alpha: p.dark ? 0.22 : 0.12),
+                          borderRadius: BorderRadius.circular(11),
+                        ),
+                        child: Icon(
+                          reportIcon(def.id),
+                          size: 20,
+                          color: accent,
                         ),
                       ),
-                    ),
-                    Icon(
-                      Icons.chevron_right,
-                      size: 20,
-                      color: context.fc.muted,
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  def.description,
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    height: 1.3,
-                    color: context.fc.sub,
-                  ),
-                ),
-                if (f != null && value != null) ...[
-                  const SizedBox(height: 10),
-                  Row(
-                    children: [
-                      Text(
-                        '${f.label}: ',
-                        style: TextStyle(fontSize: 12.5, color: context.fc.sub),
-                      ),
-                      Flexible(
-                        child: Text(
-                          value,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 13.5,
-                            fontWeight: FontWeight.w800,
-                            color: f.value == null
-                                ? context.fc.muted
-                                : context.fc.ink,
-                            fontFeatures: const [FontFeature.tabularFigures()],
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Padding(
+                          padding: const EdgeInsets.only(top: 1),
+                          child: Text(
+                            def.title,
+                            style: ChartText.title(15.5, color: context.fc.ink),
                           ),
                         ),
                       ),
+                      const SizedBox(width: 6),
+                      Padding(
+                        padding: const EdgeInsets.only(top: 2),
+                        child: Text(
+                          '№ ${def.number}',
+                          style: ChartText.body(
+                            11.5,
+                            color: context.fc.muted,
+                            weight: FontWeight.w600,
+                            tabular: true,
+                          ),
+                        ),
+                      ),
+                      Icon(
+                        Icons.chevron_right,
+                        size: 20,
+                        color: context.fc.muted,
+                      ),
                     ],
                   ),
+                  const SizedBox(height: 8),
+                  Text(
+                    def.description,
+                    style: ChartText.body(
+                      12.5,
+                      color: context.fc.sub,
+                      height: 1.35,
+                    ),
+                  ),
+                  if (f != null && value != null) ...[
+                    const SizedBox(height: 12),
+                    Container(height: 1, color: p.grid),
+                    const SizedBox(height: 10),
+                    Text(
+                      f.label,
+                      style: ChartText.body(
+                        12,
+                        color: context.fc.sub,
+                        weight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    FittedBox(
+                      fit: BoxFit.scaleDown,
+                      alignment: Alignment.centerLeft,
+                      child: Text(
+                        value,
+                        maxLines: 1,
+                        style: f.value == null
+                            ? ChartText.body(
+                                15,
+                                color: context.fc.muted,
+                                weight: FontWeight.w700,
+                              )
+                            : ChartText.number(20, color: context.fc.ink),
+                      ),
+                    ),
+                    if (f.value != null && f.hint != null)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 2),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Padding(
+                              padding: const EdgeInsets.only(top: 1, right: 4),
+                              child: Icon(
+                                Icons.error_outline,
+                                size: 14,
+                                color: p.warn,
+                              ),
+                            ),
+                            Expanded(
+                              child: Text(
+                                f.hint!,
+                                style: ChartText.body(
+                                  12,
+                                  color: context.fc.ink,
+                                  weight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                  ],
                 ],
-              ],
+              ),
             ),
           ),
         ),

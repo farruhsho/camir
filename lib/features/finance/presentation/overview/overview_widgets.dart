@@ -1,11 +1,21 @@
 import 'package:flutter/material.dart';
 
+import '../../../../core/charts/charts.dart';
 import '../../../../core/theme/app_colors.dart';
 import '../operations_sheet.dart' show kOperationsDialogBreakpoint;
 import 'overview_palette.dart';
 
 /// Общие детали «Обзора»: рамка карточки графика, сообщение вместо графика,
 /// легенда, показ листа/диалога.
+///
+/// Вид — общего набора графиков (`core/charts`): белая карточка r18 с мягкой
+/// тенью, заголовок Manrope, пометки значком и словами, переключатели
+/// пилюлями. Раньше «Обзор» был собран из своих рамок и кнопок Material, и
+/// рядом с отчётами выглядел другим приложением.
+
+/// Ширина, уже которой карточки «Обзора» — телефонные (меньше поля и
+/// шрифты, графики ниже).
+const double kOverviewPhone = 760;
 
 /// Карточка графика: заголовок, пояснение, действия справа и содержимое.
 class OverviewCard extends StatelessWidget {
@@ -29,51 +39,50 @@ class OverviewCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final p = FinancePalette.of(context);
+    final p = ChartPalette.of(context);
+    final compact = MediaQuery.sizeOf(context).width < kOverviewPhone;
+    final head = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(title, style: ChartText.title(compact ? 16 : 18, color: p.ink)),
+        if (subtitle != null && subtitle!.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Text(
+              subtitle!,
+              style: ChartText.body(compact ? 12 : 12.5, color: p.sub),
+            ),
+          ),
+      ],
+    );
     return Container(
-      decoration: p.card(),
-      padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
+      decoration: p.cardDecoration(radius: compact ? 16 : 18),
+      padding: compact
+          ? const EdgeInsets.fromLTRB(14, 14, 14, 12)
+          : const EdgeInsets.fromLTRB(22, 20, 22, 18),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Wrap(
-            alignment: WrapAlignment.spaceBetween,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            spacing: 8,
-            runSpacing: 6,
-            children: [
-              Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    title,
-                    style: TextStyle(
-                      fontSize: 15,
-                      fontWeight: FontWeight.w800,
-                      color: p.ink,
-                    ),
-                  ),
-                  if (subtitle != null && subtitle!.isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 2),
-                      child: Text(
-                        subtitle!,
-                        style: TextStyle(fontSize: 12, color: p.sub),
-                      ),
-                    ),
-                ],
-              ),
-              if (actions.isNotEmpty)
+          if (actions.isEmpty)
+            head
+          else
+            Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.start,
+              spacing: 12,
+              runSpacing: 10,
+              children: [
+                head,
                 Wrap(
-                  spacing: 6,
-                  runSpacing: 6,
+                  spacing: 8,
+                  runSpacing: 8,
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: actions,
                 ),
-            ],
-          ),
-          const SizedBox(height: 12),
+              ],
+            ),
+          SizedBox(height: compact ? 10 : 14),
           child,
           if (footer != null) ...[const SizedBox(height: 10), footer!],
         ],
@@ -93,42 +102,14 @@ class ChartMessage extends StatelessWidget {
   final bool problem;
 
   @override
-  Widget build(BuildContext context) {
-    final p = FinancePalette.of(context);
-    return Container(
-      constraints: const BoxConstraints(minHeight: 120),
-      alignment: Alignment.center,
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
-      decoration: BoxDecoration(
-        color: problem ? p.warnBg : Colors.transparent,
-        borderRadius: BorderRadius.circular(AppColors.rField),
-        border: problem ? null : Border.all(color: p.line),
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(
-            problem ? Icons.report_problem_outlined : Icons.bar_chart_outlined,
-            color: problem ? p.warn : p.muted,
-            size: 28,
-          ),
-          const SizedBox(height: 8),
-          Text(
-            text,
-            textAlign: TextAlign.center,
-            style: TextStyle(
-              color: problem ? p.ink : p.sub,
-              fontWeight: problem ? FontWeight.w600 : FontWeight.w500,
-              height: 1.3,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
+  Widget build(BuildContext context) => ChartStateMessage(
+    kind: problem ? ChartStateKind.failed : ChartStateKind.empty,
+    title: text,
+  );
 }
 
-/// Пометка «данные неполные» под графиком.
+/// Пометка «данные неполные» под графиком: значок и слова, цвет — только у
+/// значка.
 class PartialNote extends StatelessWidget {
   const PartialNote(this.text, {super.key});
 
@@ -136,16 +117,19 @@ class PartialNote extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final p = FinancePalette.of(context);
+    final p = ChartPalette.of(context);
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Icon(Icons.report_outlined, size: 15, color: p.warn),
+        Padding(
+          padding: const EdgeInsets.only(top: 1),
+          child: Icon(Icons.error_outline, size: 15, color: p.warn),
+        ),
         const SizedBox(width: 6),
         Expanded(
           child: Text(
             text,
-            style: TextStyle(fontSize: 12, color: p.ink, height: 1.3),
+            style: ChartText.body(12, color: p.ink, height: 1.35),
           ),
         ),
       ],
@@ -171,23 +155,23 @@ class LegendItem extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final p = FinancePalette.of(context);
+    final p = ChartPalette.of(context);
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
         Container(
           width: line ? 16 : 10,
-          height: line ? 3 : 10,
+          height: line ? 2 : 10,
           decoration: BoxDecoration(
             color: color,
-            borderRadius: BorderRadius.circular(line ? 2 : 3),
+            borderRadius: BorderRadius.circular(line ? 1 : 3),
           ),
         ),
         const SizedBox(width: 6),
         Flexible(
           child: Text(
             label,
-            style: TextStyle(fontSize: 12, color: p.sub),
+            style: ChartText.body(12.5, color: p.sub),
             overflow: TextOverflow.ellipsis,
           ),
         ),
@@ -196,9 +180,12 @@ class LegendItem extends StatelessWidget {
   }
 }
 
-/// Переключатель «таблицей / графиком». Таблица — та же расшифровка по
+/// Переключатель «График | Таблица». Таблица — та же расшифровка по
 /// нажатию, но строками: на телефоне в строку попасть легче, чем в столбец
 /// шириной в шесть точек, а для чтения с экрана таблица — единственный путь.
+///
+/// Раньше это была иконка без подписи: что за ней таблица, узнавали
+/// случайно. Теперь — пилюли со словами, как в отчётах.
 class TableToggle extends StatelessWidget {
   const TableToggle({super.key, required this.table, required this.onChanged});
 
@@ -206,11 +193,11 @@ class TableToggle extends StatelessWidget {
   final ValueChanged<bool> onChanged;
 
   @override
-  Widget build(BuildContext context) => IconButton(
-    tooltip: table ? 'Показать графиком' : 'Показать таблицей',
-    visualDensity: VisualDensity.compact,
-    icon: Icon(table ? Icons.bar_chart : Icons.table_rows_outlined, size: 20),
-    onPressed: () => onChanged(!table),
+  Widget build(BuildContext context) => ChartSegmented<bool>(
+    semanticLabel: 'Вид: график или таблица',
+    options: const <(bool, String)>[(false, 'График'), (true, 'Таблица')],
+    value: table,
+    onChanged: onChanged,
   );
 }
 

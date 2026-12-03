@@ -314,10 +314,15 @@ class ColumnSlotSpec {
     this.previous,
     this.running = false,
     this.tip = const <ReportTipLine>[],
+    this.marker,
   });
 
   /// Ключ календаря (ISO-день, понедельник недели, `YYYY-MM`) или корзины.
   final String key;
+
+  /// Точка со знаком на той же оси (сальдо дня) — из СВОЕЙ колонки строки,
+  /// а не разностью столбцов; `null` — не посчитано (точки нет).
+  final num? marker;
 
   /// Короткая подпись под столбцом: «27.11», «дек».
   final String axisLabel;
@@ -358,6 +363,8 @@ final class TimeColumnsSpec extends ReportChartSpec {
     this.below = const <ReportSeries>[],
     this.previousLabel,
     this.valueType = ReportValueType.money,
+    this.marker,
+    this.unknownLabel,
   });
 
   final ReportTimeUnit unit;
@@ -369,11 +376,19 @@ final class TimeColumnsSpec extends ReportChartSpec {
   final String? previousLabel;
   final ReportValueType valueType;
 
+  /// Ряд точек [ColumnSlotSpec.marker] (сальдо дня); `null` — точек нет.
+  final ReportSeries? marker;
+
+  /// Подпись штриховки «неизвестно» в легенде; `null` — «не загрузилось».
+  final String? unknownLabel;
+
   bool get hasPrevious =>
       previousLabel != null && slots.any((s) => s.previous != null);
 
   @override
-  ChartSum sumOf(String seriesKey) => _slotSum(slots, above, below, seriesKey);
+  ChartSum sumOf(String seriesKey) => seriesKey == marker?.key
+      ? chartSumOf(<num?>[for (final s in slots) s.marker])
+      : _slotSum(slots, above, below, seriesKey);
 }
 
 /// Столбцы по корзинам (возраст долга 0–30 … >90): порядок естественный,
@@ -385,6 +400,7 @@ final class BucketColumnsSpec extends ReportChartSpec {
     this.below = const <ReportSeries>[],
     this.labelAll = true,
     this.valueType = ReportValueType.money,
+    this.unknownLabel,
   });
 
   final List<ReportSeries> above;
@@ -394,6 +410,10 @@ final class BucketColumnsSpec extends ReportChartSpec {
   /// Подписать числом каждый столбец (корзин мало).
   final bool labelAll;
   final ReportValueType valueType;
+
+  /// Подпись штриховки «неизвестно» в легенде («цена не указана»); `null`
+  /// — «не загрузилось».
+  final String? unknownLabel;
 
   @override
   ChartSum sumOf(String seriesKey) => _slotSum(slots, above, below, seriesKey);
@@ -428,6 +448,7 @@ class RankedEntry {
     this.rowId,
     this.note,
     this.tone,
+    this.parts = const <num?>[],
   });
 
   final String label;
@@ -437,6 +458,10 @@ class RankedEntry {
 
   /// Свой цвет (цвет следует сущности); `null` — общий цвет рейтинга.
   final ChartTone? tone;
+
+  /// Части полосы по рядам [RankedSpec.parts] (наличными | безналичными) —
+  /// из ячеек той же строки; их сумма — [value].
+  final List<num?> parts;
 }
 
 /// Строка под рейтингом — не в рейтинге, без полосы.
@@ -476,12 +501,17 @@ final class RankedSpec extends ReportChartSpec {
     this.valueType = ReportValueType.money,
     this.othersComparable = true,
     this.topN = 8,
+    this.parts = const <ReportSeries>[],
   });
 
   final String seriesKey;
   final String seriesLabel;
   final ChartTone tone;
   final List<RankedEntry> items;
+
+  /// Ряды частей полосы (стопка в одном тоне: тон и его светлая ступень);
+  /// пусто — полоса одним цветом.
+  final List<ReportSeries> parts;
 
   /// (перед какой строкой, подпись).
   final List<(int, String)> dividers;
@@ -494,6 +524,12 @@ final class RankedSpec extends ReportChartSpec {
 
   @override
   ChartSum sumOf(String key) {
+    final part = parts.indexWhere((s) => s.key == key);
+    if (part >= 0) {
+      return chartSumOf(<num?>[
+        for (final i in items) part < i.parts.length ? i.parts[part] : 0,
+      ]);
+    }
     if (key != seriesKey) return const ChartSum(0);
     return chartSumOf(<num?>[
       for (final i in items) i.value,
@@ -505,12 +541,15 @@ final class RankedSpec extends ReportChartSpec {
 
 /// Часть целого.
 class SegmentSpec {
-  const SegmentSpec(this.key, this.label, this.value, this.tone);
+  const SegmentSpec(this.key, this.label, this.value, this.tone, {this.note});
 
   final String key;
   final String label;
   final num? value;
   final ChartTone tone;
+
+  /// Пометка в строке под полосой: «возвраты −5 200 · чистыми 607 200».
+  final String? note;
 }
 
 /// Полоса «целое из частей» (≤ 5 частей).
@@ -519,11 +558,16 @@ final class SegmentsSpec extends ReportChartSpec {
     required this.segments,
     this.tall = true,
     this.valueType = ReportValueType.money,
+    this.rows = false,
   });
 
   final List<SegmentSpec> segments;
   final bool tall;
   final ReportValueType valueType;
+
+  /// Под полосой — строки частей (метка, название, сумма, доля, пометка)
+  /// вместо легенды.
+  final bool rows;
 
   @override
   ChartSum sumOf(String key) => chartSumOf(<num?>[
@@ -601,6 +645,164 @@ final class HeatSpec extends ReportChartSpec {
           if (c != null) c.value,
     ]);
   }
+}
+
+/// Смена на графике уровней: остаток на начало, на конец (расчёт) и
+/// пересчитано — ячейки строки таблицы как есть.
+class LevelSlotSpec {
+  const LevelSlotSpec({
+    required this.key,
+    required this.axisLabel,
+    required this.title,
+    this.rowId,
+    this.from,
+    this.to,
+    this.dot,
+    this.running = false,
+    this.tip = const <ReportTipLine>[],
+  });
+
+  final String key;
+  final String axisLabel;
+  final String title;
+  final String? rowId;
+
+  /// На начало; `null` — неизвестно.
+  final num? from;
+
+  /// На конец (расчёт); `null` — не посчитано (штриховка, не ноль).
+  final num? to;
+
+  /// Пересчитано; `null` — не пересчитывали (точки нет).
+  final num? dot;
+
+  /// Смена ещё открыта.
+  final bool running;
+  final List<ReportTipLine> tip;
+}
+
+/// Уровни по сменам («Наличные в ящике»): отрезок «на начало → на конец» и
+/// точка «пересчитано». УРОВНИ НЕ СКЛАДЫВАЮТСЯ — ни таблицей (у колонок нет
+/// «Итого»), ни графиком: [sumOf] всегда пуст.
+final class LevelRangeSpec extends ReportChartSpec {
+  const LevelRangeSpec({
+    required this.slots,
+    required this.rangeLabel,
+    required this.dotLabel,
+  });
+
+  final List<LevelSlotSpec> slots;
+  final String rangeLabel;
+  final String dotLabel;
+
+  @override
+  ChartSum sumOf(String key) => const ChartSum(0);
+}
+
+/// Состояние точки леденца.
+enum ReportPointState {
+  /// Значение известно (ноль — серая точка на нуле).
+  value,
+
+  /// Неизвестно (не пересчитано) — пустое кольцо, не ноль.
+  unknown,
+
+  /// Не применимо (смена ещё открыта) — ничего.
+  none,
+}
+
+class LollipopPointSpec {
+  const LollipopPointSpec({
+    required this.key,
+    required this.axisLabel,
+    required this.title,
+    this.rowId,
+    this.value,
+    this.state = ReportPointState.value,
+    this.alert = false,
+    this.tip = const <ReportTipLine>[],
+  });
+
+  final String key;
+  final String axisLabel;
+  final String title;
+  final String? rowId;
+  final num? value;
+  final ReportPointState state;
+
+  /// Проблема (ненулевое расхождение) — цвет проблемы со значком.
+  final bool alert;
+  final List<ReportTipLine> tip;
+}
+
+/// Леденцы вокруг нуля: величина со знаком по сменам (расхождение при
+/// закрытии). Ненулевое — состояние «проблема» со значком и подписью.
+final class LollipopSpec extends ReportChartSpec {
+  const LollipopSpec({
+    required this.seriesKey,
+    required this.points,
+    required this.alertLabel,
+    this.zeroLabel,
+    this.unknownLabel,
+  });
+
+  final String seriesKey;
+  final List<LollipopPointSpec> points;
+
+  /// Подпись тревожной точки в легенде («Недостача или излишек»).
+  final String alertLabel;
+
+  /// Подпись нулевой точки («Сошлось»); `null` — без пункта легенды.
+  final String? zeroLabel;
+
+  /// Подпись пустого кольца («Не пересчитано»).
+  final String? unknownLabel;
+
+  @override
+  ChartSum sumOf(String key) {
+    if (key != seriesKey) return const ChartSum(0);
+    return chartSumOf(<num?>[
+      for (final p in points)
+        if (p.state != ReportPointState.none)
+          p.state == ReportPointState.unknown ? null : p.value,
+    ]);
+  }
+}
+
+/// Состояние клетки ленты (цвет состояния — только со значком и словом).
+enum ReportStatus { ok, problem, warning, attention, running, unknown }
+
+class StatusCellSpec {
+  const StatusCellSpec({
+    required this.key,
+    required this.axisLabel,
+    required this.title,
+    required this.status,
+    this.rowId,
+    this.tip = const <ReportTipLine>[],
+  });
+
+  final String key;
+  final String axisLabel;
+  final String title;
+  final ReportStatus status;
+  final String? rowId;
+  final List<ReportTipLine> tip;
+}
+
+/// Лента состояний по сменам. [sumOf] — число клеток в состоянии
+/// `ReportStatus.name` (для сверки со счётчиками плиток).
+final class StatusStripSpec extends ReportChartSpec {
+  const StatusStripSpec({required this.cells, required this.labels});
+
+  final List<StatusCellSpec> cells;
+  final Map<ReportStatus, String> labels;
+
+  @override
+  ChartSum sumOf(String key) => ChartSum(
+    cells.where((c) => c.status.name == key).length,
+    known: cells.length,
+  );
 }
 
 /// Вариант графика (переключатель «Поступило | Начислено»).
@@ -883,6 +1085,8 @@ List<ColumnSlotSpec> timeSlotsFromRows({
   Set<String> previousSections = const <String>{},
   List<ReportTipLine> Function(ReportRow? row, CalendarSlot slot, num? prev)?
   tipOf,
+  num? Function(ReportRow r)? markerOf,
+  Set<String> markerSections = const <String>{},
 }) {
   final c = input.completeness;
   final key = keyOf ?? (ReportRow r) => r.id;
@@ -941,6 +1145,13 @@ List<ColumnSlotSpec> timeSlotsFromRows({
           previous: p,
           running: s.running,
           tip: tipOf?.call(row, s, p) ?? const <ReportTipLine>[],
+          // Точка (сальдо дня) — из своей колонки строки; день без строки —
+          // ноль только при полных разделах, иначе точки нет.
+          marker: markerOf == null
+              ? null
+              : (row != null
+                    ? markerOf(row)
+                    : (sectionsComplete(c, markerSections) ? 0 : null)),
         );
       }(),
   ];

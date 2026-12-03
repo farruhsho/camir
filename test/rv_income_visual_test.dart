@@ -1,3 +1,4 @@
+import 'package:cadmir/core/charts/charts.dart' show chartPercent;
 import 'package:cadmir/core/utils/date_range.dart';
 import 'package:cadmir/features/finance/domain/finance_ledger.dart';
 import 'package:cadmir/features/finance/domain/payment_refund.dart';
@@ -7,7 +8,9 @@ import 'package:cadmir/features/finance/reports/report_engine.dart';
 import 'package:cadmir/features/finance/reports/report_visuals.dart';
 import 'package:cadmir/features/finance/reports/report_visuals_money.dart';
 import 'package:cadmir/features/payments/domain/invoice.dart';
+import 'package:cadmir/features/finance/presentation/reports/report_visual_view.dart';
 import 'package:cadmir/features/payments/domain/payment.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'report_visuals_helpers.dart';
@@ -182,7 +185,9 @@ void main() {
     final e = reportVisualFor('income');
     expect(e, isNotNull);
     expect(e!.usesPrevious, isTrue);
-    expect(reportVisualFor('audit'), isNull);
+    // Отчёта нет в реестре — наглядной части нет (у «Аудита» она теперь
+    // есть: report_visuals_slices.dart).
+    expect(reportVisualFor('no-such-report'), isNull);
     expect(kMoneyVisuals.keys, contains('income'));
   });
 
@@ -297,6 +302,66 @@ void main() {
       expect(ranked.dividers, isNotEmpty);
       expect(ranked.dividers.first.$1, 0);
       expect(ranked.dividers.first.$2, startsWith('A'));
+    });
+  });
+
+  // Доли считались от суммы одних строк рейтинга, без «не разложено по
+  // прайсу»: при 9 000 «не разложено» из 13 700 услуга на 2 500 выходила
+  // «53 % начисленного» вместо 18 %, а главная цифра уверяла, что группа A
+  // «даёт 80 % начисленного», когда она давала меньше трети. Доли на
+  // графике расходились с колонкой «Доля начисленного» отчёта «По услугам».
+  group('по услугам: доли — от «Итого» вместе с «не разложено»', () {
+    ReportVisualInput input() => visualInputFor(
+      kReportIncome,
+      _ctx(),
+      filters: <String, String?>{'view': 'service'},
+    );
+
+    test('группа A и главная цифра — доля от всего начисленного', () {
+      final i = input();
+      final v = _visual(i);
+      final ranked =
+          variantOf(v, 'income-services', 'По сумме').spec as RankedSpec;
+      final total = i.table.totals['accrued']!;
+      final unlinked = ranked.residual
+          .firstWhere((r) => r.rowId == kUnlinkedKey)
+          .value!;
+      expect(unlinked, greaterThan(0));
+      final aSum = i.table.rows
+          .where((r) => (r['abc'] as ReportText?)?.key == 'A')
+          .fold<num>(0, (s, r) => s + (r['accrued']! as num));
+      final pct = reportNumber(
+        double.parse((aSum / total * 100).toStringAsFixed(0)),
+      );
+      expect(ranked.dividers.first.$2, contains('$pct % начисленного'));
+      expect(v.hero!.sub, contains('$pct % начисленного'));
+    });
+
+    testWidgets('доля строки на графике — от «Итого» таблицы', (tester) async {
+      final i = input();
+      final v = _visual(i);
+      final chart = v.charts.firstWhere((c) => c.id == 'income-services');
+      final ranked = chart.variants.first.spec as RankedSpec;
+      final total = i.table.totals['accrued']!;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: ReportChartView(
+                chart: chart,
+                prefs: const ReportVisualPrefs(),
+                onPrefs: (_) {},
+                onDrill: (_) {},
+              ),
+            ),
+          ),
+        ),
+      );
+      final first = ranked.items.first.value!;
+      expect(
+        find.textContaining('· ${chartPercent(first / total * 100)}'),
+        findsOneWidget,
+      );
     });
   });
 

@@ -244,9 +244,14 @@ class HeroFigureTile extends StatelessWidget {
                     ],
                   ),
                   maxLines: 1,
+                  // Без переноса и при замере высоты: иначе в узкой плитке
+                  // замер ломал строку на «не менее» (мелкий шрифт), и
+                  // IntrinsicHeight ряда плиток давал высоту меньше
+                  // настоящей — плитка вылезала за край.
+                  softWrap: false,
                 ),
               ),
-              if (delta != null || caption != null) ...[
+              if (delta != null) ...[
                 const SizedBox(height: 8),
                 Wrap(
                   spacing: 10,
@@ -272,12 +277,17 @@ class HeroFigureTile extends StatelessWidget {
                           ),
                         ),
                       ),
-                    if (caption != null)
-                      Text(
-                        caption!,
-                        style: ChartText.body(12.5, color: ChartHex.heroLabel),
-                      ),
                   ],
+                ),
+              ],
+              // Пояснение — отдельной строкой, а не в Wrap рядом с плашкой:
+              // Wrap занижает высоту длинного текста при замере
+              // (IntrinsicHeight ряда плиток), и плитка вылезала за край.
+              if (caption != null) ...[
+                SizedBox(height: delta != null ? 6 : 8),
+                Text(
+                  caption!,
+                  style: ChartText.body(12.5, color: ChartHex.heroLabel),
                 ),
               ],
               if (sparkline != null &&
@@ -409,6 +419,8 @@ class StatTile extends StatelessWidget {
                 ],
               ),
               maxLines: 1,
+              // См. главную плитку: без переноса и при замере высоты.
+              softWrap: false,
             ),
           ),
           if (sub != null) ...[

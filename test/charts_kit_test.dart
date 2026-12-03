@@ -130,6 +130,62 @@ void main() {
       expect(find.text('§129'), findsOneWidget);
     });
 
+    // Подпись предпоследнего столбца у правого края раньше прижималась
+    // вправо в той же 80-пиксельной рамке, что и подпись последнего: число
+    // максимума вставало над ЧУЖИМ столбцом, а при близких значениях две
+    // подписи печатались одна поверх другой.
+    testWidgets('подпись — над своим столбцом, две подписи не наезжают', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(390, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+        _host(
+          width: 360,
+          ColumnChart(
+            series: const <ColumnSeries>[ColumnSeries('Ряд', ChartHex.income)],
+            height: 196,
+            minSlot: 26,
+            valueFormat: (v) => '§${v.round()}',
+            columns: <ColumnDatum>[
+              for (var i = 0; i < 12; i++)
+                ColumnDatum(
+                  label: '$i',
+                  above: <num?>[i == 10 ? 61600 : (i == 11 ? 60300 : 20000)],
+                ),
+            ],
+          ),
+        ),
+      );
+      final labels = find.textContaining('§');
+      final rects = <Rect>[
+        for (final e in labels.evaluate())
+          tester.getRect(find.byWidget(e.widget)),
+      ];
+      for (var i = 0; i < rects.length; i++) {
+        for (var j = i + 1; j < rects.length; j++) {
+          expect(
+            rects[i].overlaps(rects[j]),
+            isFalse,
+            reason: 'подписи ${rects[i]} и ${rects[j]} наезжают',
+          );
+        }
+      }
+      // Подпись максимума (если осталась) — над своим, предпоследним,
+      // столбцом, а не над последним.
+      final max = find.text('§61600');
+      if (max.evaluate().isNotEmpty) {
+        final r = tester.getRect(max);
+        final chart = tester.getRect(find.byType(ColumnChart));
+        // Ось слева 34 px, 12 столбцов на 326 px.
+        final slot = (chart.width - 34) / 12;
+        final colCenter = chart.left + 34 + slot * 10.5;
+        expect((r.center.dx - colCenter).abs(), lessThan(slot / 2));
+      }
+      expect(labels, findsWidgets);
+    });
+
     testWidgets('наведение — подсказка с датой и суммами', (tester) async {
       await tester.pumpWidget(
         _host(
@@ -274,6 +330,28 @@ void main() {
       expect(find.text('B — услуг: 2'), findsOneWidget);
       expect(find.text('Не разложено по прайсу'), findsOneWidget);
     });
+  });
+
+  // Доли в блоках считались от ИЗВЕСТНОЙ суммы: при неизвестной части
+  // «Наличные 53 %» было неправдой (доля от целого меньше), а сама
+  // неизвестная часть на полосе никак не отмечалась.
+  testWidgets('часть целого неизвестна: долей нет, заглушка «—»', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      _host(
+        const SegmentedBar(
+          segments: <BarSegment>[
+            BarSegment('Наличные', 612400, ChartHex.income),
+            BarSegment('Карта', 401300, ChartHex.result),
+            BarSegment('Не распознан', null, ChartHex.other),
+          ],
+        ),
+      ),
+    );
+    expect(find.textContaining('%'), findsNothing);
+    expect(find.text('—'), findsOneWidget);
+    expect(find.textContaining(chartMoney(612400)), findsOneWidget);
   });
 
   group('плитки', () {
