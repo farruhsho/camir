@@ -158,7 +158,14 @@ class KozTheme {
         backgroundColor: chipBg,
         selectedColor: chipOnBg,
         checkmarkColor: chipOnFg,
+        // Семейство — явно: M3 берёт labelStyle чипа КАК ЕСТЬ, без слияния
+        // с textTheme, а у ThemeData своего семейства нет. Без него подписи
+        // чипов (полоса периода над «Финансами») в вебе шли шрифтом движка
+        // — Roboto с Google Fonts, а не встроенным Golos Text; на рабочем
+        // месте без интернета (ради него шрифты и лежат в сборке) они могли
+        // не отрисоваться вовсе.
         labelStyle: TextStyle(
+          fontFamily: AppTypography.golos,
           color: WidgetStateColor.resolveWith(
             (states) => states.contains(WidgetState.disabled)
                 ? chipDisabledFg
@@ -177,7 +184,12 @@ class KozTheme {
           minimumSize: const Size(0, 48),
           backgroundColor: AppColors.accent,
           foregroundColor: Colors.white,
+          // Семейство — явно, как у чипов: textStyle кнопки M3 берёт КАК
+          // ЕСТЬ (widget ?? theme ?? default, без слияния с textTheme). Без
+          // него «Готово», «Провести оплату» и все FilledButton в вебе шли
+          // шрифтом движка, а соседняя TextButton — Golos Text.
           textStyle: TextStyle(
+            fontFamily: AppTypography.golos,
             fontWeight: FontWeight.w700,
             fontVariations: AppTypography.weight(FontWeight.w700),
             fontSize: 14,
@@ -206,7 +218,11 @@ class KozTheme {
       ),
       snackBarTheme: SnackBarThemeData(
         backgroundColor: dark ? AppColors.darkCard2 : AppColors.sidebarTop,
+        // Семейство — явно: снэкбар оборачивает текст в DefaultTextStyle
+        // ровно этого стиля, без слияния с textTheme. Без семейства все
+        // уведомления внизу экрана в вебе шли шрифтом движка.
         contentTextStyle: TextStyle(
+          fontFamily: AppTypography.golos,
           color: dark ? AppColors.darkInk : AppColors.onDark,
         ),
         behavior: SnackBarBehavior.floating,

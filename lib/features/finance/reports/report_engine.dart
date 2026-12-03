@@ -53,6 +53,7 @@ class ReportColumn {
     this.primary = false,
     this.width,
     this.unknownBlanksTotal = false,
+    this.blankTotalIfNoneApply = false,
   }) : assert(!groupOnly || (groupable && !summable));
 
   final String key;
@@ -95,6 +96,19 @@ class ReportColumn {
   /// (возврат), и неизвестная строка могла бы итог как поднять, так и
   /// опустить: «не менее» было бы неправдой.
   final bool unknownBlanksTotal;
+
+  /// Ни к одной строке итога графа не применима — итог печатается пустым,
+  /// как и её ячейки, а не «0».
+  ///
+  /// ЗАЧЕМ. Сумма по пустому списку — ноль, и в отчётах 1–14 он честен: у
+  /// возврата нет «Прихода», и прихода у группы одних возвратов
+  /// действительно 0. У отчёта 15 иначе: у остатков («Возвраты без
+  /// разбивки», «Не разложено по прайсу») вклад, расходники и процент не
+  /// посчитаны, а не равны нулю. Подытог группы ABC «—» и итог поиска «без
+  /// разбивки» печатали «Вклад 0» рядом с «Чистая выручка −1 000» — на
+  /// экране, в Excel и PDF. Само число итога не меняется (для сводки и
+  /// графиков сумма по нулю услуг — 0, и это сказано словами там же).
+  final bool blankTotalIfNoneApply;
 
   bool get isNumeric =>
       type == ReportValueType.money ||
@@ -428,6 +442,7 @@ class ReportData {
     this.failedSections = const <String>[],
     this.emptyText = 'За период строк нет',
     this.partialColumns = const <String>{},
+    this.upperColumns = const <String, String>{},
     this.sortPresets = const <ReportSortPreset>[],
   });
 
@@ -442,6 +457,7 @@ class ReportData {
       failedSections = const <String>[],
       emptyText = '',
       partialColumns = const <String>{},
+      upperColumns = const <String, String>{},
       sortPresets = const <ReportSortPreset>[];
 
   final List<ReportColumn> columns;
@@ -475,6 +491,17 @@ class ReportData {
   /// его в «не менее»; плитка над таблицей при этом всегда говорила «не
   /// менее». Выгрузка уносила «точный» итог из неполных данных.
   final Set<String> partialColumns;
+
+  /// Колонки, чей итог — «не более» по причине ВНЕ строк: колонка → причина
+  /// словами (едет в пометку итога выгрузки).
+  ///
+  /// ЗАЧЕМ. Отчёт 15: частичный возврат не разложен по услугам («Возвраты
+  /// без разбивки»), вклада у этой строки нет — и итог вклада печатался
+  /// точным, хотя возврат уменьшает вклад какой-то из услуг. «Итого» вклада
+  /// выходило больше «Итого» чистой выручки, а главная цифра, плитка
+  /// маржинальности и Excel («данные полные») выдавали завышенный вклад за
+  /// точный.
+  final Map<String, String> upperColumns;
 
   /// Порядки строк, названные словами («Растут сильнее всего»): в меню
   /// «Порядок» — первыми, до «колонка ↑/↓».
@@ -564,6 +591,10 @@ class ReportTotals {
     required this.values,
     this.partial = const <String>{},
     this.upper = const <String>{},
+    this.rowBounds = const <String>{},
+    this.gaps = const <String>{},
+    this.upperReasons = const <String, String>{},
+    this.inapplicable = const <String>{},
     required this.count,
     this.voidedCount = 0,
   });
@@ -580,6 +611,28 @@ class ReportTotals {
   /// растворилась в сумме.
   final Set<String> upper;
 
+  /// Почему итог — граница; это нужно пометке итога в выгрузке. Раньше
+  /// «не менее» объяснялось одной фразой «раздел прочитан не весь или есть
+  /// строки без суммы» — и у расходников отчёта 15, ставших «не менее»
+  /// из-за позиции нормы без цены, выгрузка называла обе причины, хотя не
+  /// было ни той, ни другой.
+  ///
+  /// [rowBounds] — у части строк в ячейке граница ([ReportBound]) той же
+  /// стороны, что итог.
+  final Set<String> rowBounds;
+
+  /// [gaps] — «не менее» от «—» в строках или неполного раздела
+  /// ([ReportData.partialColumns]).
+  final Set<String> gaps;
+
+  /// [upperReasons] — «не более» по причине вне строк
+  /// ([ReportData.upperColumns]): колонка → причина словами.
+  final Map<String, String> upperReasons;
+
+  /// Графы [ReportColumn.blankTotalIfNoneApply], не применимые ни к одной
+  /// строке итога: печатаются пустыми ([formatReportTotal], Excel).
+  final Set<String> inapplicable;
+
   /// Строк в итоге (без погашенных).
   final int count;
 
@@ -589,6 +642,7 @@ class ReportTotals {
   num? operator [](String key) => values[key];
   bool isPartial(String key) => partial.contains(key);
   bool isUpper(String key) => upper.contains(key);
+  bool isInapplicable(String key) => inapplicable.contains(key);
 }
 
 enum ReportLineKind { group, row, subtotal }
@@ -735,7 +789,12 @@ ReportTable buildReportTable(ReportData data, ReportViewState view) {
     });
     for (final label in order) {
       final rows = groups[label]!;
-      final t = totalsOf(rows, shown, partialColumns: data.partialColumns);
+      final t = totalsOf(
+        rows,
+        shown,
+        partialColumns: data.partialColumns,
+        upperColumns: data.upperColumns,
+      );
       lines.add(ReportLine.group(label, t));
       lines.addAll(rows.map(ReportLine.row));
       lines.add(ReportLine.subtotal(label, t));
@@ -744,7 +803,12 @@ ReportTable buildReportTable(ReportData data, ReportViewState view) {
   return ReportTable(
     columns: shown,
     lines: lines,
-    totals: totalsOf(found, shown, partialColumns: data.partialColumns),
+    totals: totalsOf(
+      found,
+      shown,
+      partialColumns: data.partialColumns,
+      upperColumns: data.upperColumns,
+    ),
     sourceCount: data.rows.length,
     view: view,
     groupColumn: groupCol,
@@ -760,6 +824,10 @@ ReportTable buildReportTable(ReportData data, ReportViewState view) {
 /// [partialColumns] — колонки неполного раздела ([ReportData.partialColumns]):
 /// их известный итог — «не менее», даже если «—» в строках нет.
 ///
+/// [upperColumns] — колонки, чей итог «не более» по причине вне строк
+/// ([ReportData.upperColumns]); только когда в колонке есть хоть одна
+/// применимая строка: сумма по пустому списку — не граница.
+///
 /// Границы в строках ([ReportBound]): сумма точных чисел и границ одной
 /// стороны — граница той же стороны («не более» + точные = «не более»).
 /// Границы РАЗНЫХ сторон в одной колонке (или «не более» рядом с «не менее»
@@ -770,10 +838,15 @@ ReportTotals totalsOf(
   Iterable<ReportRow> rows,
   List<ReportColumn> cols, {
   Set<String> partialColumns = const <String>{},
+  Map<String, String> upperColumns = const <String, String>{},
 }) {
   final sums = <String, num?>{};
   final partial = <String>{};
   final upper = <String>{};
+  final rowBounds = <String>{};
+  final gaps = <String>{};
+  final upperReasons = <String, String>{};
+  final inapplicable = <String>{};
   var count = 0, voided = 0;
   final live = <ReportRow>[];
   for (final r in rows) {
@@ -806,21 +879,39 @@ ReportTotals totalsOf(
       }
     }
     num? value = (known == 0 && unknown > 0) ? null : _round2(sum);
+    if (c.blankTotalIfNoneApply && known == 0 && unknown == 0 && count > 0) {
+      inapplicable.add(c.key);
+      sums[c.key] = value;
+      continue;
+    }
     final blank = unknown > 0 && c.unknownBlanksTotal;
-    final lowerSide =
-        atLeast > 0 ||
+    final gap =
         (unknown > 0 && !c.unknownBlanksTotal) ||
         (value != null && partialColumns.contains(c.key));
-    final upperSide = atMost > 0;
+    final lowerSide = atLeast > 0 || gap;
+    final outside = known > 0 ? upperColumns[c.key] : null;
+    final upperSide = atMost > 0 || outside != null;
     if (blank || (lowerSide && upperSide)) value = null;
-    if (!blank && !upperSide && lowerSide) partial.add(c.key);
-    if (value != null && upperSide) upper.add(c.key);
+    if (!blank && !upperSide && lowerSide) {
+      partial.add(c.key);
+      if (atLeast > 0) rowBounds.add(c.key);
+      if (gap) gaps.add(c.key);
+    }
+    if (value != null && upperSide) {
+      upper.add(c.key);
+      if (atMost > 0) rowBounds.add(c.key);
+      if (outside != null) upperReasons[c.key] = outside;
+    }
     sums[c.key] = value;
   }
   return ReportTotals(
     values: sums,
     partial: partial,
     upper: upper,
+    rowBounds: rowBounds,
+    gaps: gaps,
+    upperReasons: upperReasons,
+    inapplicable: inapplicable,
     count: count,
     voidedCount: voided,
   );
@@ -973,6 +1064,8 @@ String formatReportTotal(
   ReportColumn c, {
   bool currency = false,
 }) {
+  // Графа не применима ни к одной строке — пусто, как её ячейки.
+  if (t.isInapplicable(c.key)) return '';
   final v = t[c.key];
   final text = formatReportValue(v, c, currency: currency);
   if (v != null && t.isUpper(c.key)) return '$kReportAtMost $text';

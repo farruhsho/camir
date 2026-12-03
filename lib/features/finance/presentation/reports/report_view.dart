@@ -124,10 +124,23 @@ ReportContext reportContextOf(
 
 /// Ключ ленивой загрузки отчёта 15 для вкладки [v]: клиника сессии и режим
 /// «все клиники» (в нём нормы и ставки не читаются).
-ServiceKpiQuery serviceKpiQueryOf(FinanceView v) => ServiceKpiQuery(
-  clinicId: ClinicScope.current ?? '',
-  allClinics: v.load.isMultiClinic,
-);
+///
+/// «Все клиники» — и тогда, когда клиника в расчёте одна, но НЕ клиника
+/// сессии. Владелец платформы в «Все клиники» получает клиники из реестра,
+/// а клиники без «Кассы» выпадают: при одной такой клинике X
+/// `isMultiClinic` ложно, и раньше к чекам X прикладывались нормы, цены
+/// склада, ставки и прайс клиники сессии (и её модули). Итог — «нет норм…
+/// Нормы заводятся в «Направления и услуги»» и «нет профиля сотрудника» у
+/// всех услуг и врачей X: «не найдено» там, где искали в другой клинике, а
+/// при совпавших uid — чужая ставка.
+ServiceKpiQuery serviceKpiQueryOf(FinanceView v) {
+  final session = ClinicScope.current ?? '';
+  final foreign = v.load.clinics.any((c) => c.clinicId != session);
+  return ServiceKpiQuery(
+    clinicId: session,
+    allClinics: v.load.isMultiClinic || foreign,
+  );
+}
 
 /// Ключ ленивой загрузки отчёта 16 «Отклонение цены от прайса»: только
 /// прайс клиники сессии.
@@ -1594,7 +1607,9 @@ class _PinnedTotals extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final s = summary;
-    final main = s == null ? null : reportCardTotalColumn(table.columns, s);
+    final main = s == null
+        ? null
+        : reportCardTotalColumn(table.columns, s, totals: table.totals);
     return Material(
       key: const ValueKey<String>('report-pinned-totals'),
       elevation: 6,
@@ -1722,7 +1737,11 @@ class _PinnedTotals extends StatelessWidget {
 
   /// Прежняя полоса: первые три суммируемые колонки подряд.
   Widget _columns(BuildContext context) {
-    final sums = table.columns.where((c) => c.summable).toList();
+    // Графа, не применимая ни к одной строке, — не «0» и не пустая подпись
+    // ([ReportColumn.blankTotalIfNoneApply]).
+    final sums = table.columns
+        .where((c) => c.summable && !table.totals.isInapplicable(c.key))
+        .toList();
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
       child: Row(

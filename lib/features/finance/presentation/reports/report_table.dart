@@ -595,7 +595,18 @@ class ReportCardSummary {
     this.negativeMain = const <String>{},
     this.mainLabel,
     this.mainOf,
+    this.mainWords = const <String, String>{},
   });
+
+  /// Подпись у главной суммы из этой колонки: «выручка 1 400 сом».
+  ///
+  /// ЗАЧЕМ. В отчёте 15 справа — вклад (подпись над карточками «справа —
+  /// вклад»), а у остатков («Не разложено по прайсу», «Возвраты без
+  /// разбивки») вклада нет, и справа стояла их выручка голым числом. При
+  /// скрытых ставках или выключенном модуле норм у всех услуг справа «—», и
+  /// единственное число «1 400 сом» читалось как вклад единственной
+  /// посчитанной услуги.
+  final Map<String, String> mainWords;
 
   /// Главная колонка для особой строки (вместо [main]); `null` — по [main].
   /// «Возвраты без разбивки» — справа их возвраты («−1 800 сом»), а не «0
@@ -870,6 +881,7 @@ const Map<String, ReportCardSummary> kReportCardSummaries =
       // расходники: из них вклад и сложен.
       'service_kpi': ReportCardSummary(
         main: <String>['contribution', 'net'],
+        mainWords: <String, String>{'net': 'выручка'},
         figures: <ReportCardFigure>[
           ReportCardFigure('net', label: 'выручка'),
           ReportCardFigure('contributionDiff', label: 'к прошлому'),
@@ -937,13 +949,22 @@ String? _refundsResidualMain(ReportRow r) =>
     : null;
 
 /// Главная колонка итога: первый суммируемый кандидат сводки в таблице.
+///
+/// [totals] — итог, к которому подбирается главная графа: графа, не
+/// применимая ни к одной его строке ([ReportTotals.isInapplicable]),
+/// пропускается. Иначе поиск «без разбивки» в отчёте 15 закреплял внизу
+/// «вклад» с пустым числом (а раньше — с «0»), хотя у найденной строки есть
+/// только выручка.
 ReportColumn? reportCardTotalColumn(
   List<ReportColumn> cols,
-  ReportCardSummary s,
-) {
+  ReportCardSummary s, {
+  ReportTotals? totals,
+}) {
   for (final k in s.main) {
     final c = _columnOf(cols, k);
-    if (c != null && c.summable) return c;
+    if (c == null || !c.summable) continue;
+    if (totals != null && totals.isInapplicable(c.key)) continue;
+    return c;
   }
   return null;
 }
@@ -959,10 +980,11 @@ String reportCardMainLabel(ReportColumn c) {
 /// «—» (не ноль).
 String reportCardMainText(ReportRow r, ReportColumn c, ReportCardSummary s) {
   final v = r[c.key];
-  if (v is num && v > 0 && s.negativeMain.contains(c.key)) {
-    return '−${reportMoney(v, currency: c.type == ReportValueType.money)}';
-  }
-  return reportCellText(r, c, currency: true);
+  final word = s.mainWords[c.key];
+  final text = (v is num && v > 0 && s.negativeMain.contains(c.key))
+      ? '−${reportMoney(v, currency: c.type == ReportValueType.money)}'
+      : reportCellText(r, c, currency: true);
+  return word == null ? text : '$word $text';
 }
 
 String _pluralWord(num n, (String, String, String) forms) {
@@ -1045,7 +1067,7 @@ List<String> reportCardTotalFigureTexts(
   List<ReportColumn> cols,
   ReportCardSummary s,
 ) {
-  final main = reportCardTotalColumn(cols, s);
+  final main = reportCardTotalColumn(cols, s, totals: t);
   final explicit = s.totalFigures;
   final limit = explicit?.length ?? 2;
   final out = <String>[];
@@ -1053,6 +1075,9 @@ List<String> reportCardTotalFigureTexts(
     if (out.length == limit) break;
     final c = _columnOf(cols, f.key);
     if (c == null || !c.summable || c == main) continue;
+    // Не применима ни к одной строке — не «0» ([ReportColumn
+    // .blankTotalIfNoneApply]).
+    if (t.isInapplicable(f.key)) continue;
     final v = t[f.key];
     if (f.hideZero && v == 0 && !t.isPartial(f.key)) continue;
     out.add(
@@ -1345,12 +1370,13 @@ class ReportRowCard extends StatelessWidget {
     ).copyWith(decoration: strike);
     final v = r[main.key];
     if (v is ReportBound && v.reason == null) {
+      final word = s.mainWords[main.key];
       return Column(
         crossAxisAlignment: CrossAxisAlignment.end,
         mainAxisSize: MainAxisSize.min,
         children: [
           Text(
-            v.word,
+            word == null ? v.word : '$word ${v.word}',
             style: ChartText.body(
               11,
               color: style.color ?? context.fc.sub,
@@ -1411,31 +1437,25 @@ class ReportRowCard extends StatelessWidget {
             Padding(
               padding: const EdgeInsets.only(right: 22),
               // Как в макете: первая цифра слева, вторая — у правого края,
-              // под главной суммой.
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                crossAxisAlignment: CrossAxisAlignment.start,
+              // под главной суммой. Не помещаются рядом — вторая уходит
+              // строкой ниже.
+              //
+              // Без многоточия: число, обрезанное «…», читается меньшим.
+              // Раньше каждой цифре доставалась половина строки (два
+              // Flexible) с обрезкой, и на телефоне 360 px «к прошлому
+              // −1 368 000» печаталось «к прошлому −1 368 …» — падение на
+              // 1 368 сом вместо 1 368 000, а «безналичными 160 000» —
+              // «безналичными 160 0…». Тот же дефект закреплённого «Итого»
+              // уже был исправлен (`_PinnedTotals`, report_view.dart); разряды
+              // и так неразрывны (NumberFormat('ru')).
+              child: Wrap(
+                alignment: WrapAlignment.spaceBetween,
+                spacing: 10,
+                runSpacing: 2,
                 children: [
-                  Flexible(
-                    child: Text(
-                      figures.first,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: subStyle,
-                    ),
-                  ),
-                  if (figures.length > 1) ...[
-                    const SizedBox(width: 10),
-                    Flexible(
-                      child: Text(
-                        figures[1],
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        textAlign: TextAlign.end,
-                        style: subStyle,
-                      ),
-                    ),
-                  ],
+                  Text(figures.first, style: subStyle),
+                  if (figures.length > 1)
+                    Text(figures[1], textAlign: TextAlign.end, style: subStyle),
                 ],
               ),
             ),
@@ -1524,7 +1544,11 @@ class ReportTotalsCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final sums = columns.where((c) => c.summable).toList();
+    // Графа, не применимая ни к одной строке итога, — без строки, а не
+    // подписью с пустым числом ([ReportColumn.blankTotalIfNoneApply]).
+    final sums = columns
+        .where((c) => c.summable && !totals.isInapplicable(c.key))
+        .toList();
     return Container(
       padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
       decoration: BoxDecoration(

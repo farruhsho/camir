@@ -8,7 +8,10 @@ import 'package:cadmir/features/finance/domain/finance_ledger.dart';
 import 'package:cadmir/features/finance/domain/payment_refund.dart';
 import 'package:cadmir/features/finance/domain/service_contribution.dart';
 import 'package:cadmir/features/finance/presentation/reports/report_table.dart'
-    show kReportCardSummaries, reportCardTotalFigureTexts;
+    show
+        kReportCardSummaries,
+        reportCardTotalColumn,
+        reportCardTotalFigureTexts;
 import 'package:cadmir/features/finance/reports/report_context.dart';
 import 'package:cadmir/features/finance/reports/report_definitions.dart';
 import 'package:cadmir/features/finance/reports/report_engine.dart';
@@ -1303,6 +1306,527 @@ void main() {
       final u = _row(_kpi(_uziCtx()), 'uzi')[kKpiColAbc] as ReportText;
       expect(u.text, 'A — основные 80 %');
       expect(_xlsRow(d, 'Фиброскан'), contains(a.text));
+    });
+  });
+
+  // ── Ревью слияния 4026bfa (claude/service-kpi → claude/reports-charts) ──
+  group('ревью слияния: честность итогов и выгрузки', () {
+    ReportFigure fig(ReportData d, String label) =>
+        d.summary.firstWhere((f) => f.label == label);
+
+    // УЗИ 1 500 у врача А (20 %), частичный возврат 1 000 в том же периоде:
+    // возврат не разложен по услугам («Возвраты без разбивки»).
+    ReportContext partialRefundCtx() => _ctxOf(
+      _input(
+        _range,
+        <Payment>[
+          _pay('U1', 3, <PaymentItem>[
+            _item('uzi', 1500, doc: 'dA', name: 'УЗИ печени'),
+          ], refunded: 1000),
+        ],
+        refunds: <PaymentRefund>[_refund('R1', 'U1', 1000, 5)],
+      ),
+      sources: _sources(),
+    );
+
+    test('HONESTY-1: частичный возврат без разбивки — вклад всех услуг «не '
+        'более», маржинальность не посчитана, причина — в выгрузке', () {
+      final d = _kpi(partialRefundCtx());
+      expect(_row(d, kUnallocatedRefundKey)[kKpiColNet], -1000);
+      final t = buildReportTable(d, const ReportViewState());
+      expect(t.totals[kKpiColNet], 500);
+      // 1 500 − 34 − 300: возврат уменьшает вклад какой-то услуги, но
+      // какой — в документе не сказано. Точным 1 166 быть не может.
+      expect(t.totals[kKpiColContribution], 1166);
+      expect(t.totals.isUpper(kKpiColContribution), isTrue);
+      final total = fig(d, kKpiFigureTotal);
+      expect(total.value, 1166);
+      expect(total.atMost, isTrue);
+      expect(fig(d, kKpiFigureMargin).value, isNull);
+      expect(
+        d.warnings.any((w) => w.contains('Возвраты без разбивки')),
+        isTrue,
+      );
+      final note = reportPartialTotalsNote(t.totals, t.columns);
+      expect(note, contains('возврат'));
+      // У строк услуг границ нет — «у части строк известна только верхняя
+      // граница» было бы неправдой.
+      expect(note, isNot(contains('известна только верхняя граница')));
+      final itog = _sheet(
+        d,
+      ).firstWhere((r) => r.isNotEmpty && r.first.startsWith('ИТОГО'));
+      expect(itog.join(' | '), contains('не более'));
+      expect(
+        _params(d).any((p) => p.contains('не более 1 166')),
+        isTrue,
+        reason: '${_params(d)}',
+      );
+    });
+
+    test('MERGE-2: «не менее» расходников из-за позиции без цены — в '
+        'выгрузке так и сказано, а не «раздел прочитан не весь»', () {
+      final d = _kpi(
+        _ctxOf(
+          _input(_range, <Payment>[
+            _pay('F1', 2, <PaymentItem>[_item('fib', 1000, doc: 'dA')]),
+            _pay('P1', 5, <PaymentItem>[_item('pcr', 2000, doc: 'dB')]),
+          ]),
+          sources: _sources(),
+        ),
+      );
+      final t = buildReportTable(d, const ReportViewState());
+      expect(t.totals.isPartial(kKpiColMaterials), isTrue);
+      final note = reportPartialTotalsNote(t.totals, t.columns);
+      expect(note, isNot(contains('раздел прочитан не весь')));
+      expect(note, contains('нижняя граница'));
+      expect(note, contains('Расходники, сом'));
+    });
+
+    test('HONESTY-2: строка «только возврат прошлой продажи» — без группы '
+        'ABC: её минус — отмена другого периода', () {
+      final old = _pay(
+        'OLD',
+        20,
+        <PaymentItem>[_item('fib', 1000, doc: 'dA')],
+        month: 11,
+        refunded: 1000,
+      );
+      final input = LedgerInput(
+        range: _range,
+        today: _today,
+        payments: <Payment>[
+          _pay('U1', 3, <PaymentItem>[
+            _item('uzi', 1500, doc: 'dA', name: 'УЗИ печени'),
+          ]),
+        ],
+        refundedPayments: <Payment>[old],
+        refunds: <PaymentRefund>[_refund('RO', 'OLD', 1000, 4)],
+        staffNames: const <String, String>{'k1': 'Кассир'},
+        clinicNames: const <String, String>{'c1': 'Цадмир'},
+      );
+      final d = _kpi(_ctxOf(input, sources: _sources()));
+      expect(_row(d, 'fib').marks, contains(kKpiMarkRefundOnly));
+      expect(_row(d, 'fib')[kKpiColAbc], isNull);
+      // Оказанная услуга — одна, и её вклад точен: подпись прежняя.
+      final u = _row(d, 'uzi')[kKpiColAbc] as ReportText;
+      expect(u.text, 'A — основные 80 %');
+    });
+
+    test('HONESTY-6: прошлый период прочитан не весь — изменение вклада «—» '
+        'и сказано почему', () {
+      final p = _ctxOf(
+        _input(
+          _prevRange,
+          <Payment>[
+            _pay('QF', 10, <PaymentItem>[
+              _item('fib', 1000, doc: 'dA'),
+            ], month: 11),
+          ],
+          completeness: const LedgerCompleteness(
+            truncated: <String>{kSecRefunds},
+          ),
+        ),
+        sources: _sources(),
+      );
+      final ctx = _ctxOf(
+        _input(_range, <Payment>[
+          _pay('F1', 2, <PaymentItem>[_item('fib', 1000, doc: 'dA')]),
+        ]),
+        sources: _sources(),
+        previous: ReportPrevious(
+          state: ReportPreviousState.ready,
+          ctx: p,
+          label: 'прошлый месяц (ноябрь 2026)',
+        ),
+      );
+      final d = _kpi(ctx);
+      expect(_row(d, 'fib')[kKpiColContribution], 700);
+      expect(_row(d, 'fib')[kKpiColDiff], isNull);
+      expect(
+        d.warnings.any(
+          (w) =>
+              w.contains('прошлый период прочитан не весь') &&
+              w.contains('«Возвраты»'),
+        ),
+        isTrue,
+        reason: '${d.warnings}',
+      );
+    });
+
+    Invoice cancelledFib() => Invoice(
+      id: 'IX',
+      clinicId: 'c1',
+      patientName: 'Пациент IX',
+      items: const <PaymentItem>[
+        PaymentItem(
+          service: 'Фиброскан',
+          price: 1000,
+          serviceId: 'fib',
+          performerId: 'dA',
+          performerName: 'Врач А',
+        ),
+      ],
+      total: 1000,
+      status: kInvoiceCancelled,
+      cancelReason: 'ошибка регистратора',
+      day: '2026-12-04',
+      createdBy: 'k1',
+      createdAt: DateTime(2026, 12, 4, 12),
+    );
+
+    test('HONESTY-9: услуга, у которой в периоде только отменённый счёт, — '
+        'не строка с нулём и группой «C»', () {
+      final input = LedgerInput(
+        range: _range,
+        today: _today,
+        payments: <Payment>[
+          _pay('U1', 3, <PaymentItem>[
+            _item('uzi', 1500, doc: 'dA', name: 'УЗИ печени'),
+          ]),
+        ],
+        invoices: <Invoice>[cancelledFib()],
+        staffNames: const <String, String>{'k1': 'Кассир'},
+        clinicNames: const <String, String>{'c1': 'Цадмир'},
+      );
+      final d = _kpi(_ctxOf(input, sources: _sources()));
+      expect(d.rows.where((r) => r.id == 'fib'), isEmpty);
+      expect(<String>[for (final r in d.rows) r.id], <String>['uzi']);
+    });
+
+    test('HONESTY-9: в прошлом периоде оказывали, в этом — только отменённый '
+        'счёт: строка «не оказывалась», а не пропажа', () {
+      final p = _ctxOf(
+        _input(_prevRange, <Payment>[
+          _pay('QF', 10, <PaymentItem>[
+            _item('fib', 1000, doc: 'dA'),
+          ], month: 11),
+        ]),
+        sources: _sources(),
+      );
+      final input = LedgerInput(
+        range: _range,
+        today: _today,
+        payments: <Payment>[
+          _pay('U1', 3, <PaymentItem>[
+            _item('uzi', 1500, doc: 'dA', name: 'УЗИ печени'),
+          ]),
+        ],
+        invoices: <Invoice>[cancelledFib()],
+        staffNames: const <String, String>{'k1': 'Кассир'},
+        clinicNames: const <String, String>{'c1': 'Цадмир'},
+      );
+      final d = _kpi(
+        _ctxOf(
+          input,
+          sources: _sources(),
+          previous: ReportPrevious(
+            state: ReportPreviousState.ready,
+            ctx: p,
+            label: 'прошлый месяц (ноябрь 2026)',
+          ),
+        ),
+      );
+      final fib = _row(d, 'fib');
+      expect(fib.marks, contains(kKpiMarkGone));
+      // 0 − 700 ноября: самое сильное падение не потерялось.
+      expect(fib[kKpiColDiff], -700);
+    });
+
+    test('VISUAL-9: пояснение об изменении — без скобок в скобках', () {
+      final p = _ctxOf(
+        _input(_prevRange, <Payment>[
+          _pay('QF', 10, <PaymentItem>[
+            _item('fib', 1000, doc: 'dA'),
+          ], month: 11),
+        ]),
+        sources: _sources(),
+      );
+      final d = _kpi(
+        _ctxOf(
+          _input(_range, <Payment>[
+            _pay('F1', 2, <PaymentItem>[_item('fib', 1000, doc: 'dA')]),
+          ]),
+          sources: _sources(),
+          previous: ReportPrevious(
+            state: ReportPreviousState.ready,
+            ctx: p,
+            label: 'прошлый месяц (ноябрь 2026)',
+          ),
+        ),
+      );
+      final note = d.notes.firstWhere((n) => n.startsWith('Изменение вклада'));
+      expect(note, contains('к прошлому периоду: прошлый месяц (ноябрь 2026)'));
+      expect(note, isNot(contains('))')));
+    });
+
+    test('VISUAL-8: PDF — длинные слова заголовков переносятся по слогам, с '
+        'дефисом', () {
+      expect(reportPdfSyllables('Маржинальность'), <String>[
+        'Мар',
+        'жи',
+        'наль',
+        'ность',
+      ]);
+      expect(reportPdfSyllables('начисленного'), <String>[
+        'на',
+        'чис',
+        'лен',
+        'но',
+        'го',
+      ]);
+      // Числа, сокращения и знаки не делятся.
+      expect(reportPdfSyllables('сом'), <String>['сом']);
+      expect(reportPdfSyllables('Изм.'), <String>['Изм.']);
+      expect(reportPdfSyllables('%'), <String>['%']);
+      // Слог — только из целого слова: склейка даёт то же слово.
+      final services = buildReport(kReportServices, _uziCtx());
+      for (final c in <ReportColumn>[
+        ...serviceKpiColumns(withDiff: true),
+        ...services.columns,
+      ]) {
+        for (final w in c.label.split(' ')) {
+          final s = reportPdfSyllables(w);
+          expect(s.join(), w, reason: c.label);
+          for (final x in s) {
+            expect(x, isNotEmpty, reason: c.label);
+          }
+        }
+      }
+      // Заголовок таблицы PDF переносится этим правилом.
+      final cell = reportPdfHeaderText(
+        'Маржинальность',
+        const pw.TextStyle(),
+        pw.TextAlign.right,
+      );
+      expect(cell.hyphenation, isNotNull);
+      expect(cell.hyphenation!('Маржинальность'), hasLength(4));
+    });
+  });
+
+  // ── Ревью регресса 249cb25: границы, которые остались точными ──────────
+  group('ревью 249cb25: возвраты без разбивки и остатки', () {
+    ReportFigure fig(ReportData d, String label) =>
+        d.summary.firstWhere((f) => f.label == label);
+    ReportFigureSpec tile(ReportVisual v, String label) =>
+        v.stats.firstWhere((f) => f.label == label);
+
+    // Фиброскан 1 000 у врача А (20 %), расходники 100; частичный возврат
+    // 900 не разложен по услугам. Вклад строки 700 — без этого возврата;
+    // настоящий — 700 − 900 + не более 180 возвращённого процента < 0:
+    // услуга убыточна наверняка.
+    ReportContext bigRefundCtx() => _ctxOf(
+      _input(
+        _range,
+        <Payment>[
+          _pay('F1', 3, <PaymentItem>[
+            _item('fib', 1000, doc: 'dA'),
+          ], refunded: 900),
+        ],
+        refunds: <PaymentRefund>[_refund('R1', 'F1', 900, 5)],
+      ),
+      sources: _sources(),
+    );
+
+    test('CODE-R1: «Убыточных услуг» при возвратах без разбивки — «не '
+        'менее», лучшая услуга — «не более», ABC — не «основные 80 %»', () {
+      final d = _kpi(bigRefundCtx());
+      expect(_row(d, 'fib')[kKpiColContribution], 700);
+      final t = buildReportTable(d, const ReportViewState());
+      expect(t.totals.isUpper(kKpiColContribution), isTrue);
+      // Возврат может только уменьшить вклад: убыточных — нижняя граница.
+      final losses = fig(d, kKpiFigureLosses);
+      expect(losses.value, 0);
+      expect(losses.partial, isTrue);
+      expect(
+        _params(d).any((p) => p.contains('не менее 0')),
+        isTrue,
+        reason: '${_params(d)}',
+      );
+      final v = serviceKpiVisual(
+        visualInputFor(kReportServiceKpi, bigRefundCtx()),
+      )!;
+      expect(tile(v, kKpiFigureLosses).partial, isTrue);
+      // Лучшая услуга — та же «не более», что главная цифра с одной
+      // услугой: 700 точным рядом с «не более 700» спорило бы само с собой.
+      final best = tile(v, kKpiTileBest);
+      expect(best.value, 700);
+      expect(best.atMost, isTrue);
+      final abc = _row(d, 'fib')[kKpiColAbc] as ReportText;
+      expect(abc.key, 'A');
+      expect(abc.text, isNot('A — основные 80 %'));
+      expect(abc.text, contains('среди точных'));
+      expect(
+        d.warnings.any(
+          (w) =>
+              w.contains('Возвраты без разбивки') &&
+              w.contains('убыточных услуг — «не менее»'),
+        ),
+        isTrue,
+        reason: '${d.warnings}',
+      );
+    });
+
+    test('CODE-R1: без возвратов без разбивки — «Убыточных услуг» и лучшая '
+        'услуга точные, как раньше', () {
+      final ctx = _ctxOf(
+        _input(_range, <Payment>[
+          _pay('F1', 3, <PaymentItem>[_item('fib', 1000, doc: 'dA')]),
+        ]),
+        sources: _sources(),
+      );
+      final d = _kpi(ctx);
+      expect(fig(d, kKpiFigureLosses).partial, isFalse);
+      final v = serviceKpiVisual(visualInputFor(kReportServiceKpi, ctx))!;
+      expect(tile(v, kKpiTileBest).atMost, isFalse);
+      expect(
+        (_row(d, 'fib')[kKpiColAbc] as ReportText).text,
+        'A — основные 80 %',
+      );
+    });
+
+    test('CODE-R2: вклад всех услуг «—» — предупреждение о возвратах не '
+        'называет его «не более»', () {
+      final ctx = _ctxOf(
+        _input(
+          _range,
+          <Payment>[
+            _pay('U1', 3, <PaymentItem>[
+              _item('uzi', 1500, doc: 'dA', name: 'УЗИ печени'),
+            ], refunded: 1000),
+            // Норм у консультации нет — вклад «нет норм», итог «—».
+            _pay('C1', 4, <PaymentItem>[_item('cons', 800, doc: 'dB')]),
+          ],
+          refunds: <PaymentRefund>[_refund('R1', 'U1', 1000, 5)],
+        ),
+        sources: _sources(),
+      );
+      final d = _kpi(ctx);
+      final t = buildReportTable(d, const ReportViewState());
+      expect(t.totals[kKpiColContribution], isNull);
+      expect(fig(d, kKpiFigureTotal).value, isNull);
+      final w = d.warnings.firstWhere(
+        (w) => w.contains('Возвраты без разбивки'),
+      );
+      expect(w, isNot(contains('Вклад всех услуг — «не более»')));
+      expect(w, contains('не посчитан'));
+    });
+
+    test('CODE-R3: остаток «Не разложено по прайсу» только из отменённого '
+        'счёта — не строка с нулями', () {
+      final input = LedgerInput(
+        range: _range,
+        today: _today,
+        invoices: <Invoice>[
+          Invoice(
+            id: 'IX',
+            clinicId: 'c1',
+            patientName: 'Пациент IX',
+            items: const <PaymentItem>[
+              PaymentItem(service: 'Своя услуга', price: 300),
+            ],
+            total: 300,
+            status: kInvoiceCancelled,
+            cancelReason: 'ошибка регистратора',
+            day: '2026-12-04',
+            createdBy: 'k1',
+            createdAt: DateTime(2026, 12, 4, 12),
+          ),
+        ],
+        staffNames: const <String, String>{'k1': 'Кассир'},
+        clinicNames: const <String, String>{'c1': 'Цадмир'},
+      );
+      final ctx = _ctxOf(input, sources: _sources());
+      // Отчёт 10 держит остаток (с нулями) — значит, причина не в данных.
+      final base = buildReport(kReportServices, ctx);
+      expect(base.rows.where((r) => r.id == '~unlinked'), isNotEmpty);
+      final d = _kpi(ctx);
+      expect(d.rows, isEmpty, reason: '${d.rows.map((r) => r.id)}');
+    });
+
+    test('CODE-R4: подытог и итог поиска по одним остаткам — графы вклада '
+        'пустые, а не «0»', () {
+      final ctx = _ctxOf(
+        _input(
+          _range,
+          <Payment>[
+            _pay('U1', 3, <PaymentItem>[
+              _item('uzi', 1500, doc: 'dA', name: 'УЗИ печени'),
+            ], refunded: 1000),
+          ],
+          refunds: <PaymentRefund>[_refund('R1', 'U1', 1000, 5)],
+        ),
+        sources: _sources(),
+      );
+      final d = _kpi(ctx);
+      const empty = <String>[
+        kKpiColMaterials,
+        kKpiColPercent,
+        kKpiColContribution,
+      ];
+      // Группа ABC «—» — только «Возвраты без разбивки».
+      final grouped = buildReportTable(
+        d,
+        const ReportViewState(groupKey: kKpiColAbc),
+      );
+      final sub = grouped.lines.firstWhere(
+        (l) =>
+            l.kind == ReportLineKind.subtotal &&
+            l.totals!.count == 1 &&
+            reportNumericOf(l.totals![kKpiColNet]) == -1000,
+      );
+      for (final k in empty) {
+        expect(formatReportTotal(sub.totals!, d.column(k)!), '', reason: k);
+      }
+      // Поиск «без разбивки» — итог по одной строке остатка.
+      final found = buildReportTable(
+        d,
+        const ReportViewState(query: 'без разбивки'),
+      );
+      expect(found.rowCount, 1);
+      for (final k in empty) {
+        expect(formatReportTotal(found.totals, d.column(k)!), '', reason: k);
+      }
+      // Телефон: закреплённый итог — выручка, а не «вклад» с пустым числом;
+      // «расходники 0» и «процент врачам 0» не печатаются.
+      final card = kReportCardSummaries['service_kpi']!;
+      expect(
+        reportCardTotalColumn(found.columns, card, totals: found.totals)?.key,
+        kKpiColNet,
+      );
+      final texts = reportCardTotalFigureTexts(
+        found.totals,
+        found.columns,
+        card,
+      );
+      expect(
+        texts.where((t) => t.contains('расходники') || t.contains('процент')),
+        isEmpty,
+        reason: '$texts',
+      );
+      // Без поиска итог вклада прежний — «не более 1 166».
+      final all = buildReportTable(d, const ReportViewState());
+      expect(
+        _n(formatReportTotal(all.totals, d.column(kKpiColContribution)!)),
+        'не более 1 166',
+      );
+      // Excel: в «ИТОГО» поиска графы вклада — пустые, а не 0.
+      final book = xls.Excel.decodeBytes(encodeReportWorkbook(found, _meta(d)));
+      final sheet = book.tables[safeSheetName(kReportServiceKpi.fullTitle)]!;
+      final head = sheet.rows.firstWhere(
+        (r) => r.isNotEmpty && r.first?.value?.toString() == 'Услуга',
+      );
+      final itog = sheet.rows.firstWhere(
+        (r) =>
+            r.isNotEmpty &&
+            (r.first?.value?.toString() ?? '').startsWith('ИТОГО'),
+      );
+      for (final k in empty) {
+        final i = head.indexWhere(
+          (c) => c?.value?.toString() == d.column(k)!.label,
+        );
+        expect(i, greaterThan(0), reason: k);
+        expect(itog[i]?.value?.toString() ?? '', '', reason: k);
+      }
     });
   });
 }

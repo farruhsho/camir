@@ -485,6 +485,34 @@ void main() {
     setUp(() => ClinicScope.current = 'c1');
     tearDown(() => ClinicScope.current = null);
 
+    test('HONESTY-7 / RULES-1: «Все клиники» с одной ЧУЖОЙ клиникой — нормы '
+        'и ставки клиники сессии к её чекам не прикладываются', () {
+      final own = view();
+      expect(serviceKpiQueryOf(own).allClinics, isFalse);
+      expect(serviceKpiQueryOf(own).clinicId, 'c1');
+      // Владелец платформы в «Все клиники»: «Касса» есть у одной клиники
+      // c2, а сессия — в c1. Клиник одна, но чеки — не клиники сессии.
+      final foreign = FinanceView(
+        period: own.period,
+        current: own.current,
+        previous: own.previous,
+        load: FinanceLoad(
+          range: own.load.range,
+          today: own.load.today,
+          input: own.load.input,
+          clinics: <ClinicLoad>[
+            ClinicLoad(
+              clinicId: 'c2',
+              clinicName: 'Филиал',
+              input: own.load.input,
+            ),
+          ],
+        ),
+      );
+      expect(foreign.load.isMultiClinic, isFalse);
+      expect(serviceKpiQueryOf(foreign).allClinics, isTrue);
+    });
+
     testWidgets('стол 1440 px: колонки, «не более», пояснение', (tester) async {
       tester.view.physicalSize = const Size(1440, 1000);
       tester.view.devicePixelRatio = 1;

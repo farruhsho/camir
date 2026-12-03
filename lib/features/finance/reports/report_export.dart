@@ -111,22 +111,43 @@ bool _hasMarks(ReportTable t) =>
 /// итог бывает «не менее» и оттого, что раздел прочитан не весь, а строк с
 /// «—» нет вовсе. И в список попадали графы, чей итог «—» (неизвестен
 /// целиком), а не граница.
+///
+/// Причина — по графе, из [ReportTotals]: раньше любое «не менее» шло с
+/// фразой «раздел прочитан не весь или есть строки без суммы», и у
+/// расходников отчёта 15 («не менее» из-за позиции нормы без цены) файл
+/// называл причины, которых не было, — при полностью прочитанных разделах
+/// и числе в каждой строке. А «не более» вклада из-за возвратов без
+/// разбивки объяснялось бы границами строк, которых нет.
 String _partialNote(ReportTotals t, List<ReportColumn> cols) {
-  final low = <String>[
-    for (final c in cols)
-      if (c.summable && t[c.key] != null && t.isPartial(c.key)) c.label,
-  ];
-  final high = <String>[
-    for (final c in cols)
-      if (c.summable && t[c.key] != null && t.isUpper(c.key)) c.label,
-  ];
+  bool bound(ReportColumn c) => c.summable && t[c.key] != null;
+  final lowGap = <String>[], lowRow = <String>[], highRow = <String>[];
+  final highWhy = <String, List<String>>{};
+  for (final c in cols) {
+    if (!bound(c)) continue;
+    if (t.isPartial(c.key)) {
+      final row = t.rowBounds.contains(c.key);
+      if (row) lowRow.add(c.label);
+      // Причина не записана — прежняя формулировка, а не молчание.
+      if (t.gaps.contains(c.key) || !row) lowGap.add(c.label);
+    }
+    if (t.isUpper(c.key)) {
+      final why = t.upperReasons[c.key];
+      if (why != null) (highWhy[why] ??= <String>[]).add(c.label);
+      if (t.rowBounds.contains(c.key) || why == null) highRow.add(c.label);
+    }
+  }
   return <String>[
-    if (low.isNotEmpty)
+    if (lowGap.isNotEmpty)
       'не менее: раздел прочитан не весь или есть строки без суммы '
-          '(${low.join(', ')})',
-    if (high.isNotEmpty)
+          '(${lowGap.join(', ')})',
+    if (lowRow.isNotEmpty)
+      'не менее: у части строк известна только нижняя граница '
+          '(${lowRow.join(', ')})',
+    if (highRow.isNotEmpty)
       'не более: у части строк известна только верхняя граница '
-          '(${high.join(', ')})',
+          '(${highRow.join(', ')})',
+    for (final e in highWhy.entries)
+      'не более: ${e.key} (${e.value.join(', ')})',
   ].join('; ');
 }
 
@@ -263,6 +284,9 @@ xls.Excel buildReportWorkbook(ReportTable table, ReportExportMeta meta) {
     for (var i = 0; i < cols.length; i++) {
       final c = cols[i];
       if (!c.summable || i == 0) continue;
+      // Графа не применима ни к одной строке — ячейка пустая, как у строк,
+      // а не 0 ([ReportColumn.blankTotalIfNoneApply]).
+      if (t.isInapplicable(c.key)) continue;
       final v = t[c.key];
       if (v == null) {
         put(i, text('—'), bold);
@@ -448,6 +472,171 @@ const int _amberBg = 0xFFFFF4E2;
 const int _amber = 0xFFE0962A;
 const int _red = 0xFFB3261E;
 
+const String _kPdfVowels = 'аеёиоуыэюяАЕЁИОУЫЭЮЯaeiouyAEIOUY';
+
+/// С этих букв строка не начинается: «ь», «ъ», «й» остаются в слоге слева.
+const String _kPdfNoStart = 'ьъйЬЪЙ';
+
+final RegExp _kPdfLetter = RegExp('[A-Za-zА-Яа-яЁё]');
+
+/// Слоги слова для переноса заголовка таблицы PDF — по простым правилам
+/// русского переноса: между гласной и «согласная + гласная» (на-чис-лен),
+/// между двумя согласными (Мар-жи), «ь», «ъ», «й» — в слог слева (наль-
+/// ность); слог из одной буквы не отрывается, у каждого слога — гласная.
+/// Слова без двух слогов, числа, сокращения и знаки не делятся. Короткие
+/// слова (до 7 знаков) — тоже: в любую графу они влезают целиком, а пакет
+/// переносит по слогу и в конце строки, где «по вкла-|ду» читается хуже,
+/// чем «вкладу» строкой ниже.
+///
+/// ЗАЧЕМ. При 11+ колонках PDF идёт кеглем 6,5 и узкими графами, и пакет
+/// `pdf`, когда слово не влезает, рвал его посреди без дефиса:
+/// «Маржинал|ьность» в отчёте 15, «Доля начислен|ного» и «Изм.
+/// начисленног|о, %» в отчёте 10 — в документе, который уходит из системы.
+/// С этой функцией перенос — по слогу и с дефисом: «Маржи-|нальность».
+/// Раскладывает подпись по строкам [reportPdfHeaderLines], а не пакет:
+/// одного `hyphenation` пакету мало (см. там).
+@visibleForTesting
+List<String> reportPdfSyllables(String word) {
+  final ch = word.split('');
+  final n = ch.length;
+  if (n < 8) return <String>[word];
+  bool vowel(int i) => _kPdfVowels.contains(ch[i]);
+  bool anyVowel(int from, int to) {
+    for (var i = from; i < to; i++) {
+      if (vowel(i)) return true;
+    }
+    return false;
+  }
+
+  final out = <String>[];
+  var last = 0;
+  // Разрыв ПЕРЕД буквой i: слева и справа не меньше двух знаков.
+  for (var i = 2; i <= n - 2; i++) {
+    if (i - last < 2) continue;
+    if (!_kPdfLetter.hasMatch(ch[i - 1]) || !_kPdfLetter.hasMatch(ch[i])) {
+      continue;
+    }
+    if (_kPdfNoStart.contains(ch[i])) continue;
+    if (!anyVowel(last, i) || !anyVowel(i, n)) continue;
+    final vcv = vowel(i - 1) && !vowel(i) && vowel(i + 1);
+    final cc = !vowel(i - 1) && !vowel(i);
+    if (!vcv && !cc) continue;
+    out.add(word.substring(last, i));
+    last = i;
+  }
+  out.add(word.substring(last));
+  return out;
+}
+
+/// Строки заголовка графы шириной [maxWidth]: [widthOf] — ширина строки из
+/// слов так, как её меряет пакет `pdf` (продвижение слов с пробелами плюс
+/// ширина последнего).
+///
+/// ЗАЧЕМ СВОЙ ПЕРЕНОС. Пакет пробует `hyphenation` только там, где слово
+/// началось. В отчёте 10 со сравнением и пометками (13 граф, кегль 6,5)
+/// «Доля начисленного» он делил в «Доля на-», а остаток «численного» —
+/// шире всей графы — на новой строке уже не делил по слогам, а резал
+/// посреди без дефиса: «Доля на- / численно / го». Здесь остаток делится
+/// заново с начала каждой строки, и посреди слова строка кончается только
+/// дефисом. Пакет получает готовые строки через «\n» и сам больше не
+/// переносит: каждая строка в графу влезает.
+///
+/// Из двух раскладок — «делить у конца строки» (как пакет: «Изм. начис- /
+/// ленного, %») и «переносить слово целиком, делить только не влезающее в
+/// строку» («Доля / начислен- / ного») — берётся та, где меньше строк, а
+/// при равенстве — меньше дефисов.
+@visibleForTesting
+List<String> reportPdfHeaderLines(
+  String label,
+  double maxWidth,
+  double Function(List<String> words) widthOf,
+) {
+  bool fits(List<String> words) => widthOf(words) <= maxWidth;
+  final words = <String>[
+    for (final w in label.split(RegExp(r'\s+')))
+      if (w.isNotEmpty) w,
+  ];
+  final atEnd = _wrapPdfHeader(words, fits, breakAtLineEnd: true);
+  final whole = _wrapPdfHeader(words, fits, breakAtLineEnd: false);
+  int hyphens(List<String> lines) =>
+      lines.take(lines.length - 1).where((l) => l.endsWith('-')).length;
+  if (whole.length < atEnd.length) return whole;
+  if (whole.length == atEnd.length && hyphens(whole) <= hyphens(atEnd)) {
+    return whole;
+  }
+  return atEnd;
+}
+
+/// Раскладка [words] по строкам. [breakAtLineEnd] — слово, не влезающее в
+/// остаток строки, делится по слогам прямо там; иначе оно переносится
+/// целиком, а делится только слово шире всей строки.
+List<String> _wrapPdfHeader(
+  List<String> words,
+  bool Function(List<String> words) fits, {
+  required bool breakAtLineEnd,
+}) {
+  final lines = <String>[];
+  var cur = <String>[];
+  void close() {
+    lines.add(cur.join(' '));
+    cur = <String>[];
+  }
+
+  final queue = <String>[...words];
+  while (queue.isNotEmpty) {
+    final w = queue.removeAt(0);
+    if (fits(<String>[...cur, w])) {
+      cur.add(w);
+      continue;
+    }
+    if (cur.isNotEmpty && !breakAtLineEnd) {
+      close();
+      queue.insert(0, w);
+      continue;
+    }
+    final syllables = reportPdfSyllables(w);
+    var head = '';
+    for (var i = 0; i < syllables.length - 1; i++) {
+      final next = head + syllables[i];
+      if (!fits(<String>[...cur, '$next-'])) break;
+      head = next;
+    }
+    if (head.isNotEmpty) {
+      cur.add('$head-');
+      close();
+      queue.insert(0, w.substring(head.length));
+      continue;
+    }
+    if (cur.isNotEmpty) {
+      // Ни слога в остаток строки — делить заново с начала следующей. Пакет
+      // в этом месте резал слово без дефиса.
+      close();
+      queue.insert(0, w);
+      continue;
+    }
+    // Даже первый слог с дефисом шире графы, или слово не делится (число,
+    // короткое слово): как есть — лучше пакет не сделает.
+    cur.add(w);
+  }
+  if (cur.isNotEmpty) close();
+  return lines;
+}
+
+/// Заголовок колонки таблицы PDF: слово, которое не влезает в графу,
+/// переносится по слогу и с дефисом ([reportPdfSyllables]), а не рвётся
+/// посреди. [label] обычно уже разложен по строкам
+/// ([reportPdfHeaderLines]); перенос пакета — запасной.
+@visibleForTesting
+pw.RichText reportPdfHeaderText(
+  String label,
+  pw.TextStyle style,
+  pw.TextAlign align,
+) => pw.RichText(
+  text: pw.TextSpan(text: label, style: style),
+  textAlign: align,
+  hyphenation: reportPdfSyllables,
+);
+
 /// Собирает многостраничный PDF: шапка клиники, название, период, кто и
 /// когда сформировал, отбор, пометка неполноты, таблица с повтором
 /// заголовка на каждой странице, итог, номера страниц.
@@ -484,6 +673,45 @@ Future<Uint8List> buildReportPdf({
     color: PdfColor.fromInt(_teal),
   );
   const pad = pw.EdgeInsets.symmetric(horizontal: 3, vertical: 3);
+  final pageFormat = landscape ? PdfPageFormat.a4.landscape : PdfPageFormat.a4;
+  const margin = pw.EdgeInsets.fromLTRB(28, 26, 28, 30);
+
+  // Доли граф — те же, что у таблицы ниже (FlexColumnWidth): по ним
+  // считается ширина заголовка для переноса.
+  final flex = <double>[for (final c in cols) c.effectiveWidth, if (marks) 20];
+  final flexTotal = flex.fold<double>(0, (a, b) => a + b);
+  // Шрифт документа — тот же объект, что пакет возьмёт при вёрстке
+  // (`Font.getFont` кэширует его на документ): мерки совпадают.
+  final metricsFont = font.getFont(pw.Context(document: doc.document));
+  final space = (metricsFont.stringMetrics(' ') * size).advanceWidth;
+  // Ширина строки так, как её проверяет пакет (text.dart, _buildLines):
+  // продвижение предыдущих слов с пробелом плюс ширина очередного — для
+  // каждого слова по очереди.
+  double lineWidth(List<String> words) {
+    var x = 0.0, widest = 0.0;
+    for (final w in words) {
+      final m = metricsFont.stringMetrics(w) * size;
+      if (x + m.width > widest) widest = x + m.width;
+      x += m.advanceWidth + space;
+    }
+    return widest;
+  }
+
+  pw.Widget header(int i, String label, pw.TextAlign a) {
+    // Запас 0,01 пт — против расхождения округлений с пакетом.
+    final width =
+        flex[i] / flexTotal * (pageFormat.width - margin.horizontal) -
+        pad.horizontal -
+        0.01;
+    return pw.Padding(
+      padding: pad,
+      child: reportPdfHeaderText(
+        reportPdfHeaderLines(label, width, lineWidth).join('\n'),
+        head,
+        a,
+      ),
+    );
+  }
 
   pw.TextAlign align(ReportColumn c) => switch (c.effectiveAlign) {
     ReportAlign.end => pw.TextAlign.right,
@@ -534,8 +762,9 @@ Future<Uint8List> buildReportPdf({
       repeat: true,
       decoration: pw.BoxDecoration(color: PdfColor.fromInt(_tealBg)),
       children: <pw.Widget>[
-        for (final c in cols) txt(c.label, head, align(c)),
-        if (marks) txt('Пометки', head),
+        for (var i = 0; i < cols.length; i++)
+          header(i, cols[i].label, align(cols[i])),
+        if (marks) header(cols.length, 'Пометки', pw.TextAlign.left),
       ],
     ),
   ];
@@ -591,15 +820,13 @@ Future<Uint8List> buildReportPdf({
   }
 
   final widths = <int, pw.TableColumnWidth>{
-    for (var i = 0; i < cols.length; i++)
-      i: pw.FlexColumnWidth(cols[i].effectiveWidth),
-    if (marks) cols.length: const pw.FlexColumnWidth(20),
+    for (var i = 0; i < flex.length; i++) i: pw.FlexColumnWidth(flex[i]),
   };
 
   doc.addPage(
     pw.MultiPage(
-      pageFormat: landscape ? PdfPageFormat.a4.landscape : PdfPageFormat.a4,
-      margin: const pw.EdgeInsets.fromLTRB(28, 26, 28, 30),
+      pageFormat: pageFormat,
+      margin: margin,
       footer: (context) => pw.Container(
         margin: const pw.EdgeInsets.only(top: 6),
         child: pw.Row(
