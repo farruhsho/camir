@@ -31,9 +31,9 @@ import '../../payments/data/payments_repository.dart';
 import '../../staff/data/staff_repository.dart';
 import '../../staff/domain/staff_member.dart';
 import '../../payments/data/services_repository.dart';
-import '../../payments/domain/fiscal.dart';
 import '../../payments/domain/payment.dart';
 import '../../payments/presentation/payment_receipt_dialog.dart';
+import '../../payments/presentation/receipt_print.dart';
 import '../../payments/domain/service_item.dart';
 import '../../visits/data/visit_repository.dart';
 import '../../cabinets/data/cabinets_repository.dart';
@@ -879,18 +879,21 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
       // Очередь и касса — живые подписки и обновятся сами; перезапуск
       // очереди лишь ускоряет смену плитки на «Оплачен» у медленной связи.
       container.invalidate(todayVisitsProvider);
-      // Наличные и карта пробиваются на ККМ — номер чека вводится здесь же,
-      // в том же окне, что и в Кассе. Раньше регистратор шёл ради него в
-      // Кассу искать свой платёж в списке. Перевод чека ККМ не требует, и
-      // лишнего окна тогда нет.
+      // Окно «Чек» — после КАЖДОЙ оплаты, то же, что в Кассе: в нём
+      // печатается чек пациенту (Enter), а у клиники с модулем «ККМ» для
+      // наличных и карты ещё и вводится номер чека ККМ. Раньше окно
+      // открывалось только ради номера ККМ: при оплате переводом и в
+      // клинике без аппарата пациент уходил вовсе без бумаги.
       //
       // Через [_modal], как и все окна экрана. Раньше «Чек» в [_modalDepth]
       // не учитывался: если в это время заканчивалась регистрация, [_save]
       // вызывал [_focusLastName], и курсор уходил из «Номера чека ККМ» в
       // «Фамилию» за окном — цифры чека отсекались фильтром ФИО, а Enter
       // уводил дальше по форме.
-      if (mounted && paymentNeedsFiscal(payment)) {
-        await _modal(() => showPaymentReceipt(context, payment));
+      if (mounted) {
+        await _modal(
+          () => showPaymentReceipt(context, payment, afterPayment: true),
+        );
       }
       // Кассир остаётся в Регистратуре. Раньше после каждой оплаты с
       // направлением программа сама уводила его на Анализы/Фиброскан:
@@ -1561,6 +1564,9 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
       kReferralFibroscan: ref.watch(moduleOnProvider(kModFibroscan)),
     };
     final canPay = paymentsOn && _canPayFor(user);
+    // Повторная печать чека оплаченного приёма: платёж читается с сервера,
+    // а читать платежи правила дают по `payments.read`.
+    final canPrintReceipt = paymentsOn && (user?.can('payments.read') ?? false);
     // Закрыть, отменить, отметить неявку, позвать в кабинет — правки приёма,
     // а не заведение нового. Раньше все они висели на visits.create, и кассир
     // не мог закрыть приём, который сам же оплатил.
@@ -1596,6 +1602,7 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
       canUpdate: canUpdate,
       canCall: canUpdate && cabinetsOn,
       canOpenCard: canOpenCard,
+      canPrintReceipt: canPrintReceipt,
       cash: cash,
       onOpenCash: openCash,
     );
@@ -2190,6 +2197,7 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
     required bool canUpdate,
     required bool canCall,
     required bool canOpenCard,
+    required bool canPrintReceipt,
     required CashAvailability cash,
     required VoidCallback? onOpenCash,
   }) {
@@ -2307,46 +2315,52 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
                       ),
                     ),
                   for (final v in shown)
-                    VisitTile(
-                      visit: v,
-                      busy: _busyId == v.id || _writing.contains(v.id),
-                      paymentsOn: paymentsOn,
-                      onPay:
-                          (v.isAwaitingPayment &&
-                              canPay &&
-                              payGate != ReceptionCashGate.blocked &&
-                              !_queuedOffline.contains(v.id))
-                          ? () => _pay(v)
-                          : null,
-                      // Кнопки «Направить» нет: переход на профильный экран
-                      // предлагается кнопкой в снэке после оплаты (см.
-                      // _paidSnack) и не уводит кассира из очереди сам.
-                      onRoute: null,
-                      // Без кассы оплаты нет, и приём закрывают прямо из
-                      // «зарегистрирован» — правила это разрешают только
-                      // клинике с выключенной кассой (firestore.rules, visits).
-                      onDone:
-                          ((v.isPaid || (!paymentsOn && v.isAwaitingPayment)) &&
-                              canUpdate)
-                          ? () => _markDone(v)
-                          : null,
-                      onCancel: (v.canCancel && canUpdate)
-                          ? () => _closeVisit(v, status: kVisitCancelled)
-                          : null,
-                      onNoShow: (v.canCancel && canUpdate)
-                          ? () => _closeVisit(v, status: kVisitNoShow)
-                          : null,
-                      onCall: canCall ? () => _callToCabinet(v) : null,
-                      // Карта прямо из очереди: раньше врач шёл «Пациенты» →
-                      // фамилия заново → карта.
-                      onOpenCard:
-                          (canOpenCard && (v.patientId?.isNotEmpty ?? false))
-                          // Через [_modal]: пока карта открыта, [_save] не
-                          // открывает поверх неё окно оплаты.
-                          ? () => _modal(
-                              () => openPatientCard(context, ref, v.patientId),
-                            )
-                          : null,
+                    _withReceipt(
+                      v,
+                      canPrintReceipt,
+                      VisitTile(
+                        visit: v,
+                        busy: _busyId == v.id || _writing.contains(v.id),
+                        paymentsOn: paymentsOn,
+                        onPay:
+                            (v.isAwaitingPayment &&
+                                canPay &&
+                                payGate != ReceptionCashGate.blocked &&
+                                !_queuedOffline.contains(v.id))
+                            ? () => _pay(v)
+                            : null,
+                        // Кнопки «Направить» нет: переход на профильный экран
+                        // предлагается кнопкой в снэке после оплаты (см.
+                        // _paidSnack) и не уводит кассира из очереди сам.
+                        onRoute: null,
+                        // Без кассы оплаты нет, и приём закрывают прямо из
+                        // «зарегистрирован» — правила это разрешают только
+                        // клинике с выключенной кассой (firestore.rules, visits).
+                        onDone:
+                            ((v.isPaid ||
+                                    (!paymentsOn && v.isAwaitingPayment)) &&
+                                canUpdate)
+                            ? () => _markDone(v)
+                            : null,
+                        onCancel: (v.canCancel && canUpdate)
+                            ? () => _closeVisit(v, status: kVisitCancelled)
+                            : null,
+                        onNoShow: (v.canCancel && canUpdate)
+                            ? () => _closeVisit(v, status: kVisitNoShow)
+                            : null,
+                        onCall: canCall ? () => _callToCabinet(v) : null,
+                        // Карта прямо из очереди: раньше врач шёл «Пациенты» →
+                        // фамилия заново → карта.
+                        onOpenCard:
+                            (canOpenCard && (v.patientId?.isNotEmpty ?? false))
+                            // Через [_modal]: пока карта открыта, [_save] не
+                            // открывает поверх неё окно оплаты.
+                            ? () => _modal(
+                                () =>
+                                    openPatientCard(context, ref, v.patientId),
+                              )
+                            : null,
+                      ),
                     ),
                 ],
               );
@@ -2354,6 +2368,34 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
           ),
         ],
       ),
+    );
+  }
+
+  /// Плитка приёма и под ней «Печать чека» — у оплаченного приёма, если
+  /// платёж по нему известен (`payment_id` ставится тем же пакетом, что и
+  /// платёж). Пациент вернулся за чеком, бумага замялась — регистратору не
+  /// нужно идти в Кассу искать платёж в списке.
+  Widget _withReceipt(Visit v, bool canPrint, Widget tile) {
+    final pid = v.paymentId;
+    if (!canPrint || pid == null || pid.isEmpty || !(v.isPaid || v.isDone)) {
+      return tile;
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        tile,
+        Padding(
+          padding: const EdgeInsets.only(bottom: 6),
+          child: Align(
+            alignment: Alignment.centerRight,
+            child: ReceiptPrintButton(
+              key: Key('reception-receipt-${v.id}'),
+              label: 'Печать чека',
+              onPrint: (c) => printPaymentReceiptById(c, pid),
+            ),
+          ),
+        ),
+      ],
     );
   }
 

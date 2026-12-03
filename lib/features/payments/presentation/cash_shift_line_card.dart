@@ -55,17 +55,32 @@ List<(String, num?)> shiftLineValues(ShiftLine line) {
   ];
 }
 
+/// Пометка строки смены о чеках без номера ККМ; `null` — не показывать.
+///
+/// Только у клиники с модулем «ККМ» ([kkm], `kkmEnabledProvider`) и только
+/// по снимку закрытия. Раньше ККМ была частью «Кассы», и снимок КАЖДОЙ
+/// смены клиники без кассового аппарата нёс «без чека ККМ: N» — история
+/// пестрела пометками об аппарате, которого нет.
+String? shiftLineFiscalFlag(ShiftLine line, {required bool kkm}) {
+  final gaps = line.snapshot?.forKkm(kkm).fiscalGapCount;
+  return (gaps != null && gaps > 0) ? 'без чека ККМ: $gaps' : null;
+}
+
 /// Строка смены в истории кассы и во вкладке «Смены» «Финансов».
 class ShiftLineCard extends StatelessWidget {
   const ShiftLineCard({
     super.key,
     required this.line,
+    required this.kkm,
     this.onOpen,
     this.onOperations,
     this.now,
   });
 
   final ShiftLine line;
+
+  /// У клиники есть модуль «ККМ» — см. [shiftLineFiscalFlag].
+  final bool kkm;
 
   /// Открыть карточку смены (`null` — смены нет: строка «вне смены»).
   final VoidCallback? onOpen;
@@ -79,6 +94,7 @@ class ShiftLineCard extends StatelessWidget {
     final s = line.shift;
     final snap = line.snapshot;
     final diff = s?.difference ?? snap?.difference;
+    final fiscal = shiftLineFiscalFlag(line, kkm: kkm);
     final flags = <(String, Color)>[
       if (s == null && line.key.isEmpty) ('вне смен', AppColors.amber),
       if (s == null && line.key.isNotEmpty)
@@ -110,8 +126,7 @@ class ShiftLineCard extends StatelessWidget {
         ),
       if (line.partial && s != null)
         ('выходит за границы периода', AppColors.sub),
-      if (snap != null && snap.fiscalGapCount > 0)
-        ('без чека ККМ: ${snap.fiscalGapCount}', AppColors.amber),
+      if (fiscal != null) (fiscal, AppColors.amber),
     ];
     final values = shiftLineValues(line);
     final title = s == null && line.key.isEmpty

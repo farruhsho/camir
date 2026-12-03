@@ -315,10 +315,30 @@ printf '%s\n' "$BUILD_ID" > build/web/build_id.txt
 # Netlify: файл версии не кэшируется ни браузером, ни CDN. Остальное Netlify
 # по умолчанию отдаёт с max-age=0, must-revalidate. Firebase Hosting —
 # заголовки в firebase.json.
-cat > build/web/_headers <<'EOF'
+# Начало файла — web/_headers (установщик «Цадмир на рабочем столе» отдаётся
+# файлом, без кэша). Только правило версии, как было до установщика, молча
+# затёрло бы правила из web/_headers, которые сборка уже скопировала сюда.
+{
+  cat web/_headers
+  echo
+  cat <<'EOF'
 /build_id.txt
   Cache-Control: no-cache, no-store, must-revalidate
 EOF
+} > build/web/_headers
+# Установщик «Цадмир на рабочем столе» — только с CRLF. cmd.exe читает .cmd с
+# одними LF неверно: длинная строка загрузчика рвётся, куски base64
+# выполняются как команды, и ярлык не появляется (проверено 03.12.2026). В
+# рабочей копии с core.autocrlf=true файл и так CRLF, но выкатка из копии без
+# него (или с Linux) раздала бы клинике сломанный установщик.
+installer=build/web/desktop/cadmir-install.cmd
+if [ ! -f "$installer" ]; then
+  echo "ОСТАНОВКА: в сборке нет $installer — установщик «Цадмир на рабочем"
+  echo "столе» не попал бы на сайт. Ничего не выкачено."
+  exit 1
+fi
+awk '{ sub(/\r$/, ""); printf "%s\r\n", $0 }' "$installer" > "$installer.crlf"
+mv "$installer.crlf" "$installer"
 if ! grep -q -- "$BUILD_ID" build/web/main.dart.js; then
   echo "ОСТАНОВКА: в собранном main.dart.js нет BUILD_ID=$BUILD_ID — открытые"
   echo "вкладки не узнают о новой версии. Ничего не выкачено."

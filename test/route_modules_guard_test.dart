@@ -158,15 +158,28 @@ void main() {
       );
     });
 
-    test('/kkm — право kkm.manage и модуль «Касса»', () {
-      expect(kRouteModule['/kkm'], kModPayments);
+    test('/kkm — право kkm.manage и модуль «ККМ» (не «Касса»)', () {
+      // Раньше пункт «ККМ» стоял под «Кассой», и клиника без кассового
+      // аппарата видела его у каждого кассира.
+      expect(kRouteModule['/kkm'], kModKkm);
       expect(shellRouteAllowed('/kkm', user(['payments.read']), all), isFalse);
       expect(shellRouteAllowed('/kkm', user(['kkm.manage']), all), isTrue);
+      // Касса есть, «ККМ» нет — маршрута нет.
       expect(
         shellRouteAllowed(
           '/kkm',
           user(['kkm.manage']),
-          all.difference({kModPayments}),
+          all.difference({kModKkm}),
+        ),
+        isFalse,
+      );
+      // «ККМ» выбрана, но «Кассы» нет — модуль не работает
+      // (effectiveModules снимает его), маршрута тоже нет.
+      expect(
+        shellRouteAllowed(
+          '/kkm',
+          user(['kkm.manage']),
+          effectiveModules(all.difference({kModPayments})),
         ),
         isFalse,
       );
@@ -319,13 +332,36 @@ void main() {
       final all = clinic(kAllModules.toSet());
       expect(homeFor(roleUser(roleCashier), all.modules), '/reception');
       expect(homeFor(roleUser(roleReception), all.modules), '/reception');
-      // ККМ кассиру виден отдельным пунктом.
+      // ККМ кассиру виден отдельным пунктом — при модуле «ККМ».
       expect(
         allowedDestinations(
           roleUser(roleCashier),
           all.modules,
         ).map((d) => d.route),
         contains('/kkm'),
+      );
+    });
+
+    test('без модуля «ККМ» пункта «ККМ» нет ни у одной роли, и с /kkm — '
+        'домой', () {
+      // Так выглядит клиника «Цадмир»: всё включено, кассового аппарата нет.
+      final noKkm = clinic(kAllModules.toSet().difference({kModKkm}));
+      for (final u in users.whereType<AuthUser>()) {
+        expect(
+          allowedDestinations(u, noKkm.modules).map((d) => d.route),
+          isNot(contains('/kkm')),
+          reason: u.id,
+        );
+      }
+      final cashier = roleUser(roleCashier);
+      final to = authenticatedRedirect('/kkm', cashier, noKkm);
+      expect(to, isNotNull);
+      expect(to, isNot('/kkm'));
+      // Шаблоны профилей новых клиник — тоже без ККМ.
+      final fresh = clinic(clinicTypeFor('hepatology').modules);
+      expect(
+        allowedDestinations(cashier, fresh.modules).map((d) => d.route),
+        isNot(contains('/kkm')),
       );
     });
 

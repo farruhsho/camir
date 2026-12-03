@@ -517,7 +517,10 @@ class _Header extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final s = details.shift;
+    // Без модуля «ККМ» отчёт приходит без сведений о чеках
+    // (`ShiftDetails.kkm`), и шапка о ККМ молчит.
     final r = details.printable;
+    final gaps = r.fiscalGapCount;
     final diff = s.difference ?? r.difference;
     final long = s.isLongOpen(DateTime.now()) ?? false;
     return AppCard(
@@ -554,11 +557,8 @@ class _Header extends StatelessWidget {
                   'открыта больше суток',
                   kind: BadgeKind.warning,
                 ),
-              if (r.fiscalGapCount > 0)
-                StatusBadge(
-                  'без чека ККМ: ${r.fiscalGapCount}',
-                  kind: BadgeKind.warning,
-                ),
+              if (gaps != null && gaps > 0)
+                StatusBadge('без чека ККМ: $gaps', kind: BadgeKind.warning),
             ],
           ),
           const SizedBox(height: 8),
@@ -590,7 +590,7 @@ class _Header extends StatelessWidget {
                 style: const TextStyle(fontSize: 12.5, color: AppColors.ink),
               ),
             ),
-          if ((s.fiscalGapReason ?? '').isNotEmpty)
+          if (details.kkm && (s.fiscalGapReason ?? '').isNotEmpty)
             Padding(
               padding: const EdgeInsets.only(top: 4),
               child: Text(

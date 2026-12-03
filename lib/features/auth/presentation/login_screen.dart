@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/storage/ui_prefs.dart';
 import '../../../core/utils/error_messages.dart';
 import '../../../core/widgets/cadmir_logo.dart';
+import '../../desktop/desktop_install.dart';
 import '../application/auth_controller.dart';
 
 /// Экран входа «Цадмир». Только вход по email + паролю — аккаунты создаёт
@@ -180,6 +181,9 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                               )
                             : const Text('Войти'),
                       ),
+                      // «Цадмир на рабочем столе»: видна только в браузере
+                      // на Windows, пока программа открыта вкладкой.
+                      const DesktopInstallLink(),
                     ],
                   ),
                 ),

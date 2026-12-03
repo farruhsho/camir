@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/auth/clinic_scope.dart';
 import '../../../core/auth/clinic_types.dart';
+import '../../../core/auth/module_access.dart';
 import '../../../core/constants/period_scan.dart';
 import '../../../core/utils/date_range.dart';
 import '../../../core/utils/error_reporter.dart';
@@ -35,6 +36,9 @@ final paymentsRepositoryProvider = Provider<PaymentsRepository>(
   (ref) => PaymentsRepository(
     FirebaseFirestore.instance,
     registers: ref.watch(cashRegisterRepositoryProvider),
+    // Номер чека ККМ привязывается только при модуле «ККМ»: правила без
+    // него откажут, а человек должен прочитать причину, а не «нет прав».
+    kkmOn: () => ref.read(kkmEnabledProvider),
   ),
 );
 
@@ -66,11 +70,20 @@ final todayRefundsProvider = StreamProvider<List<Payment>>(
 /// отметка приёма, платёж + правка счёта (`paid_amount`, при полной оплате —
 /// закрытие).
 class PaymentsRepository {
-  PaymentsRepository(this._db, {CashRegisterRepository? registers})
-    : _registers = registers ?? CashRegisterRepository(_db);
+  PaymentsRepository(
+    this._db, {
+    CashRegisterRepository? registers,
+    bool Function()? kkmOn,
+  }) : _registers = registers ?? CashRegisterRepository(_db),
+       _kkmOn = kkmOn ?? _always;
 
   final FirebaseFirestore _db;
   final CashRegisterRepository _registers;
+
+  /// Модуль «ККМ» клиники — для привязки номера чека.
+  final bool Function() _kkmOn;
+
+  static bool _always() => true;
 
   CollectionReference<Map<String, dynamic>> get _col =>
       _db.collection('payments');
@@ -667,6 +680,7 @@ class PaymentsRepository {
   /// номер можно было бы переписать задним числом, и учёт фискализации стал бы
   /// декоративным.
   Future<void> attachFiscalNumber(String id, String number) async {
+    if (!_kkmOn()) throw const PaymentException(kKkmModuleOffMessage);
     final n = number.trim();
     if (n.isEmpty) {
       throw const PaymentException('Введите номер чека ККМ.');
@@ -774,6 +788,7 @@ class PaymentsRepository {
   /// Чек частичного возврата привязывается к документу возврата —
   /// `RefundsRepository.attachFiscalNumber`.
   Future<void> attachFiscalRefundNumber(String id, String number) async {
+    if (!_kkmOn()) throw const PaymentException(kKkmModuleOffMessage);
     final n = number.trim();
     if (n.isEmpty) {
       throw const PaymentException('Введите номер чека возврата.');

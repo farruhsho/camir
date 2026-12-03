@@ -34,6 +34,7 @@ import '../../features/visits/data/visit_repository.dart';
 import '../navigation/patient_intents.dart';
 import '../widgets/pay_method_selector.dart';
 import 'clinic_scope.dart';
+import 'module_access.dart';
 
 /// Провайдеры, закешированные под конкретный `clinic_id`.
 ///
@@ -88,6 +89,11 @@ final List<ProviderOrFamily> kClinicScopedProviders = <ProviderOrFamily>[
   unitCostsProvider,
   clinicsProvider,
   currentClinicProvider,
+  // Модуль «ККМ» активной клиники. Производный от документа клиники и сам
+  // пересчитался бы, но он решает, спрашивать ли номер чека после оплаты:
+  // следующий вошедший из клиники без аппарата не должен получить его по
+  // признаку прежней клиники ни на мгновение.
+  kkmEnabledProvider,
   // Список специалистов для выбора исполнителя при оплате. Поймано сторожем
   // (test/clinic_scope_guard_test.dart) в тот же день, когда провайдер
   // появился, — ровно для этого он и написан.

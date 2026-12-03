@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../finance/domain/ledger_operation.dart';
 import 'cash_ui_logic.dart';
+import 'receipt_print.dart';
 
 /// Знак операции для КАССЫ: в ящик/в доход (+), из ящика/из дохода (−),
 /// счёт в долг — без знака (денег не было).
@@ -39,12 +40,17 @@ String _hm(DateTime? d) {
 /// Погашенная — перечёркнута, с причиной: она видна, но в суммах не
 /// участвует (принцип проекта). Операция «без смены» и старой схемы —
 /// с пометкой: в отчётах они читаются иначе.
+///
+/// У оплаты — «Печать чека», у возврата — «Печать чека возврата»: повторная
+/// печать нужна там, где кассир видит операцию, — в Кассе, в карточке смены
+/// и в истории. Раньше чек существовал только на экране сразу после оплаты.
 class CashOperationTile extends StatelessWidget {
   const CashOperationTile({
     super.key,
     required this.op,
     this.names = const <String, String>{},
     this.action,
+    this.showReceipt = true,
   });
 
   final LedgerOperation op;
@@ -52,6 +58,9 @@ class CashOperationTile extends StatelessWidget {
 
   /// Кнопка действия (например, «Сторно»).
   final Widget? action;
+
+  /// Показывать кнопку печати чека у оплат и возвратов.
+  final bool showReceipt;
 
   @override
   Widget build(BuildContext context) {
@@ -67,6 +76,7 @@ class CashOperationTile extends StatelessWidget {
       if ((op.note ?? '').isNotEmpty) op.note!,
     ].join(' · ');
     final amount = op.effectiveAmount;
+    final reprint = showReceipt ? receiptPrintFor(op) : null;
     final amountText = sign > 0
         ? '+${cashMoney(amount)}'
         : sign < 0
@@ -150,6 +160,17 @@ class CashOperationTile extends StatelessWidget {
                           fontSize: 11.5,
                           color: AppColors.muted,
                         ),
+                      ),
+                    ),
+                  if (reprint != null)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 2),
+                      child: ReceiptPrintButton(
+                        key: Key('cash-op-receipt-${op.docId}'),
+                        label: op.type == LedgerOpType.refund
+                            ? 'Печать чека возврата'
+                            : 'Печать чека',
+                        onPrint: reprint,
                       ),
                     ),
                 ],

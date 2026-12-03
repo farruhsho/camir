@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/auth/module_access.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/date_range.dart';
 import '../../../core/widgets/async_value_widget.dart';
@@ -75,6 +76,9 @@ class _CashHistoryScreenState extends ConsumerState<CashHistoryScreen> {
   bool _canRefund = false;
   CashAvailability _cash = const CashAvailability.notUsed();
 
+  /// Модуль «ККМ» клиники: без него у смен нет пометок «без чека ККМ».
+  bool _kkm = false;
+
   static DateRange _lastDays(int days) {
     final now = DateTime.now();
     return DateRange(now.subtract(Duration(days: days - 1)), now);
@@ -104,6 +108,7 @@ class _CashHistoryScreenState extends ConsumerState<CashHistoryScreen> {
     final names = cashStaffNames(ref, user);
     _canRefund = user?.can('payments.refund') ?? false;
     _cash = ref.watch(cashAvailabilityProvider);
+    _kkm = ref.watch(kkmEnabledProvider);
     return Scaffold(
       backgroundColor: AppColors.bg,
       appBar: AppBar(
@@ -202,6 +207,7 @@ class _CashHistoryScreenState extends ConsumerState<CashHistoryScreen> {
           for (final l in shown) ...[
             ShiftLineCard(
               line: l,
+              kkm: _kkm,
               onOpen: l.shift == null
                   ? null
                   : () => openShiftCard(context, l.shift!.id),

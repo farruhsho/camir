@@ -6,6 +6,7 @@ import '../../features/auth/application/auth_controller.dart';
 import '../../features/auth/domain/auth_user.dart';
 import '../../features/clinics/data/clinics_repository.dart';
 import '../../features/clinics/domain/clinic.dart';
+import '../../features/desktop/desktop_install.dart';
 import '../../features/patients/application/search_index_healer.dart';
 import '../auth/clinic_scope.dart';
 import '../auth/clinic_session.dart';
@@ -135,8 +136,9 @@ const kAppDestinations = <AppDestination>[
     '/payroll',
     permissions: ['payroll.manage'],
   ),
-  // Финансы и аналитика — показатели, графики, смены, ККМ и бухгалтерские
-  // отчёты за общий период. Группа «Управление»: рядом с «Отчётами».
+  // Финансы и аналитика — показатели, графики, смены и бухгалтерские
+  // отчёты за общий период (вкладка ККМ — при модуле «ККМ»). Группа
+  // «Управление»: рядом с «Отчётами».
   AppDestination(
     Icons.account_balance_outlined,
     Icons.account_balance,
@@ -155,7 +157,8 @@ const kAppDestinations = <AppDestination>[
   // ККМ — фискальные смены и Z-отчёты. Отдельным пунктом для кассира: у
   // него kkm.manage без finance.view, и до «Финансов» он не доберётся.
   // После «Отчётов», чтобы не стать домом кассиру и ресепшену (их дом —
-  // Регистратура, первый пункт по порядку).
+  // Регистратура, первый пункт по порядку). Модуль — «ККМ» (kRouteModule):
+  // клиника без кассового аппарата пункта не видит вовсе.
   AppDestination(
     Icons.receipt_long_outlined,
     Icons.receipt_long,
@@ -285,7 +288,9 @@ const Map<String, String> kRouteModule = <String, String>{
   '/debts': kModDebts,
   '/payroll': kModPayroll,
   '/finance': kModFinance,
-  '/kkm': kModPayments,
+  // Модуль «ККМ», а не «Касса»: раньше пункт «ККМ» видела любая клиника с
+  // кассой, в том числе та, у которой кассового аппарата нет.
+  '/kkm': kModKkm,
   '/reports': kModReports,
   '/orders': kModOrders,
   '/followup': kModFollowup,
@@ -858,6 +863,13 @@ class _MobileScaffold extends ConsumerWidget {
                 selectedTileColor: AppColors.tealBg,
                 onTap: () => goTo('/my-signature'),
               ),
+              if (desktopInstallOffered)
+                DesktopInstallMenuTile(
+                  onTap: () {
+                    Navigator.pop(sheetContext);
+                    showDesktopInstallSheet(context);
+                  },
+                ),
               ListTile(
                 leading: const Icon(Icons.logout, color: AppColors.red),
                 title: const Text(
@@ -979,6 +991,29 @@ class _Sidebar extends ConsumerWidget {
                 ],
               ),
             ),
+            // Своей строкой, а не третьим значком рядом с «Моей подписью» и
+            // «Выйти»: в 248 px сайдбара имени сотрудника осталось бы ~50 px.
+            if (desktopInstallOffered)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(14, 0, 14, 6),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton.icon(
+                    key: const Key('shell-desktop-install'),
+                    style: TextButton.styleFrom(
+                      foregroundColor: AppColors.sidebarSub,
+                      visualDensity: VisualDensity.compact,
+                      textStyle: const TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    onPressed: () => showDesktopInstallSheet(context),
+                    icon: const Icon(Icons.install_desktop_outlined, size: 17),
+                    label: const Text('Цадмир на рабочем столе'),
+                  ),
+                ),
+              ),
             Container(
               margin: const EdgeInsets.fromLTRB(14, 0, 14, 14),
               padding: const EdgeInsets.all(10),

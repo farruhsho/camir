@@ -227,6 +227,9 @@ final currentCashSummaryProvider = Provider<AsyncValue<CashSummaryView>>((ref) {
   }
   final shift = shiftAsync.value?.shift;
   final debtsOn = ref.watch(moduleOnProvider(kModDebts));
+  // Без модуля «ККМ» сводка не считает «чеков без номера ККМ», и касса о
+  // них не пишет ни слова (у клиники нет кассового аппарата).
+  final kkm = ref.watch(kkmEnabledProvider);
   final failed = <String>{};
   var loading = false;
   List<T> take<T>(AsyncValue<List<T>> v, String section) {
@@ -317,6 +320,7 @@ final currentCashSummaryProvider = Provider<AsyncValue<CashSummaryView>>((ref) {
     refundDocs: docs.refunds,
     adjustments: docs.adjustments,
     invoices: docs.invoices,
+    kkm: kkm,
   );
   return AsyncData(
     CashSummaryView(
@@ -337,9 +341,16 @@ class ShiftDetails {
     required this.shift,
     required this.load,
     required this.recomputed,
+    this.kkm = true,
   });
 
   final CashShift shift;
+
+  /// У клиники есть модуль «ККМ» (`kkmEnabledProvider`). Без него снимок
+  /// показывается и печатается без сведений о чеках ККМ — даже снимок,
+  /// сохранённый, пока ККМ была частью «Кассы» (см. `ShiftReport.forKkm`),
+  /// и без старой «причины разрыва ККМ».
+  final bool kkm;
 
   /// Документы смены (с сервера, если есть связь) и признаки полноты.
   final ShiftDocsLoad load;
@@ -350,7 +361,7 @@ class ShiftDetails {
 
   /// Сохранённый при закрытии снимок; `null` — смена открыта или закрыта
   /// до появления снимка. Печать и Excel закрытой смены — из снимка.
-  ShiftReport? get snapshot => shift.report;
+  ShiftReport? get snapshot => shift.report?.forKkm(kkm);
 
   /// Что печатать: снимок, а без него — пересчёт (экран обязан сказать, что
   /// это пересчёт по текущим данным, а не снимок закрытия).
@@ -377,6 +388,9 @@ class ShiftDetails {
 final shiftDetailsProvider = FutureProvider.autoDispose
     .family<ShiftDetails, String>((ref, shiftId) async {
       final repo = ref.watch(cashRegisterRepositoryProvider);
+      // До первого await: подписка, оформленная после асинхронного разрыва,
+      // ненадёжна, а модуль «ККМ» решает, что печатать в отчёте смены.
+      final kkm = ref.watch(kkmEnabledProvider);
       final shift = await repo.shift(shiftId);
       if (shift == null) {
         throw const PaymentException('Смена не найдена.');
@@ -385,7 +399,12 @@ final shiftDetailsProvider = FutureProvider.autoDispose
       return ShiftDetails(
         shift: shift,
         load: load,
-        recomputed: load.reportFor(shift, counted: shift.countedAmount),
+        recomputed: load.reportFor(
+          shift,
+          counted: shift.countedAmount,
+          kkm: kkm,
+        ),
+        kkm: kkm,
       );
     });
 

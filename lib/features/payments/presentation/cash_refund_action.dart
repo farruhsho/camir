@@ -19,6 +19,7 @@ import '../data/refunds_repository.dart';
 import '../domain/payment.dart';
 import 'cash_dialogs.dart';
 import 'cash_ui_logic.dart';
+import 'receipt_refund_dialog.dart';
 
 /// Окно возврата платежа [p] по решению [access] (см. `refundAccess`).
 ///
@@ -26,6 +27,9 @@ import 'cash_ui_logic.dart';
 /// создаёт второй возврат. Платёж и прежние возвраты окно перечитывает с
 /// сервера, поэтому уже возвращённое (в том числе частично и с другого
 /// устройства минуту назад) в лимит не попадёт.
+///
+/// После оформления — окно «Возврат оформлен» с печатью чека возврата
+/// (раньше — только всплывашка, и пациент уходил без бумаги о возврате).
 ///
 /// Возвращает оформленный возврат или `null` (отмена, кнопка неактивна).
 Future<PaymentRefund?> startCashRefund(
@@ -53,9 +57,7 @@ Future<PaymentRefund?> startCashRefund(
     ),
   );
   if (done != null && context.mounted) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text('Возврат оформлен · ${cashMoney(done.amount)}')),
-    );
+    await showRefundDoneDialog(context, p, done);
   }
   return done;
 }

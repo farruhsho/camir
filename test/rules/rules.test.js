@@ -5532,6 +5532,13 @@ const GT_CLINICS = {
     name: 'Старый список, оплачена', active: true, modules: V1_MODULES,
     paid_until: tsIn(30),
   },
+  // Тот же самый дорогой документ, но владелец включил «ККМ» (ключ в
+  // старом списке без modules_v): пределы правил на путях ККМ мерятся здесь.
+  // У gt-v1paid «ККМ» выключена — ключа нет, а в modulesV2() его нет.
+  'gt-v1kkm': {
+    name: 'Старый список с ККМ, оплачена', active: true,
+    modules: [...V1_MODULES, 'kkm'], paid_until: tsIn(30),
+  },
 };
 
 const GT_STAFF = {
@@ -5610,6 +5617,12 @@ const GT_STAFF = {
   },
   gt_acc_v1paid: {
     clinic_id: 'gt-v1paid', role: 'Главный бухгалтер', permissions: ROLE_ACCOUNTANT,
+  },
+  gt_rec_v1kkm: {
+    clinic_id: 'gt-v1kkm', role: 'Ресепшен', permissions: ROLE_RECEPTION,
+  },
+  gt_acc_v1kkm: {
+    clinic_id: 'gt-v1kkm', role: 'Главный бухгалтер', permissions: ROLE_ACCOUNTANT,
   },
 };
 
@@ -7879,18 +7892,61 @@ describe('Пределы правил: запись приёма и ККМ у к
       })));
   });
 
-  it('открытие фискальной смены пакетом с замком', async () => {
-    const db = ctx('gt_rec_v1paid');
+  // Фискальная смена — модуль «ККМ» (kkm). У старого списка без ключа
+  // «ККМ» выключена (modulesV2() её не добавляет); самый дорогой вариант
+  // пути — тот же документ с ключом «kkm» в старом списке: rawHave
+  // разбирает список и modules_v, а граф зависимостей — «Кассу».
+  const openKkmGt = (uid, clinic, id) => {
+    const db = ctx(uid);
     const b = writeBatch(db);
-    b.set(doc(db, 'kkm_shifts', 'a2-gt-kkm'), {
-      clinic_id: 'gt-v1paid', register_id: gtReg('gt-v1paid'), status: 'open',
-      opened_by: 'gt_rec_v1paid', opened_at: serverTimestamp(),
+    b.set(doc(db, 'kkm_shifts', id), {
+      clinic_id: clinic, register_id: gtReg(clinic), status: 'open',
+      opened_by: uid, opened_at: serverTimestamp(),
     });
-    b.set(doc(db, 'kkm_locks', gtReg('gt-v1paid')), {
-      clinic_id: 'gt-v1paid', open_kkm_shift_id: 'a2-gt-kkm',
-      updated_by: 'gt_rec_v1paid', updated_at: serverTimestamp(),
+    b.set(doc(db, 'kkm_locks', gtReg(clinic)), {
+      clinic_id: clinic, open_kkm_shift_id: id,
+      updated_by: uid, updated_at: serverTimestamp(),
     });
-    await assertSucceeds(b.commit());
+    return b.commit();
+  };
+
+  it('открытие фискальной смены пакетом с замком (старый список с «ККМ»)', async () => {
+    await assertSucceeds(openKkmGt('gt_rec_v1kkm', 'gt-v1kkm', 'a2-gt-kkm'));
+  });
+
+  it('у старого списка без ключа «kkm» фискальная смена закрыта', async () => {
+    // Зеркало — тест выше: тот же пакет у того же вида документа с ключом.
+    await assertFails(openKkmGt('gt_rec_v1paid', 'gt-v1paid', 'a2-gt-kkm-off'));
+  });
+
+  it('привязка чека ККМ к платежу и к возврату (старый список с «ККМ»)', async () => {
+    // Бухгалтер: payments.create у него нет — права проверяются второй
+    // веткой (kkm.manage), это самый длинный вариант fiscalAttachUpdate.
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      await setDoc(doc(db, 'payments', 'a2-gt-kkm-pay'), {
+        clinic_id: 'gt-v1kkm', patient_name: 'Петров', total: 350,
+        items: [{ service: 'ОАК', price: 350, qty: 1 }], method: 'cash',
+        status: 'paid', day: dayKey(), created_by: 'gt_rec_v1kkm',
+        ...gtInShift('gt-v1kkm'),
+      });
+      await setDoc(doc(db, 'payment_refunds', 'a2-gt-kkm-rf'), {
+        clinic_id: 'gt-v1kkm', payment_id: 'a2-gt-kkm-pay', amount: 100,
+        cash_amount: 100, card_amount: 0, transfer_amount: 0,
+        reason: 'частичный возврат', refund_day: dayKey(),
+        created_by: 'gt_rec_v1kkm', ...gtInShift('gt-v1kkm'),
+      });
+    });
+    await assertSucceeds(updateDoc(
+      doc(ctx('gt_acc_v1kkm'), 'payments', 'a2-gt-kkm-pay'), {
+        fiscal_number: 'ККМ-1', fiscal_attached_by: 'gt_acc_v1kkm',
+        fiscal_attached_at: serverTimestamp(),
+      }));
+    await assertSucceeds(updateDoc(
+      doc(ctx('gt_acc_v1kkm'), 'payment_refunds', 'a2-gt-kkm-rf'), {
+        fiscal_number: 'В-1', fiscal_attached_by: 'gt_acc_v1kkm',
+        fiscal_attached_at: serverTimestamp(),
+      }));
   });
 });
 
@@ -8378,5 +8434,232 @@ describe('Пределы правил: открытие смены и начис
       created_at: serverTimestamp(), register_id: gtReg('gt-v1paid'),
       override_reason: 'Касса закрыта, срочная покупка расходников',
     }));
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Модуль «ККМ» (kkm, K7). У клиники нет кассового аппарата — ККМ нигде: ни
+// фискальных смен, ни замка, ни номера чека у платежа и возврата. Раньше всё
+// это было частью «Кассы», и клиника без аппарата получала ККМ вместе с
+// кассой. Каждый отказ здесь — с зеркалом: тот же пакет у клиники с модулем
+// проходит, то есть отказ — из-за модуля, а не из-за фикстуры.
+//
+// Своя четвёрка клиник: чужие блоки файла не трогают их кассы и замки.
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Модуль «ККМ»: без аппарата ККМ закрыта, с аппаратом — как раньше', () => {
+  // Полный состав схемы 2 без «ККМ» — так выглядит клиника «Цадмир» в проде.
+  const KOFF = 'k7-nokkm';
+  // Тот же состав плюс «ККМ».
+  const KON = 'k7-kkm';
+  // «ККМ» выбрана, а «Касса» выключена: зависимость.
+  const KNOCASH = 'k7-kkm-nocash';
+  const K7_CLINICS = {
+    [KOFF]: { name: 'Без ККМ', modules_v: 2, modules: ALL_MODULES },
+    [KON]: { name: 'С ККМ', modules_v: 2, modules: [...ALL_MODULES, 'kkm'] },
+    [KNOCASH]: {
+      name: 'ККМ без кассы',
+      modules_v: 2,
+      modules: [...ALL_MODULES.filter((m) => m !== 'payments'), 'kkm'],
+    },
+  };
+  // Роли — ровно role_catalog.dart (ROLE_* выше).
+  const cashier = (c) => `k7_cash_${c}`;
+  const accountant = (c) => `k7_acc_${c}`;
+  const reg = (c) => `${c}__main`;
+  const reg2 = (c) => `${c}__k2`;
+  const sh = (c) => `${c}-sh`;
+  const inShift = (c) => ({ register_id: reg(c), shift_id: sh(c) });
+
+  const pay = (c, over = {}) => ({
+    clinic_id: c, patient_name: 'Иванов',
+    items: [{ service: 'ОАК', price: 350, qty: 1 }], total: 350,
+    method: 'cash', cash_amount: 350, card_amount: 0, transfer_amount: 0,
+    status: 'paid', day: dayKey(), created_by: cashier(c),
+    created_at: new Date(), ...inShift(c), ...over,
+  });
+  const lock = (uid, c, sid) => ({
+    clinic_id: c, open_kkm_shift_id: sid,
+    updated_by: uid, updated_at: serverTimestamp(),
+  });
+  // Открытие — пакетом с замком основной кассы (её замок свободен).
+  const openKkm = (uid, c, id) => {
+    const db = ctx(uid);
+    const b = writeBatch(db);
+    b.set(doc(db, 'kkm_shifts', id), {
+      clinic_id: c, register_id: reg(c), status: 'open',
+      opened_by: uid, opened_at: serverTimestamp(),
+    });
+    b.set(doc(db, 'kkm_locks', reg(c)), lock(uid, c, id));
+    return b.commit();
+  };
+  // Закрытие смены второй кассы с освобождением её замка.
+  const closeKkm = (uid, c) => {
+    const db = ctx(uid);
+    const b = writeBatch(db);
+    b.update(doc(db, 'kkm_shifts', `${c}-k2-open`), {
+      status: 'closed', closed_by: uid, closed_at: serverTimestamp(),
+      z_number: 'Z-1', z_totals: { cash: 350, card: 0, refunds: 0 },
+    });
+    b.set(doc(db, 'kkm_locks', reg2(c)), lock(uid, c, null));
+    return b.commit();
+  };
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (ctx0) => {
+      const db = ctx0.firestore();
+      for (const [c, data] of Object.entries(K7_CLINICS)) {
+        await setDoc(doc(db, 'clinics', c), data);
+        await setDoc(doc(db, 'staff', cashier(c)), {
+          clinic_id: c, role: 'Кассир', permissions: ROLE_CASHIER,
+        });
+        await setDoc(doc(db, 'staff', accountant(c)), {
+          clinic_id: c, role: 'Главный бухгалтер', permissions: ROLE_ACCOUNTANT,
+        });
+        await setDoc(doc(db, 'cash_shifts', sh(c)), {
+          clinic_id: c, register_id: reg(c), day: dayKey(), opening_amount: 0,
+          status: 'open', opened_by: cashier(c),
+        });
+        await setDoc(doc(db, 'cash_registers', reg(c)), {
+          clinic_id: c, name: 'Основная касса', open_shift_id: sh(c),
+          last_counted: null, last_closed_shift_id: null,
+        });
+        // Вторая касса с открытой фискальной сменой под замком — для
+        // чтения и закрытия; замок основной кассы свободен — для открытия.
+        await setDoc(doc(db, 'cash_registers', reg2(c)), {
+          clinic_id: c, name: 'Касса 2', open_shift_id: null,
+        });
+        await setDoc(doc(db, 'kkm_shifts', `${c}-k2-open`), {
+          clinic_id: c, register_id: reg2(c), status: 'open',
+          opened_by: cashier(c), opened_at: new Date(Date.now() - 3600e3),
+        });
+        await setDoc(doc(db, 'kkm_locks', reg2(c)), {
+          clinic_id: c, open_kkm_shift_id: `${c}-k2-open`,
+          updated_by: cashier(c), updated_at: new Date(Date.now() - 3600e3),
+        });
+        // Платежи и возврат без номера чека; возвращённый — для чека
+        // возврата; ещё один — для обычного возврата без ККМ.
+        await setDoc(doc(db, 'payments', `${c}-pay`), pay(c));
+        await setDoc(doc(db, 'payments', `${c}-pay-back`), pay(c, {
+          status: 'refunded', refunded_amount: 350, refund_day: dayKey(),
+        }));
+        await setDoc(doc(db, 'payments', `${c}-pay-refund`), pay(c));
+        await setDoc(doc(db, 'payment_refunds', `${c}-rf`), {
+          clinic_id: c, payment_id: `${c}-pay-back`, amount: 350,
+          cash_amount: 350, card_amount: 0, transfer_amount: 0,
+          reason: 'ошибочно проведён', refund_day: dayKey(),
+          created_by: cashier(c), ...inShift(c),
+        });
+        // Смена отдельной кассы — для закрытия со снимком.
+        await setDoc(doc(db, 'cash_shifts', `${c}-close`), {
+          clinic_id: c, register_id: `${c}__close`, day: dayKey(),
+          opening_amount: 500, status: 'open', opened_by: cashier(c),
+        });
+        await setDoc(doc(db, 'cash_registers', `${c}__close`), {
+          clinic_id: c, name: 'Касса закрытия', open_shift_id: `${c}-close`,
+          last_counted: 500, last_closed_shift_id: 'x',
+        });
+      }
+    });
+  });
+
+  it('фискальную смену не открыть без модуля; с модулем — открывается', async () => {
+    await assertFails(openKkm(cashier(KOFF), KOFF, 'k7-open-off'));
+    await assertSucceeds(openKkm(cashier(KON), KON, 'k7-open-on'));
+  });
+
+  it('фискальные смены и замок не читаются без модуля', async () => {
+    await assertFails(getDoc(doc(ctx(cashier(KOFF)), 'kkm_shifts', `${KOFF}-k2-open`)));
+    await assertFails(getDoc(doc(ctx(accountant(KOFF)), 'kkm_locks', reg2(KOFF))));
+    await assertFails(getDocs(query(collection(ctx(cashier(KOFF)), 'kkm_shifts'),
+      where('clinic_id', '==', KOFF))));
+    // Несуществующий замок своей кассы — «нет» с модулем, отказ без него.
+    await assertFails(getDoc(doc(ctx(cashier(KOFF)), 'kkm_locks', `${KOFF}__none`)));
+    await assertSucceeds(getDoc(doc(ctx(cashier(KON)), 'kkm_shifts', `${KON}-k2-open`)));
+    await assertSucceeds(getDoc(doc(ctx(accountant(KON)), 'kkm_locks', reg2(KON))));
+    await assertSucceeds(getDocs(query(collection(ctx(cashier(KON)), 'kkm_shifts'),
+      where('clinic_id', '==', KON))));
+    const none = await assertSucceeds(
+      getDoc(doc(ctx(cashier(KON)), 'kkm_locks', `${KON}__none`)));
+    assert.equal(none.exists(), false);
+  });
+
+  it('фискальную смену не закрыть без модуля; с модулем — закрывается', async () => {
+    await assertFails(closeKkm(cashier(KOFF), KOFF));
+    await assertSucceeds(closeKkm(cashier(KON), KON));
+  });
+
+  it('номер чека ККМ к платежу — только с модулем', async () => {
+    const attach = (c, uid) => updateDoc(doc(ctx(uid), 'payments', `${c}-pay`), {
+      fiscal_number: 'ККМ-7', fiscal_attached_by: uid,
+      fiscal_attached_at: serverTimestamp(),
+    });
+    // И кассир, и ведущий ККМ (бухгалтер без права кассы).
+    await assertFails(attach(KOFF, cashier(KOFF)));
+    await assertFails(attach(KOFF, accountant(KOFF)));
+    await assertSucceeds(attach(KON, accountant(KON)));
+  });
+
+  it('номер чека возврата у платежа — только с модулем', async () => {
+    const attach = (c) => updateDoc(doc(ctx(cashier(c)), 'payments', `${c}-pay-back`), {
+      fiscal_refund_number: 'ККМ-В-7', fiscal_attached_by: cashier(c),
+    });
+    await assertFails(attach(KOFF));
+    await assertSucceeds(attach(KON));
+  });
+
+  it('номер чека к документу возврата — только с модулем', async () => {
+    const attach = (c) => updateDoc(doc(ctx(accountant(c)), 'payment_refunds', `${c}-rf`), {
+      fiscal_number: 'В-7', fiscal_attached_by: accountant(c),
+      fiscal_attached_at: serverTimestamp(),
+    });
+    await assertFails(attach(KOFF));
+    await assertSucceeds(attach(KON));
+  });
+
+  it('«ККМ» без «Кассы» не работает (зависимость модулей)', async () => {
+    // Зеркало — KON: тот же пакет, тот же состав, но с «Кассой».
+    await assertFails(openKkm(cashier(KNOCASH), KNOCASH, 'k7-open-nocash'));
+    await assertFails(getDoc(doc(ctx(cashier(KNOCASH)), 'kkm_shifts', `${KNOCASH}-k2-open`)));
+  });
+
+  it('без модуля касса работает: оплата, возврат, закрытие смены', async () => {
+    // Оплата без номера чека — главное, ради чего модуль выключают.
+    await assertSucceeds(setDoc(doc(ctx(cashier(KOFF)), 'payments', 'k7-new-pay'), {
+      ...pay(KOFF), created_at: serverTimestamp(),
+    }));
+    // Возврат новой схемы (документ + правка платежа) — модуль «ККМ» на
+    // этом пути не проверяется вовсе.
+    const refundId = 'k7-refund-off';
+    await assertSucceeds(refundBatch(cashier(KOFF), `${KOFF}-pay-refund`, refundId, {
+      clinic_id: KOFF, payment_id: `${KOFF}-pay-refund`, amount: 100,
+      cash_amount: 100, card_amount: 0, transfer_amount: 0,
+      reason: 'часть услуги не оказана', refund_day: dayKey(),
+      created_by: cashier(KOFF), created_at: serverTimestamp(), ...inShift(KOFF),
+    }, {
+      refunded_amount: 100, last_refund_id: refundId,
+      refunded_by: cashier(KOFF), refunded_at: serverTimestamp(),
+    }));
+  });
+
+  it('снимок смены без ключа fiscal принимается — и с ним тоже', async () => {
+    // Клиника без «ККМ» пишет снимок без «чеков без номера» («не
+    // применяется», а не 0); с модулем — с ними, как раньше.
+    const close = (c, withFiscal) => {
+      const nums = { opening: 500, counted: 500, expected: 500 };
+      const { fiscal, ...noFiscal } = shiftReport(nums);
+      assert.ok(fiscal);
+      const db = ctx(cashier(c));
+      const b = writeBatch(db);
+      b.update(doc(db, 'cash_shifts', `${c}-close`), closeShiftPatch(cashier(c), nums, {
+        report: withFiscal ? shiftReport(nums) : noFiscal,
+      }));
+      b.update(doc(db, 'cash_registers', `${c}__close`), {
+        open_shift_id: null, last_counted: 500, last_closed_shift_id: `${c}-close`,
+        updated_by: cashier(c), updated_at: serverTimestamp(),
+      });
+      return b.commit();
+    };
+    await assertSucceeds(close(KOFF, false));
+    await assertSucceeds(close(KON, true));
   });
 });

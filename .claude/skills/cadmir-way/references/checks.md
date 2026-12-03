@@ -227,8 +227,14 @@ MIGRATION_ACK=finance-2026-12 bash tool/deploy.sh   # без терминала 
    build web --release --dart-define=BUILD_ID=…`. `BUILD_ID` =
    `<коммит>[-dirty]-<время UTC ГГГГММДДччммсс>`. ПОСЛЕ сборки —
    `build/web/build_id.txt` (после — чтобы его не было в списке service
-   worker'а) и `build/web/_headers` для Netlify (файл версии — `no-store`).
-   Нет `BUILD_ID` в `main.dart.js` — код 1, ничего не выкачено.
+   worker'а) и `build/web/_headers` для Netlify: это `web/_headers`
+   (установщик `/desktop/*` — `attachment`, `no-cache`) ПЛЮС правило файла
+   версии (`no-store`) — одной записью; простой `cat >` затёр бы правила,
+   которые сборка уже скопировала из `web/`. Нет `BUILD_ID` в
+   `main.dart.js` — код 1. Нет `build/web/desktop/cadmir-install.cmd` —
+   «ОСТАНОВКА», код 1; иначе файл приводится к CRLF (cmd.exe с одними LF
+   выполняет куски base64 как команды). В обоих случаях ничего не
+   выкачено.
 2. **Индексы** → ждёт, пока ВСЕ станут READY (до `WAIT_SECONDS`, 900 с).
    Не дождался — код 1, правила и приложение не выкатываются.
 3. **Правила Firestore**, затем Storage (Storage на проекте может быть не
@@ -261,7 +267,9 @@ MIGRATION_ACK=finance-2026-12 bash tool/deploy.sh   # без терминала 
 build/web`, `rewrites` всего на `/index.html` (go_router живёт на клиенте —
 без этого F5 на `/payments` даёт 404), `**` — `no-cache`; `index.html`,
 `flutter_service_worker.js`, `build_id.txt` — `no-cache, no-store,
-must-revalidate`; `_headers` в `ignore`. **Годового immutable-кэша нет и не
+must-revalidate`; `/desktop/**` (установщик ярлыка) — `no-cache` и
+`Content-Disposition: attachment`, правило стоит ПОСЛЕ `**`; `_headers` в
+`ignore`. **Годового immutable-кэша нет и не
 должно быть**: у файлов Flutter нет хеша в имени (`main.dart.js`,
 `flutter_bootstrap.js`, шрифт иконок `MaterialIcons-Regular.otf` — урезанный
 набор с одним именем в каждой сборке). До 03.12.2026 правило

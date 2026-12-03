@@ -144,6 +144,7 @@ class _FinanceShiftsTabState extends ConsumerState<FinanceShiftsTab>
 
         Widget card(ShiftLine l) => ShiftLineCard(
           line: l,
+          kkm: v.kkm,
           now: now,
           onOpen: (l.shift == null || multi || !canOpenCard)
               ? null

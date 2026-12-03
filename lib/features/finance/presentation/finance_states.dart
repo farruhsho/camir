@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/auth/module_access.dart';
 import '../../../core/theme/app_colors.dart';
 import 'finance_colors.dart';
 import '../../../core/utils/error_messages.dart';
@@ -441,9 +442,16 @@ class FinanceView {
     required this.current,
     required this.load,
     required this.previous,
+    this.kkm = true,
   });
 
   final PeriodSelection period;
+
+  /// У клиники сессии есть модуль «ККМ» (`kkmEnabledProvider`). Без него
+  /// вкладки не показывают ничего о чеках ККМ: ни пометок «без чека ККМ» у
+  /// смен, ни колонки «Без чека ККМ» в отчёте «Смены». У владельца в режиме
+  /// «все клиники» — тоже по клинике сессии.
+  final bool kkm;
   final FinanceLedger current;
   final FinanceLoad load;
 
@@ -482,6 +490,7 @@ class FinanceLedgerScope extends ConsumerWidget {
     final ledger = ref.watch(currentLedgerProvider);
     final load = ref.watch(currentFinanceLoadProvider);
     final previous = ref.watch(previousLedgerProvider);
+    final kkm = ref.watch(kkmEnabledProvider);
     void retry() => refreshFinance(read: ref.read, invalidate: ref.invalidate);
 
     final error = ledger.error ?? load.error;
@@ -510,7 +519,13 @@ class FinanceLedgerScope extends ConsumerWidget {
     }
     return builder(
       context,
-      FinanceView(period: period, current: l, load: ld, previous: previous),
+      FinanceView(
+        period: period,
+        current: l,
+        load: ld,
+        previous: previous,
+        kkm: kkm,
+      ),
     );
   }
 }

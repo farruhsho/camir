@@ -303,6 +303,70 @@ void main() {
       ),
       isNotEmpty,
     );
+    // 13) Фискальная смена снова под «Кассой»: ККМ получила бы клиника без
+    //     кассового аппарата.
+    expect(
+      moduleGateProblems(
+        spoil(
+          "&& kkmRegisterOk(request.resource.data.register_id,\n"
+              "                         request.resource.data.clinic_id)\n"
+              "        && hasPerm('kkm.manage') && moduleOn('kkm')",
+          "&& kkmRegisterOk(request.resource.data.register_id,\n"
+              "                         request.resource.data.clinic_id)\n"
+              "        && hasPerm('kkm.manage') && moduleOn('payments')",
+        ),
+      ),
+      isNotEmpty,
+    );
+    // 14) Привязка чека ККМ к платежу без модуля «ККМ».
+    expect(
+      moduleGateProblems(
+        spoil(
+          "|| hasPerm('kkm.manage'))\n        && moduleOn('kkm')\n",
+          "|| hasPerm('kkm.manage'))\n",
+        ),
+      ),
+      isNotEmpty,
+    );
+    // 15) Привязка чека ККМ к возврату без модуля «ККМ».
+    expect(
+      moduleGateProblems(
+        spoil(
+          "&& moduleOn('payments') && moduleOn('kkm')\n        && sameClinic();",
+          "&& moduleOn('payments')\n        && sameClinic();",
+        ),
+      ),
+      isNotEmpty,
+    );
+    // 16) «ККМ» работает без «Кассы»: клауза зависимости потеряна.
+    expect(
+      moduleDepsProblems(
+        spoil("\n          && (m != 'kkm' || rawHave(d, 'payments'))", ''),
+      ),
+      isNotEmpty,
+    );
+    // 17) Модуль без клаузы («Финансы») правила начали проверять — клауза
+    //     «Финансы → Касса» теперь обязательна.
+    expect(
+      moduleDepsProblems(
+        spoil(
+          "allow read: if hasPerm('payments.read') && moduleOn('debts')",
+          "allow read: if hasPerm('payments.read') && moduleOn('debts')\n"
+              "        && moduleOn('finance')",
+        ),
+      ),
+      isNotEmpty,
+    );
+  });
+
+  test('«ККМ» — модуль своих коллекций и требует «Кассу»', () {
+    // Сторож выше сверяет правила с каталогом; здесь — что каталог и
+    // список сторожа говорят про ККМ то, что решено (docs/finance/PLAN.md,
+    // раздел ККМ): коллекции ККМ — модуль «ККМ», и он без «Кассы» не живёт.
+    expect(_gatedAll['kkm_shifts'], kModKkm);
+    expect(_gatedAll['kkm_locks'], kModKkm);
+    expect(moduleInfo(kModKkm)?.requires, <String>{kModPayments});
+    expect(rules, contains("(m != 'kkm' || rawHave(d, 'payments'))"));
   });
 }
 
@@ -452,6 +516,32 @@ List<String> moduleDepsProblems(String rulesText) {
     }
   }
 
+  // Клауза обязательна у каждого модуля, который правила ПРОВЕРЯЮТ
+  // (moduleOn / clinicHasModule), и у каждого, у кого она уже есть (тогда —
+  // ровно по каталогу). Модуль, которого правила не проверяют нигде
+  // («Финансы» — экран без своих коллекций), клаузы может не иметь: она бы
+  // не вычислялась никогда, а ключ в быстром списке стоит выражение на
+  // каждом пути с moduleOn, в том числе на оплате приёма. Первый, кто
+  // закроет модулем «Финансов» коллекцию, сделает его проверяемым — и
+  // сторож потребует клаузу.
+  final checked = <String>{
+    for (final m in RegExp(r"moduleOn\('([a-z_]+)'\)").allMatches(text))
+      m.group(1)!,
+    for (final m in RegExp(
+      r"clinicHasModule\(myClinic\(\),\s*'([a-z_]+)'\)",
+    ).allMatches(text))
+      m.group(1)!,
+  };
+  if (!checked.contains(kModPayments) || checked.length < 10) {
+    problems.add(
+      'Разобрано всего ${checked.length} проверяемых модулей — сломан разбор '
+      'moduleOn/clinicHasModule',
+    );
+  }
+  final relevant = <String>{...checked, ...ruleAll.keys, ...ruleAny.keys};
+  wantAll.removeWhere((k, _) => !relevant.contains(k));
+  wantAny.removeWhere((k, _) => !relevant.contains(k));
+
   String show(Map<String, Set<String>> m) => (m.keys.toList()..sort())
       .map((k) => '$k→${(m[k]!.toList()..sort()).join('+')}')
       .join(', ');
@@ -493,17 +583,19 @@ const Map<String, String> _gatedAll = <String, String>{
   'cash_withdrawals': kModPayments,
   'cash_expenses': kModPayments,
   // Касса и финансы (docs/finance/PLAN.md §2): замок смены, возвраты,
-  // внесения и корректировки, фискальные смены ККМ — всё это операции
-  // «Кассы». Модуль «Финансы и аналитика» (kModFinance) своих коллекций не
-  // имеет: это экран поверх этих данных, и закрывать их им значило бы
-  // отнять кассу у клиники, купившей кассу без аналитики.
+  // внесения и корректировки — всё это операции «Кассы». Модуль «Финансы и
+  // аналитика» (kModFinance) своих коллекций не имеет: это экран поверх
+  // этих данных, и закрывать их им значило бы отнять кассу у клиники,
+  // купившей кассу без аналитики.
   'cash_registers': kModPayments,
   'payment_refunds': kModPayments,
   'cash_adjustments': kModPayments,
-  'kkm_shifts': kModPayments,
-  // Замок фискальной смены (одна открытая на кассу) — часть ККМ, то есть
-  // «Кассы»: пишется только пакетом с открытием и закрытием kkm_shifts.
-  'kkm_locks': kModPayments,
+  // Фискальные смены и их замок — модуль «ККМ», а не «Касса»: кассового
+  // аппарата нет у каждой клиники. Раньше они стояли под «Кассой», и ККМ
+  // получала любая клиника с кассой. «Кассу» «ККМ» требует сама
+  // (moduleDepsOk), второй moduleOn для этого не нужен.
+  'kkm_shifts': kModKkm,
+  'kkm_locks': kModKkm,
   'invoices': kModDebts,
   'payroll_runs': kModPayroll,
   'encounters': kModEncounters,
@@ -552,6 +644,17 @@ const Set<String> _core = <String>{
 const Map<String, String> _alsoSomewhere = <String, String>{
   // Вызов в кабинет — правка приёма под модулем «Кабинеты».
   'visits': kModCabinets,
+};
+
+/// Модуль, который обязан стоять на верхнем уровне КАЖДОГО `allow update`
+/// коллекции (функция другого модуля — единственная правка документа).
+///
+/// Возврат неизменен, его единственная правка — привязка номера чека ККМ
+/// возврата: без модуля «ККМ» её быть не должно. Привязка чека к ПЛАТЕЖУ
+/// живёт в общем allow update платежа вместе с возвратом — её модуль
+/// проверяется внутри fiscalAttachUpdate() (см. [moduleGateProblems]).
+const Map<String, String> _gatedUpdateToo = <String, String>{
+  'payment_refunds': kModKkm,
 };
 
 const Set<String> _readOps = <String>{'read', 'get', 'list'};
@@ -636,6 +739,27 @@ List<String> moduleGateProblems(String rulesText) {
         )) {
       problems.add('$name: ни один allow не требует moduleOn(\'$extra\')');
     }
+    final onUpdate = _gatedUpdateToo[name];
+    if (onUpdate != null) {
+      final updates = allows.where(
+        (a) =>
+            a.condition.trim() != 'false' &&
+            a.ops.any((o) => o == 'update' || o == 'write'),
+      );
+      if (updates.isEmpty) {
+        problems.add('$name: нет allow update, а сторож ждёт его');
+      }
+      for (final a in updates) {
+        if (!_topLevelConjuncts(
+          a.condition,
+        ).contains("moduleOn('$onUpdate')")) {
+          problems.add(
+            '$name: allow update без «&& moduleOn(\'$onUpdate\')» на '
+            'верхнем уровне условия',
+          );
+        }
+      }
+    }
   }
   if (allowCount < 80) {
     problems.add(
@@ -660,6 +784,37 @@ List<String> moduleGateProblems(String rulesText) {
         !_topLevelConjuncts(ret).contains("moduleOn('$kModPayroll')")) {
       problems.add('payrollPayout(): нет «&& moduleOn(\'$kModPayroll\')»');
     }
+  }
+
+  // Привязка номера чека ККМ к платежу (ветка allow update платежа) —
+  // функция модуля «ККМ»: проверяется внутри fiscalAttachUpdate(), а не в
+  // общем операторе, где рядом идёт возврат (refundUpdate) — один из самых
+  // тяжёлых путей правил по пределу в 1000 выражений.
+  final fiscal = RegExp(
+    r'function fiscalAttachUpdate\(\)\s*\{(.*?)\n    \}',
+    dotAll: true,
+  ).firstMatch(text);
+  if (fiscal == null) {
+    problems.add('function fiscalAttachUpdate() не найдена');
+  } else {
+    final ret = RegExp(
+      r'return(.*?);',
+      dotAll: true,
+    ).firstMatch(fiscal.group(1)!)?.group(1);
+    if (ret == null ||
+        !_topLevelConjuncts(ret).contains("moduleOn('$kModKkm')")) {
+      problems.add('fiscalAttachUpdate(): нет «&& moduleOn(\'$kModKkm\')»');
+    }
+  }
+  final payments = blocks['payments'];
+  if (payments != null &&
+      !_allows(
+        payments,
+      ).any((a) => a.condition.contains('fiscalAttachUpdate()'))) {
+    problems.add(
+      'payments: привязка чека ККМ ушла из fiscalAttachUpdate() — проверьте, '
+      'что новая ветка закрыта moduleOn(\'$kModKkm\'), и обновите сторож',
+    );
   }
   return problems;
 }

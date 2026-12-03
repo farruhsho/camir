@@ -261,12 +261,18 @@ String differenceLabel(num diff) {
       : 'Недостача ${cashMoney(diff.abs())}';
 }
 
-/// Пояснение о чеках без номера ККМ. `null` — пропусков нет.
+/// Пояснение о чеках без номера ККМ. `null` — пропусков нет ИЛИ ККМ не
+/// применяется ([count] = `null`: у клиники нет модуля «ККМ»).
 ///
 /// Закрытию НЕ мешает: смена кассы больше не зависит от ККМ, пропуски
 /// уходят в снимок (`report.fiscal`) и в реестр ККМ, где их и закрывают.
-String? fiscalGapNote(int count) {
-  if (count <= 0) return null;
+///
+/// Без модуля «ККМ» отчёт смены приходит с `fiscalGapCount` = `null`, и
+/// здесь молчание: раньше клиника без кассового аппарата при каждом
+/// закрытии смены читала «N чеков без номера ККМ…» про аппарат, которого у
+/// неё нет.
+String? fiscalGapNote(int? count) {
+  if (count == null || count <= 0) return null;
   return '$count ${ruPlural(count, 'чек', 'чека', 'чеков')} без номера ККМ — '
       'смену можно закрыть, ${count == 1 ? 'он попадёт' : 'они попадут'} в '
       'реестр ККМ.';
@@ -572,13 +578,17 @@ List<CashReportRow> shiftReportRows(ShiftReport r, {bool hasShift = true}) {
     const CashReportRow(label: 'Долги', kind: CashReportRowKind.section),
     item('Выдано в долг (счета)', r.debtIssued),
     item('Получено в погашение долгов', r.debtCollected),
-    const CashReportRow(label: 'ККМ', kind: CashReportRowKind.section),
-    CashReportRow(
-      label: 'Чеков без номера ККМ',
-      text: r.fiscalGapCount == 0
-          ? 'нет'
-          : '${r.fiscalGapCount} — попадут в реестр ККМ',
-    ),
+    // Раздел ККМ — только у клиники с модулем «ККМ». Без него
+    // `fiscalGapCount` = `null` («не применяется»), и строки «Чеков без
+    // номера ККМ — нет» на экране, в PDF и Excel быть не должно: это не
+    // «ноль чеков», а аппарата нет вовсе.
+    if (r.fiscalGapCount case final gaps?) ...[
+      const CashReportRow(label: 'ККМ', kind: CashReportRowKind.section),
+      CashReportRow(
+        label: 'Чеков без номера ККМ',
+        text: gaps == 0 ? 'нет' : '$gaps — попадут в реестр ККМ',
+      ),
+    ],
   ];
 }
 

@@ -130,12 +130,151 @@ void main() {
       expect(kAllModules.length, kAllModules.toSet().length);
     });
 
-    test('модули после версии 2 — во всех шаблонах профилей', () {
+    test('модули после версии 2 — в шаблонах профилей, кроме «ККМ»', () {
       // Новая клиника получает «Финансы» сразу; у действующих их включает
-      // владелец.
+      // владелец. «ККМ» — ни в одном шаблоне: кассовый аппарат есть не у
+      // каждой клиники, и модуль включают той, у которой он есть.
       for (final t in kClinicTypes) {
-        expect(t.modules, containsAll(_modulesAfterV2), reason: t.key);
+        expect(
+          t.modules,
+          containsAll(_modulesAfterV2.difference(_modulesOffByDefault)),
+          reason: t.key,
+        );
+        expect(
+          t.modules.intersection(_modulesOffByDefault),
+          isEmpty,
+          reason: t.key,
+        );
       }
+    });
+  });
+
+  group('«ККМ» (модуль после версии 2, по умолчанию выключен)', () {
+    // Все ключи каталога, кроме «ККМ», — так выглядит «Цадмир» в проде:
+    // modules_v 2 и список без 'kkm'.
+    final withoutKkm = <String>[
+      for (final k in kAllModules)
+        if (k != kModKkm) k,
+    ];
+
+    test('в каталоге: «Регистратура и деньги», рядом с «Кассой», требует '
+        '«Кассу»', () {
+      final info = moduleInfo(kModKkm);
+      expect(info, isNotNull);
+      expect(kModKkm, 'kkm');
+      expect(info!.label, 'ККМ');
+      expect(info.group, kGroupFront);
+      expect(info.requires, <String>{kModPayments});
+      expect(info.requiresAny, isEmpty);
+      expect(info.isCore, isFalse);
+      expect(kModuleLabels[kModKkm], 'ККМ');
+      expect(
+        kAllModules.indexOf(kModKkm),
+        kAllModules.indexOf(kModPayments) + 1,
+      );
+      // «Касса» о ККМ больше не говорит — это теперь отдельная галочка.
+      expect(moduleInfo(kModPayments)!.hint, isNot(contains('ККМ')));
+    });
+
+    test('НЕ входит в модули версии 2 — у действующих клиник выключен', () {
+      expect(kModulesAddedInV2, isNot(contains(kModKkm)));
+      expect(kModulesSchemaVersion, 2);
+    });
+
+    test('modules_v 2 без ключа — выключен (прод: миграция не нужна)', () {
+      final c = Clinic.fromMap(<String, dynamic>{
+        'id': 'default',
+        'type': 'hepatology',
+        'modules': withoutKkm,
+        'modules_v': 2,
+      });
+      expect(c.has(kModPayments), isTrue);
+      expect(c.has(kModKkm), isFalse);
+      expect(c.storedModules, isNot(contains(kModKkm)));
+    });
+
+    test('старый список без modules_v — выключен', () {
+      final c = Clinic.fromMap(<String, dynamic>{
+        'id': 'old',
+        'modules': <String>[kModReception, kModPatients, kModPayments],
+      });
+      expect(c.has(kModPayments), isTrue);
+      expect(c.has(kModKkm), isFalse);
+      // Владелец включил «ККМ» в старом списке — работает.
+      final on = Clinic.fromMap(<String, dynamic>{
+        'id': 'old',
+        'modules': <String>[kModReception, kModPayments, kModKkm],
+      });
+      expect(on.has(kModKkm), isTrue);
+    });
+
+    test('включает владелец: с ключом и «Кассой» — включён', () {
+      final c = Clinic.fromMap(<String, dynamic>{
+        'id': 'c1',
+        'modules': <String>[...withoutKkm, kModKkm],
+        'modules_v': 2,
+      });
+      expect(c.has(kModKkm), isTrue);
+    });
+
+    test('без «Кассы» не работает, но выбор владельца сохранён', () {
+      final c = Clinic.fromMap(<String, dynamic>{
+        'id': 'c1',
+        'modules': <String>[kModReception, kModKkm],
+        'modules_v': 2,
+      });
+      expect(c.storedModules, contains(kModKkm));
+      expect(c.has(kModKkm), isFalse);
+      expect(effectiveModules({kModKkm}), {kModPatients});
+      expect(effectiveModules({kModPayments, kModKkm}), {
+        kModPatients,
+        kModPayments,
+        kModKkm,
+      });
+    });
+
+    test('документ без списка модулей — шаблон профиля, «ККМ» выключена', () {
+      // Правила у такого документа пропускают «все модули» (modules ==
+      // null); клиент строже — расхождение в безопасную сторону, оно
+      // исчезает с первым сохранением состава модулей (см. kModKkm).
+      final legacy = Clinic.fromMap(<String, dynamic>{'id': 'default'});
+      expect(legacy.has(kModKkm), isFalse);
+      expect(legacy.has(kModFinance), isTrue);
+    });
+
+    test('kkmEnabledProvider — модуль «ККМ» клиники сессии', () async {
+      ClinicScope.current = 'c1';
+      addTearDown(ClinicScope.clear);
+      Future<bool> kkmFor(Clinic clinic) async {
+        final container = ProviderContainer(
+          overrides: [
+            currentClinicProvider.overrideWith((ref) => Stream.value(clinic)),
+          ],
+        );
+        addTearDown(container.dispose);
+        final sub = container.listen(kkmEnabledProvider, (_, _) {});
+        addTearDown(sub.close);
+        await container.read(currentClinicProvider.future);
+        return container.read(kkmEnabledProvider);
+      }
+
+      Clinic clinicWith(Set<String> modules) => Clinic(
+        id: 'c1',
+        name: 'Клиника',
+        type: 'hepatology',
+        subtitle: '',
+        modules: effectiveModules(modules),
+      );
+      expect(
+        await kkmFor(clinicWith(kAllModules.toSet().difference({kModKkm}))),
+        isFalse,
+      );
+      expect(await kkmFor(clinicWith(kAllModules.toSet())), isTrue);
+      // «ККМ» без «Кассы» — выключена.
+      expect(
+        await kkmFor(clinicWith(<String>{kModReception, kModKkm})),
+        isFalse,
+      );
     });
   });
 
@@ -943,8 +1082,13 @@ void main() {
 }
 
 /// Модули, появившиеся после версии 2 схемы: у действующих клиник выключены
-/// (в [kModulesAddedInV2] их нет), новые клиники получают их из шаблона.
-const Set<String> _modulesAfterV2 = <String>{kModFinance};
+/// (в [kModulesAddedInV2] их нет), новые клиники получают их из шаблона —
+/// кроме [_modulesOffByDefault].
+const Set<String> _modulesAfterV2 = <String>{kModFinance, kModKkm};
+
+/// Модули, которых нет ни в одном шаблоне профиля: включает только
+/// владелец платформы. «ККМ» — кассового аппарата нет у каждой клиники.
+const Set<String> _modulesOffByDefault = <String>{kModKkm};
 
 /// Момент «г.м.д ч:мин по Бишкеку» — в UTC, чтобы пояс машины, где идут
 /// тесты, ни на что не влиял.

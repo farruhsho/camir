@@ -114,6 +114,10 @@ class StaffTile extends ConsumerWidget {
     final payrollOn =
         ref.watch(moduleOnProvider(kModPayroll)) ||
         staff.clinicId != ClinicScope.current;
+    final hidden = hiddenStaffPermissions(
+      staff,
+      kkmOn: ref.watch(kkmEnabledProvider),
+    );
     final viewerIsPlatform =
         ref.watch(authControllerProvider).user?.isPlatformAdmin ?? false;
     final showActions = staffActionsAllowed(
@@ -130,6 +134,7 @@ class StaffTile extends ConsumerWidget {
           staff,
           isSelf: isSelf,
           clinicLabel: clinicLabel,
+          hiddenPermissions: hidden,
         ),
         child: Row(
           children: [
@@ -413,6 +418,24 @@ Future<void> changeStaffRole(
   }
 }
 
+/// Права модулей, выключенных у клиники сотрудника: на экране их не
+/// показываем, но и не стираем.
+///
+/// ЗАЧЕМ. У клиники без кассового аппарата (модуль «ККМ» выключен) программа
+/// не должна упоминать ККМ нигде, а право «ККМ: фискальные смены и
+/// Z-отчёты» шаблоны ролей дают кассиру, регистратору, администратору,
+/// директору и бухгалтеру — оно стояло в «Правах» почти у всех. Право в
+/// документе сотрудника остаётся: включит владелец платформы модуль — оно
+/// снова на месте, без переназначения.
+///
+/// Модули известны только у АКТИВНОЙ клиники (как у ставки процента выше):
+/// сотрудник другой клиники в смешанном списке владельца платформы — без
+/// скрытия.
+Set<String> hiddenStaffPermissions(StaffMember s, {required bool kkmOn}) {
+  if (s.clinicId != ClinicScope.current) return const <String>{};
+  return <String>{if (!kkmOn) 'kkm.manage'};
+}
+
 /// «Права» — тонкая настройка гранулярных прав поверх роли. Смена роли позже
 /// перезапишет их шаблоном роли (сообщаем это в диалоге).
 Future<void> editStaffPermissions(
@@ -420,9 +443,10 @@ Future<void> editStaffPermissions(
   WidgetRef ref,
   StaffMember s,
 ) async {
+  final hidden = hiddenStaffPermissions(s, kkmOn: ref.read(kkmEnabledProvider));
   final saved = await showDialog<List<String>>(
     context: context,
-    builder: (_) => _PermissionEditorDialog(staff: s),
+    builder: (_) => _PermissionEditorDialog(staff: s, hidden: hidden),
   );
   if (saved == null) return; // отмена
   try {
@@ -485,6 +509,7 @@ void showStaffDetail(
   StaffMember s, {
   required bool isSelf,
   String? clinicLabel,
+  Set<String> hiddenPermissions = const <String>{},
 }) {
   showDetailSheet(
     context,
@@ -502,7 +527,7 @@ void showStaffDetail(
           'Да — профиль меняет только владелец платформы',
         ),
       DetailRow('Доступ', s.disabled ? 'Отключён' : 'Активен'),
-      DetailRow('Права', _permissionsSummary(s)),
+      DetailRow('Права', _permissionsSummary(s, hidden: hiddenPermissions)),
       if (isSelf) DetailRow('Это вы', 'Да'),
       DetailRow.section('Служебное'),
       DetailRow('Создан', _fmtStaffTs(s.createdAt)),
@@ -513,9 +538,14 @@ void showStaffDetail(
 
 /// Сводка прав для детального просмотра: у супера — полный доступ; иначе — число
 /// и русские подписи включённых прав (или «нет прав»).
-String _permissionsSummary(StaffMember s) {
+String _permissionsSummary(
+  StaffMember s, {
+  Set<String> hidden = const <String>{},
+}) {
   if (s.isSuperuser) return 'Полный доступ (супер-админ)';
-  final active = kAssignablePermissions.where(s.permissions.contains).toList();
+  final active = kAssignablePermissions
+      .where((c) => s.permissions.contains(c) && !hidden.contains(c))
+      .toList();
   if (active.isEmpty) return 'Нет прав';
   final labels = active.map((c) => kPermissionLabels[c] ?? c).join(', ');
   return '${active.length}: $labels';
@@ -535,9 +565,17 @@ String _fmtStaffTs(DateTime? d) {
 /// `staff.permissions`. Возвращает выбранный список в каноническом порядке
 /// мастер-списка, либо `null` при отмене.
 class _PermissionEditorDialog extends StatefulWidget {
-  const _PermissionEditorDialog({required this.staff});
+  const _PermissionEditorDialog({
+    required this.staff,
+    this.hidden = const <String>{},
+  });
 
   final StaffMember staff;
+
+  /// Права выключенных модулей ([hiddenStaffPermissions]): в списке их нет,
+  /// «Выбрать всё» и «Снять всё» их не трогают, а сохранение оставляет как
+  /// было — у сотрудника они остаются в документе.
+  final Set<String> hidden;
 
   @override
   State<_PermissionEditorDialog> createState() =>
@@ -554,6 +592,9 @@ class _PermissionEditorDialogState extends State<_PermissionEditorDialog> {
   Widget build(BuildContext context) {
     final s = widget.staff;
     final who = s.fullName.isEmpty ? s.email : s.fullName;
+    final shown = kAssignablePermissions
+        .where((c) => !widget.hidden.contains(c))
+        .toList();
     return AlertDialog(
       title: Text('Права: $who'),
       content: SizedBox(
@@ -578,18 +619,16 @@ class _PermissionEditorDialogState extends State<_PermissionEditorDialog> {
               Row(
                 children: [
                   TextButton(
-                    onPressed: () => setState(
-                      () => _selected.addAll(kAssignablePermissions),
-                    ),
+                    onPressed: () => setState(() => _selected.addAll(shown)),
                     child: const Text('Выбрать всё'),
                   ),
                   TextButton(
-                    onPressed: () => setState(_selected.clear),
+                    onPressed: () => setState(() => _selected.removeAll(shown)),
                     child: const Text('Снять всё'),
                   ),
                 ],
               ),
-              for (final code in kAssignablePermissions)
+              for (final code in shown)
                 CheckboxListTile(
                   dense: true,
                   contentPadding: EdgeInsets.zero,

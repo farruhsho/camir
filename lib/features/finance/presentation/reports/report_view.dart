@@ -40,6 +40,7 @@ ReportContext reportContextOf(FinanceView v, {AuditPage? audit}) {
     cashOnHandByClinic: load.cashOnHandByClinic,
     loadNotes: load.allNotes,
     audit: audit,
+    kkm: v.kkm,
   );
 }
 

@@ -146,6 +146,9 @@ class CashSummary {
   /// Сводка ОДНОЙ конкретной смены — для закрытия смены прошлого дня и
   /// истории. Правило отнесения то же, что у [CashSummary.of] с открытой
   /// сменой ([belongsToShift]); статус смены здесь не важен.
+  ///
+  /// [kkm] — модуль «ККМ» клиники (`kkmEnabledProvider`): без него чеки без
+  /// номера ККМ не считаются (`report.fiscalGapCount` = `null`).
   factory CashSummary.forShift({
     required CashShift shift,
     required List<Payment> payments,
@@ -155,6 +158,7 @@ class CashSummary {
     List<PaymentRefund> refundDocs = const <PaymentRefund>[],
     List<CashAdjustment> adjustments = const <CashAdjustment>[],
     List<Invoice> invoices = const <Invoice>[],
+    bool kkm = true,
   }) => _scoped(
     shift: shift,
     hasOpenShift: shift.isOpen,
@@ -165,6 +169,7 @@ class CashSummary {
     refundDocs: refundDocs,
     adjustments: adjustments,
     invoices: invoices,
+    kkm: kkm,
   );
 
   /// Собирает сводку из уже загруженных списков.
@@ -178,6 +183,8 @@ class CashSummary {
   ///
   /// Открытая [shift] — расчёт по её операциям; иначе — дневной срез по
   /// всему переданному (остаток на начало 0).
+  ///
+  /// [kkm] — как у [CashSummary.forShift].
   factory CashSummary.of({
     CashShift? shift,
     required List<Payment> payments,
@@ -187,6 +194,7 @@ class CashSummary {
     List<PaymentRefund> refundDocs = const <PaymentRefund>[],
     List<CashAdjustment> adjustments = const <CashAdjustment>[],
     List<Invoice> invoices = const <Invoice>[],
+    bool kkm = true,
   }) {
     final open = (shift != null && shift.isOpen) ? shift : null;
     if (open != null) {
@@ -200,6 +208,7 @@ class CashSummary {
         refundDocs: refundDocs,
         adjustments: adjustments,
         invoices: invoices,
+        kkm: kkm,
       );
     }
     final events = refundEventsOf(
@@ -215,6 +224,7 @@ class CashSummary {
         withdrawals: withdrawals,
         adjustments: adjustments,
         invoices: invoices,
+        kkm: kkm,
       ),
       hasOpenShift: false,
       payments: payments,
@@ -232,6 +242,7 @@ class CashSummary {
     required List<PaymentRefund> refundDocs,
     required List<CashAdjustment> adjustments,
     required List<Invoice> invoices,
+    required bool kkm,
   }) {
     bool mine(String? id, DateTime? at) =>
         belongsToShift(shift, shiftId: id, at: at);
@@ -298,6 +309,7 @@ class CashSummary {
         withdrawals: myWithdrawals,
         adjustments: myAdjustments,
         invoices: invoices.where((i) => mine(i.shiftId, i.createdAt)),
+        kkm: kkm,
       ),
       hasOpenShift: hasOpenShift,
       payments: myPayments,

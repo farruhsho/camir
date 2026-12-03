@@ -140,14 +140,16 @@ final routerProvider = Provider<GoRouter>((ref) {
             builder: (_, _) => const ReportsScreen(),
           ),
           // Финансы и аналитика (модуль finance, право finance.view): обзор,
-          // смены, ККМ и бухгалтерские отчёты за общий период.
+          // смены и бухгалтерские отчёты за общий период; вкладка ККМ — при
+          // модуле «ККМ».
           GoRoute(
             onExit: confirmLeave,
             path: '/finance',
             builder: (_, _) => const FinanceScreen(),
           ),
           // ККМ отдельным разделом — для кассира (kkm.manage без
-          // finance.view): фискальная смена живёт рядом с кассой.
+          // finance.view): фискальная смена живёт рядом с кассой. Модуль
+          // «ККМ» (kRouteModule): без него маршрут закрыт гардом.
           GoRoute(
             onExit: confirmLeave,
             path: '/kkm',

@@ -293,6 +293,7 @@ const ALL_MODULES = [
   'reception',
   'cabinets',
   'payments',
+  'kkm',
   'debts',
   'payroll',
   'encounters',

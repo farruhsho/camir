@@ -230,9 +230,21 @@ class ShiftReport {
   ///
   /// Закрытие смены больше не требует объяснения пропусков: они уходят сюда
   /// и в реестр ККМ, где их и закрывают. Смена не должна зависеть от ККМ.
-  final List<String> fiscalGapIds;
+  ///
+  /// `null` — ККМ НЕ ПРИМЕНЯЕТСЯ: у клиники нет модуля «ККМ» (кассового
+  /// аппарата), и «чеков без номера» не бывает вовсе. Это не «0 чеков»:
+  /// ноль писал бы на экране и в печати «ККМ: чеков без номера — нет» той
+  /// клинике, у которой аппарата нет, — раньше именно так программа
+  /// напоминала ей о ККМ при каждом закрытии смены. У снимка — нет ключа
+  /// `fiscal` (смену закрыли без модуля).
+  final List<String>? fiscalGapIds;
 
-  int get fiscalGapCount => fiscalGapIds.length;
+  /// Число платежей без номера чека ККМ; `null` — ККМ не применяется (см.
+  /// [fiscalGapIds]).
+  int? get fiscalGapCount => fiscalGapIds?.length;
+
+  /// Применяется ли к отчёту ККМ (есть ли у клиники кассовый аппарат).
+  bool get kkmApplies => fiscalGapIds != null;
 
   /// Выдано в долг за смену (счета, выставленные в смене, без аннулированных).
   final num debtIssued;
@@ -265,6 +277,35 @@ class ShiftReport {
     debtCollected: debtCollected,
   );
 
+  /// Отчёт для клиники с модулем «ККМ» ([kkm] = true) или без него.
+  ///
+  /// Без модуля сведения о чеках ККМ снимаются (`fiscalGapIds` = `null`):
+  /// так показывают СНИМОК, сохранённый, пока ККМ ещё была частью «Кассы»
+  /// (у всех смен до появления модуля — «без чека ККМ: N»), клинике, у
+  /// которой аппарата нет. С модулем отчёт возвращается как есть — в том
+  /// числе снимок без ключа `fiscal` остаётся «не применялось»: при
+  /// закрытии модуля не было, и число чеков задним числом не появится.
+  ShiftReport forKkm(bool kkm) => (kkm || fiscalGapIds == null)
+      ? this
+      : ShiftReport(
+          v: v,
+          opening: opening,
+          income: income,
+          refunds: refunds,
+          expenses: expenses,
+          withdrawals: withdrawals,
+          deposits: deposits,
+          adjustmentsIn: adjustmentsIn,
+          adjustmentsOut: adjustmentsOut,
+          adjustmentsCount: adjustmentsCount,
+          expectedCash: expectedCash,
+          counted: counted,
+          difference: difference,
+          fiscalGapIds: null,
+          debtIssued: debtIssued,
+          debtCollected: debtCollected,
+        );
+
   /// Отчёт смены [shift] из документов.
   ///
   /// Документы можно передавать «с запасом» (за день, за период): сюда
@@ -274,6 +315,9 @@ class ShiftReport {
   ///
   /// [refundedPayments] — платежи, возвращённые по старой схеме; [refunds] —
   /// документы `payment_refunds`. Двойного учёта нет: см. [refundEventsOf].
+  ///
+  /// [kkm] — у клиники есть модуль «ККМ» (`kkmEnabledProvider`). Без него
+  /// чеки без номера ККМ не считаются вовсе ([fiscalGapIds] = `null`).
   static ShiftReport compute({
     required CashShift shift,
     Iterable<Payment> payments = const <Payment>[],
@@ -284,6 +328,7 @@ class ShiftReport {
     Iterable<CashAdjustment> adjustments = const <CashAdjustment>[],
     Iterable<Invoice> invoices = const <Invoice>[],
     num? counted,
+    bool kkm = true,
   }) {
     bool mine(String? id, DateTime? at) =>
         belongsToShift(shift, shiftId: id, at: at);
@@ -299,12 +344,15 @@ class ShiftReport {
       adjustments: adjustments.where((a) => mine(a.shiftId, a.createdAt)),
       invoices: invoices.where((i) => mine(i.shiftId, i.createdAt)),
       counted: counted,
+      kkm: kkm,
     );
   }
 
   /// Отчёт из УЖЕ отобранных документов — общий счёт для смены и для
   /// дневного среза без смены (тогда [opening] = 0, и [expectedCash] —
   /// это движение наличных за день, а не остаток).
+  ///
+  /// [kkm] — как у [compute]: без модуля «ККМ» чеки без номера не считаются.
   static ShiftReport fromScoped({
     required num opening,
     Iterable<Payment> payments = const <Payment>[],
@@ -314,14 +362,17 @@ class ShiftReport {
     Iterable<CashAdjustment> adjustments = const <CashAdjustment>[],
     Iterable<Invoice> invoices = const <Invoice>[],
     num? counted,
+    bool kkm = true,
   }) {
     var income = MethodTotals.empty;
     num debtCollected = 0;
-    final gaps = <String>[];
+    final gaps = kkm ? <String>[] : null;
     for (final p in payments) {
       income = income.add(p.amounts);
       if (p.isDebtPayment) debtCollected += p.total;
-      if (paymentNeedsFiscal(p) && !_filled(p.fiscalNumber)) gaps.add(p.id);
+      if (gaps != null && paymentNeedsFiscal(p) && !_filled(p.fiscalNumber)) {
+        gaps.add(p.id);
+      }
     }
 
     var refundTotals = MethodTotals.empty;
@@ -411,10 +462,14 @@ class ShiftReport {
     'expected_cash': expectedCash,
     'counted': counted,
     'difference': difference,
-    'fiscal': <String, dynamic>{
-      'gap_count': fiscalGapCount,
-      'gap_ids': fiscalGapIds,
-    },
+    // Без модуля «ККМ» ключа нет вовсе: поле, которое у такой клиники
+    // всегда пусто, читалось бы как «0 чеков без номера». Правила снимок
+    // без него принимают (reportShapeOk его не требует).
+    if (fiscalGapIds != null)
+      'fiscal': <String, dynamic>{
+        'gap_count': fiscalGapIds!.length,
+        'gap_ids': fiscalGapIds,
+      },
     'debt_issued': debtIssued,
     'debt_collected': debtCollected,
   };
@@ -422,6 +477,9 @@ class ShiftReport {
   /// Снимок из документа. `null` — поля нет, это не карта или нет
   /// ожидаемого остатка: снимка НЕТ, и показывать его нулями нельзя (у смен,
   /// закрытых до появления снимка, история писала «ожидалось 0 · сходится»).
+  ///
+  /// Нет ключа `fiscal` — смену закрыли без модуля «ККМ»: [fiscalGapIds] =
+  /// `null` («не применяется»), а не пустой список.
   static ShiftReport? fromMap(dynamic raw) {
     if (raw is! Map) return null;
     final m = raw.cast<String, dynamic>();
@@ -433,8 +491,9 @@ class ShiftReport {
     }
 
     final adj = sub('adjustments');
-    final fiscal = sub('fiscal');
-    final ids = fiscal['gap_ids'];
+    final rawFiscal = m['fiscal'];
+    final fiscal = rawFiscal is Map ? rawFiscal.cast<String, dynamic>() : null;
+    final ids = fiscal?['gap_ids'];
     final counted = m['counted'];
     final difference = m['difference'];
     return ShiftReport(
@@ -451,9 +510,11 @@ class ShiftReport {
       expectedCash: expected,
       counted: counted is num ? counted : null,
       difference: difference is num ? difference : null,
-      fiscalGapIds: ids is List
-          ? <String>[for (final i in ids) i.toString()]
-          : const <String>[],
+      fiscalGapIds: fiscal == null
+          ? null
+          : (ids is List
+                ? <String>[for (final i in ids) i.toString()]
+                : const <String>[]),
       debtIssued: _num(m['debt_issued']),
       debtCollected: _num(m['debt_collected']),
     );

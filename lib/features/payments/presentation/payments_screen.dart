@@ -53,6 +53,8 @@ import 'cash_shift_screen.dart';
 import 'cash_ui_logic.dart';
 import 'payment_receipt_dialog.dart';
 import 'price_list_screen.dart';
+import 'receipt_print.dart';
+import 'receipt_settings_dialog.dart';
 
 String _som(num v) => formatMoney(v.toString());
 
@@ -168,7 +170,12 @@ class PaymentsScreen extends ConsumerWidget {
 
     final canCreate = user?.can('payments.create') ?? false;
     final canManageServices = user?.can('services.manage') ?? false;
+    // Модуль «ККМ»: у клиники без кассового аппарата о ККМ на экране нет ни
+    // слова — ни кнопки фискальных смен, ни пометок «без чека ККМ», ни
+    // привязки номера. Раньше их видела каждая клиника с Кассой.
+    final kkmOn = ref.watch(kkmEnabledProvider);
     final canKkm =
+        kkmOn &&
         (user?.can('kkm.manage') ?? false) &&
         ref.watch(moduleOnProvider(kModPayments));
     final availability = ref.watch(cashAvailabilityProvider);
@@ -229,6 +236,11 @@ class PaymentsScreen extends ConsumerWidget {
               icon: const Icon(Icons.receipt_long_outlined, size: 20),
               onPressed: () => context.push('/kkm'),
             ),
+          IconButton(
+            tooltip: 'Печать чеков: бумага, копии, автопечать',
+            icon: const Icon(Icons.print_outlined, size: 20),
+            onPressed: () => showReceiptSettings(context),
+          ),
           IconButton(
             tooltip: 'История кассы и смен',
             icon: const Icon(Icons.history, size: 20),
@@ -321,9 +333,11 @@ class PaymentsScreen extends ConsumerWidget {
                             names: names,
                             wide: wide,
                             canRefund: user?.can('payments.refund') ?? false,
+                            kkmOn: kkmOn,
                             canFiscalize:
-                                (user?.can('payments.create') ?? false) ||
-                                (user?.can('kkm.manage') ?? false),
+                                kkmOn &&
+                                ((user?.can('payments.create') ?? false) ||
+                                    (user?.can('kkm.manage') ?? false)),
                             canAdjust: user?.can('cash.adjust') ?? false,
                             onRefund: (p, access) =>
                                 startCashRefund(context, ref, p, access),
@@ -374,7 +388,7 @@ Future<void> _newPayment(
     builder: (_) => _NewPaymentDialog(overrideMode: overrideMode),
   );
   if (created != null && context.mounted) {
-    await showPaymentReceipt(context, created);
+    await showPaymentReceipt(context, created, afterPayment: true);
   }
 }
 
@@ -1039,6 +1053,7 @@ class _CashBody extends StatelessWidget {
     required this.names,
     required this.wide,
     required this.canRefund,
+    required this.kkmOn,
     required this.canFiscalize,
     required this.canAdjust,
     required this.onRefund,
@@ -1051,6 +1066,9 @@ class _CashBody extends StatelessWidget {
   final Map<String, String> names;
   final bool wide;
   final bool canRefund;
+
+  /// Модуль «ККМ» у клиники.
+  final bool kkmOn;
   final bool canFiscalize;
   final bool canAdjust;
   final void Function(Payment p, RefundAccess access) onRefund;
@@ -1222,7 +1240,7 @@ class _CashBody extends StatelessWidget {
               'Смена не открыта: «Наличные за день» — только движение денег '
               'за сегодня, а не остаток в ящике.',
         ),
-      if (shift != null && fiscalGapNote(r.fiscalGapCount) != null)
+      if (kkmOn && shift != null && fiscalGapNote(r.fiscalGapCount) != null)
         CashNote(
           text: fiscalGapNote(r.fiscalGapCount)!,
           icon: Icons.receipt_long_outlined,
@@ -1272,6 +1290,7 @@ class _CashBody extends StatelessWidget {
               payment: p,
               canRefund: refundOf(p).enabled,
               onRefund: () => onRefund(p, refundOf(p)),
+              kkmOn: kkmOn,
               canFiscalize: canFiscalize,
               onAttachFiscal: () => onAttachFiscal(p),
             ),
@@ -1297,6 +1316,7 @@ class _CashBody extends StatelessWidget {
               payment: p,
               canRefund: refundOf(p).enabled,
               onRefund: () => onRefund(p, refundOf(p)),
+              kkmOn: kkmOn,
               canFiscalize: canFiscalize,
               onAttachFiscal: () => onAttachFiscal(p),
             ),
@@ -1418,6 +1438,7 @@ class _PaymentTile extends StatelessWidget {
     required this.payment,
     required this.canRefund,
     required this.onRefund,
+    required this.kkmOn,
     required this.canFiscalize,
     required this.onAttachFiscal,
   });
@@ -1426,14 +1447,27 @@ class _PaymentTile extends StatelessWidget {
   final bool canRefund;
   final VoidCallback onRefund;
 
-  /// Может привязать номер чека ККМ (`payments.create` или `kkm.manage`).
+  /// Модуль «ККМ» у клиники: без него ни пометок о чеке ККМ, ни привязки.
+  final bool kkmOn;
+
+  /// Может привязать номер чека ККМ (`payments.create` или `kkm.manage`) и
+  /// модуль «ККМ» включён.
   final bool canFiscalize;
   final VoidCallback onAttachFiscal;
 
   /// Платежу нужен чек ККМ, но номера нет.
   bool get _needsFiscal =>
+      kkmOn &&
       paymentNeedsFiscal(payment) &&
       (payment.fiscalNumber == null || payment.fiscalNumber!.trim().isEmpty);
+
+  /// «Печать чека» — платёж перечитывается с сервера, чтобы на бумагу
+  /// попали и возвраты, оформленные минуту назад на другом месте.
+  Widget _printButton() => ReceiptPrintButton(
+    key: Key('cash-payment-receipt-${payment.id}'),
+    label: 'Печать чека',
+    onPrint: (c) => printPaymentReceiptById(c, payment.id),
+  );
 
   /// Детальный просмотр платежа со ВСЕМИ полями (список → деталь).
   void _showDetail(BuildContext context) {
@@ -1441,6 +1475,7 @@ class _PaymentTile extends StatelessWidget {
     showDetailSheet(
       context,
       title: 'Платёж',
+      extra: <Widget>[_printButton()],
       rows: <DetailRow>[
         DetailRow('Пациент', p.patientName, strong: true),
         if (p.mrn != null) DetailRow('Карта №', p.mrn!),
@@ -1471,15 +1506,17 @@ class _PaymentTile extends StatelessWidget {
           ),
         // Отсутствие чека — явной строкой, а не пустотой: пустое поле
         // читается как «неважно», а это разрыв, который увидит проверка.
-        if (paymentNeedsFiscal(p))
+        // Только у клиники с модулем «ККМ»: без аппарата строка «Чек ККМ:
+        // не привязан» у каждого платежа — ложная тревога.
+        if (kkmOn && paymentNeedsFiscal(p))
           DetailRow(
             'Чек ККМ',
             p.fiscalNumber ?? 'не привязан',
             strong: p.fiscalNumber == null,
           )
-        else
+        else if (kkmOn)
           const DetailRow('Чек ККМ', 'не требуется (не через кассу)'),
-        if (p.isLegacyRefund)
+        if (kkmOn && p.isLegacyRefund)
           DetailRow('Чек возврата', p.fiscalRefundNumber ?? 'не привязан'),
         if (p.isOverride)
           DetailRow('Без смены (исключение)', p.overrideReason!, strong: true),
@@ -1571,7 +1608,7 @@ class _PaymentTile extends StatelessWidget {
                           'без чека ККМ',
                           kind: BadgeKind.warning,
                         )
-                      else if (p.fiscalNumber != null)
+                      else if (kkmOn && p.fiscalNumber != null)
                         Pill(label: 'чек ${p.fiscalNumber}'),
                     ],
                   ),
@@ -1613,6 +1650,7 @@ class _PaymentTile extends StatelessWidget {
                       color: AppColors.sub,
                     ),
                   ),
+                _printButton(),
                 if (canFiscalize && _needsFiscal)
                   TextButton(
                     onPressed: onAttachFiscal,

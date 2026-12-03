@@ -1,0 +1,13 @@
+# Заголовки Netlify (сайт клиники). flutter build web копирует этот файл в
+# build/web, tool/deploy.sh дописывает к нему правило файла версии
+# (/build_id.txt) и кладёт результат в build/web/_headers. На Firebase
+# Hosting этот файл не публикуется (firebase.json → ignore), там те же
+# заголовки заданы в firebase.json → hosting.headers.
+#
+# Установщик «Цадмир на рабочем столе» (web/desktop): .cmd, .ps1 и значок
+# скачиваются файлом, а не открываются страницей, и не залёживаются в кэше —
+# иначе после выкатки кто-то ставил бы ярлык прежним установщиком.
+/desktop/*
+  Cache-Control: no-cache
+  Content-Disposition: attachment
+  X-Content-Type-Options: nosniff

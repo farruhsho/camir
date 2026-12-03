@@ -32,6 +32,9 @@ final cashRegisterRepositoryProvider = Provider<CashRegisterRepository>(
     // откажут, и закрытие смены упало бы из-за раздела, которого у клиники
     // нет вовсе.
     debtsOn: () => ref.read(moduleOnProvider(kModDebts)),
+    // Модуль «ККМ»: без него отчёт закрытия не считает «чеков без номера
+    // ККМ», а снимок пишется без ключа `fiscal` (см. `ShiftReport`).
+    kkmOn: () => ref.read(kkmEnabledProvider),
   ),
 );
 
@@ -134,9 +137,10 @@ class ShiftDocsLoad {
     if (fromCache) 'часть данных — из памяти устройства, без связи с сервером',
   ];
 
-  /// Пересчитанный из документов отчёт смены.
-  ShiftReport reportFor(CashShift shift, {num? counted}) =>
-      docs.reportFor(shift, counted: counted);
+  /// Пересчитанный из документов отчёт смены ([kkm] — модуль «ККМ», см.
+  /// `ShiftDocs.reportFor`).
+  ShiftReport reportFor(CashShift shift, {num? counted, bool kkm = true}) =>
+      docs.reportFor(shift, counted: counted, kkm: kkm);
 }
 
 /// Страница истории смен.
@@ -193,11 +197,18 @@ class ShiftCloseResult {
 /// §2.3). Всё это — здесь, в одном месте; [CashRepository] оставлен как
 /// совместимый вход для экранов прежнего вида.
 class CashRegisterRepository {
-  CashRegisterRepository(this._db, {bool Function()? debtsOn})
-    : _debtsOn = debtsOn ?? _always;
+  CashRegisterRepository(
+    this._db, {
+    bool Function()? debtsOn,
+    bool Function()? kkmOn,
+  }) : _debtsOn = debtsOn ?? _always,
+       _kkmOn = kkmOn ?? _always;
 
   final FirebaseFirestore _db;
   final bool Function() _debtsOn;
+
+  /// Модуль «ККМ» клиники — для отчёта и снимка закрытия смены.
+  final bool Function() _kkmOn;
 
   static bool _always() => true;
 
@@ -934,7 +945,9 @@ class CashRegisterRepository {
   /// прочитанных С СЕРВЕРА, и освобождение замка — одним пакетом.
   ///
   /// Закрытие НЕ зависит от ККМ: пропущенные номера чеков уходят в снимок
-  /// (`report.fiscal`), объяснять их здесь не нужно.
+  /// (`report.fiscal`), объяснять их здесь не нужно. У клиники без модуля
+  /// «ККМ» их не считают вовсе: снимок без `fiscal`, в журнале о ККМ ни
+  /// слова.
   ///
   /// [differenceReason] обязательна (от [kDifferenceReasonMinLength]
   /// символов), если пересчёт не совпал с ожидаемым остатком.
@@ -963,7 +976,7 @@ class CashRegisterRepository {
       final holds = prepared.holds;
       final rid = prepared.registerId;
       final load = prepared.load;
-      final report = load.reportFor(current, counted: counted);
+      final report = load.reportFor(current, counted: counted, kkm: _kkmOn());
       if (expectedSeen != null &&
           !sameMoney(expectedSeen, report.expectedCash)) {
         throw PaymentException(
@@ -1008,6 +1021,7 @@ class CashRegisterRepository {
           ? 'излишек ${moneyText(diff)} сом'
           : 'недостача ${moneyText(diff.abs())} сом';
       final r = (update['difference_reason'] as String?) ?? '';
+      final gaps = saved.fiscalGapCount;
       unawaited(
         logAudit(
           module: 'payments',
@@ -1019,7 +1033,7 @@ class CashRegisterRepository {
               'пересчитано ${moneyText(counted)} сом · ожидалось '
               '${moneyText(saved.expectedCash)} сом · $diffLabel'
               '${r.isEmpty ? '' : ' · $r'}'
-              '${saved.fiscalGapCount > 0 ? ' · без чека ККМ: ${saved.fiscalGapCount}' : ''}',
+              '${(gaps ?? 0) > 0 ? ' · без чека ККМ: $gaps' : ''}',
           changes: <String, dynamic>{
             'opening': saved.opening,
             'income': saved.income.total,
@@ -1034,7 +1048,8 @@ class CashRegisterRepository {
             'counted': counted,
             'difference': diff,
             if (r.isNotEmpty) 'difference_reason': r,
-            'fiscal_gap_count': saved.fiscalGapCount,
+            // Без модуля «ККМ» — ни ключа, ни нуля (см. ShiftReport).
+            'fiscal_gap_count': ?gaps,
           },
         ),
       );
@@ -1064,7 +1079,11 @@ class CashRegisterRepository {
   prepareClose(String shiftId) async {
     try {
       final p = await _prepare(shiftId, _clinic());
-      return (shift: p.shift, load: p.load, report: p.load.reportFor(p.shift));
+      return (
+        shift: p.shift,
+        load: p.load,
+        report: p.load.reportFor(p.shift, kkm: _kkmOn()),
+      );
     } on FirebaseException catch (e) {
       if (e.code == 'unavailable') {
         throw const PaymentException(

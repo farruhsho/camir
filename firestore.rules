@@ -256,6 +256,10 @@ service cloud.firestore {
         || modulesHave(
              get(/databases/$(database)/documents/clinics/$(c)).data, m);
     }
+    // Нет списка modules (клиника до профилей) — «все модули», и «ККМ» тоже;
+    // клиент у такого документа берёт шаблон профиля, где ККМ нет. Клиент
+    // строже правил — расхождение в безопасную сторону, и оно исчезает, как
+    // только владелец сохранит клинике состав модулей (см. kModKkm).
     function modulesHave(d, m) {
       return d.get('modules', null) == null
         || (rawHave(d, m) && moduleDepsOk(d, m));
@@ -268,7 +272,8 @@ service cloud.firestore {
         || (d.get('modules_v', 1) < 2 && k in modulesV2());
     }
     // ЗАВИСИМОСТИ МОДУЛЕЙ — ровно requires / requiresAny из kModuleCatalog
-    // (lib/core/auth/clinic_types.dart); сверяет сторож
+    // (lib/core/auth/clinic_types.dart) для каждого модуля, который правила
+    // проверяют (moduleOn / clinicHasModule); сверяет сторож
     // test/rules_modules_guard_test.dart. Модуль работает, только если
     // включены и его модули-источники.
     //
@@ -290,14 +295,25 @@ service cloud.firestore {
     // одна проверка «m in [...]». Список в ней — ровно ключи клауз ниже
     // (сверяет тот же сторож).
     //
-    // «Финансы» (finance) своих коллекций не имеют — это экран поверх кассы,
-    // и moduleOn('finance') в правилах нигде не стоит. Клауза здесь всё равно
-    // нужна: граф обязан совпадать с kModuleCatalog целиком, иначе первый,
-    // кто закроет модулем коллекцию «Финансов», получит модуль, работающий
-    // без «Кассы», и не узнает об этом.
+    // «ККМ» (kkm) — без «Кассы» её нет: номер чека привязывается к платежу и
+    // возврату, смена ККМ сверяется с операциями кассы. Поэтому коллекции
+    // ККМ закрыты одним moduleOn('kkm'), а «Кассу» за ним проверяет эта
+    // клауза — второй moduleOn('payments') в каждом allow не нужен.
+    //
+    // «Финансов» (finance) здесь НЕТ, хотя «Кассу» они тоже требуют: своих
+    // коллекций у них нет (экран поверх кассы), moduleOn('finance') в правилах
+    // не стоит нигде, и клауза не вычислялась бы никогда. Она стояла «на
+    // будущее» — а каждый ключ в быстром списке ниже стоит выражение на
+    // КАЖДОМ пути с moduleOn, в том числе на оплате приёма, где запас до
+    // предела в 1000 выражений самый малый. Место отдано «ККМ»: по замеру
+    // (docs/finance/PLAN.md, раздел ККМ) пути оплаты и возврата не стали
+    // тяжелее ни на одно выражение. Забыть клаузу не дадут: сторож
+    // test/rules_modules_guard_test.dart требует её у каждого модуля, который
+    // правила проверяют (moduleOn / clinicHasModule) — первый, кто закроет
+    // модулем «Финансов» коллекцию, получит красный сторож, пока не допишет.
     function moduleDepsOk(d, m) {
       return !(m in ['cabinets', 'debts', 'payroll', 'orders', 'service_costing',
-                     'fibrosis_indices', 'followup', 'notices', 'finance'])
+                     'fibrosis_indices', 'followup', 'notices', 'kkm'])
         || ((m != 'cabinets' || rawHave(d, 'reception'))
           && (m != 'debts' || rawHave(d, 'payments'))
           && (m != 'payroll' || rawHave(d, 'payments'))
@@ -307,7 +323,7 @@ service cloud.firestore {
           && (m != 'followup' || rawHave(d, 'analyses')
               || rawHave(d, 'fibroscan') || rawHave(d, 'therapy'))
           && (m != 'notices' || rawHave(d, 'encounters'))
-          && (m != 'finance' || rawHave(d, 'payments')));
+          && (m != 'kkm' || rawHave(d, 'payments')));
     }
     // Существующий документ принадлежит клинике сотрудника (read/update/delete).
     // Документ без `clinic_id` (наследие до мультиарендности) не принадлежит
@@ -953,7 +969,8 @@ service cloud.firestore {
         && cashOpenOk(request.resource.data)
         && payLinksOk(request.resource.data, id);
       // Правок ровно две, и обе узкие: возврат (новой схемой — вместе с
-      // документом payment_refunds) и одноразовая привязка чека ККМ.
+      // документом payment_refunds) и одноразовая привязка чека ККМ — она
+      // ещё и под модулем «ККМ» (внутри fiscalAttachUpdate).
       allow update: if (refundUpdate(id) || fiscalAttachUpdate())
         && moduleOn('payments');
       // УДАЛЕНИЕ ЗАКРЫТО ВСЕМ, включая супер-админа клиники. Заголовок блока
@@ -1233,10 +1250,17 @@ service cloud.firestore {
     // экран «ККМ» со списком чеков без номера — у бухгалтера, который денег
     // не принимает (PLAN §2.4). Ключи проверяются первыми: у возврата эта
     // ветка обрывается на них, не тратя права.
+    //
+    // Только при модуле «ККМ» (moduleOn('kkm')): у клиники без кассового
+    // аппарата номера чека ККМ нет и быть не может. Проверка стоит ЗДЕСЬ, а
+    // не в allow update платежа: там же идёт возврат (refundUpdate) — один из
+    // самых тяжёлых путей правил, и лишний moduleOn на нём съел бы запас до
+    // предела в 1000 выражений ради ветки, которой он не касается.
     function fiscalAttachUpdate() {
       return touched().hasOnly(['fiscal_number', 'fiscal_refund_number',
                                 'fiscal_attached_by', 'fiscal_attached_at'])
         && (hasPerm('payments.create') || hasPerm('kkm.manage'))
+        && moduleOn('kkm')
         && sameClinic() && createSameClinic()
         && request.resource.data.status == resource.data.status
         && request.resource.data.fiscal_attached_by == request.auth.uid
@@ -1336,7 +1360,8 @@ service cloud.firestore {
              getAfter(/databases/$(database)/documents/payments/$(request.resource.data.payment_id)).data);
       // Единственная правка — разовая привязка номера чека ККМ возврата (как
       // у платежа: требовать чек в момент возврата значит останавливать
-      // кассу вместе с аппаратом). Сумма, причина и смена неизменны.
+      // кассу вместе с аппаратом). Сумма, причина и смена неизменны. Только
+      // при модуле «ККМ»: без кассового аппарата чека возврата нет.
       allow update: if touched().hasOnly(['fiscal_number', 'fiscal_attached_by',
                                           'fiscal_attached_at'])
         && resource.data.get('fiscal_number', '') == ''
@@ -1344,7 +1369,7 @@ service cloud.firestore {
         && request.resource.data.fiscal_number.trim().size() > 0
         && request.resource.data.get('fiscal_attached_by', '') == request.auth.uid
         && (hasPerm('payments.create') || hasPerm('kkm.manage'))
-        && moduleOn('payments')
+        && moduleOn('payments') && moduleOn('kkm')
         && sameClinic();
       // Денежный документ не удаляется никем.
       allow delete: if false;
@@ -1886,7 +1911,9 @@ service cloud.firestore {
       // чеков не требуют объяснения при закрытии — они попадают в снимок
       // (report.fiscal) и в реестр ККМ, где их и закрывают. Раньше кассир с
       // каждым возвратом получал неустранимый «разрыв» и обязательную
-      // причину в конце дня.
+      // причину в конце дня. У клиники без модуля «ККМ» ключа fiscal в
+      // снимке нет вовсе («не применяется», а не «0 чеков»): reportShapeOk
+      // его не требует, и закрытие от модуля «ККМ» не зависит.
       //
       // Смену, которую держит касса, закрывают только вместе с освобождением
       // замка (shiftLockReleased). Старые открытые смены вне замка
@@ -2196,6 +2223,11 @@ service cloud.firestore {
     // ---- фискальные смены ККМ — kkm_shifts ----
     // (PLAN §2.4)
     //
+    // МОДУЛЬ «ККМ» (moduleOn('kkm')), а не «Касса»: кассового аппарата нет у
+    // каждой клиники, и у той, где его нет, коллекции ККМ закрыты вместе с
+    // интерфейсом. «Кассу» модуль требует сам (moduleDepsOk). Раньше здесь
+    // стоял moduleOn('payments') — ККМ получала любая клиника с кассой.
+    //
     // Реальной интеграции с аппаратом нет и не было: фискальная смена
     // ведётся вручную, Z-отчёт вводится с ленты. Она НЕЗАВИСИМА от
     // внутренней смены — закрыть одну, не закрывая другую, можно (ради
@@ -2213,7 +2245,7 @@ service cloud.firestore {
     // тоже был любой непустой строкой.
     match /kkm_shifts/{id} {
       allow read: if (hasPerm('kkm.manage') || hasPerm('payments.read'))
-        && moduleOn('payments')
+        && moduleOn('kkm')
         && (sameClinic() || isPlatform());
       // ОТКРЫТИЕ — только пакетом с замком: касса register_id своей клиники,
       // замок после пакета держит ИМЕННО эту смену.
@@ -2225,7 +2257,7 @@ service cloud.firestore {
         && request.resource.data.opened_at == request.time
         && kkmRegisterOk(request.resource.data.register_id,
                          request.resource.data.clinic_id)
-        && hasPerm('kkm.manage') && moduleOn('payments')
+        && hasPerm('kkm.manage') && moduleOn('kkm')
         && createSameClinic()
         && kkmLockHolds(
              getAfter(/databases/$(database)/documents/kkm_locks/$(request.resource.data.register_id)).data,
@@ -2234,7 +2266,7 @@ service cloud.firestore {
       // смену. Смена, открытая ДО замка (её замок не держит), закрывается
       // как раньше: иначе её нечем было бы закрыть.
       allow update: if kkmClosing()
-        && hasPerm('kkm.manage') && moduleOn('payments')
+        && hasPerm('kkm.manage') && moduleOn('kkm')
         && sameClinic()
         && kkmLockReleased(id);
       allow delete: if false;
@@ -2285,23 +2317,23 @@ service cloud.firestore {
       // СВОЕЙ клиники: иначе первое открытие фискальной смены не узнало бы,
       // что замок свободен.
       allow get: if (hasPerm('kkm.manage') || hasPerm('payments.read'))
-        && moduleOn('payments')
+        && moduleOn('kkm')
         && (resource == null
               ? (rid.split('__')[0] == myClinic() || isPlatform())
               : (sameClinic() || isPlatform()));
       allow list: if (hasPerm('kkm.manage') || hasPerm('payments.read'))
-        && moduleOn('payments')
+        && moduleOn('kkm')
         && (sameClinic() || isPlatform());
       allow create: if request.resource.data.keys().hasOnly(kkmLockKeys())
         && rid.split('__')[0] == request.resource.data.clinic_id
         && kkmLockStamp()
-        && hasPerm('kkm.manage') && moduleOn('payments')
+        && hasPerm('kkm.manage') && moduleOn('kkm')
         && createSameClinic()
         && kkmLockTakes(rid);
       allow update: if request.resource.data.diff(resource.data).affectedKeys()
              .hasOnly(['open_kkm_shift_id', 'updated_at', 'updated_by'])
         && kkmLockStamp()
-        && hasPerm('kkm.manage') && moduleOn('payments')
+        && hasPerm('kkm.manage') && moduleOn('kkm')
         && sameClinic() && createSameClinic()
         && (kkmLockTakes(rid) || kkmLockReleases(rid));
       allow delete: if false;

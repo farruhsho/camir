@@ -24,6 +24,7 @@ class ReportContext {
     this.cashOnHandByClinic = const <String, num?>{},
     this.loadNotes = const <String>[],
     this.audit,
+    this.kkm = true,
   });
 
   final FinanceLedger ledger;
@@ -52,6 +53,13 @@ class ReportContext {
   /// `null` — не загружали.
   final AuditPage? audit;
 
+  /// У клиники есть модуль «ККМ» (`kkmEnabledProvider`). Без него отчёты
+  /// не несут ничего о чеках ККМ: колонки «Без чека ККМ» в отчёте «По каждой
+  /// смене» нет вовсе — ни на экране, ни в Excel и PDF. Колонка из
+  /// прочерков у клиники без кассового аппарата читалась бы как «данных не
+  /// хватило», а из нулей — как «все чеки пробиты».
+  final bool kkm;
+
   DateRange get range => ledger.range;
   LedgerCompleteness get completeness => ledger.completeness;
   LedgerTotals get totals => ledger.totals;
@@ -74,6 +82,7 @@ class ReportContext {
     cashOnHandByClinic: cashOnHandByClinic,
     loadNotes: loadNotes,
     audit: page,
+    kkm: kkm,
   );
 
   /// Сотрудник по uid — по имени; без имени — «Сотрудник без имени · хвост»,

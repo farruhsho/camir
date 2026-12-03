@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/auth/module_access.dart';
 import 'finance_colors.dart';
 import '../../auth/application/auth_controller.dart';
 import '../application/finance_providers.dart';
@@ -29,8 +30,10 @@ class _FinanceTab {
 /// Раздел «Финансы и аналитика» (`/finance`, модуль `finance`).
 ///
 /// Вкладки по правам: «Обзор», «Смены», «Отчёты» — `finance.view`; «ККМ» —
-/// `kkm.manage` или `finance.view`. Период — общий для вкладок
-/// ([financePeriodProvider]); вкладки берут его сами.
+/// `kkm.manage` или `finance.view`, и только при модуле «ККМ»
+/// ([kkmEnabledProvider]): клиника без кассового аппарата вкладки не видит.
+/// Период — общий для вкладок ([financePeriodProvider]); вкладки берут его
+/// сами.
 class FinanceScreen extends ConsumerWidget {
   const FinanceScreen({super.key});
 
@@ -38,7 +41,9 @@ class FinanceScreen extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final user = ref.watch(authControllerProvider).user;
     final canView = user?.can('finance.view') ?? false;
-    final canKkm = canView || (user?.can('kkm.manage') ?? false);
+    final canKkm =
+        ref.watch(kkmEnabledProvider) &&
+        (canView || (user?.can('kkm.manage') ?? false));
     if (!canView && !canKkm) {
       return Scaffold(
         backgroundColor: context.fc.canvas,

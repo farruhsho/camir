@@ -1886,12 +1886,14 @@ ReportData _buildShifts(ReportContext ctx, Map<String, String?> f) {
       summable: true,
       width: 16,
     ),
-    ReportColumn(
-      'fiscalGaps',
-      'Без чека ККМ',
-      type: ReportValueType.number,
-      summable: true,
-    ),
+    // Только с модулем «ККМ» (см. ReportContext.kkm).
+    if (ctx.kkm)
+      ReportColumn(
+        'fiscalGaps',
+        'Без чека ККМ',
+        type: ReportValueType.number,
+        summable: true,
+      ),
     ReportColumn(
       'day',
       'День открытия',
@@ -1919,10 +1921,13 @@ ReportData _buildShifts(ReportContext ctx, Map<String, String?> f) {
     final full = line.fullRecomputed;
     final unknown = s != null && !line.recomputeKnown;
     if (unknown) recomputeUnknown = true;
-    final fiscal = s == null
+    // Закрытая смена — по снимку; снимок без ключа fiscal (закрыта без
+    // модуля «ККМ») — «—», а не 0 и не старое поле смены: чеков тогда не
+    // считали. Смена без снимка — по прежнему полю fiscal_gap_count.
+    final fiscal = (s == null || !ctx.kkm)
         ? null
         : (s.isClosed
-              ? (snapshot?.fiscalGapCount ?? s.fiscalGapCount)
+              ? (snapshot != null ? snapshot.fiscalGapCount : s.fiscalGapCount)
               : full?.fiscalGapCount);
     rows.add(
       ReportRow(
@@ -1949,7 +1954,7 @@ ReportData _buildShifts(ReportContext ctx, Map<String, String?> f) {
           'counted': s?.countedAmount,
           'difference': s?.difference,
           'postClose': shiftPostCloseOf(line, c),
-          'fiscalGaps': fiscal,
+          if (ctx.kkm) 'fiscalGaps': fiscal,
           'day': s?.day,
           if (_spansWeeks(l.range))
             'week': s == null ? null : reportWeekOf(s.day, l.range),
@@ -4088,9 +4093,9 @@ ReportData _buildAudit(ReportContext ctx, Map<String, String?> f) {
             'период.',
     ],
     notes: <String>[
-      'Модули: касса (платежи, возвраты, счета, расходы, смены, ККМ), '
-          'выработка, финансы, прайс-лист и себестоимость; плюс оплата '
-          'приёмов в регистратуре.',
+      'Модули: касса (платежи, возвраты, счета, расходы, смены'
+          '${ctx.kkm ? ', ККМ' : ''}), выработка, финансы, прайс-лист и '
+          'себестоимость; плюс оплата приёмов в регистратуре.',
       if (ctx.multiClinic)
         'Журнал — только текущей клиники сессии: журналы других клиник '
             'здесь не читаются.',

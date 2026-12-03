@@ -19,6 +19,7 @@ import '../domain/invoice.dart';
 import '../domain/payment.dart';
 import 'cash_dialogs.dart';
 import 'cash_ui_logic.dart';
+import 'payment_receipt_dialog.dart';
 
 String _som(num v) => formatMoney(v.toString());
 
@@ -379,6 +380,9 @@ class _DebtTile extends ConsumerWidget {
     // проведёт оплату дважды.
     final paymentId = payments.newPaymentId();
     final messenger = ScaffoldMessenger.of(context);
+    // Навигатор — для окна «Чек» после оплаты: плитка долга к этому моменту
+    // может исчезнуть (долг погашен), и её context уже не годится.
+    final nav = Navigator.of(context);
     final paid = await showDialog<Payment>(
       context: context,
       builder: (_) => _TakePaymentDialog(
@@ -432,6 +436,11 @@ class _DebtTile extends ConsumerWidget {
           ),
         ),
       );
+      // Чек об оплате долга — как после оплаты в Кассе: раньше его можно
+      // было напечатать только потом, из Кассы или истории.
+      if (nav.mounted) {
+        await showPaymentReceipt(nav.context, paid, afterPayment: true);
+      }
     }
   }
 

@@ -203,7 +203,7 @@ class CashOverrideField extends StatelessWidget {
         textCapitalization: TextCapitalization.sentences,
         decoration: const InputDecoration(
           labelText: 'Причина исключения',
-          hintText: 'ККМ на ремонте, смену откроет кассир в 10:00…',
+          hintText: 'Кассир задерживается, смену откроет в 10:00…',
           isDense: true,
         ),
       ),
@@ -422,7 +422,9 @@ class _CashOpenShiftDialogState extends State<CashOpenShiftDialog>
 /// операции, слой данных откажет с новой суммой, а не запишет недостачу,
 /// которой не было. Тогда «Пересчитать отчёт» ([onReload]) обновит окно.
 ///
-/// Чеки без номера ККМ закрытию НЕ мешают — о них только сказано.
+/// Чеки без номера ККМ закрытию НЕ мешают — о них только сказано, и только
+/// у клиники с модулем «ККМ»: без него [report] приходит без сведений о
+/// чеках (`fiscalGapCount` = `null`), и окно о ККМ молчит.
 class CashCloseShiftDialog extends StatefulWidget {
   const CashCloseShiftDialog({
     super.key,
@@ -648,9 +650,11 @@ class CashShiftClosedDialog extends StatelessWidget {
               strong: true,
               color: diff == 0 ? AppColors.green : AppColors.red,
             ),
-            if (r.fiscalGapCount > 0) ...[
+            // Без модуля «ККМ» снимок не несёт чеков (null) — и ни слова о
+            // ККМ в итоге закрытия.
+            if (fiscalGapNote(r.fiscalGapCount) case final gap?) ...[
               const SizedBox(height: 8),
-              CashNote(text: fiscalGapNote(r.fiscalGapCount)!),
+              CashNote(text: gap),
             ],
             if (!result.releasedLock) ...[
               const SizedBox(height: 8),

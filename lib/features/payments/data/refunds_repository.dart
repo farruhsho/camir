@@ -5,6 +5,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/auth/clinic_scope.dart';
+import '../../../core/auth/module_access.dart';
 import '../../../core/constants/period_scan.dart';
 import '../../../core/utils/date_range.dart';
 import '../../../core/utils/server_ack.dart';
@@ -22,6 +23,7 @@ final refundsRepositoryProvider = Provider<RefundsRepository>(
   (ref) => RefundsRepository(
     FirebaseFirestore.instance,
     registers: ref.watch(cashRegisterRepositoryProvider),
+    kkmOn: () => ref.read(kkmEnabledProvider),
   ),
 );
 
@@ -71,11 +73,20 @@ class RefundsPage {
 /// какой бы ни была смена платежа: платёж прошлой, уже закрытой смены и
 /// прошлого дня возвращается так же.
 class RefundsRepository {
-  RefundsRepository(this._db, {CashRegisterRepository? registers})
-    : _registers = registers ?? CashRegisterRepository(_db);
+  RefundsRepository(
+    this._db, {
+    CashRegisterRepository? registers,
+    bool Function()? kkmOn,
+  }) : _registers = registers ?? CashRegisterRepository(_db),
+       _kkmOn = kkmOn ?? _always;
 
   final FirebaseFirestore _db;
   final CashRegisterRepository _registers;
+
+  /// Модуль «ККМ» клиники — для привязки номера чека возврата.
+  final bool Function() _kkmOn;
+
+  static bool _always() => true;
 
   CollectionReference<Map<String, dynamic>> get _refunds =>
       _db.collection('payment_refunds');
@@ -402,6 +413,7 @@ class RefundsRepository {
   /// Привязывает номер чека ККМ к документу возврата — ровно один раз
   /// (правила: пустой до правки, непустой после).
   Future<void> attachFiscalNumber(String refundId, String number) async {
+    if (!_kkmOn()) throw const PaymentException(kKkmModuleOffMessage);
     final n = number.trim();
     if (n.isEmpty) throw const PaymentException('Введите номер чека возврата.');
     if (n.length > kFiscalNumberMaxLength) {

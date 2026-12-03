@@ -189,17 +189,21 @@ class ShiftDocs {
   final List<CashAdjustment> adjustments;
   final List<Invoice> invoices;
 
-  ShiftReport reportFor(CashShift shift, {num? counted}) => ShiftReport.compute(
-    shift: shift,
-    payments: payments,
-    refundedPayments: refundedPayments,
-    refunds: refunds,
-    expenses: expenses,
-    withdrawals: withdrawals,
-    adjustments: adjustments,
-    invoices: invoices,
-    counted: counted,
-  );
+  /// Отчёт смены [shift] по этим документам. [kkm] — модуль «ККМ» клиники
+  /// (`kkmEnabledProvider`): без него чеки без номера ККМ не считаются.
+  ShiftReport reportFor(CashShift shift, {num? counted, bool kkm = true}) =>
+      ShiftReport.compute(
+        shift: shift,
+        payments: payments,
+        refundedPayments: refundedPayments,
+        refunds: refunds,
+        expenses: expenses,
+        withdrawals: withdrawals,
+        adjustments: adjustments,
+        invoices: invoices,
+        counted: counted,
+        kkm: kkm,
+      );
 }
 
 /// Снимок задолженности «на сейчас»: незакрытые счета (и закрытые, по
