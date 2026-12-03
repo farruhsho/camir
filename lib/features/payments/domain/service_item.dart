@@ -12,6 +12,8 @@ class ServiceItem {
     this.category,
     this.active = true,
     this.referral,
+    this.kind,
+    this.analysisTypeIds = const <String>[],
   });
 
   final String id;
@@ -34,8 +36,24 @@ class ServiceItem {
   /// направления»).
   final String? referral;
 
+  /// Вид услуги (`services.kind`): один из [kServiceKinds] — анализ,
+  /// консультация, процедура, другое. `null` — вид не указан: так заведены
+  /// все услуги до «Ибн Сина», и это не «другое» — экран говорит «вид не
+  /// указан». Значение не из списка хранится как есть (его записала более
+  /// новая сборка) и показывается словами, а не подменяется.
+  final String? kind;
+
+  /// Виды анализов, которые порождает услуга (`services.analysis_type_ids`):
+  /// обычно один, у комплекса («Ревмотесты») несколько. Пусто — поля нет.
+  /// Привязку ведёт фаза 2 «Ибн Сина»; здесь — только чтение и запись
+  /// списка как он есть, чтобы правка цены его не стирала.
+  final List<String> analysisTypeIds;
+
   /// Есть ли у услуги цена, по которой её можно продать.
   bool get hasPrice => price != null;
+
+  /// Услуга — лабораторный анализ ([kServiceKindAnalysis]).
+  bool get isAnalysis => kind == kServiceKindAnalysis;
 
   factory ServiceItem.fromMap(Map<String, dynamic> m) {
     String? str(dynamic v) {
@@ -51,8 +69,69 @@ class ServiceItem {
       // Старые документы без поля active считаем активными.
       active: m['active'] != false,
       referral: str(m['referral']),
+      kind: str(m['kind']),
+      analysisTypeIds: readServiceAnalysisTypeIds(m['analysis_type_ids']),
     );
   }
+}
+
+/// Виды услуг — те же значения, что принимают правила (`services.kind`).
+const String kServiceKindAnalysis = 'analysis';
+const String kServiceKindConsultation = 'consultation';
+const String kServiceKindProcedure = 'procedure';
+const String kServiceKindOther = 'other';
+
+/// Вид услуги → подпись. Порядок — порядок в выпадашке «Вид услуги».
+const Map<String, String> kServiceKinds = <String, String>{
+  kServiceKindAnalysis: 'Анализ',
+  kServiceKindConsultation: 'Консультация',
+  kServiceKindProcedure: 'Процедура',
+  kServiceKindOther: 'Другое',
+};
+
+/// Подпись вида «не указан» — одна на диалог, экран и тесты.
+const String kServiceKindUnsetLabel = 'вид не указан';
+
+/// Подпись вида услуги для экрана: известный — словом, `null` — «вид не
+/// указан», незнакомый — как записан, с пометкой, а не «другое».
+String serviceKindLabel(String? kind) {
+  if (kind == null || kind.trim().isEmpty) return kServiceKindUnsetLabel;
+  return kServiceKinds[kind] ?? 'вид «$kind» (неизвестен этой версии)';
+}
+
+/// Ошибка вида услуги или `null`. `null` (вид не выбран) допустим: поле
+/// необязательное, и услуги «Цадмир» без него работают как раньше.
+String? validateServiceKind(String? kind) {
+  if (kind == null) return null;
+  return kServiceKinds.containsKey(kind)
+      ? null
+      : 'Вид услуги — один из: ${kServiceKinds.values.join(', ')}';
+}
+
+/// Не больше стольких видов анализов на одну услугу — как в правилах.
+const int kServiceAnalysisTypesMax = 20;
+
+/// Виды анализов услуги из документа: непустые строки; не список — пусто.
+///
+/// Нестроковые элементы отбрасываются: id вида анализа — строка, а `5` или
+/// `null` в списке — мусор ручной правки в консоли, по которому назначение
+/// не создать.
+List<String> readServiceAnalysisTypeIds(dynamic raw) {
+  if (raw is! List) return const <String>[];
+  return List<String>.unmodifiable(<String>[
+    for (final e in raw)
+      if (e is String && e.trim().isNotEmpty) e.trim(),
+  ]);
+}
+
+/// Ошибка списка видов анализов или `null` (до [kServiceAnalysisTypesMax],
+/// без пустых строк).
+String? validateServiceAnalysisTypeIds(List<String> ids) {
+  if (ids.length > kServiceAnalysisTypesMax) {
+    return 'Не больше $kServiceAnalysisTypesMax видов анализов на услугу';
+  }
+  if (ids.any((s) => s.trim().isEmpty)) return 'Пустой вид анализа в списке';
+  return null;
 }
 
 /// Подпись услуги без цены — одна на «Направления и услуги», Регистратуру и

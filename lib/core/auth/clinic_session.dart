@@ -12,6 +12,7 @@ import '../../features/service_costing/data/service_materials_repository.dart';
 import '../../features/therapy/data/courses_repository.dart';
 import '../../features/analysis_types/data/analysis_types_repository.dart';
 import '../../features/audit/data/audit_repository.dart';
+import '../../features/clinic_settings/data/clinic_settings_repository.dart';
 import '../../features/clinics/data/clinics_repository.dart';
 import '../../features/dashboard/data/dashboard_repository.dart';
 import '../../features/fibroscan/data/fibroscan_repository.dart';
@@ -95,6 +96,10 @@ final List<ProviderOrFamily> kClinicScopedProviders = <ProviderOrFamily>[
   unitCostsProvider,
   clinicsProvider,
   currentClinicProvider,
+  // Настройки клиники (реквизиты, логотип) — по ним печатается каждый чек.
+  // Без сброса владелец платформы, переключившись в другую клинику,
+  // печатал бы её чек с логотипом и ИНН прежней.
+  clinicSettingsProvider,
   // Модуль «ККМ» активной клиники. Производный от документа клиники и сам
   // пересчитался бы, но он решает, спрашивать ли номер чека после оплаты:
   // следующий вошедший из клиники без аппарата не должен получить его по
@@ -117,6 +122,10 @@ final List<ProviderOrFamily> kClinicScopedProviders = <ProviderOrFamily>[
   receptionPrefillProvider,
   analysesPrefillProvider,
   fibroscanPrefillProvider,
+  // Оплата посещения из «Журнала посещений»: непрочитанное намерение держит
+  // чужое посещение с ФИО и суммой — следующий вошедший открыл бы окно
+  // оплаты прежней клиники.
+  receptionPayVisitProvider,
   // Запомненный способ оплаты — привычка ЭТОГО кассира: следующий за общим
   // компьютером начинает с наличных, а не с чужой «Карты».
   lastPayMethodProvider,

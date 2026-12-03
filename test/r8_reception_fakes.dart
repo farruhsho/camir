@@ -89,16 +89,23 @@ const kClinicId = 'c1';
 
 final kToday = DateRange.iso(DateTime.now());
 
+/// Клиника теста. По умолчанию — как «Цадмир (основная)» в проде: все
+/// модули, КРОМЕ «Несколько услуг в посещении» ([kModLabReception]) — у неё
+/// он выключен, и Регистратура обязана остаться прежней.
 Clinic testClinic({
   String receptionPayment = kReceptionPayCashier,
   Set<String>? modules,
+  bool cashOverrideAllowed = true,
+  bool registerPricedWhenCashClosed = false,
 }) => Clinic(
   id: kClinicId,
   name: 'Цадмир',
   type: 'hepatology',
   subtitle: 'Гепатология',
-  modules: modules ?? kAllModules.toSet(),
+  modules: modules ?? (kAllModules.toSet()..remove(kModLabReception)),
   receptionPayment: receptionPayment,
+  cashOverrideAllowed: cashOverrideAllowed,
+  registerPricedWhenCashClosed: registerPricedWhenCashClosed,
 );
 
 const kPatient = Patient(
@@ -161,7 +168,17 @@ class FakeVisits implements VisitRepository {
     num? servicePrice,
     String? note,
     String? overrideReason,
+    List<VisitItem>? items,
   }) async {
+    // Как настоящий репозиторий: у посещения со строками цену и сводку
+    // считает create(), вызывающий их не передаёт.
+    if (items != null) {
+      expect(serviceId, isNull);
+      expect(serviceName, isNull);
+      expect(servicePrice, isNull);
+      servicePrice = visitItemsTotal(items);
+      serviceName = visitItemsSummary(items);
+    }
     created.add(<String, Object?>{
       'patient_id': patientId,
       'referral': referral,
@@ -170,6 +187,7 @@ class FakeVisits implements VisitRepository {
       'service_name': serviceName,
       'service_price': servicePrice,
       'override_reason': overrideReason,
+      'items': items,
     });
     return last = Visit(
       id: 'v-new',
@@ -186,6 +204,7 @@ class FakeVisits implements VisitRepository {
       queueNumber: queueNumber,
       day: kToday,
       registerId: 'reg1',
+      items: items,
     );
   }
 
@@ -276,6 +295,9 @@ Widget receptionApp({
   CashAvailability? cash,
   String lastMethod = kPayCash,
   List<StaffMember> specialists = const <StaffMember>[],
+  List<Visit> queue = const <Visit>[],
+  Visit? payVisit,
+  List<Override> extraOverrides = const <Override>[],
 }) {
   final all = kinds ?? savedStandardKinds();
   return ProviderScope(
@@ -288,7 +310,7 @@ Widget receptionApp({
         cash ?? CashAvailability(status: CashStatus.open, shift: kOpenShift),
       ),
       todayVisitsProvider.overrideWith(
-        (ref) => Stream<List<Visit>>.value(const <Visit>[]),
+        (ref) => Stream<List<Visit>>.value(queue),
       ),
       activeServicesProvider.overrideWith((ref) async => services),
       allReferralKindsProvider.overrideWith((ref) async {
@@ -312,6 +334,9 @@ Widget receptionApp({
       paymentsRepositoryProvider.overrideWithValue(payments),
       lastPayMethodProvider.overrideWith((ref) => lastMethod),
       receptionPrefillProvider.overrideWith((ref) => prefill),
+      // «Оплатить» из Журнала посещений — посещение для окна оплаты.
+      receptionPayVisitProvider.overrideWith((ref) => payVisit),
+      ...extraOverrides,
       receiptPrinterProvider.overrideWithValue(printer ?? FakeReceiptPrinter()),
       workstationPrefsProvider.overrideWithValue(WorkstationPrefs()),
       pdfBrandProvider.overrideWithValue(PdfBrand.fallback),

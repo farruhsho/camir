@@ -264,7 +264,7 @@ class _ReceivablesViewState extends ConsumerState<ReceivablesView> {
                             : v.patientName.trim(),
                         details:
                             '${_dmy(v.day)} · '
-                            '${(v.serviceName ?? '').trim().isEmpty ? 'услуга не указана' : v.serviceName!.trim()}',
+                            '${_visitService(v)}',
                         amount: financeMoney(
                           v.servicePrice,
                           empty: 'цена не указана',
@@ -295,7 +295,7 @@ class _ReceivablesViewState extends ConsumerState<ReceivablesView> {
                               : v.patientName.trim(),
                           details:
                               '${_dmy(v.day)} · '
-                              '${(v.serviceName ?? '').trim().isEmpty ? 'услуга не указана' : v.serviceName!.trim()}',
+                              '${_visitService(v)}',
                           amount: 'оплачено',
                           onTap: open(v.patientId),
                         ),
@@ -714,3 +714,9 @@ class _Row extends StatelessWidget {
     );
   }
 }
+
+/// Что показать в строке приёма вместо услуги: название услуги, а у
+/// посещения из нескольких услуг — сводка «ОАК, Глюкоза крови +3»
+/// (`Visit.serviceLabel`). Нет ни того ни другого — словами, а не пусто.
+String _visitService(Visit v) =>
+    v.serviceLabel ?? (v.hasItems ? 'услуги не указаны' : 'услуга не указана');

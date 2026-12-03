@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../features/patients/data/patients_repository.dart';
 import '../../features/patients/domain/patient.dart';
+import '../../features/patients/domain/patient_pin.dart';
 import '../theme/app_colors.dart';
 import '../utils/error_reporter.dart';
 import 'koz_widgets.dart';
@@ -13,7 +14,7 @@ import 'koz_widgets.dart';
 ///
 /// Открывает модальный диалог, который ищет по коллекции `patients`
 /// серверным поиском (`patientsRepository.search(query: q, limit: 8)`) с
-/// дебаунсом 350 мс по ФИО / № карты / телефону и возвращает выбранного
+/// дебаунсом 350 мс по ФИО / № карты / телефону / ПИН и возвращает выбранного
 /// [Patient] либо `null`, если пользователь закрыл окно без выбора.
 /// Enter при единственном найденном выбирает его.
 ///
@@ -96,6 +97,7 @@ class _PatientSearchDialogState extends ConsumerState<_PatientSearchDialog> {
         _failed = false;
         _offline = false;
         _mrnUnchecked = false;
+        _byPin = false;
         _loading = false;
       });
       return;
@@ -120,6 +122,7 @@ class _PatientSearchDialogState extends ConsumerState<_PatientSearchDialog> {
           _scanIncomplete = res.scanIncomplete;
           _offline = res.offline;
           _mrnUnchecked = res.mrnUnchecked;
+          _byPin = res.byPin;
           _searched = true;
         });
       }
@@ -139,6 +142,7 @@ class _PatientSearchDialogState extends ConsumerState<_PatientSearchDialog> {
           _scanIncomplete = false;
           _offline = false;
           _mrnUnchecked = false;
+          _byPin = false;
           _searched = true;
           _failed = true;
         });
@@ -200,10 +204,19 @@ class _PatientSearchDialogState extends ConsumerState<_PatientSearchDialog> {
   /// [_scanIncomplete]) — помогает повтор, а не уточнение ФИО.
   bool _mrnUnchecked = false;
 
+  /// Искали ТОЧНО по ПИН (14 цифр): только среди карт, где ПИН записан.
+  /// Пустой ответ здесь — не «пациента нет»: у многих карт ПИН не вписан,
+  /// и по ФИО или телефону тот же человек может найтись.
+  bool _byPin = false;
+
   /// Честное «не найдено»: искали по всей картотеке ИМЕННО то, что сейчас в
   /// поле, и ничего нет. Только тогда можно предлагать новую карту.
   /// Именно `== 0`, а не «не больше нуля»: `null` (подсчёт идёт или не
   /// удался) — это незнание, и кнопку оно не открывает.
+  ///
+  /// Не после поиска по ПИН ([_byPin]) и не по ПИН с ошибкой в длине: там
+  /// искали в одном поле, а не по картотеке, и «новый пациент» по такому
+  /// «не найдено» завёл бы дубль карты, у которой ПИН просто не вписан.
   bool get _canOfferNew =>
       widget.offerNew &&
       _unindexed == 0 &&
@@ -212,6 +225,8 @@ class _PatientSearchDialogState extends ConsumerState<_PatientSearchDialog> {
       !_failed &&
       !_tooShort &&
       !_scanIncomplete &&
+      !_byPin &&
+      !pinLooksPartial(_resultsFor ?? '') &&
       _results.isEmpty &&
       _resultsFor != null &&
       _resultsFor == _q.text.trim();
@@ -341,7 +356,7 @@ class _PatientSearchDialogState extends ConsumerState<_PatientSearchDialog> {
               autofocus: true,
               textInputAction: TextInputAction.search,
               decoration: const InputDecoration(
-                labelText: 'ФИО / № карты / телефон',
+                labelText: 'ФИО / № карты / телефон / ПИН',
                 isDense: true,
                 prefixIcon: Icon(Icons.search),
               ),
@@ -480,6 +495,17 @@ class _PatientSearchDialogState extends ConsumerState<_PatientSearchDialog> {
     if (_mrnUnchecked) {
       return 'Совпадений по ФИО и телефону нет, а поиск по номеру карты не '
           'выполнился — повторите поиск';
+    }
+    // По ПИН искали в ОДНОМ поле — среди карт, где он вписан. Сказать
+    // «ничего не найдено» значило бы утверждать о картотеке то, чего не
+    // проверяли (так же говорит экран «Пациенты»).
+    if (_byPin) {
+      return 'Карты с этим ПИН нет. ПИН записан не во всех картах — поищите '
+          'ещё по ФИО или телефону';
+    }
+    if (pinLooksPartial(_resultsFor ?? '')) {
+      return 'Похоже на ПИН с ошибкой в длине — ПИН ищется целиком, '
+          '14 цифр. Проверьте номер или ищите по ФИО';
     }
     final unindexed = _unindexed;
     if (_scanIncomplete || (unindexed != null && unindexed > 0)) {

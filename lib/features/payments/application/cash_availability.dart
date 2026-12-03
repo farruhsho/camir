@@ -63,6 +63,16 @@ const String kCashClosedFromCache =
     'Нет связи с сервером — по данным этого устройства касса закрыта; если '
     'смену уже открыли, это станет видно, когда связь вернётся.';
 
+/// Исключение «без смены» у сотрудника есть, но клиника его выключила
+/// (`clinics/{id}.cash_override_allowed == false`).
+///
+/// Говорится словами там, где раньше была кнопка «без смены»: иначе
+/// директор с правом `cash.override` видел бы просто «касса закрыта» и
+/// искал бы исключение, которого здесь нет по решению владельца.
+const String kCashOverrideOffByClinic =
+    'Исключение «без смены» в этой клинике выключено владельцем платформы: '
+    'деньги принимаются и выдаются только в открытую смену.';
+
 /// Почему «смена открыта», а касса ещё не заведена (см.
 /// [CashAvailability.registerMissing]).
 const String kCashRegisterMissingExplanation =
@@ -80,6 +90,7 @@ class CashAvailability {
     this.fromCache = false,
     this.canOverride = false,
     this.registerMissing = false,
+    this.overrideOffByClinic = false,
   });
 
   const CashAvailability.notUsed()
@@ -89,7 +100,8 @@ class CashAvailability {
       unknownReason = null,
       fromCache = false,
       canOverride = false,
-      registerMissing = false;
+      registerMissing = false,
+      overrideOffByClinic = false;
 
   final CashStatus status;
 
@@ -106,8 +118,16 @@ class CashAvailability {
   /// устаревшим; экран говорит это словами.
   final bool fromCache;
 
-  /// У сотрудника есть право `cash.override`.
+  /// Исключение «без смены» действует для этого сотрудника: право
+  /// `cash.override` И клиника его не выключила
+  /// ([overrideOffByClinic] == false).
   final bool canOverride;
+
+  /// У сотрудника есть `cash.override`, но клиника выключила исключение
+  /// (`cash_override_allowed == false`): кнопок «без смены» нет, и экраны
+  /// говорят это словами ([kCashOverrideOffByClinic]). Правила откажут и
+  /// без экрана (`overrideOk`).
+  final bool overrideOffByClinic;
 
   /// Смена открыта по СТАРОЙ схеме, а кассы (документа с замком) ещё нет —
   /// выкатка прошла без миграции.
@@ -168,7 +188,8 @@ class CashAvailability {
       '${fromCache ? '$kCashClosedFromCache ' : ''}'
           'Смена не открыта: оплата, возвраты, расходы и платная запись '
           'недоступны. Медицинская работа — приёмы, анализы, карты — идёт как '
-          'обычно. Откройте смену в кассе.',
+          'обычно. Откройте смену в кассе.'
+          '${overrideOffByClinic ? ' $kCashOverrideOffByClinic' : ''}',
     CashStatus.closedWithOverride =>
       '${fromCache ? '$kCashClosedFromCache ' : ''}'
           'Смена не открыта. Провести операцию можно только как исключение — с '
@@ -191,11 +212,17 @@ class CashAvailability {
 /// нет): подписка в этом случае не падает, а отдаёт кэш. Состояние остаётся
 /// тем, что в кэше, но [CashAvailability.fromCache] говорит экрану, что оно
 /// может быть устаревшим (см. [kCashClosedFromCache]).
+///
+/// [clinicAllowsOverride] — `Clinic.cashOverrideAllowed` клиники сессии
+/// (нет поля или документ ещё не загружен — `true`, как было). `false`
+/// снимает исключение даже у держателя `cash.override`: правила откажут
+/// (`overrideOk`), и экран не должен предлагать кнопку, которая упадёт.
 CashAvailability resolveCashAvailability({
   required bool moduleOn,
   required bool signedIn,
   required bool canRead,
   required bool canOverride,
+  bool clinicAllowsOverride = true,
   required bool registerLoaded,
   CashRegister? register,
   bool registerFromCache = false,
@@ -207,6 +234,9 @@ CashAvailability resolveCashAvailability({
 }) {
   final fromCache = registerFromCache || shiftFromCache;
   if (!moduleOn) return const CashAvailability.notUsed();
+  final offByClinic = canOverride && !clinicAllowsOverride;
+  // Дальше «может ли исключение» — только с разрешения клиники.
+  canOverride = canOverride && clinicAllowsOverride;
   CashAvailability unknown(CashUnknownReason r) => CashAvailability(
     status: CashStatus.unknown,
     unknownReason: r,
@@ -236,6 +266,7 @@ CashAvailability resolveCashAvailability({
     register: register,
     fromCache: fromCache,
     canOverride: canOverride,
+    overrideOffByClinic: offByClinic,
   );
 }
 

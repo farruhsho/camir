@@ -777,6 +777,16 @@ CashHeaderText _cashHeaderText(
             : null,
       );
     case CashStatus.closed:
+      // Право исключения у человека есть, а клиника его выключила (C6):
+      // скажем это, иначе директор искал бы кнопку «без смены», которой
+      // здесь нет по решению владельца.
+      if (a.overrideOffByClinic) {
+        return CashHeaderText(
+          title: _closedHeader.title,
+          subtitle: _closedHeader.subtitle,
+          lines: <String>[..._closedHeader.lines, kCashOverrideOffByClinic],
+        );
+      }
       return _closedHeader;
     case CashStatus.closedWithOverride:
       // Право исключения без права на саму операцию — это «касса закрыта»:

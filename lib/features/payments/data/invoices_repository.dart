@@ -364,16 +364,27 @@ class InvoicesRepository {
   }
 
   /// Счета пациента (в т.ч. закрытые) — история расчётов в карте.
-  Future<List<InvoiceBalance>> forPatient(String patientId) async {
+  ///
+  /// [onFromCache] — ответ (счета или их платежи) пришёл из офлайн-кэша
+  /// устройства. Раньше признак терялся, и карта без связи уверенно писала
+  /// «Долгов нет» по тому, что когда-то открывалось на этом компьютере.
+  Future<List<InvoiceBalance>> forPatient(
+    String patientId, {
+    void Function()? onFromCache,
+  }) async {
     final snap = await _col
         .where('clinic_id', isEqualTo: ClinicScope.current)
         .where('patient_id', isEqualTo: patientId)
         .get();
+    if (snap.metadata.isFromCache) onFromCache?.call();
     final invoices = snap.docs
         .map((d) => Invoice.fromMap({...d.data(), 'id': d.id}))
         .toList();
     if (invoices.isEmpty) return const <InvoiceBalance>[];
-    final payments = await _paymentsFor(invoices.map((i) => i.id).toList());
+    final payments = await _paymentsFor(
+      invoices.map((i) => i.id).toList(),
+      onFromCache: onFromCache,
+    );
     final out = balancesOf(invoices, payments)
       ..sort((a, b) => b.invoice.day.compareTo(a.invoice.day));
     return out;

@@ -25,6 +25,7 @@ class ServiceDraft {
     required this.price,
     this.category,
     this.referral,
+    this.kind,
   });
 
   final String name;
@@ -36,6 +37,10 @@ class ServiceDraft {
   /// Ключ направления; `null` — только у старой услуги, которую оставили
   /// «без направления».
   final String? referral;
+
+  /// Вид услуги ([kServiceKinds]); `null` — не выбран (поле не пишется и
+  /// у существующей услуги не трогается).
+  final String? kind;
 }
 
 /// Диалог «Новое направление» / «Направление». Сохраняет через [onSave] и
@@ -286,6 +291,7 @@ class _ServiceDialogState extends State<_ServiceDialog> {
     text: widget.existing?.category ?? '',
   );
   late String? _referral = _initialReferral();
+  late String? _kind = widget.existing?.kind;
   bool _saving = false;
   String? _error;
 
@@ -295,6 +301,42 @@ class _ServiceDialogState extends State<_ServiceDialog> {
   }
 
   bool get _isNew => widget.existing == null;
+
+  /// «Вид услуги»: анализ, консультация, процедура, другое.
+  ///
+  /// Необязательный: услуги «Цадмир» заведены без вида и продаются как
+  /// раньше. «Не указан» предлагается, только пока вид не выбран, — снять
+  /// записанный вид этим диалогом нельзя (репозиторий не стирает `kind`),
+  /// и пункт, который ничего не сделает, хуже его отсутствия. Вид, которого
+  /// эта сборка не знает, показан как записан — правка цены его не сменит.
+  Widget _kindField() {
+    final saved = widget.existing?.kind;
+    final unknown = saved != null && !kServiceKinds.containsKey(saved);
+    return DropdownButtonFormField<String?>(
+      initialValue: _kind,
+      isExpanded: true,
+      decoration: const InputDecoration(
+        labelText: 'Вид услуги',
+        helperText: 'Анализ — услуга лаборатории',
+        isDense: true,
+      ),
+      items: [
+        if (saved == null)
+          const DropdownMenuItem<String?>(
+            value: null,
+            child: Text('— не указан —'),
+          ),
+        for (final e in kServiceKinds.entries)
+          DropdownMenuItem<String?>(value: e.key, child: Text(e.value)),
+        if (unknown)
+          DropdownMenuItem<String?>(
+            value: saved,
+            child: Text(serviceKindLabel(saved)),
+          ),
+      ],
+      onChanged: _saving ? null : (v) => setState(() => _kind = v),
+    );
+  }
 
   bool _known(String? key) => widget.kinds.any((k) => k.key == key);
 
@@ -336,6 +378,7 @@ class _ServiceDialogState extends State<_ServiceDialog> {
           price: num.parse(_price.text.trim().replaceAll(',', '.')),
           category: cat.isEmpty ? null : cat,
           referral: _referral,
+          kind: _kind,
         ),
       );
       if (mounted) Navigator.pop(context, true);
@@ -438,6 +481,12 @@ class _ServiceDialogState extends State<_ServiceDialog> {
                   ),
                   validator: validateServicePrice,
                 ),
+                // «Перенести в направление» — про направление: вид услуги
+                // правят обычной правкой, а не переносом.
+                if (!widget.requireDirection) ...[
+                  const SizedBox(height: 12),
+                  _kindField(),
+                ],
                 const SizedBox(height: 12),
                 TextFormField(
                   controller: _category,

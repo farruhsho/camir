@@ -13,6 +13,7 @@ import '../../../core/widgets/koz_widgets.dart';
 import '../../auth/application/auth_controller.dart';
 import '../data/staff_repository.dart';
 import '../domain/staff_member.dart';
+import 'staff_password_reset.dart';
 
 /// Значение роли в выпадашках → человеко-читаемая подпись. Пустая строка —
 /// сотрудник без роли (нет доступа, пока супер-админ не назначит). Общий для
@@ -219,6 +220,8 @@ class StaffTile extends ConsumerWidget {
                       editSalaryPercent(context, ref, staff);
                     case 'disabled':
                       toggleStaffDisabled(context, ref, staff);
+                    case 'reset_password':
+                      sendStaffPasswordReset(context, ref, staff);
                   }
                 },
                 itemBuilder: (_) => [
@@ -234,6 +237,11 @@ class StaffTile extends ConsumerWidget {
                     const PopupMenuItem(
                       value: 'percent',
                       child: Text('Ставка процента'),
+                    ),
+                  if (staffPasswordResetOffered(staff))
+                    const PopupMenuItem(
+                      value: 'reset_password',
+                      child: Text(kStaffPasswordResetAction),
                     ),
                   PopupMenuItem(
                     value: 'disabled',

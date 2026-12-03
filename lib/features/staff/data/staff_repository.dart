@@ -260,19 +260,14 @@ class StaffRepository {
     String? role,
     String? clinicId,
     bool? disabled,
-  }) async {
-    try {
-      await _specialists.doc(uid).set(<String, dynamic>{
-        'clinic_id': ?clinicId,
-        'full_name': ?fullName,
-        'role': ?role,
-        'disabled': ?disabled,
-        'updated_at': FieldValue.serverTimestamp(),
-      }, SetOptions(merge: true));
-    } catch (e) {
-      await reportError(e, module: 'staff', operation: 'mirror_specialist');
-    }
-  }
+  }) => writeSpecialistMirror(
+    _db,
+    uid,
+    fullName: fullName,
+    role: role,
+    clinicId: clinicId,
+    disabled: disabled,
+  );
 
   Future<StaffMember> createStaff({
     required String email,
@@ -504,6 +499,60 @@ class StaffRepository {
     _ => e.message ?? 'Не удалось создать аккаунт (${e.code}).',
   };
 }
+
+/// Пишет (или обновляет) зеркало `specialists/{uid}` — ОДНА реализация для
+/// «Сотрудников» ([StaffRepository]) и для первого администратора новой
+/// клиники (`ClinicsRepository.createClinicAdmin`). Раньше второй путь
+/// зеркала не писал вовсе: администратор «Ибн Сина» в отчётах «по
+/// кассирам» оставался без имени.
+///
+/// Вызывать ПОСЛЕ записи `staff/{uid}`: правила пускают зеркало только
+/// сотрудника, чей профиль уже лежит в той же клинике (фаза 0).
+///
+/// Best-effort: сбой зеркала не роняет операцию с самим сотрудником, но и
+/// не молчит — уходит в журнал ошибок, иначе список исполнителей тихо
+/// разошёлся бы с составом клиники.
+Future<void> writeSpecialistMirror(
+  FirebaseFirestore db,
+  String uid, {
+  String? fullName,
+  String? role,
+  String? clinicId,
+  bool? disabled,
+}) async {
+  try {
+    await db
+        .collection('specialists')
+        .doc(uid)
+        .set(
+          specialistMirrorData(
+            fullName: fullName,
+            role: role,
+            clinicId: clinicId,
+            disabled: disabled,
+          ),
+          SetOptions(merge: true),
+        );
+  } catch (e) {
+    await reportError(e, module: 'staff', operation: 'mirror_specialist');
+  }
+}
+
+/// Поля зеркала: только то, что нужно списку исполнителей (кто, как зовут,
+/// роль, работает ли) — без прав, ставки и почты. `null` — поле не
+/// трогается (запись слиянием).
+Map<String, dynamic> specialistMirrorData({
+  String? fullName,
+  String? role,
+  String? clinicId,
+  bool? disabled,
+}) => <String, dynamic>{
+  'clinic_id': ?clinicId,
+  'full_name': ?fullName,
+  'role': ?role,
+  'disabled': ?disabled,
+  'updated_at': FieldValue.serverTimestamp(),
+};
 
 /// Понятная пользователю ошибка управления персоналом (RU-текст в [message]).
 class StaffException implements Exception {

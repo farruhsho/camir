@@ -172,6 +172,8 @@ class ServiceKpiSources {
     this.staffNames = const <String, String>{},
     this.catalog = KpiSourceState.notLoaded,
     this.serviceNames = const <String, String>{},
+    this.servicePrices = const <String, num?>{},
+    this.serviceActive = const <String, bool>{},
   });
 
   /// Ничего не загружали.
@@ -195,6 +197,14 @@ class ServiceKpiSources {
   /// Прайс (`services`): id услуги → ТЕКУЩЕЕ название.
   final KpiSourceState catalog;
   final Map<String, String> serviceNames;
+
+  /// Прайс: id услуги → ТЕКУЩАЯ цена (`readServicePrice`; `null` — цена в
+  /// прайсе не задана). Нет ключа — услуги в прочитанном прайсе нет. Читает
+  /// отчёт 16 «Отклонение цены от прайса».
+  final Map<String, num?> servicePrices;
+
+  /// Прайс: id услуги → в продаже ли (`active`, нет поля — да).
+  final Map<String, bool> serviceActive;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

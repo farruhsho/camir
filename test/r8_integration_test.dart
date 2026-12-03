@@ -94,11 +94,14 @@ void main() {
   group('приём: направление и снимок закреплены', () {
     test('visitStatusOk не даёт переписать referral и referral_name', () {
       expect(visitReferralPinProblems(rules), isEmpty);
+      // Порча — без закрывающей скобки списка: в фазе 1 за 'referral_name'
+      // встал ключ 'items', и прежняя строка «…'referral_name']» в правилах
+      // больше не встречалась (сторож при этом был цел, падала порча).
       expect(
         visitReferralPinProblems(
           spoil(
-            "'patient_name', 'referral', 'referral_name']",
-            "'patient_name']",
+            "'patient_name', 'referral', 'referral_name',",
+            "'patient_name',",
           ),
         ),
         hasLength(2),

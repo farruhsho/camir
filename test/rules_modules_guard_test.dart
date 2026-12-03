@@ -357,6 +357,44 @@ void main() {
       ),
       isNotEmpty,
     );
+    // 18) «Несколько услуг в посещении» работает без «Регистратуры»:
+    //     клауза зависимости потеряна.
+    expect(
+      moduleDepsProblems(
+        spoil(
+          "\n          && (m != 'lab_reception' || rawHave(d, 'reception'))",
+          '',
+        ),
+      ),
+      isNotEmpty,
+    );
+    // 19) Посещение из строк снова записывается в клинике без модуля
+    //     (у «Цадмир (основная)» его нет).
+    expect(
+      labReceptionGateProblems(
+        spoil(
+          "            || clinicHasModule(myClinic(), 'lab_reception'));",
+          "            || true);",
+        ),
+      ),
+      isNotEmpty,
+    );
+    // 20) Проверка модуля ушла внутрь «ИЛИ» с прежней записью — она ничего
+    //     не закрывает.
+    expect(
+      labReceptionGateProblems(
+        spoil(
+          "        && visitCashOk(request.resource.data)\n"
+              "        && (request.resource.data.get('items', null) == null",
+          "        && (visitCashOk(request.resource.data)\n"
+              "        || (request.resource.data.get('items', null) == null",
+        ).replaceFirst(
+          "            || clinicHasModule(myClinic(), 'lab_reception'));",
+          "            || clinicHasModule(myClinic(), 'lab_reception')));",
+        ),
+      ),
+      isNotEmpty,
+    );
   });
 
   test('физическое удаление закрыто везде, кроме решённых исключений', () {
@@ -430,6 +468,25 @@ void main() {
     );
   });
 
+  test('«Несколько услуг в посещении» требует «Регистратуру» и закрывает '
+      'строки посещения', () {
+    // Модуль (фаза 1 «Ибн Сина») своих коллекций не имеет: он открывает
+    // форму из нескольких услуг в Регистратуре и запись посещения со
+    // строками (visits.items). Скрытая форма не защита, поэтому правило
+    // записи посещения спрашивает модуль у САМОЙ клиники — у «Цадмир
+    // (основная)» его нет, и посещение со строками там не записать даже
+    // прямым запросом. Граф зависимостей сверяет сторож выше; здесь — что
+    // каталог говорит то, что решено, и что проверка модуля стоит в правиле.
+    expect(moduleInfo(kModLabReception)?.requires, <String>{kModReception});
+    expect(kModulesAddedInV2, isNot(contains(kModLabReception)));
+    expect(
+      rules,
+      contains("(m != 'lab_reception' || rawHave(d, 'reception'))"),
+    );
+    final problems = labReceptionGateProblems(rules);
+    expect(problems, isEmpty, reason: problems.join('\n'));
+  });
+
   test('«ККМ» — модуль своих коллекций и требует «Кассу»', () {
     // Сторож выше сверяет правила с каталогом; здесь — что каталог и
     // список сторожа говорят про ККМ то, что решено (docs/finance/PLAN.md,
@@ -442,6 +499,41 @@ void main() {
 }
 
 String _lf(String s) => s.replaceAll('\r\n', '\n');
+
+/// Нарушения «посещение из строк — только с модулем lab_reception» (пусто —
+/// всё в порядке).
+///
+/// ЗАЧЕМ. Посещение со строками (`items`) записывает только форма модуля
+/// «Несколько услуг в посещении», а у живой клиники модуль выключен. Если
+/// проверку модуля из `allow create` посещения потерять (или спрятать во
+/// «ИЛИ»), эмулятор останется зелёным на всех тестах, где модуль включён, —
+/// а прямой запрос в клинике без модуля пройдёт.
+List<String> labReceptionGateProblems(String rulesText) {
+  final text = _stripComments(_lf(rulesText));
+  final visits = _matchBlocks(text)['visits'];
+  if (visits == null) return <String>['visits: match-блок не найден'];
+  final creates = _allows(
+    visits,
+  ).where((a) => a.ops.contains('create') || a.ops.contains('write')).toList();
+  if (creates.isEmpty) return <String>['visits: нет allow create'];
+  final want = RegExp(
+    r"^\(request\.resource\.data\.get\('items', null\) == null "
+    r"\|\| clinicHasModule\(myClinic\(\), 'lab_reception'\)\)$",
+  );
+  final problems = <String>[];
+  for (final a in creates) {
+    final top = _topLevelConjuncts(
+      a.condition,
+    ).map((c) => c.replaceAll(RegExp(r'\s+'), ' ')).toList();
+    if (!top.any(want.hasMatch)) {
+      problems.add(
+        'visits: allow ${a.ops.join(', ')} без «&& (… items … == null || '
+        "clinicHasModule(myClinic(), 'lab_reception'))» на верхнем уровне",
+      );
+    }
+  }
+  return problems;
+}
 
 /// Расхождения графа зависимостей в правилах (`moduleDepsOk`) с
 /// [kModuleCatalog] (пусто — совпадают).
@@ -701,6 +793,9 @@ const Map<String, String> _gatedRead = <String, String>{'audit': kModAudit};
 /// Ядро: модулем не закрывается — это решение, а не забывчивость.
 const Set<String> _core = <String>{
   'patients',
+  // Реквизиты и логотип для чека и бланка (фаза 1 «Ибн Сина»): печатает их
+  // любая клиника, с кассой или без, — модулем не закрываются.
+  'clinic_settings',
   'icd_codes',
   // Направления пациента — поле карты («Картотека» — ядро), как МКБ. Клиника
   // без «Кассы» направления всё равно ведёт и выбирает при регистрации.

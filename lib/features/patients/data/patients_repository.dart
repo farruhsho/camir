@@ -8,6 +8,8 @@ import '../../../core/utils/input_formatters.dart';
 import '../../audit/data/audit_repository.dart';
 import '../../../core/search/patient_search_index.dart';
 import '../domain/patient.dart';
+import '../domain/patient_duplicates.dart';
+import '../domain/patient_pin.dart';
 import '../../../core/utils/error_reporter.dart';
 
 /// Результат поиска по картотеке.
@@ -19,6 +21,7 @@ class PatientSearchResult {
     this.scanIncomplete = false,
     this.offline = false,
     this.mrnUnchecked = false,
+    this.byPin = false,
   });
 
   final List<Patient> items;
@@ -50,6 +53,12 @@ class PatientSearchResult {
   /// Точный поиск по номеру карты не выполнился (сбой запроса). Всегда
   /// вместе со [scanIncomplete].
   final bool mrnUnchecked;
+
+  /// Искали ТОЧНО по ПИН ([pinFromQuery]): ни индекс префиксов, ни телефон,
+  /// ни номер карты в этом поиске не участвуют. Экран говорит «карты с этим
+  /// ПИН нет», а не «пациенты не найдены»: у карт без ПИН его просто нет, и
+  /// человека надо направить искать по ФИО.
+  final bool byPin;
 
   bool get isEmpty => items.isEmpty && !tooShort;
 }
@@ -85,6 +94,17 @@ class ReindexPage {
 /// Совпадения точного поиска по номеру карты; `fromCache` — ответ из
 /// офлайн-кэша, а не с сервера.
 typedef _MrnHits = ({List<Patient> items, bool fromCache});
+
+/// Потолки выборок проверки дублей. Упёрлась выборка в потолок — проверка
+/// говорит «проверены не все», а не «дублей нет».
+///
+/// По фамилии — с запасом на распространённые фамилии (одна выборка на
+/// регистрацию новой карты, не на каждый символ). По дате рождения в одной
+/// клинике совпадений единицы. По телефону — как прежний `findAllByPhone`:
+/// номер, под которым больше десяти карт, — телефон регистратуры или ошибка.
+const int kDuplicateNameScan = 300;
+const int kDuplicateBirthScan = 100;
+const int kDuplicatePhoneScan = 10;
 
 final patientsRepositoryProvider = Provider<PatientsRepository>(
   (ref) => PatientsRepository(FirebaseFirestore.instance),
@@ -135,6 +155,12 @@ class PatientsRepository {
     required String query,
     int limit = 8,
   }) async {
+    // Полный ПИН — точный запрос по полю `pin`, и только он: четырнадцать
+    // цифр не телефон и не номер карты. РАНЬШЕ они уходили в поиск по
+    // телефону (последние девять цифр) и не находили ничего.
+    final pin = pinFromQuery(query);
+    if (pin != null) return _searchByPin(pin, limit);
+
     final needle = searchNeedle(query);
 
     // Номер карты в индекс префиксов не кладётся (см.
@@ -213,6 +239,32 @@ class PatientsRepository {
       scanIncomplete: batch.scanIncomplete || mrnUnchecked || offline,
       offline: offline,
       mrnUnchecked: mrnUnchecked,
+    );
+  }
+
+  /// Поиск по ПИН — точное совпадение поля `pin`.
+  ///
+  /// Сбой запроса НЕ глотается: другого пути у этого поиска нет, и пустой
+  /// список при сбое читался бы как «карты с этим ПИН нет». Вызывающие экраны
+  /// уже отличают сбой поиска от «не найдено». Ответ из офлайн-кэша — «на
+  /// этом устройстве нет», а не «в картотеке нет» ([offline]).
+  Future<PatientSearchResult> _searchByPin(String pin, int limit) async {
+    final snap = await _col
+        .where('clinic_id', isEqualTo: ClinicScope.current)
+        .where('pin', isEqualTo: pin)
+        .limit(limit + 1)
+        .get();
+    final all = snap.docs
+        .map((d) => Patient.fromMap({...d.data(), 'id': d.id}))
+        .toList();
+    final offline = snap.metadata.isFromCache;
+    return PatientSearchResult(
+      items: all.length > limit ? all.sublist(0, limit) : all,
+      truncated: all.length > limit,
+      tooShort: false,
+      scanIncomplete: offline,
+      offline: offline,
+      byPin: true,
     );
   }
 
@@ -467,6 +519,109 @@ class PatientsRepository {
         .toList();
   }
 
+  /// Проверка дублей перед созданием карты: ФИО + дата рождения и телефон.
+  ///
+  /// Три выборки и подсчёт индекса, каждая — со своим признаком неполноты:
+  ///  * по ФИО — индекс префиксов по самому длинному слову фамилии и имени
+  ///    (находит карты с полной датой и со старым одним годом рождения, но
+  ///    только проиндексированные);
+  ///  * по дате рождения — точное `birth_date` (находит и карты вне индекса,
+  ///    если у них есть полная дата);
+  ///  * по телефону — как раньше: один номер на семью, решает человек;
+  ///  * сколько карт вне индекса — без этого «по ФИО не нашлось» могло
+  ///    значить «не нашлось среди видимых поиску».
+  ///
+  /// Сбой выборки НЕ роняет проверку: остальные выборки всё равно полезны, а
+  /// пробел возвращается в [DuplicateCheck.gaps] и экран называет его
+  /// словами. «Дублей нет» допустимо только при [DuplicateCheck.complete].
+  Future<DuplicateCheck> checkDuplicates(PatientDraft draft) async {
+    final needle = duplicateNameNeedle(draft.lastName, draft.firstName);
+    final phone = assembleUzPhone(extractUzPhoneLocal(draft.phone));
+
+    // Каждый запрос — отдельным оператором (сторож индексов разбирает
+    // цепочку до `;` и склеил бы соседние запросы в один несуществующий).
+    final nameF = needle == null
+        ? Future<QuerySnapshot<Map<String, dynamic>>?>.value()
+        : _tryGet(
+            () => _col
+                .where('clinic_id', isEqualTo: ClinicScope.current)
+                .where('search_prefixes', arrayContains: needle)
+                .limit(kDuplicateNameScan + 1)
+                .get(),
+            'duplicates_name',
+          );
+    final birthF = _tryGet(
+      () => _col
+          .where('clinic_id', isEqualTo: ClinicScope.current)
+          .where('birth_date', isEqualTo: draft.birthIso)
+          .limit(kDuplicateBirthScan + 1)
+          .get(),
+      'duplicates_birth',
+    );
+    final phoneF = phone == null
+        ? Future<QuerySnapshot<Map<String, dynamic>>?>.value()
+        : _tryGet(
+            () => _col
+                .where('clinic_id', isEqualTo: ClinicScope.current)
+                .where('phone', isEqualTo: phone)
+                .orderBy('created_at')
+                .limit(kDuplicatePhoneScan + 1)
+                .get(),
+            'duplicates_phone',
+          );
+    final unindexedF = unindexedCount();
+
+    final nameSnap = await nameF;
+    final birthSnap = await birthF;
+    final phoneSnap = await phoneF;
+    final unindexed = await unindexedF;
+
+    List<Patient>? parse(QuerySnapshot<Map<String, dynamic>>? s, int cap) {
+      if (s == null) return null;
+      final all = s.docs
+          .map((d) => Patient.fromMap({...d.data(), 'id': d.id}))
+          .toList();
+      return all.length > cap ? all.sublist(0, cap) : all;
+    }
+
+    bool capped(QuerySnapshot<Map<String, dynamic>>? s, int cap) =>
+        s != null && s.docs.length > cap;
+
+    final offline = <QuerySnapshot<Map<String, dynamic>>?>[
+      nameSnap,
+      birthSnap,
+      phoneSnap,
+    ].any((s) => s?.metadata.isFromCache ?? false);
+
+    return buildDuplicateCheck(
+      draft: draft,
+      byName: parse(nameSnap, kDuplicateNameScan),
+      nameCapped: capped(nameSnap, kDuplicateNameScan),
+      nameSkipped: needle == null,
+      byBirth: parse(birthSnap, kDuplicateBirthScan),
+      birthCapped: capped(birthSnap, kDuplicateBirthScan),
+      byPhone: parse(phoneSnap, kDuplicatePhoneScan),
+      phoneCapped: capped(phoneSnap, kDuplicatePhoneScan),
+      phoneSkipped: phone == null,
+      offline: offline,
+      unindexed: unindexed,
+    );
+  }
+
+  /// Запрос проверки дублей; `null` — не выполнился (причина — в журнал
+  /// ошибок, без ФИО и телефона).
+  Future<QuerySnapshot<Map<String, dynamic>>?> _tryGet(
+    Future<QuerySnapshot<Map<String, dynamic>>> Function() run,
+    String operation,
+  ) async {
+    try {
+      return await run();
+    } catch (e, st) {
+      await reportError(e, module: 'patients', operation: operation, stack: st);
+      return null;
+    }
+  }
+
   /// Одна карта по id документа. Изоляция по клинике: карта чужой клиники
   /// (или отсутствующая) «не существует» для этой сессии — возвращается пустая
   /// карта с одним лишь id (как и раньше при отсутствии документа), чтобы не
@@ -522,6 +677,7 @@ class PatientsRepository {
     String? referral,
     String? consultation,
     bool? messagingConsent,
+    String? duplicateNote,
   }) async {
     final mrn = await _nextMrn();
     final year = birthDate?.year ?? birthYear;
@@ -563,12 +719,23 @@ class PatientsRepository {
     });
     final doc = await ref.get();
     final patient = Patient.fromMap({...?doc.data(), 'id': doc.id});
+    // [duplicateNote] — решение регистратора в окне дублей (см.
+    // [duplicateAuditNote]): «создана при похожих картах №… : причина» или
+    // «проверка дублей неполная: …». Без этой строки вторая карта человека
+    // в журнале ничем не отличалась бы от первой, и разбирать дубль было бы
+    // не по чему.
+    final note = duplicateNote?.trim();
     await logAudit(
       module: 'patients',
       entity: 'patient',
       entityId: patient.id,
       action: 'create',
-      summary: '№ ${patient.mrn} · ${patient.fullName}',
+      summary: note == null || note.isEmpty
+          ? '№ ${patient.mrn} · ${patient.fullName}'
+          : '№ ${patient.mrn} · ${patient.fullName} · $note',
+      changes: note == null || note.isEmpty
+          ? null
+          : <String, dynamic>{'duplicate_note': note},
     );
     return patient;
   }

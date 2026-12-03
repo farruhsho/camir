@@ -128,10 +128,25 @@ class VisitTile extends StatelessWidget {
         DetailRow('Год рождения', '${v.birthYear}'),
         if (v.phone != null) DetailRow('Телефон', v.phone!),
         DetailRow('Направление', _referralLabel ?? ''),
-        DetailRow.section('Услуга'),
-        DetailRow('Наименование', v.serviceName ?? ''),
-        if (v.servicePrice != null)
-          DetailRow('Цена', formatMoney(v.servicePrice.toString())),
+        if (v.hasItems) ...[
+          // Посещение из нескольких услуг: каждая строкой, как в чеке, и
+          // итог — цена посещения (её и оплачивают).
+          DetailRow.section('Услуги'),
+          for (final (i, line) in v.serviceLines.indexed)
+            DetailRow('${i + 1}', line),
+          DetailRow(
+            'Итого',
+            v.servicePrice == null
+                ? 'цена не указана'
+                : formatMoney(v.servicePrice.toString()),
+            strong: true,
+          ),
+        ] else ...[
+          DetailRow.section('Услуга'),
+          DetailRow('Наименование', v.serviceName ?? ''),
+          if (v.servicePrice != null)
+            DetailRow('Цена', formatMoney(v.servicePrice.toString())),
+        ],
         if (v.note != null)
           DetailRow('Заметка (консультация регистратуры)', v.note!),
         // Платный приём, записанный при закрытой кассе по праву
@@ -206,7 +221,17 @@ class VisitTile extends StatelessWidget {
                               color: AppColors.sub,
                             ),
                           ),
-                          if (visit.serviceName != null) ...[
+                          // Посещение из нескольких услуг — сводкой
+                          // («ОАК, Глюкоза крови +3») и итогом; строки — в
+                          // деталях по тапу. Без сводки — «услуги не
+                          // указаны», а не пустая плашка.
+                          if (visit.hasItems) ...[
+                            const SizedBox(height: 6),
+                            _ServiceChip(
+                              name: visit.serviceLabel ?? 'услуги не указаны',
+                              price: visit.servicePrice,
+                            ),
+                          ] else if (visit.serviceName != null) ...[
                             const SizedBox(height: 6),
                             _ServiceChip(
                               name: visit.serviceName!,

@@ -48,7 +48,9 @@ import '../../referrals/data/referral_kinds_repository.dart';
 import '../../referrals/domain/referral_kind.dart';
 import '../data/patients_repository.dart';
 import '../domain/patient.dart';
+import '../domain/patient_pin.dart';
 import 'birth_date_field.dart';
+import 'patient_history_cards.dart';
 import 'patient_trend_card.dart';
 
 /// Текущий поисковый запрос по картотеке (дебаунсится экраном).
@@ -393,7 +395,7 @@ class _PatientsScreenState extends ConsumerState<PatientsScreen> {
                 autofocus: MediaQuery.sizeOf(context).width >= 840,
                 onChanged: _onSearchChanged,
                 decoration: InputDecoration(
-                  hintText: 'Поиск по ФИО, № карты или телефону',
+                  hintText: 'Поиск по ФИО, № карты, телефону или ПИН',
                   prefixIcon: const Icon(Icons.search),
                   filled: true,
                   fillColor: AppColors.card,
@@ -716,6 +718,18 @@ class _PatientsScreenState extends ConsumerState<PatientsScreen> {
     var offerNew = false;
     if (r.tooShort) {
       text = 'Введите не меньше 2 символов';
+    } else if (r.byPin && !r.offline) {
+      // Поиск по ПИН — точный запрос по полю карты, индекс префиксов в нём
+      // не участвует, поэтому ответ полный. Но ПИН вписан не в каждую карту:
+      // «пациента нет» здесь неправда — нет карты С ЭТИМ ПИН. Кнопки новой
+      // карты нет: пациент без ПИН в карте мог быть заведён по ФИО.
+      text =
+          'Карты с этим ПИН нет. ПИН записан не во всех картах — поищите '
+          'ещё по ФИО или телефону.';
+    } else if (pinLooksPartial(query)) {
+      text =
+          'ПИН ищется только целиком — 14 цифр. Проверьте номер или ищите по '
+          'ФИО.';
     } else if (r.offline) {
       // Без связи ответил кэш устройства: в нём только карты, которые здесь
       // уже открывались. «Не найдены» о картотеке тут сказать нельзя.
@@ -1105,6 +1119,12 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
             // Файлы — до журналов исследований: выписка из другой клиники часто
             // и есть то, ради чего карту открыли.
             if (attachmentsOn) AttachmentsCard(patientId: _patient.id),
+            // История посещений и денег (фаза 1 «Ибн Сина»): каждый визит со
+            // статусом, выведенным из платежа (возвращённый — не «Оплачено»),
+            // и платежи с долгами. Разделы сами проверяют модуль и право и
+            // без них не запрашивают ничего.
+            PatientVisitsCard(patientId: _patient.id),
+            PatientMoneyCard(patientId: _patient.id),
             if (fibroscan != null) ...[
               _fibroscanSection(fibroscan),
               const SizedBox(height: 16),

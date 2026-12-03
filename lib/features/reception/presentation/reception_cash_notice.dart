@@ -32,10 +32,15 @@ class ReceptionCashNotice extends StatelessWidget {
     required this.place,
     this.onOpenCash,
     this.canSetUpRegister = true,
+    this.registerPricedWhenCashClosed = false,
   });
 
   final CashAvailability cash;
   final ReceptionCashPlace place;
+
+  /// Клиника разрешила платную запись при закрытой кассе (C6): в форме
+  /// записи плашка говорит «запишите без оплаты», а не «нельзя».
+  final bool registerPricedWhenCashClosed;
 
   /// Сотрудник может завести кассу сам (`payments.create`): тогда запись
   /// платного приёма при незаведённой кассе пройдёт — касса заведётся перед
@@ -51,19 +56,35 @@ class ReceptionCashNotice extends StatelessWidget {
     CashAvailability cash,
     ReceptionCashPlace place, {
     bool canSetUpRegister = true,
+    bool registerPricedWhenCashClosed = false,
   }) {
     final registration = place == ReceptionCashPlace.registration;
+    // Исключение у человека есть, а клиника его выключила (C6) — сказать,
+    // иначе держатель права искал бы «записать исключением», которого нет.
+    final offByClinic = cash.overrideOffByClinic
+        ? ' $kCashOverrideOffByClinic'
+        : '';
     // «Закрыта» по памяти устройства — связи нет, и смену могли открыть на
     // другом месте. Раньше регистратора отправляли «откройте смену в
     // Кассе», хотя кассир её уже открыл; теперь плашка начинает с того, что
     // это данные этого устройства.
     final offline = cash.fromCache ? '$kCashClosedFromCache ' : '';
-    switch (paymentGate(cash)) {
+    final gate = registration
+        ? registrationFormGate(
+            paymentsOn: true,
+            cash: cash,
+            registerPricedWhenCashClosed: registerPricedWhenCashClosed,
+          )
+        : paymentGate(cash);
+    switch (gate) {
+      case ReceptionCashGate.registerOnly:
+        return offline + kReceptionRegistrationWithoutPayment;
       case ReceptionCashGate.blocked:
         return offline +
             (registration
                 ? kReceptionRegistrationClosed
-                : kReceptionPaymentClosed);
+                : kReceptionPaymentClosed) +
+            offByClinic;
       case ReceptionCashGate.needsOverride:
         return offline +
             (registration
@@ -89,9 +110,20 @@ class ReceptionCashNotice extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final text = textFor(cash, place, canSetUpRegister: canSetUpRegister);
+    final text = textFor(
+      cash,
+      place,
+      canSetUpRegister: canSetUpRegister,
+      registerPricedWhenCashClosed: registerPricedWhenCashClosed,
+    );
     if (text == null) return const SizedBox.shrink();
-    final gate = paymentGate(cash);
+    final gate = place == ReceptionCashPlace.registration
+        ? registrationFormGate(
+            paymentsOn: true,
+            cash: cash,
+            registerPricedWhenCashClosed: registerPricedWhenCashClosed,
+          )
+        : paymentGate(cash);
     final blocked = gate == ReceptionCashGate.blocked;
     final (Color fg, Color bg, IconData icon) = blocked
         ? (AppColors.red, AppColors.redBg, Icons.lock_outline)

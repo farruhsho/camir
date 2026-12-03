@@ -11,9 +11,11 @@ library;
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/auth/clinic_scope.dart';
 import '../../../core/auth/clinic_types.dart';
 import '../../../core/auth/module_access.dart';
 import '../../auth/application/auth_controller.dart';
+import '../../clinics/data/clinics_repository.dart';
 import '../../finance/domain/cash_adjustment.dart';
 import '../../finance/domain/finance_ledger.dart';
 import '../../finance/domain/payment_refund.dart';
@@ -131,6 +133,10 @@ final cashAvailabilityProvider = Provider<CashAvailability>((ref) {
     signedIn: user != null,
     canRead: user?.can('payments.read') ?? false,
     canOverride: user?.can('cash.override') ?? false,
+    // Флаг клиники (C6): нет поля или документ ещё не загружен — исключение
+    // как было. Документ ЧУЖОЙ клиники (владелец платформы переключился, а
+    // новая не догрузилась) не решает за текущую.
+    clinicAllowsOverride: _clinicAllowsOverride(ref),
     registerLoaded: reg.hasValue,
     register: reg.valueOrNull?.register,
     registerFromCache: reg.valueOrNull?.fromCache ?? false,
@@ -141,6 +147,15 @@ final cashAvailabilityProvider = Provider<CashAvailability>((ref) {
     shiftError: shift.hasValue ? null : shift.error,
   );
 });
+
+/// Разрешает ли клиника СЕССИИ исключение «без смены» (C6,
+/// `Clinic.cashOverrideAllowed`). Неизвестно — `true`: прежнее поведение,
+/// а граница всё равно правила (`overrideOk`).
+bool _clinicAllowsOverride(Ref ref) {
+  final clinic = ref.watch(currentClinicProvider).valueOrNull;
+  if (clinic == null || clinic.id != ClinicScope.current) return true;
+  return clinic.cashOverrideAllowed;
+}
 
 /// Счета, выставленные сегодня — «выдано в долг» в сводке смены. Пусто без
 /// модуля «Долги» (и без запроса: правила его не пустили бы).

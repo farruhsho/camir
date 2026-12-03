@@ -23,6 +23,7 @@ import {
   setDoc,
   updateDoc,
   deleteDoc,
+  deleteField,
   collection,
   getDocs,
   query,
@@ -34,6 +35,12 @@ import {
 } from 'firebase/firestore';
 
 setLogLevel('error');
+
+// Файл правил. По умолчанию — боевой firestore.rules; переменная
+// CADMIR_RULES подставляет испорченную копию при проверке тестов поломкой
+// (сломай охраняемое — тест обязан покраснеть), не трогая сам файл, который
+// в это время читают другие проверки.
+const RULES_PATH = process.env.CADMIR_RULES || '../../firestore.rules';
 
 const CLINIC_A = 'clinic-a';
 const CLINIC_B = 'clinic-b';
@@ -331,7 +338,7 @@ const payVisitBatch = (uid, visitId, payId, payment, visitPatch = {}) => {
 before(async () => {
   testEnv = await initializeTestEnvironment({
     projectId: 'cadmir-rules-test',
-    firestore: { rules: readFileSync('../../firestore.rules', 'utf8') },
+    firestore: { rules: readFileSync(RULES_PATH, 'utf8') },
   });
   // Профили и стартовые данные пишем в обход правил.
   await testEnv.withSecurityRulesDisabled(async (c) => {
@@ -9125,7 +9132,7 @@ function ruleCollections(rulesText) {
   const t = stripLineComments(rulesText.replace(/\r\n/g, '\n'));
   return [...t.matchAll(/match\s+\/(\w+)\/\{[^}]*\}\s*\{/g)].map((m) => m[1]);
 }
-const RULES_SRC = readFileSync('../../firestore.rules', 'utf8');
+const RULES_SRC = readFileSync(RULES_PATH, 'utf8');
 
 /** Профиль сотрудника роли из каталога. */
 const catalogStaff = (clinic, role, extra = {}) => ({
@@ -10082,6 +10089,22 @@ describe('Изоляция двух клиник: «Цадмир (основна
       create: null,
       update: null,
     },
+    // Реквизиты и логотип для чека и бланка (фаза 1): id — id клиники.
+    // Заранее не заводятся: свой сотрудник читает ещё не созданные
+    // настройки («не заданы», а не отказ), потом свой супер-админ их
+    // заводит и правит; чужие — ни читать, ни писать, ни «увести».
+    clinic_settings: {
+      id: (c) => c,
+      seed: null,
+      reader: 'Медсестра',
+      create: { by: 'Супер-админ', writes: (c, u) => [set('clinic_settings', c, {
+        clinic_id: c, legal_name: 'Клиника', short_code: 'ISO',
+        created_by: u, created_at: sv(), updated_by: u, updated_at: sv(),
+      })] },
+      update: { by: 'Супер-админ', writes: (c, u) => [upd('clinic_settings', c, {
+        legal_name: 'Клиника (реквизиты)', updated_by: u, updated_at: sv(),
+      })] },
+    },
   };
   function docId(coll, c) {
     return ISO[coll].id ? ISO[coll].id(c) : `iso-${coll}-${c}`;
@@ -10285,6 +10308,630 @@ describe('Изоляция двух клиник: «Цадмир (основна
       const lab = uidOf('b', 'Лаборант');
       await assertFails(updateDoc(doc(isoDb(lab), 'orders', 'iso-xref-o1'), { status: 'collected' }));
       await assertSucceeds(updateDoc(doc(isoDb(lab), 'orders', 'iso-xref-o2'), { status: 'collected' }));
+    });
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ФАЗА 1 «ИБН СИНА»: регистратура и касса на несколько анализов
+// (docs/ibn_sina/PLAN.md: 2.3, 2.4, 3.1, 3.2, 3.5, «Фаза 1»).
+//
+// Посещение из нескольких услуг (visits.items) за модулем lab_reception,
+// виды анализов в прайсе, настройки клиники (clinic_settings) и два флага
+// кассы владельца платформы. Главное условие фазы: «Цадмир (основная)» не
+// меняется — у неё нет ни модуля, ни флагов. Поэтому каждый новый отказ
+// здесь стоит рядом с зеркалом «у клиники без модуля / без флага — как
+// раньше», и наоборот.
+//
+// Клиники и сотрудники — свои (префикс p1-): флаги на клиниках, где
+// держится остальной файл, перевернули бы чужие тесты. Роли — из
+// role_catalog.dart (catalogStaff).
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Фаза 1 «Ибн Сина»: регистратура и касса на несколько анализов', () => {
+  const LAB = 'p1-lab'; // «Ибн Сина»: модуль lab_reception, касса открыта
+  const LIVE = 'p1-live'; // как «Цадмир»: без модуля и без флагов, касса открыта
+  const LABC = 'p1-lab-closed'; // «Ибн Сина»: касса закрыта, исключение выключено
+  const LIVEC = 'p1-live-closed'; // как «Цадмир»: касса закрыта, флагов нет
+  const OVT = 'p1-ov-true'; // касса закрыта, cash_override_allowed: true явно
+  const PRC = 'p1-priced'; // касса закрыта, register_priced_when_cash_closed: true
+  const NOREC = 'p1-norec'; // lab_reception без «Регистратуры»
+  const RECLAB = 'p1-reclab'; // «Регистратура» + lab_reception, без «Кассы»
+  const V1 = 'p1-v1'; // старый список модулей (самый дорогой документ) + lab_reception
+  const FLAGS = 'p1-flags'; // запись флагов владельцем платформы
+  const WITH_LAB = [...new Set([...ALL_MODULE_KEYS, 'lab_reception'])];
+  const NO_LAB = ALL_MODULE_KEYS.filter((m) => m !== 'lab_reception');
+  const regOf = (c) => `${c}__main`;
+  const shiftOf = (c) => `${c}-sh`;
+  const inShiftOf = (c) => ({ register_id: regOf(c), shift_id: shiftOf(c) });
+  const sv = serverTimestamp;
+  const OV = 'Касса закрыта, пациент уезжает в район';
+
+  const P1_STAFF = {
+    p1_regL: catalogStaff(LAB, 'Регистратор'),
+    p1_recL: catalogStaff(LAB, 'Ресепшен'),
+    p1_cashL: catalogStaff(LAB, 'Кассир'),
+    p1_superL: catalogStaff(LAB, 'Супер-админ'),
+    p1_regZ: catalogStaff(LIVE, 'Регистратор'),
+    p1_cashZ: catalogStaff(LIVE, 'Кассир'),
+    p1_superZ: catalogStaff(LIVE, 'Супер-админ'),
+    p1_superLC: catalogStaff(LABC, 'Супер-админ'),
+    p1_admLC: catalogStaff(LABC, 'Администратор'),
+    p1_regLC: catalogStaff(LABC, 'Регистратор'),
+    p1_superZC: catalogStaff(LIVEC, 'Супер-админ'),
+    p1_admZC: catalogStaff(LIVEC, 'Администратор'),
+    p1_regZC: catalogStaff(LIVEC, 'Регистратор'),
+    p1_superT: catalogStaff(OVT, 'Супер-админ'),
+    p1_regP: catalogStaff(PRC, 'Регистратор'),
+    p1_cashP: catalogStaff(PRC, 'Кассир'),
+    p1_superP: catalogStaff(PRC, 'Супер-админ'),
+    p1_recV1: catalogStaff(V1, 'Ресепшен'),
+  };
+  const platformIn = (home) => ({
+    ...catalogStaff(home, 'Супер-админ'), role: 'Владелец платформы', is_platform_admin: true,
+  });
+  P1_STAFF.p1_platZ = platformIn(LIVE);
+  P1_STAFF.p1_platNR = platformIn(NOREC);
+  P1_STAFF.p1_platRL = platformIn(RECLAB);
+
+  // Пять анализов, у «Ревмотестов» — несколько видов и количество 2.
+  const ITEMS5 = [
+    { service_id: 'svc-oak', name: 'ОАК', price: 350, qty: 1, analysis_type_ids: ['at-oak'] },
+    { service_id: 'svc-glu', name: 'Глюкоза крови', price: 200, qty: 1, analysis_type_ids: ['at-glu'] },
+    { service_id: 'svc-alt', name: 'АЛТ', price: 250, qty: 1 },
+    { service_id: 'svc-ast', name: 'АСТ', price: 250, qty: 1 },
+    {
+      service_id: 'svc-rheu', name: 'Ревмотесты', price: 900, qty: 2,
+      analysis_type_ids: ['at-crp', 'at-rf', 'at-aslo'],
+      referral: 'lab', referral_name: 'Лаборатория',
+    },
+  ];
+  const OLD_ITEMS = [{ service_id: 'svc-fib', name: 'Фиброскан', price: 2500, qty: 1 }];
+  const many = (n) => Array.from({ length: n }, (_, i) => ({
+    service_id: `svc-${i}`, name: `Анализ ${i + 1}`, price: 100, qty: 1,
+  }));
+  const sumOf = (items) => items.reduce((a, it) => a + it.price * it.qty, 0);
+  const itemsVisit = (c, uid, items = ITEMS5, over = {}) => ({
+    clinic_id: c, mrn: 'P1-1', patient_id: `p1-pat-${c}`, patient_name: 'Асанова А.',
+    birth_year: 1984, items, service_name: 'ОАК, Глюкоза крови +3',
+    service_price: sumOf(items), status: 'awaiting_payment', queue_number: 1,
+    day: dayKey(), created_by: uid, created_at: sv(), ...over,
+  });
+  const oldVisit = (c, uid, over = {}) => ({
+    clinic_id: c, mrn: 'P1-2', patient_id: `p1-pat2-${c}`, patient_name: 'Бакиров Б.',
+    birth_year: 1970, service_id: 'svc-fib', service_name: 'Фиброскан',
+    service_price: 2500, status: 'awaiting_payment', queue_number: 2,
+    day: dayKey(), created_by: uid, created_at: sv(), ...over,
+  });
+  // Оплата посещения из строк — ОДИН платёж, строка чека на строку
+  // посещения (C3): тот же paysVisit / paysBack, что у приёма с одной услугой.
+  const payLines = (items) => items.map((it) => ({
+    service: it.name, price: it.price, qty: it.qty, service_id: it.service_id,
+  }));
+  const visitPayment = (c, uid, vid, items, over = {}) => ({
+    clinic_id: c, patient_id: `p1-pat-${c}`, patient_name: 'Асанова А.', mrn: 'P1-1',
+    visit_id: vid, items: payLines(items), total: sumOf(items), method: 'cash',
+    cash_amount: sumOf(items), card_amount: 0, transfer_amount: 0, status: 'paid',
+    day: dayKey(), created_by: uid, created_at: sv(), ...inShiftOf(c), ...over,
+  });
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (cx) => {
+      const db = cx.firestore();
+      for (const [uid, data] of Object.entries(P1_STAFF)) {
+        await setDoc(doc(db, 'staff', uid), data);
+      }
+      const clinics = {
+        [LAB]: { modules: WITH_LAB, cash_override_allowed: false },
+        [LIVE]: { modules: NO_LAB },
+        [LABC]: { modules: WITH_LAB, cash_override_allowed: false },
+        [LIVEC]: { modules: NO_LAB },
+        [OVT]: { modules: NO_LAB, cash_override_allowed: true },
+        [PRC]: {
+          modules: WITH_LAB, cash_override_allowed: false,
+          register_priced_when_cash_closed: true,
+        },
+        [NOREC]: { modules: ['patients', 'lab_reception'] },
+        [RECLAB]: { modules: ['patients', 'reception', 'lab_reception'] },
+        [FLAGS]: { modules: NO_LAB },
+      };
+      for (const [c, extra] of Object.entries(clinics)) {
+        await setDoc(doc(db, 'clinics', c), {
+          name: `Клиника ${c}`, active: true, modules_v: 2, ...extra,
+        });
+      }
+      // Старый документ клиники — как у действующих клиник в проде (без
+      // modules_v, срок оплаты), плюс модуль строк.
+      await setDoc(doc(db, 'clinics', V1), {
+        name: 'Старый список + строки', active: true,
+        modules: [...V1_MODULES, 'lab_reception'], paid_until: tsIn(30),
+      });
+      // Открытая касса — LAB, LIVE, V1; закрытая (замок пуст) — остальные.
+      for (const c of [LAB, LIVE, V1]) {
+        await setDoc(doc(db, 'cash_shifts', shiftOf(c)), {
+          clinic_id: c, register_id: regOf(c), day: dayKey(), opening_amount: 0,
+          status: 'open', opened_by: 'x',
+        });
+        await setDoc(doc(db, 'cash_registers', regOf(c)), {
+          clinic_id: c, name: 'Основная касса', open_shift_id: shiftOf(c),
+          last_counted: null, last_closed_shift_id: null,
+        });
+      }
+      for (const c of [LABC, LIVEC, OVT, PRC]) {
+        await setDoc(doc(db, 'cash_registers', regOf(c)), {
+          clinic_id: c, name: 'Основная касса', open_shift_id: null,
+          last_counted: null, last_closed_shift_id: null,
+        });
+        // Приём «ждёт оплаты» и проведённый платёж — для оплаты и возврата
+        // исключением при закрытой кассе.
+        await setDoc(doc(db, 'visits', `p1-ov-v-${c}`), {
+          ...oldVisit(c, 'x', { service_price: 500 }), created_at: Timestamp.now(),
+        });
+        await setDoc(doc(db, 'payments', `p1-ov-paid-${c}`), {
+          clinic_id: c, patient_name: 'Бакиров Б.',
+          items: [{ service: 'Приём', price: 500, qty: 1 }], total: 500,
+          method: 'cash', cash_amount: 500, card_amount: 0, transfer_amount: 0,
+          status: 'paid', day: dayKey(), created_by: 'x', created_at: Timestamp.now(),
+          register_id: regOf(c), shift_id: `${c}-old-sh`,
+        });
+      }
+      // Посещения из строк, записанные раньше: смена статуса и оплата.
+      for (const id of ['p1-v-pin1', 'p1-v-pin2', 'p1-v-short']) {
+        await setDoc(doc(db, 'visits', id), {
+          ...itemsVisit(LAB, 'p1_regL'), created_at: Timestamp.now(),
+        });
+      }
+    });
+  });
+
+  describe('посещение из нескольких услуг (visits.items)', () => {
+    it('регистратор «Ибн Сина» записывает 5 анализов, кассир берёт деньги одним платежом со строками', async () => {
+      await assertSucceeds(setDoc(doc(ctx('p1_regL'), 'visits', 'p1-v-l1'),
+        itemsVisit(LAB, 'p1_regL', ITEMS5, { register_id: regOf(LAB) })));
+      await assertSucceeds(payVisitBatch('p1_cashL', 'p1-v-l1', 'p1-pay-l1',
+        visitPayment(LAB, 'p1_cashL', 'p1-v-l1', ITEMS5)));
+    });
+
+    it('оплата при регистрации: Ресепшен записывает посещение и тут же проводит оплату (два шага, как клиент)', async () => {
+      await assertSucceeds(setDoc(doc(ctx('p1_recL'), 'visits', 'p1-v-l2'),
+        itemsVisit(LAB, 'p1_recL', ITEMS5, { register_id: regOf(LAB) })));
+      await assertSucceeds(payVisitBatch('p1_recL', 'p1-v-l2', 'p1-pay-l2',
+        visitPayment(LAB, 'p1_recL', 'p1-v-l2', ITEMS5, {
+          method: 'mixed', splits: { cash: 1000, card: 1850 },
+          cash_amount: 1000, card_amount: 1850,
+        })));
+    });
+
+    // Запись и оплата ОДНИМ пакетом правилами не предусмотрены и для
+    // посещения из строк: приём рождается только «ждёт оплаты» (S1), а
+    // пакет судится по итоговому состоянию документа — «оплачен» уже на
+    // создании. Клиент «оплаты при регистрации» пишет два шага (тест выше):
+    // посещение «ждёт оплаты» без платежа — законное состояние, а не
+    // фиктивная оплата.
+    it('«запись + оплата» одним пакетом не проходит: приём рождается «ждёт оплаты» (S1)', async () => {
+      const db = ctx('p1_recL');
+      const b = writeBatch(db);
+      b.set(doc(db, 'visits', 'p1-v-l3'),
+        itemsVisit(LAB, 'p1_recL', ITEMS5, { register_id: regOf(LAB) }));
+      b.set(doc(db, 'payments', 'p1-pay-l3'), visitPayment(LAB, 'p1_recL', 'p1-v-l3', ITEMS5));
+      b.update(doc(db, 'visits', 'p1-v-l3'), { status: 'paid', payment_id: 'p1-pay-l3' });
+      await assertFails(b.commit());
+    });
+
+    it('прежний приём с одной услугой записывается и оплачивается как раньше — в «Цадмир» и в «Ибн Сина»', async () => {
+      for (const [c, reg, cash] of [[LIVE, 'p1_regZ', 'p1_cashZ'], [LAB, 'p1_regL', 'p1_cashL']]) {
+        const vid = `p1-v-old-${c}`;
+        await assertSucceeds(setDoc(doc(ctx(reg), 'visits', vid),
+          oldVisit(c, reg, { register_id: regOf(c) })));
+        await assertSucceeds(payVisitBatch(cash, vid, `p1-pay-old-${c}`,
+          visitPayment(c, cash, vid, OLD_ITEMS)));
+      }
+      // items: null — тоже прежний приём.
+      await assertSucceeds(setDoc(doc(ctx('p1_regZ'), 'visits', 'p1-v-old-null'),
+        oldVisit(LIVE, 'p1_regZ', { register_id: regOf(LIVE), items: null })));
+    });
+
+    it('«Цадмир» без модуля: посещение из строк не записать прямым запросом — ни регистратору, ни супер-админу, ни владельцу платформы', async () => {
+      for (const uid of ['p1_regZ', 'p1_superZ', 'p1_platZ']) {
+        await assertFails(setDoc(doc(ctx(uid), 'visits', `p1-v-z-${uid}`),
+          itemsVisit(LIVE, uid, ITEMS5, { register_id: regOf(LIVE) })));
+      }
+      // Зеркало: та же роль, тот же документ — в клинике с модулем.
+      await assertSucceeds(setDoc(doc(ctx('p1_regL'), 'visits', 'p1-v-l-mirror'),
+        itemsVisit(LAB, 'p1_regL', ITEMS5, { register_id: regOf(LAB) })));
+    });
+
+    it('модуль без «Регистратуры» строк не открывает (lab_reception требует reception)', async () => {
+      // Владелец платформы проходит moduleOn('reception') всегда — поэтому
+      // отказ ниже именно из-за зависимости модуля строк, а не из-за
+      // закрытой регистратуры. Кассы у обеих клиник нет: цена не мешает.
+      await assertFails(setDoc(doc(ctx('p1_platNR'), 'visits', 'p1-v-nr'),
+        itemsVisit(NOREC, 'p1_platNR')));
+      await assertSucceeds(setDoc(doc(ctx('p1_platRL'), 'visits', 'p1-v-rl'),
+        itemsVisit(RECLAB, 'p1_platRL')));
+    });
+
+    it('строк 41, не список, пустой список, с service_id, без сводки или сводка длиннее 200 — отказ; 40 — проходит', async () => {
+      const put = (id, over, items = ITEMS5) => setDoc(doc(ctx('p1_regL'), 'visits', id),
+        itemsVisit(LAB, 'p1_regL', items, { register_id: regOf(LAB), ...over }));
+      await assertFails(put('p1-v-b41', {}, many(41)));
+      await assertSucceeds(put('p1-v-ok40', {}, many(40)));
+      await assertFails(put('p1-v-bstr', { items: 'ОАК, Глюкоза' }));
+      await assertFails(put('p1-v-bmap', { items: { a: 1 } }));
+      await assertFails(put('p1-v-bempty', { items: [], service_price: 0 }));
+      await assertFails(put('p1-v-bsid', { service_id: 'svc-oak' }));
+      const noName = itemsVisit(LAB, 'p1_regL', ITEMS5, { register_id: regOf(LAB) });
+      delete noName.service_name;
+      await assertFails(setDoc(doc(ctx('p1_regL'), 'visits', 'p1-v-bnoname'), noName));
+      await assertFails(put('p1-v-bname0', { service_name: '' }));
+      await assertFails(put('p1-v-bname', { service_name: 'А'.repeat(201) }));
+      await assertSucceeds(put('p1-v-name200', { service_name: 'А'.repeat(200) }));
+      // Итог — честное число, как у прежнего приёма.
+      await assertFails(put('p1-v-bprice', { service_price: '2850' }));
+      await assertFails(put('p1-v-bneg', { service_price: -1 }));
+      // Рождается только «ждёт оплаты» (S1) — и со строками.
+      await assertFails(put('p1-v-bpaid', { status: 'paid' }));
+    });
+
+    it('смена статуса не переписывает строки: отмена, оплата, вызов в кабинет — отказ с правкой items; без неё — проходит', async () => {
+      const reg = ctx('p1_regL');
+      await assertFails(updateDoc(doc(reg, 'visits', 'p1-v-pin1'), {
+        status: 'cancelled', cancel_reason: 'Ушёл', items: ITEMS5.slice(0, 2),
+      }));
+      await assertFails(updateDoc(doc(reg, 'visits', 'p1-v-pin1'), {
+        status: 'cancelled', cancel_reason: 'Ушёл', items: deleteField(),
+      }));
+      // Вызов в кабинет — своя узкая правка, строки ею не трогаются.
+      await assertFails(updateDoc(doc(reg, 'visits', 'p1-v-pin1'), {
+        cabinet_id: 'cab-1', cabinet_name: 'Процедурный', items: ITEMS5.slice(0, 1),
+      }));
+      await assertSucceeds(updateDoc(doc(reg, 'visits', 'p1-v-pin1'), {
+        cabinet_id: 'cab-1', cabinet_name: 'Процедурный', called_at: sv(),
+        called_by: 'p1_regL',
+      }));
+      await assertSucceeds(updateDoc(doc(reg, 'visits', 'p1-v-pin1'), {
+        status: 'cancelled', cancel_reason: 'Ушёл',
+      }));
+      // Оплата: полная сумма, но строки посещения «урезаны» тем же пакетом.
+      await assertFails(payVisitBatch('p1_cashL', 'p1-v-pin2', 'p1-pay-pin2',
+        visitPayment(LAB, 'p1_cashL', 'p1-v-pin2', ITEMS5), { items: ITEMS5.slice(0, 2) }));
+      await assertSucceeds(payVisitBatch('p1_cashL', 'p1-v-pin2', 'p1-pay-pin2',
+        visitPayment(LAB, 'p1_cashL', 'p1-v-pin2', ITEMS5)));
+    });
+
+    it('платёж меньше итога строк — отказ (paysBack не менялся): меньшая сумма только скидкой', async () => {
+      await assertFails(payVisitBatch('p1_cashL', 'p1-v-short', 'p1-pay-short',
+        visitPayment(LAB, 'p1_cashL', 'p1-v-short', ITEMS5.slice(0, 4))));
+      await assertSucceeds(payVisitBatch('p1_cashL', 'p1-v-short', 'p1-pay-short2',
+        visitPayment(LAB, 'p1_cashL', 'p1-v-short', ITEMS5)));
+    });
+
+    it('пределы: посещение из 40 строк записывается и оплачивается у клиники со старым списком модулей', async () => {
+      const items = many(40);
+      await assertSucceeds(setDoc(doc(ctx('p1_recV1'), 'visits', 'p1-v-v1'),
+        itemsVisit(V1, 'p1_recV1', items, { register_id: regOf(V1) })));
+      await assertSucceeds(payVisitBatch('p1_recV1', 'p1-v-v1', 'p1-pay-v1',
+        visitPayment(V1, 'p1_recV1', 'p1-v-v1', items, {
+          method: 'mixed', splits: { cash: 2000, card: 2000 },
+          cash_amount: 2000, card_amount: 2000, day: dayKey(-1),
+        })));
+    });
+  });
+
+  describe('прайс: виды анализов и вид услуги (services)', () => {
+    const svc = (over = {}) => ({ clinic_id: LAB, name: 'ОАК', price: 350, active: true, ...over });
+    const put = (id, over) => setDoc(doc(ctx('p1_recL'), 'services', id), svc(over));
+    const upd = (id, patch) => updateDoc(doc(ctx('p1_recL'), 'services', id), patch);
+    const ids = (n) => Array.from({ length: n }, (_, i) => `at-${i}`);
+
+    it('вид услуги из перечня и список видов анализов до 20 — проходят', async () => {
+      for (const kind of ['analysis', 'consultation', 'procedure', 'other']) {
+        await assertSucceeds(put(`p1-s-${kind}`, { kind, analysis_type_ids: ['at-oak'] }));
+      }
+      await assertSucceeds(put('p1-s-20', { kind: 'analysis', analysis_type_ids: ids(20) }));
+      await assertSucceeds(put('p1-s-null', { kind: null, analysis_type_ids: null }));
+      await assertSucceeds(put('p1-s-none', {}));
+    });
+
+    it('вид не из перечня, не строкой, 21 вид анализа, список строкой — отказ', async () => {
+      await assertFails(put('p1-s-b1', { kind: 'surgery' }));
+      await assertFails(put('p1-s-b2', { kind: 1 }));
+      await assertFails(put('p1-s-b3', { kind: '' }));
+      await assertFails(put('p1-s-b4', { analysis_type_ids: ids(21) }));
+      await assertFails(put('p1-s-b5', { analysis_type_ids: 'at-oak' }));
+      await assertFails(put('p1-s-b6', { analysis_type_ids: { a: 'at-oak' } }));
+      // Прайс по-прежнему ведёт только services.manage.
+      await assertFails(setDoc(doc(ctx('p1_regL'), 'services', 'p1-s-b7'),
+        svc({ kind: 'analysis', analysis_type_ids: ['at-oak'] })));
+    });
+
+    it('правка: вид и список проверяются так же', async () => {
+      await assertFails(upd('p1-s-analysis', { kind: 'lab' }));
+      await assertFails(upd('p1-s-analysis', { analysis_type_ids: ids(21) }));
+      await assertSucceeds(upd('p1-s-analysis', { kind: 'procedure' }));
+      await assertSucceeds(upd('p1-s-analysis', { analysis_type_ids: ['at-1', 'at-2', 'at-3'] }));
+    });
+  });
+
+  describe('настройки клиники (clinic_settings)', () => {
+    const settings = (c, uid, over = {}) => ({
+      clinic_id: c, legal_name: 'ОсОО «Клиника»', inn: '01234567891234',
+      license_no: 'ЛС-0001', address: 'г. Бишкек, ул. Примерная, 1',
+      phones: ['+996 555 000 001', '+996 312 000 002'], email: 'info@example.kg',
+      logo_png: `iVBORw0KGgo${'A'.repeat(100)}`, head_name: 'Руководитель Р.',
+      director_name: 'Директор Д.', lab_name: 'Клинико-диагностическая лаборатория',
+      short_code: 'IBN', four_eyes: true, receipt_footer: 'Спасибо!',
+      created_by: uid, created_at: sv(), updated_by: uid, updated_at: sv(), ...over,
+    });
+    const setS = (uid, c, over) => setDoc(doc(ctx(uid), 'clinic_settings', c),
+      settings(c, uid, over));
+    const updS = (uid, c, patch) => updateDoc(doc(ctx(uid), 'clinic_settings', c), {
+      updated_by: uid, updated_at: sv(), ...patch,
+    });
+    const getS = (uid, c) => getDoc(doc(ctx(uid), 'clinic_settings', c));
+
+    it('завести: регистратор, кассир и чужой супер-админ — отказ; свой супер-админ — да', async () => {
+      await assertFails(setS('p1_regL', LAB));
+      await assertFails(setS('p1_cashL', LAB));
+      await assertFails(setS('p1_superZ', LAB));
+      // Подложить свои реквизиты чужой клинике — тоже нет.
+      await assertFails(setS('p1_superL', LIVE));
+      await assertSucceeds(setS('p1_superL', LAB));
+    });
+
+    it('читают свои сотрудники; чужой супер-админ и чужой регистратор — нет', async () => {
+      await assertSucceeds(getS('p1_regL', LAB));
+      await assertSucceeds(getS('p1_cashL', LAB));
+      await assertSucceeds(getDocs(query(collection(ctx('p1_cashL'), 'clinic_settings'),
+        where('clinic_id', '==', LAB))));
+      await assertFails(getS('p1_superZ', LAB));
+      await assertFails(getS('p1_regZ', LAB));
+      await assertFails(getDocs(query(collection(ctx('p1_superZ'), 'clinic_settings'),
+        where('clinic_id', '==', LAB))));
+    });
+
+    it('правка: свой супер-админ — да; регистратор, кассир, чужой супер-админ — нет', async () => {
+      await assertSucceeds(updS('p1_superL', LAB, { legal_name: 'ОсОО «Ибн Сина»' }));
+      await assertFails(updS('p1_regL', LAB, { legal_name: 'Чужое' }));
+      await assertFails(updS('p1_cashL', LAB, { legal_name: 'Чужое' }));
+      await assertFails(updS('p1_superZ', LAB, { legal_name: 'Чужое' }));
+    });
+
+    it('владелец платформы читает и пишет настройки любой клиники', async () => {
+      await assertSucceeds(getS('p1_platZ', LAB));
+      await assertSucceeds(updS('p1_platZ', LAB, { receipt_footer: 'Будьте здоровы' }));
+      await assertSucceeds(setS('p1_platZ', OVT));
+    });
+
+    it('настроек нет: свой сотрудник узнаёт «не заданы», а не получает отказ; чужой — отказ', async () => {
+      const snap = await assertSucceeds(getS('p1_regZ', LIVE));
+      assert.equal(snap.exists(), false);
+      await assertFails(getS('p1_regL', LIVE));
+    });
+
+    it('ключи и размеры: логотип, код, ИНН, телефоны, «четыре глаза», подвал чека', async () => {
+      const u = 'p1_superL';
+      await assertFails(updS(u, LAB, { logo_png: 'A'.repeat(280001) }));
+      await assertSucceeds(updS(u, LAB, { logo_png: 'A'.repeat(280000) }));
+      // Грант медданных владельцу — будущая фаза, сейчас ключ чужой.
+      await assertFails(updS(u, LAB, { platform_medical_read_until: Timestamp.now() }));
+      await assertFails(updS(u, LAB, { stamp_png: 'AAAA' }));
+      for (const bad of ['ib', 'I', 'IBNSINA', 'IB-1', 12]) {
+        await assertFails(updS(u, LAB, { short_code: bad }));
+      }
+      await assertSucceeds(updS(u, LAB, { short_code: 'IS01' }));
+      await assertFails(updS(u, LAB, { inn: 'ИНН123' }));
+      await assertFails(updS(u, LAB, { inn: '1'.repeat(21) }));
+      await assertFails(updS(u, LAB, { inn: 1234567 }));
+      await assertSucceeds(updS(u, LAB, { inn: '1'.repeat(20) }));
+      await assertFails(updS(u, LAB, { phones: ['1', '2', '3', '4', '5', '6'] }));
+      await assertFails(updS(u, LAB, { phones: ['+996 555 000 001', '9'.repeat(41)] }));
+      await assertFails(updS(u, LAB, { phones: ['1', '2', '3', '4', 996555] }));
+      await assertFails(updS(u, LAB, { phones: '+996 555 000 001' }));
+      await assertSucceeds(updS(u, LAB, { phones: ['1', '2', '3', '4', '9'.repeat(40)] }));
+      await assertFails(updS(u, LAB, { four_eyes: 'да' }));
+      await assertSucceeds(updS(u, LAB, { four_eyes: false }));
+      await assertFails(updS(u, LAB, { receipt_footer: 'Я'.repeat(301) }));
+      await assertFails(updS(u, LAB, { legal_name: 'Я'.repeat(201) }));
+      await assertFails(updS(u, LAB, { legal_name: 7 }));
+    });
+
+    it('кто и когда — вошедший и время сервера; клиника и автор создания неизменны', async () => {
+      const u = 'p1_superL';
+      await assertFails(updateDoc(doc(ctx(u), 'clinic_settings', LAB), {
+        legal_name: 'Х', updated_by: 'p1_regL', updated_at: sv(),
+      }));
+      await assertFails(updateDoc(doc(ctx(u), 'clinic_settings', LAB), {
+        legal_name: 'Х', updated_by: u, updated_at: Timestamp.fromDate(new Date(2020, 0, 1)),
+      }));
+      await assertFails(updateDoc(doc(ctx(u), 'clinic_settings', LAB), { legal_name: 'Х' }));
+      await assertFails(updS(u, LAB, { clinic_id: LIVE }));
+      await assertFails(updS(u, LAB, { created_by: 'p1_regL' }));
+      // Создание: clinic_id не равен id документа, чужой автор — отказ.
+      await assertFails(setS('p1_platZ', PRC, { clinic_id: LIVE }));
+      await assertFails(setS('p1_platZ', PRC, { created_by: 'p1_superP' }));
+      await assertSucceeds(setS('p1_platZ', PRC));
+    });
+
+    it('удалить настройки нельзя никому', async () => {
+      await assertFails(deleteDoc(doc(ctx('p1_superL'), 'clinic_settings', LAB)));
+      await assertFails(deleteDoc(doc(ctx('p1_platZ'), 'clinic_settings', LAB)));
+    });
+  });
+
+  describe('флаги кассы в clinics (cash_override_allowed, register_priced_when_cash_closed)', () => {
+    const setFlags = (uid, c, patch) => updateDoc(doc(ctx(uid), 'clinics', c), {
+      ...patch, updated_by: uid, updated_at: sv(),
+    });
+
+    it('ставит только владелец платформы, только bool', async () => {
+      await assertSucceeds(setFlags('p1_platZ', FLAGS, { cash_override_allowed: false }));
+      await assertSucceeds(setFlags('p1_platZ', FLAGS, { register_priced_when_cash_closed: true }));
+      await assertSucceeds(setFlags('p1_platZ', FLAGS, {
+        cash_override_allowed: true, register_priced_when_cash_closed: false,
+      }));
+      await assertFails(setFlags('p1_platZ', FLAGS, { cash_override_allowed: 'false' }));
+      await assertFails(setFlags('p1_platZ', FLAGS, { cash_override_allowed: null }));
+      await assertFails(setFlags('p1_platZ', FLAGS, { register_priced_when_cash_closed: 1 }));
+      // Супер-админ клиники себе исключение не возвращает и платную запись
+      // при закрытой кассе не включает.
+      await assertFails(setFlags('p1_superL', LAB, { cash_override_allowed: true }));
+      await assertFails(setFlags('p1_superL', LAB, { register_priced_when_cash_closed: true }));
+    });
+
+    it('новая клиника с флагами — только bool', async () => {
+      const db = ctx('p1_platZ');
+      await assertSucceeds(setDoc(doc(db, 'clinics', 'p1-new-ok'), {
+        name: 'Новая', modules_v: 2, modules: WITH_LAB,
+        cash_override_allowed: false, register_priced_when_cash_closed: true,
+      }));
+      await assertFails(setDoc(doc(db, 'clinics', 'p1-new-bad'), {
+        name: 'Новая', modules_v: 2, modules: WITH_LAB, cash_override_allowed: 'нет',
+      }));
+    });
+  });
+
+  // Сценарий 7 владельца: «если касса закрыта, система не должна разрешать
+  // проведение платежей и завершение финансовых операций». Одни и те же
+  // запросы — в трёх клиниках с закрытой кассой, различие ТОЛЬКО во флаге.
+  describe('касса закрыта: исключение «без смены» по флагу клиники (сценарий 7)', () => {
+    const ops = (c, u) => ({
+      'платёж': () => setDoc(doc(ctx(u), 'payments', `p1-ov-pay-${c}-${u}`), {
+        clinic_id: c, patient_name: 'Бакиров Б.',
+        items: [{ service: 'Справка', price: 500, qty: 1 }], total: 500,
+        method: 'cash', cash_amount: 500, card_amount: 0, transfer_amount: 0,
+        status: 'paid', day: dayKey(), created_by: u, created_at: sv(),
+        register_id: regOf(c), override_reason: OV,
+      }),
+      'оплата приёма': () => payVisitBatch(u, `p1-ov-v-${c}`, `p1-ov-vpay-${c}-${u}`, {
+        clinic_id: c, patient_name: 'Бакиров Б.', visit_id: `p1-ov-v-${c}`,
+        items: [{ service: 'Фиброскан', price: 500, qty: 1 }], total: 500,
+        method: 'cash', cash_amount: 500, card_amount: 0, transfer_amount: 0,
+        status: 'paid', day: dayKey(), created_by: u, created_at: sv(),
+        register_id: regOf(c), override_reason: OV,
+      }),
+      'возврат': () => {
+        const db = ctx(u);
+        const b = writeBatch(db);
+        const rid = `p1-ov-rf-${c}-${u}`;
+        b.set(doc(db, 'payment_refunds', rid), {
+          clinic_id: c, payment_id: `p1-ov-paid-${c}`, amount: 100, cash_amount: 100,
+          card_amount: 0, transfer_amount: 0, reason: 'Ошибочно проведён',
+          refund_day: dayKey(), created_by: u, created_at: sv(),
+          register_id: regOf(c), override_reason: OV,
+        });
+        b.update(doc(db, 'payments', `p1-ov-paid-${c}`), {
+          refunded_amount: 100, last_refund_id: rid, refunded_cash: 100,
+          refunded_card: 0, refunded_transfer: 0, refunded_by: u, refunded_at: sv(),
+        });
+        return b.commit();
+      },
+      'счёт (долг)': () => setDoc(doc(ctx(u), 'invoices', `p1-ov-inv-${c}-${u}`), {
+        clinic_id: c, patient_name: 'Бакиров Б.', items: [], total: 900, status: 'open',
+        day: dayKey(), created_by: u, created_at: sv(), paid_amount: 0,
+        register_id: regOf(c), override_reason: OV,
+      }),
+      'расход': () => setDoc(doc(ctx(u), 'cash_expenses', `p1-ov-ex-${c}-${u}`), {
+        clinic_id: c, amount: 70, category: 'Хозтовары', method: 'cash', day: dayKey(),
+        created_by: u, created_at: sv(), register_id: regOf(c), override_reason: OV,
+      }),
+      'изъятие': () => setDoc(doc(ctx(u), 'cash_withdrawals', `p1-ov-wd-${c}-${u}`), {
+        clinic_id: c, amount: 50, reason: 'Инкассация', day: dayKey(), created_by: u,
+        created_at: sv(), register_id: regOf(c), override_reason: OV,
+      }),
+      'платная запись приёма': () => setDoc(doc(ctx(u), 'visits', `p1-ov-vc-${c}-${u}`),
+        oldVisit(c, u, { register_id: regOf(c), override_reason: OV })),
+    });
+    // Внесение (cash_adjustments, deposit) исключения «без смены» не имеет
+    // вовсе (depositOk → lockedShiftOk) — флаг его не касается.
+
+    it('cash_override_allowed = false: супер-админ «Ибн Сина» с причиной от 10 знаков — отказ во всём', async () => {
+      for (const [what, op] of Object.entries(ops(LABC, 'p1_superLC'))) {
+        try { await assertFails(op()); } catch (e) {
+          throw new Error(`${what}: ожидался отказ (${e.message})`);
+        }
+      }
+    });
+
+    it('cash_override_allowed = false: держатель cash.override (Администратор) — тоже отказ', async () => {
+      const o = ops(LABC, 'p1_admLC');
+      await assertFails(o['платёж']());
+      await assertFails(o['оплата приёма']());
+      await assertFails(o['платная запись приёма']());
+    });
+
+    it('поля нет («Цадмир»): исключение с причиной работает как раньше — во всём', async () => {
+      for (const [what, op] of Object.entries(ops(LIVEC, 'p1_superZC'))) {
+        try { await assertSucceeds(op()); } catch (e) {
+          throw new Error(`${what}: ожидалось «разрешено» (${e.message})`);
+        }
+      }
+      await assertSucceeds(ops(LIVEC, 'p1_admZC')['платёж']());
+    });
+
+    it('cash_override_allowed = true задан явно — как без поля', async () => {
+      const o = ops(OVT, 'p1_superT');
+      await assertSucceeds(o['платёж']());
+      await assertSucceeds(o['возврат']());
+      await assertSucceeds(o['платная запись приёма']());
+    });
+  });
+
+  describe('касса закрыта: платная запись по флагу register_priced_when_cash_closed', () => {
+    it('флаг true: регистратор записывает платное посещение без смены — со строками и с одной услугой', async () => {
+      await assertSucceeds(setDoc(doc(ctx('p1_regP'), 'visits', 'p1-pc-items'),
+        itemsVisit(PRC, 'p1_regP')));
+      await assertSucceeds(setDoc(doc(ctx('p1_regP'), 'visits', 'p1-pc-old'),
+        oldVisit(PRC, 'p1_regP', { register_id: regOf(PRC) })));
+    });
+
+    it('запись по флагу — не исключение: с причиной (без права cash.override или при выключенном исключении) — отказ', async () => {
+      await assertFails(setDoc(doc(ctx('p1_regP'), 'visits', 'p1-pc-reason'),
+        oldVisit(PRC, 'p1_regP', { override_reason: OV })));
+      await assertFails(setDoc(doc(ctx('p1_superP'), 'visits', 'p1-pc-reason2'),
+        oldVisit(PRC, 'p1_superP', { override_reason: OV })));
+      // Причина НЕ строкой — тоже причина: ветка флага её не принимает
+      // (раньше «не строка» уходила в ветку флага и записывалась).
+      for (const [i, bad] of [[1, 12345678901], [2, true], [3, { why: OV }], [4, [OV]]]) {
+        await assertFails(setDoc(doc(ctx('p1_regP'), 'visits', `p1-pc-reason-t${i}`),
+          oldVisit(PRC, 'p1_regP', { register_id: regOf(PRC), override_reason: bad })));
+      }
+      // Зеркало: явный null — «без причины», запись по флагу проходит.
+      await assertSucceeds(setDoc(doc(ctx('p1_regP'), 'visits', 'p1-pc-reason-null'),
+        oldVisit(PRC, 'p1_regP', { register_id: regOf(PRC), override_reason: null })));
+    });
+
+    it('без флага платная запись при закрытой кассе — отказ, как раньше («Ибн Сина» и «Цадмир»)', async () => {
+      await assertFails(setDoc(doc(ctx('p1_regLC'), 'visits', 'p1-pc-lc-items'),
+        itemsVisit(LABC, 'p1_regLC', ITEMS5, { register_id: regOf(LABC) })));
+      await assertFails(setDoc(doc(ctx('p1_regLC'), 'visits', 'p1-pc-lc-old'),
+        oldVisit(LABC, 'p1_regLC', { register_id: regOf(LABC) })));
+      await assertFails(setDoc(doc(ctx('p1_regZC'), 'visits', 'p1-pc-zc-old'),
+        oldVisit(LIVEC, 'p1_regZC', { register_id: regOf(LIVEC) })));
+      // Зеркало: приём без услуги кассы не требует — как раньше.
+      const free = oldVisit(LIVEC, 'p1_regZC');
+      delete free.service_id;
+      delete free.service_name;
+      delete free.service_price;
+      await assertSucceeds(setDoc(doc(ctx('p1_regZC'), 'visits', 'p1-pc-zc-free'), free));
+    });
+
+    it('деньги по такому посещению — только в открытую смену', async () => {
+      const pay = (u, over) => payVisitBatch(u, 'p1-pc-items', `p1-pc-pay-${u}`,
+        visitPayment(PRC, u, 'p1-pc-items', ITEMS5, { shift_id: null, ...over }));
+      // Смены нет: кассир — отказ; супер-админ исключением — отказ
+      // (исключение у этой клиники выключено).
+      await assertFails(pay('p1_cashP', {}));
+      await assertFails(pay('p1_superP', { override_reason: OV }));
+      // Кассир открыл смену — та же оплата проходит.
+      await testEnv.withSecurityRulesDisabled(async (cx) => {
+        const db = cx.firestore();
+        await setDoc(doc(db, 'cash_shifts', shiftOf(PRC)), {
+          clinic_id: PRC, register_id: regOf(PRC), day: dayKey(), opening_amount: 0,
+          status: 'open', opened_by: 'p1_cashP',
+        });
+        await updateDoc(doc(db, 'cash_registers', regOf(PRC)), { open_shift_id: shiftOf(PRC) });
+      });
+      await assertSucceeds(pay('p1_cashP', { shift_id: shiftOf(PRC) }));
     });
   });
 });

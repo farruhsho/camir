@@ -138,11 +138,15 @@ const String kReceiptNotFiscal = 'Не является фискальным ч�
 
 /// Чек словами.
 ReceiptText receiptText(ReceiptDoc d, PdfBrand brand) {
+  // Реквизиты и e-mail — из настроек клиники (фаза 1 «Ибн Сина»); у
+  // клиники без настроек их нет, и шапка чека остаётся прежней.
   final header = <String>[
     brand.title,
     if (brand.subtitle.trim().isNotEmpty) brand.subtitle.trim(),
+    if (brand.requisitesLine.isNotEmpty) brand.requisitesLine,
     if ((brand.address ?? '').trim().isNotEmpty) brand.address!.trim(),
     if ((brand.phone ?? '').trim().isNotEmpty) 'Тел.: ${brand.phone!.trim()}',
+    if ((brand.email ?? '').trim().isNotEmpty) 'E-mail: ${brand.email!.trim()}',
   ];
 
   String? refundBanner;
@@ -229,6 +233,9 @@ ReceiptText receiptText(ReceiptDoc d, PdfBrand brand) {
       d.isRefund
           ? 'Чек ККМ возврата № ${d.fiscalNumber!.trim()}'
           : 'Чек ККМ № ${d.fiscalNumber!.trim()}',
+    // Строка внизу чека из настроек клиники — последней из пояснений.
+    if ((brand.receiptFooter ?? '').trim().isNotEmpty)
+      brand.receiptFooter!.trim(),
   ];
 
   final footer = <String>[
@@ -339,7 +346,11 @@ Future<ReceiptPdf> buildReceiptPdf(
           ? const _RollStyle(base: 7.6, small: 6.4, title: 10, total: 10)
           : const _RollStyle(base: 8.6, small: 7, title: 11.5, total: 11.5);
       doc.addPage(
-        pw.Page(pageFormat: format, build: (_) => _rollBody(text, style)),
+        pw.Page(
+          pageFormat: format,
+          build: (_) =>
+              _rollBody(text, style, logo: pdfLogoBytes(brand.logoPng)),
+        ),
       );
     }
   }
@@ -372,7 +383,9 @@ class _RollStyle {
 
 const PdfColor _ink = PdfColors.black;
 
-pw.Widget _rollBody(ReceiptText t, _RollStyle s) {
+/// [logo] — логотип клиники из её настроек (`null` — не задан или не
+/// картинка): над шапкой, по центру.
+pw.Widget _rollBody(ReceiptText t, _RollStyle s, {Uint8List? logo}) {
   final base = pw.TextStyle(fontSize: s.base, color: _ink);
   final small = pw.TextStyle(fontSize: s.small, color: _ink);
   final strong = pw.TextStyle(
@@ -424,6 +437,14 @@ pw.Widget _rollBody(ReceiptText t, _RollStyle s) {
     mainAxisSize: pw.MainAxisSize.min,
     crossAxisAlignment: pw.CrossAxisAlignment.stretch,
     children: [
+      if (logo != null)
+        pw.Center(
+          child: pw.Container(
+            height: 36,
+            margin: const pw.EdgeInsets.only(bottom: 3),
+            child: pw.Image(pw.MemoryImage(logo), fit: pw.BoxFit.contain),
+          ),
+        ),
       for (var i = 0; i < t.header.length; i++)
         pw.Text(
           t.header[i],

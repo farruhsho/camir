@@ -164,6 +164,9 @@ class AuthRepository {
     // из ClinicScope для фильтрации/штампа clinic_id.
     ClinicScope.current = clinicId.isEmpty ? null : clinicId;
     ClinicScope.isPlatformAdmin = isPlatformAdmin;
+    // Домашняя клиника — по ней ClinicScope.isForeign узнаёт, что владелец
+    // платформы смотрит чужую клинику (там запись правила не примут).
+    ClinicScope.homeClinic = clinicId.isEmpty ? null : clinicId;
     return AuthUser(
       id: uid,
       email: (data['email'] as String?) ?? email ?? '',

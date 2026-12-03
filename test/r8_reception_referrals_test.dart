@@ -278,7 +278,13 @@ void main() {
     ) async {
       await mount(
         tester,
-        clinic: testClinic(modules: kAllModules.toSet()..remove(kModFibroscan)),
+        // Без фиброскана — и без «Несколько услуг в посещении», как у
+        // «Цадмир (основная)»: проверяется прежняя форма с направлением.
+        clinic: testClinic(
+          modules: kAllModules.toSet()
+            ..remove(kModFibroscan)
+            ..remove(kModLabReception),
+        ),
       );
       expect(referralItems(tester), isNot(contains('Фиброскан')));
       expect(referralItems(tester), contains('Вакцинация'));

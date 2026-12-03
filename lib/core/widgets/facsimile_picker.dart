@@ -22,6 +22,8 @@ class FacsimilePicker extends StatelessWidget {
     required this.value,
     required this.onChanged,
     this.previewHeight = 56,
+    this.maxBase64 = kFacsimileMaxBase64,
+    this.sizeAdvice = 'обрежьте по краям и уменьшите до ~600×200',
   });
 
   final String label;
@@ -35,6 +37,15 @@ class FacsimilePicker extends StatelessWidget {
   final ValueChanged<String?> onChanged;
   final double previewHeight;
 
+  /// Предел картинки в base64 — тот же, что проверяют правила для поля, в
+  /// которое она ляжет (подпись — [kFacsimileMaxBase64], логотип клиники —
+  /// свой). Больше — отказ словами ДО записи, а не «Недостаточно прав» от
+  /// сервера.
+  final int maxBase64;
+
+  /// Что сделать с файлом, который не влез, — в тексте отказа.
+  final String sizeAdvice;
+
   Future<void> _pick(BuildContext context) async {
     final result = await FilePicker.platform.pickFiles(
       type: FileType.custom,
@@ -46,14 +57,14 @@ class FacsimilePicker extends StatelessWidget {
     if (bytes == null) return;
 
     final encoded = base64Encode(bytes);
-    if (encoded.length > kFacsimileMaxBase64) {
+    if (encoded.length > maxBase64) {
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
               'Файл слишком большой (${(bytes.length / 1024).round()} КБ). '
-              'Нужен PNG до ${(kFacsimileMaxBase64 * 3 ~/ 4 ~/ 1024)} КБ — '
-              'обрежьте по краям и уменьшите до ~600×200.',
+              'Нужна картинка до ${(maxBase64 * 3 ~/ 4 ~/ 1024)} КБ — '
+              '$sizeAdvice.',
             ),
             backgroundColor: AppColors.red,
           ),

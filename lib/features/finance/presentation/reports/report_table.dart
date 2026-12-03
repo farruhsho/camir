@@ -882,6 +882,21 @@ const Map<String, ReportCardSummary> kReportCardSummaries =
           ReportCardFigure('percent', label: 'процент врачам'),
         ],
       ),
+      // 16. Отклонение цены от прайса — отклонение строки (со знаком); у
+      // «своей услуги» его нет — справа сумма строки. Ниже — как сверилась
+      // строка, документ и цена в строке против прайса.
+      'price_deviation': ReportCardSummary(
+        main: <String>['diffTotal', 'amount'],
+        figures: <ReportCardFigure>[
+          ReportCardFigure('state'),
+          ReportCardFigure('document'),
+          ReportCardFigure('linePrice', label: 'в строке'),
+          ReportCardFigure('listPrice', label: 'в прайсе'),
+        ],
+        totalFigures: <ReportCardFigure>[
+          ReportCardFigure('amount', label: 'сумма строк'),
+        ],
+      ),
     };
 
 /// Сводка карточки отчёта [id]; `null` — карточка прежняя, со всеми

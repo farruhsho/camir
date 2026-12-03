@@ -4,6 +4,7 @@ import 'package:go_router/go_router.dart';
 
 import '../../features/auth/application/auth_controller.dart';
 import '../../features/auth/domain/auth_user.dart';
+import '../../features/clinic_settings/data/clinic_settings_repository.dart';
 import '../../features/clinics/data/clinics_repository.dart';
 import '../../features/clinics/domain/clinic.dart';
 import '../../features/desktop/desktop_install.dart';
@@ -90,6 +91,17 @@ const kAppDestinations = <AppDestination>[
     'Пациенты',
     '/patients',
     permissions: ['patients.read'],
+  ),
+  // Журнал посещений за период — оплатить или отменить вчерашний визит.
+  // Право чтения посещений (как у Регистратуры): кассир при разделённых
+  // ролях должен видеть, что не оплачено. После Регистратуры с тем же
+  // правом и модулем, поэтому ничьим домом журнал не станет.
+  AppDestination(
+    Icons.event_note_outlined,
+    Icons.event_note,
+    'Журнал посещений',
+    '/visit-journal',
+    permissions: ['visits.read'],
   ),
   // Задолженности — незакрытые счета: услуга оказана, деньги не получены.
   AppDestination(
@@ -265,6 +277,17 @@ const kAppDestinations = <AppDestination>[
     '/staff',
     permissions: ['staff.manage'],
   ),
+  // Настройки клиники — реквизиты, логотип и параметры бланков ЭТОЙ
+  // клиники. staff.manage нет ни у одной роли — пункт видит супер-админ
+  // клиники; clinics.manage — владелец платформы (для клиники, в которой он
+  // сейчас). Ровно те, кому правила `clinic_settings` дают запись.
+  AppDestination(
+    Icons.tune_outlined,
+    Icons.tune,
+    'Настройки клиники',
+    '/clinic-settings',
+    permissions: ['staff.manage', 'clinics.manage'],
+  ),
   // Клиники — только платформенный админ. Право clinics.manage AUTH выдаёт
   // лишь платформенным админам, поэтому пункт скрыт от обычного клинического
   // супер-админа. НЕ спец-casим isSuperuser здесь: видимость держится строго на
@@ -292,6 +315,9 @@ const kAppDestinations = <AppDestination>[
 const Map<String, String> kRouteModule = <String, String>{
   '/dashboard': kModDashboard,
   '/reception': kModReception,
+  // Посещения живут в модуле Регистратуры (правило `visits` — moduleOn
+  // 'reception'): без него журналу читать нечего.
+  '/visit-journal': kModReception,
   '/cabinets': kModCabinets,
   '/board': kModCabinets,
   '/payments': kModPayments,
@@ -326,6 +352,8 @@ const Map<String, String> kRouteModule = <String, String>{
 const Set<String> kStructuralRoutes = <String>{
   '/staff',
   '/clinics',
+  // Реквизиты и логотип нужны клинике с любым набором модулей.
+  '/clinic-settings',
   '/my-signature',
 };
 
@@ -499,6 +527,35 @@ ClinicAccessNotice? clinicAccessNotice(
   }
 }
 
+/// Полоса «только просмотр» владельца платформы в ЧУЖОЙ клинике
+/// ([ClinicScope.isForeign]), сложенная с полосой о доступе клиники.
+///
+/// ЗАЧЕМ. Правила дают владельцу платформы читать любую клинику, а писать
+/// пациентов, приёмы, деньги и справочники — только в домашней. Без полосы
+/// он работал в чужой клинике как в своей и узнавал о границе от отказа
+/// сервера «Недостаточно прав». Полоса об оплате этой клиники при этом не
+/// пропадает: обе фразы — одной строкой, чтобы ни одна не заслонила другую.
+///
+/// [clinicName] — название клиники; `null` или пусто — «эту клинику».
+ClinicAccessNotice? withForeignClinicNotice(
+  ClinicAccessNotice? access, {
+  required bool foreign,
+  String? clinicName,
+}) {
+  if (!foreign) return access;
+  final name = (clinicName ?? '').trim();
+  final which = name.isEmpty ? 'эту клинику' : 'клинику «$name»';
+  final text =
+      'Только просмотр: вы смотрите $which как владелец платформы. '
+      'Пациентов, приёмы, деньги и справочники здесь вносит сама клиника — '
+      'сервер примет их только в вашей домашней клинике. Сотрудников, '
+      'настройки клиники и реестр клиник можно вести и отсюда.';
+  return ClinicAccessNotice(
+    access == null ? text : '$text ${access.text}',
+    BadgeKind.warning,
+  );
+}
+
 String _initialsOf(String name) {
   final parts = name.trim().split(RegExp(r'\s+'));
   if (parts.isEmpty || parts.first.isEmpty) return '—';
@@ -583,11 +640,22 @@ class _AppShellState extends ConsumerState<AppShell> {
       ref.watch(searchIndexHealerProvider);
     }
 
+    // Настройки клиники (реквизиты, логотип) — подписка с начала сессии, а
+    // не с первого чека: печать читает бренд синхронно (pdfBrandProvider), и
+    // первый чек дня, напечатанный до прихода документа, вышел бы без
+    // логотипа и ИНН. listen, а не watch: правка реквизитов не должна
+    // перестраивать оболочку вместе с открытым экраном.
+    ref.listen(clinicSettingsProvider, (_, _) {});
+
     // Полоса об оплате и приостановке — над экраном раздела, в обоих
     // макетах. Табло висит в зале ожидания: пациентам она ни к чему.
     final notice = location == '/board'
         ? null
-        : clinicAccessNotice(access, platformAdmin: platformAdmin);
+        : withForeignClinicNotice(
+            clinicAccessNotice(access, platformAdmin: platformAdmin),
+            foreign: platformAdmin && ClinicScope.isForeign,
+            clinicName: clinic?.name,
+          );
     // Структура дерева одна и та же с полосой и без: иначе экран раздела
     // пересоздавался бы, когда полоса появляется (в полночь срок сменился) —
     // вместе с недописанной формой.

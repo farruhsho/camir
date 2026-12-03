@@ -408,6 +408,7 @@ IconData reportIcon(String id) => switch (id) {
   'registry' => Icons.receipt_long_outlined,
   'audit' => Icons.history,
   'service_kpi' => Icons.savings_outlined,
+  'price_deviation' => Icons.price_check,
   _ => Icons.insert_chart_outlined,
 };
 

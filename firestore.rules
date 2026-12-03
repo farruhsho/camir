@@ -311,9 +311,18 @@ service cloud.firestore {
     // test/rules_modules_guard_test.dart требует её у каждого модуля, который
     // правила проверяют (moduleOn / clinicHasModule) — первый, кто закроет
     // модулем «Финансов» коллекцию, получит красный сторож, пока не допишет.
+    //
+    // «Несколько услуг в посещении» (lab_reception, фаза 1 «Ибн Сина») —
+    // форма Регистратуры, без «Регистратуры» её нет. Правила спрашивают
+    // модуль только у записи посещения со строками (visits, allow create),
+    // поэтому сама клауза вычисляется только там. Но ключ в быстром списке
+    // «m in [...]» по замеру стоит выражение на каждом moduleOn модуля ВНЕ
+    // списка (касса, регистратура): оплата приёма потеряла на нём единицу
+    // запаса (docs/ibn_sina/budget.md), её вернула перестановка в cashOpenOk.
     function moduleDepsOk(d, m) {
       return !(m in ['cabinets', 'debts', 'payroll', 'orders', 'service_costing',
-                     'fibrosis_indices', 'followup', 'notices', 'kkm'])
+                     'fibrosis_indices', 'followup', 'notices', 'kkm',
+                     'lab_reception'])
         || ((m != 'cabinets' || rawHave(d, 'reception'))
           && (m != 'debts' || rawHave(d, 'payments'))
           && (m != 'payroll' || rawHave(d, 'payments'))
@@ -323,7 +332,8 @@ service cloud.firestore {
           && (m != 'followup' || rawHave(d, 'analyses')
               || rawHave(d, 'fibroscan') || rawHave(d, 'therapy'))
           && (m != 'notices' || rawHave(d, 'encounters'))
-          && (m != 'kkm' || rawHave(d, 'payments')));
+          && (m != 'kkm' || rawHave(d, 'payments'))
+          && (m != 'lab_reception' || rawHave(d, 'reception')));
     }
     // Существующий документ принадлежит клинике сотрудника (read/update/delete).
     // Документ без `clinic_id` (наследие до мультиарендности) не принадлежит
@@ -400,8 +410,20 @@ service cloud.firestore {
     // Здесь это значило бы, что закрытая касса останавливает приём врача,
     // анализы и карты. Медицинская работа от кассы не зависит; поэтому
     // cashOpenOk() стоит ОТДЕЛЬНЫМ условием только в денежных коллекциях.
+    //
+    // ПОРЯДОК — СМЕНА ПЕРВОЙ (фаза 1 «Ибн Сина», docs/ibn_sina/budget.md).
+    // Раньше первым стояло исключение: «у записи со сменой оно обрывается на
+    // первом сравнении». Но и это сравнение, и вызов стоили выражений на
+    // КАЖДОМ платеже со сменой — а флаг клиники в overrideOk по замеру
+    // добавил к ним ещё. Теперь обычная запись со сменой до исключения не
+    // доходит вовсе (оплата приёма: запас 34 → 36 после всех правок фазы 1,
+    // возврат: 55 → 58), а исключение платит за неудачную проверку смены
+    // (у него shift_id нет — lockedShiftOk обрывается на нём, до чтения
+    // кассы). Смысл не меняется: ИЛИ двух условий, ни одно не может
+    // оказаться истинным вместе с ошибкой другого (исключение — только без
+    // shift_id, смена — только с ним).
     function cashOpenOk(d) {
-      return overrideOk(d) || lockedShiftOk(d);
+      return lockedShiftOk(d) || overrideOk(d);
     }
     // Документ d ссылается на ОТКРЫТУЮ смену, которую держит касса его
     // клиники. Клиника кассы сравнивается с d.clinic_id: каждое правило, где
@@ -453,16 +475,39 @@ service cloud.firestore {
       return reg.get('open_shift_id', null) == sid
         && reg.get('clinic_id', '') == c;
     }
-    // Исключение «без смены». Дешёвые проверки первыми: у обычной записи со
-    // сменой ветка обрывается на первом же сравнении. Право смотрится через
+    // Исключение «без смены». Вычисляется, только когда проверка смены не
+    // прошла (cashOpenOk). Дешёвые проверки первыми. Право смотрится через
     // permNow — rule, вызвавший cashOpenOk, уже проверил hasPerm (а значит,
     // профиль и клинику), и повторять это ради второго права — лишние сотни
     // выражений из предела в 1000.
+    //
+    // ФЛАГ КЛИНИКИ cash_override_allowed (фаза 1 «Ибн Сина», PLAN 2.4).
+    // Правило владельца «касса закрыта — платежей нет» критическое, а
+    // исключение было у ЛЮБОГО супер-админа (permAs пускает его по любому
+    // праву) и у держателей cash.override: супер-админ «Ибн Сина» проводил
+    // бы деньги без смены с любой причиной от 10 букв. Флаг ставит только
+    // владелец платформы (clinics), false — исключения нет ни у кого, даже у
+    // супер-админа и владельца платформы в этой клинике. Нет поля — РАЗРЕШЕНО,
+    // как было: «Цадмир (основная)» поля не имеет, и выкатка не отняла у неё
+    // исключение. Проверка — ПОСЛЕДНЕЙ: до неё доходит только исключение с
+    // причиной и правом. Само исключение подорожало (по замеру 52 → 38 с
+    // перестановкой в cashOpenOk) — оно редкое и всё ещё не самое узкое.
     function overrideOk(d) {
       return d.get('shift_id', null) == null
         && d.get('override_reason', null) is string
         && d.override_reason.trim().size() >= 10
-        && permNow('cash.override');
+        && permNow('cash.override')
+        && clinicFlag(d.get('clinic_id', ''), 'cash_override_allowed', true)
+             != false;
+    }
+    // Флаг k документа клиники c; нет документа (клиника «наследие», см.
+    // clinicAllows) или нет поля — dflt. Документ клиники правила на этом
+    // запросе уже читали (hasPerm → clinicAllows): get из кэша запроса, не
+    // новое обращение к документу.
+    function clinicFlag(c, k, dflt) {
+      return c == '' || !exists(/databases/$(database)/documents/clinics/$(c))
+        ? dflt
+        : get(/databases/$(database)/documents/clinics/$(c)).data.get(k, dflt);
     }
     // Право p у вошедшего БЕЗ повторной проверки профиля и клиники. Только
     // для правил, где на верхнем уровне уже стоит hasPerm(...)/isActive().
@@ -565,10 +610,21 @@ service cloud.firestore {
       //
       // Приём РОЖДАЕТСЯ «ждёт оплаты» и с честной ценой — visitCreateOk,
       // дешёвая проверка полей, стоит первой.
+      //
+      // Посещение из нескольких услуг (items, фаза 1 «Ибн Сина») — функция
+      // модуля «Несколько услуг в посещении» (lab_reception). Модуль — САМОЙ
+      // клиники (clinicHasModule, как «Касса» в visitCashOk): у «Цадмир
+      // (основная)» его нет, и посещение со строками там не записать даже
+      // прямым запросом — в том числе владельцу платформы, чья домашняя
+      // клиника она и есть. Скрытая форма не защита. Посещение без строк
+      // (прежний приём с одной услугой) модуль не спрашивает: стоит одно
+      // сравнение.
       allow create: if visitCreateOk(request.resource.data)
         && hasPerm('visits.create') && moduleOn('reception')
         && createSameClinic()
-        && visitCashOk(request.resource.data);
+        && visitCashOk(request.resource.data)
+        && (request.resource.data.get('items', null) == null
+            || clinicHasModule(myClinic(), 'lab_reception'));
       // Маршрут статусов и закреплённые поля — visitStatusOk. Он стоит ПЕРВЫМ:
       // это дешёвая проверка ключей и статусов, а права и модули дороги по
       // пределу в 1000 выражений (см. комментарий у вызова в кабинет).
@@ -619,9 +675,17 @@ service cloud.firestore {
       // переименование направления не переписывало историю. Раньше смена
       // статуса (её делает любой с visits.update) могла заодно переписать и
       // направление, и его снимок — правилами это не ловилось.
+      //
+      // items — строки посещения из нескольких услуг (фаза 1): закреплены,
+      // как цена. Иначе под видом оплаты из посещения на пять анализов
+      // убирали бы строки (оплачено два, сделано пять), а под видом отмены —
+      // подменяли состав уже оплаченного. Ключ в том же списке; по замеру
+      // он стоит правке приёма около единицы запаса (118 → 117,
+      // docs/ibn_sina/budget.md) — у этого пути запас самый большой.
       return !keys.hasAny(['day', 'queue_number', 'mrn', 'created_by',
                            'service_price', 'service_id', 'patient_id',
-                           'patient_name', 'referral', 'referral_name'])
+                           'patient_name', 'referral', 'referral_name',
+                           'items'])
         && (was == 'awaiting_payment' && now == 'paid'
             ? visitPaymentOk(vid, request.resource.data.get('payment_id', ''))
             : (!keys.hasAny(['payment_id'])
@@ -666,13 +730,34 @@ service cloud.firestore {
     // число в [0; 10^12) (money), а приём, называющий услугу (service_id —
     // из прайса, service_name — своя), обязан нести её цену: клиент без
     // цены услугу не записывает («Не удалось определить услугу»).
+    //
+    // ПОСЕЩЕНИЕ ИЗ НЕСКОЛЬКИХ УСЛУГ (фаза 1 «Ибн Сина», PLAN 2.4): items —
+    // список строк {service_id, name, price (снимок из прайса, за единицу),
+    // qty, …}, service_price — их итог, service_name — краткая сводка
+    // («ОАК, Глюкоза крови +3»), service_id нет (услуга не одна). Без items
+    // (или items: null) — прежний приём с одной услугой, проверки те же,
+    // что были. Строки обойти правила не могут (циклов нет): что итог равен
+    // сумме строк и цена строки — цене прайса, пишет клиент, а ловит отчёт
+    // «отклонение от прайса» — так же, как у строк платежа (validDiscount).
+    // Здесь — то, что проверяемо: список от 1 до 40 строк, итог — честное
+    // число, сводка есть и не длиннее 200.
     function visitCreateOk(d) {
       let price = d.get('service_price', null);
       return d.get('status', '') == 'awaiting_payment'
         && !d.keys().hasAny(['payment_id', 'paid_at', 'done_at'])
-        && (price == null
-            ? !d.keys().hasAny(['service_id', 'service_name'])
-            : money(price));
+        && (d.get('items', null) == null
+            ? (price == null
+                ? !d.keys().hasAny(['service_id', 'service_name'])
+                : money(price))
+            : visitItemsOk(d, price));
+    }
+    function visitItemsOk(d, price) {
+      return d.items is list
+        && d.items.size() >= 1 && d.items.size() <= 40
+        && money(price)
+        && !d.keys().hasAny(['service_id'])
+        && d.get('service_name', null) is string
+        && d.service_name.size() >= 1 && d.service_name.size() <= 200;
     }
     // Платный приём (service_price > 0) у клиники с «Кассой» — только при
     // открытой смене: запрос несёт register_id кассы, и касса своей клиники
@@ -684,14 +769,39 @@ service cloud.firestore {
     // тоже записывает платного пациента только при открытой кассе.
     //
     // Тип и знак цены уже проверил visitCreateOk: здесь она null или число.
+    //
+    // ФЛАГИ КЛИНИКИ (фаза 1 «Ибн Сина», PLAN 2.4; пишет только владелец
+    // платформы):
+    //  * cash_override_allowed == false — исключения с причиной нет и у
+    //    записи (как у денег, overrideOk). Проверка последней в ветке.
+    //  * register_priced_when_cash_closed == true — платное посещение
+    //    «ждёт оплаты» записывается и без открытой смены: утренний забор
+    //    крови до прихода кассира. ДЕНЬГИ это не открывает: платёж по-прежнему
+    //    требует открытой смены (cashOpenOk), а приём рождается только «ждёт
+    //    оплаты» (visitCreateOk). Ветка — только БЕЗ override_reason: запись
+    //    по политике клиники — не исключение, и причина без права
+    //    cash.override легла бы в отчёты как «записан исключением».
+    //    Нет поля — запрещено, как было.
+    // Обе проверки стоят после registerIsOpen: при открытой кассе ветки
+    // флагов не вычисляются.
     function visitCashOk(d) {
       let price = d.get('service_price', null);
       return !(price is number && price > 0)
         || !clinicHasModule(myClinic(), 'payments')
         || registerIsOpen(d.get('register_id', ''), d.clinic_id)
         || (d.get('override_reason', null) is string
-            && d.override_reason.trim().size() >= 10
-            && permNow('cash.override'));
+            ? (d.override_reason.trim().size() >= 10
+               && permNow('cash.override')
+               && clinicFlag(d.clinic_id, 'cash_override_allowed', true)
+                    != false)
+            // «Без причины» — это именно null/нет поля. Раньше здесь стояло
+            // одно «не строка»: причина числом или картой уходила в ветку
+            // флага и записывалась, хотя ветка обещает «только БЕЗ
+            // override_reason» (Visit.fromMap прочёл бы её как null, но в
+            // документе осталось бы поле «исключения», которого не было).
+            : (d.get('override_reason', null) == null
+               && clinicFlag(d.clinic_id, 'register_priced_when_cash_closed',
+                             false) == true));
     }
     function registerIsOpen(rid, c) {
       return rid is string && rid != ''
@@ -1924,6 +2034,12 @@ service cloud.firestore {
     // записать битую цену нельзя ни созданием, ни правкой.
     // referral — ключ направления (`referral_kinds.key`), необязателен:
     // услуги до направлений его не имеют.
+    // analysis_type_ids и kind (фаза 1 «Ибн Сина», PLAN 2.4): какие виды
+    // анализов делает услуга (обычно один, у комплекса — несколько) и что
+    // это за услуга. Необязательны: у прайса «Цадмир» их нет. Список — не
+    // длиннее 20 (элементы правила не обходят), вид — из перечня
+    // ServiceItem (lib/features/payments/domain): иное значение клиент
+    // прочитал бы как «вид не задан», а в базе лежало бы непонятно что.
     function serviceFieldsOk(d, keys) {
       return (!keys.hasAny(['name'])
               || (d.name is string && d.name.trim().size() > 0
@@ -1934,7 +2050,14 @@ service cloud.firestore {
         && (!keys.hasAny(['referral'])
             || d.get('referral', null) == null
             || (d.referral is string && d.referral.size() >= 1
-                && d.referral.size() <= 40));
+                && d.referral.size() <= 40))
+        && (!keys.hasAny(['analysis_type_ids'])
+            || d.get('analysis_type_ids', null) == null
+            || (d.analysis_type_ids is list
+                && d.analysis_type_ids.size() <= 20))
+        && (!keys.hasAny(['kind'])
+            || d.get('kind', null) == null
+            || d.kind in ['analysis', 'consultation', 'procedure', 'other']);
     }
     match /services/{id} {
       allow read: if (hasPerm('services.read') || hasPerm('payments.create'))
@@ -3214,6 +3337,12 @@ service cloud.firestore {
     // Нет поля — «через кассу». Решение о деньгах клиники, поэтому только
     // владелец платформы и только два значения: иное клиент прочитал бы как
     // «через кассу», а в журнале и на экране стояло бы непонятно что.
+    //
+    // Флаги кассы фазы 1 «Ибн Сина» (overrideOk, visitCashOk) — только
+    // bool: строка «false» в cash_override_allowed читалась бы правилами
+    // как «не false», то есть исключение разрешено, а клиентом — как
+    // угодно. Нет поля — прежнее поведение (исключение есть, платной записи
+    // при закрытой кассе нет).
     function clinicFieldsOk() {
       return request.resource.data.get('modules', []) is list
         && request.resource.data.get('modules_v', 1) is int
@@ -3221,7 +3350,10 @@ service cloud.firestore {
         && (request.resource.data.get('paid_until', null) == null
             || request.resource.data.paid_until is timestamp)
         && request.resource.data.get('reception_payment', 'cashier')
-             in ['at_registration', 'cashier'];
+             in ['at_registration', 'cashier']
+        && request.resource.data.get('cash_override_allowed', true) is bool
+        && request.resource.data.get('register_priced_when_cash_closed', false)
+             is bool;
     }
     match /clinics/{id} {
       // Через staffOk(), а не isActive(): сотрудник приостановленной или
@@ -3256,6 +3388,93 @@ service cloud.firestore {
       // «наследие: активна, оплачена, все модули». Удаление стало бы способом
       // снять приостановку и оплату. Клиент клиники не удаляет вовсе;
       // работу клиники прекращают флагом active.
+      allow delete: if false;
+    }
+
+    // ---- настройки клиники: реквизиты, логотип, бланки ----
+    // (фаза 1 «Ибн Сина», PLAN 2.3, 3.1)
+    //
+    // Отдельно от clinics/{id}: тот документ слушается живой подпиской и
+    // читается правилами на КАЖДОМ запросе, и логотип в 280 000 символов
+    // ехал бы в каждую проверку прав. Здесь — то, что печатается на чеке и
+    // бланке: юрлицо, ИНН, лицензия, адрес, телефоны, логотип, подписи.
+    //
+    // Id документа — id клиники, clinic_id внутри — он же: «чьи это
+    // реквизиты» решает путь, и подложить свои реквизиты чужой клинике
+    // нельзя ни созданием, ни правкой (clinic_id закреплён).
+    //
+    // Читают сотрудники ЭТОЙ клиники (чек печатает кассир, бланк —
+    // лаборант) и владелец платформы. Чтение по id идёт по пути, а не по
+    // документу: клиника без настроек получает «документа нет», а не отказ —
+    // экран говорит «реквизиты не заданы», а не «недостаточно прав». Пишут
+    // супер-админ ЭТОЙ клиники и владелец платформы; чужой супер-админ — нет.
+    // Удаления нет: реквизиты на уже выданных чеках должны были откуда-то
+    // взяться, правят их правкой.
+    //
+    // Набор ключей закрыт, размеры ограничены: документ читает каждая печать
+    // чека, а лишнее поле (например, platform_medical_read_until — грант
+    // доступа к медданным, его фаза ещё впереди) проскочило бы мимо будущей
+    // проверки «пишет только супер самой клиники». Кто и когда правил —
+    // вошедший и время сервера.
+    function clinicSettingsKeys() {
+      return ['clinic_id', 'legal_name', 'inn', 'license_no', 'address',
+              'phones', 'email', 'logo_png', 'head_name', 'director_name',
+              'lab_name', 'short_code', 'four_eyes', 'receipt_footer',
+              'created_by', 'created_at', 'updated_by', 'updated_at'];
+    }
+    // Текстовое поле: нет его (или null) — «не задано», иначе строка не
+    // длиннее max. Пустую строку клиент пишет, когда поле стёрли в форме;
+    // печать её не выводит, как отсутствующую.
+    function settingsTextOk(d, k, max) {
+      return d.get(k, null) == null || (d[k] is string && d[k].size() <= max);
+    }
+    // Телефон номер i списка p (если он есть): строка до 40 символов.
+    function settingsPhoneOk(p, i) {
+      return p.size() <= i || (p[i] is string && p[i].size() <= 40);
+    }
+    function clinicSettingsOk(cid) {
+      let d = request.resource.data;
+      let phones = d.get('phones', null);
+      return d.keys().hasOnly(clinicSettingsKeys())
+        && d.get('clinic_id', '') == cid
+        && d.get('updated_by', '') == request.auth.uid
+        && d.get('updated_at', null) == request.time
+        && settingsTextOk(d, 'legal_name', 200)
+        && (d.get('inn', null) == null
+            || (d.inn is string && d.inn.matches('^[0-9]{0,20}$')))
+        && settingsTextOk(d, 'license_no', 100)
+        && settingsTextOk(d, 'address', 300)
+        && (phones == null
+            || (phones is list && phones.size() <= 5
+                && settingsPhoneOk(phones, 0) && settingsPhoneOk(phones, 1)
+                && settingsPhoneOk(phones, 2) && settingsPhoneOk(phones, 3)
+                && settingsPhoneOk(phones, 4)))
+        && settingsTextOk(d, 'email', 120)
+        && settingsTextOk(d, 'logo_png', 280000)
+        && settingsTextOk(d, 'head_name', 120)
+        && settingsTextOk(d, 'director_name', 120)
+        && settingsTextOk(d, 'lab_name', 200)
+        && (d.get('short_code', null) == null
+            || (d.short_code is string
+                && d.short_code.matches('^[A-Z0-9]{2,6}$')))
+        && (d.get('four_eyes', null) == null || d.four_eyes is bool)
+        && settingsTextOk(d, 'receipt_footer', 300);
+    }
+    function clinicSettingsWriter(cid) {
+      return (isSuper() && cid == myClinic()) || isPlatform();
+    }
+    match /clinic_settings/{cid} {
+      allow get: if (isActive() && cid == myClinic()) || isPlatform();
+      allow list: if (isActive()
+                      && resource.data.get('clinic_id', '') == myClinic())
+        || isPlatform();
+      allow create: if clinicSettingsOk(cid)
+        && request.resource.data.get('created_by', '') == request.auth.uid
+        && request.resource.data.get('created_at', null) == request.time
+        && clinicSettingsWriter(cid);
+      allow update: if clinicSettingsOk(cid)
+        && !touched().hasAny(['clinic_id', 'created_by', 'created_at'])
+        && clinicSettingsWriter(cid);
       allow delete: if false;
     }
 

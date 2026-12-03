@@ -1084,11 +1084,17 @@ void main() {
 /// Модули, появившиеся после версии 2 схемы: у действующих клиник выключены
 /// (в [kModulesAddedInV2] их нет), новые клиники получают их из шаблона —
 /// кроме [_modulesOffByDefault].
-const Set<String> _modulesAfterV2 = <String>{kModFinance, kModKkm};
+const Set<String> _modulesAfterV2 = <String>{
+  kModFinance,
+  kModKkm,
+  kModLabReception,
+};
 
 /// Модули, которых нет ни в одном шаблоне профиля: включает только
 /// владелец платформы. «ККМ» — кассового аппарата нет у каждой клиники.
-const Set<String> _modulesOffByDefault = <String>{kModKkm};
+/// «Несколько услуг в посещении» — другая форма Регистратуры: у живой
+/// очереди «Цадмир (основная)» её появление сменило бы нажатия.
+const Set<String> _modulesOffByDefault = <String>{kModKkm, kModLabReception};
 
 /// Момент «г.м.д ч:мин по Бишкеку» — в UTC, чтобы пояс машины, где идут
 /// тесты, ни на что не влиял.

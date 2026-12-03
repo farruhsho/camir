@@ -127,9 +127,12 @@ class _FakeServices implements ServicesRepository {
     required num price,
     String? category,
     String? referral,
+    String? kind,
   }) async {
     if (_adds++ == failAddAt) throw Exception('Нет связи с сервером.');
-    calls.add('add:$name:$price:$category:$referral');
+    calls.add(
+      'add:$name:$price:$category:$referral${kind == null ? '' : ':$kind'}',
+    );
   }
 
   @override
@@ -139,7 +142,11 @@ class _FakeServices implements ServicesRepository {
     required num price,
     String? category,
     String? referral,
-  }) async => calls.add('update:$id:$name:$price:$category:$referral');
+    String? kind,
+  }) async => calls.add(
+    'update:$id:$name:$price:$category:$referral'
+    '${kind == null ? '' : ':$kind'}',
+  );
 
   @override
   Future<void> setActive(String id, bool active) async =>

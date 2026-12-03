@@ -1,6 +1,7 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../features/patients/domain/patient.dart';
+import '../../features/visits/domain/visit.dart';
 
 /// Пациент, с которым нужно открыть экран, — передача между экранами.
 ///
@@ -18,3 +19,12 @@ final analysesPrefillProvider = StateProvider<String?>((_) => null);
 
 /// Фиброскан: ввести исследование для этого пациента (после оплаты приёма).
 final fibroscanPrefillProvider = StateProvider<String?>((_) => null);
+
+/// Регистратура: открыть ОПЛАТУ этого посещения (из «Журнала посещений»).
+///
+/// ЗАЧЕМ. Регистратура показывает только сегодняшнюю очередь, и вчерашний
+/// неоплаченный визит оплатить было неоткуда. Второй путь оплаты в журнале
+/// разошёлся бы с окном оплаты Регистратуры (id попытки, офлайн-очередь,
+/// чек, исполнитель) — поэтому журнал не платит сам, а передаёт посещение
+/// Регистратуре, и та открывает своё окно оплаты для него.
+final receptionPayVisitProvider = StateProvider<Visit?>((_) => null);

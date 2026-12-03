@@ -27,6 +27,41 @@ Uint8List? decodeFacsimile(String? base64Png) {
   }
 }
 
+/// Картинка, которую бланк ТОЧНО сможет нарисовать: байты [base64] после
+/// полной расшифровки — или `null`.
+///
+/// ЗАЧЕМ ПОЛНАЯ. Подписи формата в первых байтах мало: обрезанный PNG или
+/// «FF D8 + мусор» проходят её, а потом `pw.MemoryImage` или сборка PDF
+/// бросают исключение — и не печатается ВЕСЬ бланк или чек из-за одной
+/// картинки. Здесь картинка расшифровывается тем же кодом, которым её
+/// потом рисует PDF (`PdfImage.file`); не вышло — бланк идёт без неё.
+///
+/// Расшифровка не бесплатна, поэтому результат запоминается по самой
+/// строке (последние несколько: логотип клиники, штамп, подписи).
+Uint8List? printableImage(String? base64) {
+  final key = base64?.trim();
+  if (key == null || key.isEmpty) return null;
+  if (_printable.containsKey(key)) return _printable[key];
+  final bytes = decodeFacsimile(key);
+  final ok = bytes != null && bytes.length >= 4 && _imageDecodes(bytes);
+  if (_printable.length >= 8) _printable.clear();
+  return _printable[key] = ok ? bytes : null;
+}
+
+final Map<String, Uint8List?> _printable = <String, Uint8List?>{};
+
+bool _imageDecodes(Uint8List bytes) {
+  try {
+    pw.MemoryImage(bytes);
+    PdfImage.file(PdfDocument(), bytes: bytes);
+    return true;
+  } catch (_) {
+    // Любой отказ расшифровки (Exception, RangeError, строка из pdf) —
+    // «картинки нет», а не упавший бланк.
+    return false;
+  }
+}
+
 /// Подвал бланка: подпись специалиста, штамп клиники, номер документа и QR.
 ///
 /// Заменяет прежнюю «линию для подписи» — `Подпись врача: ____________`.
@@ -48,8 +83,8 @@ pw.Widget pdfSignatureBlock({
   String? documentNumber,
   required String printedDateLabel,
 }) {
-  final signature = decodeFacsimile(signaturePng);
-  final stamp = decodeFacsimile(brand.stampPng);
+  final signature = printableImage(signaturePng);
+  final stamp = printableImage(brand.stampPng);
   final qrPayload = documentNumber == null
       ? null
       : 'CADMIR|$documentNumber|$printedDateLabel';

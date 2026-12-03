@@ -7,6 +7,7 @@ import '../../../core/constants/period_scan.dart';
 import '../../../core/utils/error_reporter.dart';
 import '../../auth/application/auth_controller.dart';
 import '../../inventory/domain/stock_batch.dart';
+import '../../payments/domain/service_item.dart' show readServicePrice;
 import '../../service_costing/domain/service_material.dart';
 import '../domain/service_contribution.dart';
 
@@ -35,19 +36,28 @@ import '../domain/service_contribution.dart';
 
 /// Ключ загрузки: клиника и режим «все клиники».
 class ServiceKpiQuery {
-  const ServiceKpiQuery({required this.clinicId, this.allClinics = false});
+  const ServiceKpiQuery({
+    required this.clinicId,
+    this.allClinics = false,
+    this.catalogOnly = false,
+  });
 
   final String clinicId;
   final bool allClinics;
+
+  /// Читать только прайс — отчёту 16 «Отклонение цены от прайса» нормы,
+  /// партии склада и ставки не нужны, а это коллекции без даты.
+  final bool catalogOnly;
 
   @override
   bool operator ==(Object other) =>
       other is ServiceKpiQuery &&
       other.clinicId == clinicId &&
-      other.allClinics == allClinics;
+      other.allClinics == allClinics &&
+      other.catalogOnly == catalogOnly;
 
   @override
-  int get hashCode => Object.hash(clinicId, allClinics);
+  int get hashCode => Object.hash(clinicId, allClinics, catalogOnly);
 }
 
 /// Что читать: у каждого источника — [KpiSourceState.loaded] (читать) или
@@ -219,6 +229,12 @@ Future<ServiceKpiSources> loadServiceKpiSources(
         if ((d.data['name'] as String?)?.trim().isNotEmpty ?? false)
           d.id: (d.data['name'] as String).trim(),
     },
+    servicePrices: <String, num?>{
+      for (final d in serviceDocs) d.id: readServicePrice(d.data['price']),
+    },
+    serviceActive: <String, bool>{
+      for (final d in serviceDocs) d.id: d.data['active'] != false,
+    },
   );
 }
 
@@ -275,13 +291,23 @@ final serviceKpiSourcesProvider = FutureProvider.autoDispose
           catalog: KpiSourceState.denied,
         );
       }
-      final plan = planServiceKpi(
+      final full = planServiceKpi(
         can: user.can,
         isPlatformAdmin: user.isPlatformAdmin,
         inventoryOn: ref.watch(moduleOnProvider(kModInventory)),
         costingOn: ref.watch(moduleOnProvider(kModCosting)),
         allClinics: q.allClinics,
       );
+      // Только прайс: остальные источники не читаются вовсе (их состояние —
+      // «не загружались», отчёт 16 их и не смотрит).
+      final plan = q.catalogOnly
+          ? ServiceKpiPlan(
+              norms: KpiSourceState.notLoaded,
+              prices: KpiSourceState.notLoaded,
+              rates: KpiSourceState.notLoaded,
+              catalog: full.catalog,
+            )
+          : full;
       return loadServiceKpiSources(
         plan,
         clinicId: q.clinicId,

@@ -29,6 +29,7 @@ import '../../reports/report_context.dart';
 import '../../reports/report_definitions.dart';
 import '../../reports/report_engine.dart';
 import '../../reports/report_export.dart';
+import '../../reports/report_price_deviation.dart' show kReportPriceDeviation;
 import '../../reports/report_service_kpi.dart' show kReportServiceKpi;
 import '../../reports/report_visuals.dart';
 import '../finance_states.dart';
@@ -126,6 +127,14 @@ ReportContext reportContextOf(
 ServiceKpiQuery serviceKpiQueryOf(FinanceView v) => ServiceKpiQuery(
   clinicId: ClinicScope.current ?? '',
   allClinics: v.load.isMultiClinic,
+);
+
+/// Ключ ленивой загрузки отчёта 16 «Отклонение цены от прайса»: только
+/// прайс клиники сессии.
+ServiceKpiQuery priceCatalogQueryOf(FinanceView v) => ServiceKpiQuery(
+  clinicId: ClinicScope.current ?? '',
+  allClinics: v.load.isMultiClinic,
+  catalogOnly: true,
 );
 
 /// Формат выгрузки отчёта.
@@ -325,6 +334,11 @@ class _ReportViewState extends ConsumerState<ReportView> {
       // и профили сотрудников — коллекции без даты.
       kpi = ref.watch(serviceKpiSourcesProvider(serviceKpiQueryOf(v)));
     }
+    if (def.id == kReportPriceDeviation.id) {
+      // Отчёт 16 сверяет строки с прайсом — прайс читается, только когда
+      // он открыт, и только прайс.
+      kpi = ref.watch(serviceKpiSourcesProvider(priceCatalogQueryOf(v)));
+    }
     return LayoutBuilder(
       builder: (context, box) {
         final wide = box.maxWidth >= kReportTableBreakpoint;
@@ -338,9 +352,15 @@ class _ReportViewState extends ConsumerState<ReportView> {
               if (k.hasError && !k.isLoading)
                 FinanceSectionError(
                   error: k.error!,
-                  title: 'Нормы расхода, цены и ставки',
+                  title: def.id == kReportPriceDeviation.id
+                      ? 'Прайс'
+                      : 'Нормы расхода, цены и ставки',
                   onRetry: () => ref.invalidate(
-                    serviceKpiSourcesProvider(serviceKpiQueryOf(v)),
+                    serviceKpiSourcesProvider(
+                      def.id == kReportPriceDeviation.id
+                          ? priceCatalogQueryOf(v)
+                          : serviceKpiQueryOf(v),
+                    ),
                   ),
                 )
               else

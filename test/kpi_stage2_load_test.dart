@@ -14,6 +14,7 @@ import 'package:cadmir/features/finance/presentation/reports/report_view.dart';
 import 'package:cadmir/features/finance/presentation/reports/reports_tab.dart';
 import 'package:cadmir/features/finance/reports/report_definitions.dart';
 import 'package:cadmir/features/finance/reports/report_engine.dart';
+import 'package:cadmir/features/finance/reports/report_price_deviation.dart';
 import 'package:cadmir/features/finance/reports/report_service_kpi.dart';
 import 'package:cadmir/features/payments/domain/payment.dart';
 import 'package:flutter/material.dart';
@@ -322,10 +323,13 @@ void main() {
   });
 
   group('реестр отчётов', () {
-    test('15 отчётов, 15-й — «Прибыльность услуг» в «Разрезах»', () {
-      expect(kFinanceReports, hasLength(15));
-      expect(kFinanceReports.last, same(kReportServiceKpi));
+    test('16 отчётов: 15-й — «Прибыльность услуг» в «Разрезах», 16-й — '
+        '«Отклонение цены от прайса»', () {
+      expect(kFinanceReports, hasLength(16));
+      expect(kFinanceReports[14], same(kReportServiceKpi));
       expect(kReportServiceKpi.number, 15);
+      expect(kFinanceReports.last, same(kReportPriceDeviation));
+      expect(kReportPriceDeviation.number, 16);
       expect(kReportServiceKpi.group, kReportGroupSlices);
       expect(reportById('service_kpi'), same(kReportServiceKpi));
       expect(
@@ -333,7 +337,7 @@ void main() {
         hasLength(kFinanceReports.length),
       );
       expect(kFinanceReports.map((d) => d.number).toList(), <int>[
-        for (var i = 1; i <= 15; i++) i,
+        for (var i = 1; i <= 16; i++) i,
       ]);
     });
 
@@ -342,6 +346,7 @@ void main() {
         expect(reportCardSummaryFor(d.id), isNotNull, reason: d.id);
       }
       expect(reportIcon('service_kpi'), isNot(reportIcon('нет такого')));
+      expect(reportIcon('price_deviation'), isNot(reportIcon('нет такого')));
     });
 
     test('причина скрытого отчёта — его собственная', () {

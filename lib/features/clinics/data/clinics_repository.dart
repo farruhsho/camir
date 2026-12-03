@@ -8,6 +8,7 @@ import '../../../core/auth/clinic_types.dart';
 import '../../../core/auth/role_catalog.dart';
 import '../../../firebase_options.dart';
 import '../../audit/data/audit_repository.dart';
+import '../../staff/data/staff_repository.dart' show writeSpecialistMirror;
 import '../domain/clinic.dart';
 
 final clinicsRepositoryProvider = Provider<ClinicsRepository>(
@@ -395,6 +396,73 @@ class ClinicsRepository {
     );
   }
 
+  /// Флаги кассы клиники как они ЗАПИСАНЫ: `null` — поля нет (действует
+  /// умолчание: исключение без смены разрешено, платная запись при закрытой
+  /// кассе запрещена). Отдельно от [Clinic]: модель сводит «нет поля» к
+  /// умолчанию, а диалог владельца обязан сказать, что решение ещё не
+  /// принималось.
+  Future<CashFlags> readCashFlags(String clinicId) async {
+    final data = (await _clinics.doc(clinicId).get()).data();
+    return CashFlags.fromMap(data);
+  }
+
+  /// Флаги кассы клиники (C6 фазы 1 «Ибн Сина», docs/ibn_sina/PLAN.md §2.4):
+  ///  * [overrideAllowed] — `cash_override_allowed`: можно ли проводить
+  ///    деньги без открытой смены (с причиной). `false` — исключения нет ни
+  ///    у кого, даже у супер-админа клиники;
+  ///  * [registerPriced] — `register_priced_when_cash_closed`: можно ли
+  ///    записать платный визит «ждёт оплаты», пока касса закрыта (оплата —
+  ///    всё равно только при открытой смене).
+  ///
+  /// `null` — флаг не трогать. Ведёт ТОЛЬКО владелец платформы (правила
+  /// `clinicFieldsOk`): это решение о том, как клиника обращается с
+  /// деньгами. Пишется только то, что отличается от ЗАПИСАННОГО: явная
+  /// запись умолчания в документ без поля — не пустая правка, а фиксация
+  /// решения владельца (как у «Оплаты в Регистратуре»).
+  ///
+  /// Возвращает `false`, если ничего не записано.
+  Future<bool> setCashFlags(
+    String clinicId, {
+    bool? overrideAllowed,
+    bool? registerPriced,
+  }) async {
+    final snap = await _clinics.doc(clinicId).get();
+    final current = snap.data();
+    final was = CashFlags.fromMap(current);
+    final data = <String, dynamic>{};
+    final parts = <String>[];
+    if (overrideAllowed != null && was.overrideAllowed != overrideAllowed) {
+      data[kCashOverrideAllowedField] = overrideAllowed;
+      parts.add(
+        'деньги без открытой смены — ${cashOverrideWord(overrideAllowed)} '
+        '(было: ${was.overrideLabel})',
+      );
+    }
+    if (registerPriced != null && was.registerPriced != registerPriced) {
+      data[kRegisterPricedField] = registerPriced;
+      parts.add(
+        'платная запись при закрытой кассе — '
+        '${cashOverrideWord(registerPriced)} (было: ${was.registerPricedLabel})',
+      );
+    }
+    if (data.isEmpty) return false;
+    await _clinics.doc(clinicId).update(<String, dynamic>{
+      ...data,
+      'updated_by': _auth.currentUser?.uid,
+      'updated_at': FieldValue.serverTimestamp(),
+    });
+    await logAudit(
+      module: 'clinics',
+      entity: 'clinic',
+      entityId: clinicId,
+      action: 'update',
+      summary: 'Касса клиники${_nameOf(current)}: ${parts.join('; ')}',
+      changes: data,
+      clinicId: clinicId,
+    );
+    return true;
+  }
+
   /// Активирует / приостанавливает клинику (флаг `active`). Данные
   /// сохраняются; у приостановленной клиники сотрудники не работают (правила
   /// закрывают им чтение и запись), владелец платформы — работает.
@@ -540,6 +608,21 @@ class ClinicsRepository {
           'created_at': FieldValue.serverTimestamp(),
           'created_by': createdBy,
         });
+        // Зеркало `specialists` — как у createStaff, и ПОСЛЕ профиля:
+        // правила (фаза 0) пускают зеркало только сотрудника, чей
+        // staff/{uid} уже лежит в той же клинике. Раньше первый
+        // администратор новой клиники в зеркало не попадал вовсе, и
+        // отчёты «по кассирам» называли его «Сотрудник без имени», пока
+        // кто-нибудь не открывал «Сотрудники». Сбой зеркала не отменяет
+        // администратора — он уходит в журнал ошибок (writeSpecialistMirror).
+        await writeSpecialistMirror(
+          _db,
+          uid,
+          fullName: normName,
+          role: role,
+          clinicId: clinicId,
+          disabled: false,
+        );
       } catch (_) {
         // Профиль не записался — удаляем осиротевший Auth-аккаунт (сессия
         // вторичного приложения ещё залогинена как этот пользователь).
@@ -597,6 +680,54 @@ class ClinicsRepository {
       'Нет связи с сервером. Проверьте интернет-соединение.',
     _ => e.message ?? 'Не удалось создать аккаунт (${e.code}).',
   };
+}
+
+/// Поле флага «деньги без открытой смены» в `clinics/{id}`.
+const String kCashOverrideAllowedField = 'cash_override_allowed';
+
+/// Поле флага «платная запись при закрытой кассе» в `clinics/{id}`.
+const String kRegisterPricedField = 'register_priced_when_cash_closed';
+
+/// «разрешено» / «запрещено».
+String cashOverrideWord(bool allowed) => allowed ? 'разрешено' : 'запрещено';
+
+/// Флаги кассы клиники как записаны в документе: `null` — поля нет.
+///
+/// Нет поля — действует умолчание, и оно называется словами вместе с тем,
+/// что решение не принималось: «не задано — разрешено, как до появления
+/// настройки». Значение не логического типа (мусор из консоли) читается так
+/// же, как правила: `!= false` у исключения и `== true` у платной записи.
+class CashFlags {
+  const CashFlags({this.overrideAllowed, this.registerPriced});
+
+  factory CashFlags.fromMap(Map<String, dynamic>? data) {
+    final o = data?[kCashOverrideAllowedField];
+    final r = data?[kRegisterPricedField];
+    return CashFlags(
+      overrideAllowed: o is bool ? o : null,
+      registerPriced: r is bool ? r : null,
+    );
+  }
+
+  /// `cash_override_allowed` как записан; `null` — нет поля.
+  final bool? overrideAllowed;
+
+  /// `register_priced_when_cash_closed` как записан; `null` — нет поля.
+  final bool? registerPriced;
+
+  /// Действует ли исключение (нет поля — да, как правила `!= false`).
+  bool get effectiveOverride => overrideAllowed ?? true;
+
+  /// Разрешена ли платная запись (нет поля — нет, как правила `== true`).
+  bool get effectiveRegisterPriced => registerPriced ?? false;
+
+  String get overrideLabel => overrideAllowed == null
+      ? 'не задано — разрешено, как до появления настройки'
+      : cashOverrideWord(overrideAllowed!);
+
+  String get registerPricedLabel => registerPriced == null
+      ? 'не задано — запрещено, как до появления настройки'
+      : cashOverrideWord(registerPriced!);
 }
 
 /// Понятная пользователю ошибка управления клиниками (RU-текст в [message]).

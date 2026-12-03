@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/auth/clinic_scope.dart';
 import '../../../core/auth/clinic_types.dart';
 import '../../../core/auth/module_access.dart';
 import '../../../core/theme/app_colors.dart';
@@ -14,9 +15,11 @@ import '../../payments/data/services_repository.dart';
 import '../../payments/domain/service_item.dart';
 import '../../service_costing/presentation/service_materials_sheet.dart';
 import '../data/referral_kinds_repository.dart';
+import '../domain/lab_price_list.dart';
 import '../domain/referral_kind.dart';
 import 'direction_dialogs.dart';
 import 'directions_logic.dart';
+import 'lab_price_seed_dialog.dart';
 
 /// Подпись «нет цены» — одна на экран и на тесты (общая с Регистратурой и
 /// «Кассой»).
@@ -43,6 +46,24 @@ const String kUnassignedServicesNote =
 /// Регистратура не показывает её ни в одном направлении и не считает «без
 /// направления».
 const String kUnknownDirectionServiceNote = 'в Регистратуре не предлагается';
+
+/// Полоса экрана у владельца платформы в чужой клинике
+/// ([ClinicScope.isForeign]): направления и прайс правила пишут только в
+/// своей клинике (`createSameClinic()`), поэтому кнопки правки скрыты.
+const String kDirectionsForeignNote =
+    'Вы смотрите чужую клинику как владелец платформы. Направления и цены '
+    'ведёт сама клиника: сервер примет правку только от её сотрудников, '
+    'поэтому кнопки правки скрыты.';
+
+/// Показывать ли «Заполнить из прайса лаборатории»: только администратору
+/// клиники (супер-админу — право `services.manage` есть и у Ресепшена, но
+/// стартовый прайс клиники заводит тот, кто за неё отвечает), при включённой
+/// «Кассе» (без неё правила не пишут услуги) и не в чужой клинике.
+bool labPriceSeedAllowed({
+  required bool isSuperuser,
+  required bool paymentsOn,
+  required bool foreign,
+}) => isSuperuser && paymentsOn && !foreign;
 
 /// «Направления и услуги» ('/directions') — справочник направлений клиники и
 /// её прайс, разложенный по ним.
@@ -93,6 +114,8 @@ class _DirectionsScreenState extends ConsumerState<DirectionsScreen> {
 
     final kinds = ref.watch(allReferralKindsProvider);
     final services = ref.watch(allServicesProvider);
+    // Чужая клиника владельца платформы: правила дают только читать.
+    final readOnly = ClinicScope.isForeign;
     // Правила пишут `services` только при модуле «Касса»: без него кнопки
     // услуг вели бы к отказу «недостаточно прав» без объяснения.
     final paymentsOn = ref.watch(moduleOnProvider(kModPayments));
@@ -113,7 +136,17 @@ class _DirectionsScreenState extends ConsumerState<DirectionsScreen> {
       appBar: AppBar(
         title: const Text(_title),
         actions: [
-          if (paymentsOn)
+          if (labPriceSeedAllowed(
+            isSuperuser: user?.isSuperuser ?? false,
+            paymentsOn: paymentsOn,
+            foreign: readOnly,
+          ))
+            IconButton(
+              tooltip: 'Заполнить из прайса лаборатории',
+              icon: const Icon(Icons.science_outlined, size: 20),
+              onPressed: _busy ? null : _seedLabPrice,
+            ),
+          if (paymentsOn && !readOnly)
             IconButton(
               tooltip: 'Добавить стандартные услуги',
               icon: const Icon(Icons.playlist_add, size: 20),
@@ -132,17 +165,28 @@ class _DirectionsScreenState extends ConsumerState<DirectionsScreen> {
               )
             : null,
       ),
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: _busy ? null : () => _addDirection(kinds.valueOrNull),
-        icon: const Icon(Icons.add),
-        label: const Text('Направление'),
-      ),
+      floatingActionButton: readOnly
+          ? null
+          : FloatingActionButton.extended(
+              onPressed: _busy ? null : () => _addDirection(kinds.valueOrNull),
+              icon: const Icon(Icons.add),
+              label: const Text('Направление'),
+            ),
       body: SafeArea(
         child: AsyncValueWidget<ReferralKindsLoad>(
           value: kinds,
           onRetry: () => ref.invalidate(allReferralKindsProvider),
-          builder: (load) =>
-              _body(load, services, paymentsOn, costingOn, targetsOn),
+          builder: (load) => _body(
+            load,
+            services,
+            // Правки нет — кнопки услуг прячутся тем же путём, что без
+            // «Кассы»; почему — говорит своя полоса.
+            paymentsOn && !readOnly,
+            costingOn,
+            targetsOn,
+            readOnly: readOnly,
+            paymentsModuleOn: paymentsOn,
+          ),
         ),
       ),
     );
@@ -153,8 +197,10 @@ class _DirectionsScreenState extends ConsumerState<DirectionsScreen> {
     AsyncValue<List<ServiceItem>> services,
     bool paymentsOn,
     bool costingOn,
-    Map<String, bool> targetsOn,
-  ) {
+    Map<String, bool> targetsOn, {
+    bool readOnly = false,
+    bool paymentsModuleOn = true,
+  }) {
     final list = services.valueOrNull;
     final layout = layoutDirections(load.kinds, list ?? const <ServiceItem>[]);
     final ids = [for (final k in load.kinds) k.id];
@@ -184,8 +230,14 @@ class _DirectionsScreenState extends ConsumerState<DirectionsScreen> {
                     style: TextStyle(fontSize: 13, color: AppColors.sub),
                   ),
                 ),
-                if (load.standardFallback) _fallbackBanner(load),
-                if (!paymentsOn)
+                if (readOnly)
+                  const _Banner(
+                    kind: BadgeKind.warning,
+                    title: 'Только просмотр',
+                    text: kDirectionsForeignNote,
+                  ),
+                if (load.standardFallback && !readOnly) _fallbackBanner(load),
+                if (!paymentsModuleOn)
                   const _Banner(
                     kind: BadgeKind.info,
                     title: 'Модуль «Касса» у клиники выключен',
@@ -221,6 +273,7 @@ class _DirectionsScreenState extends ConsumerState<DirectionsScreen> {
                     section: layout.sections[i],
                     servicesState: servicesState,
                     busy: _busy,
+                    readOnly: readOnly,
                     paymentsOn: paymentsOn,
                     costingOn: costingOn,
                     targetOn:
@@ -430,6 +483,7 @@ class _DirectionsScreenState extends ConsumerState<DirectionsScreen> {
             price: d.price,
             category: d.category,
             referral: d.referral,
+            kind: d.kind,
           );
         } else {
           await repo.update(
@@ -438,6 +492,7 @@ class _DirectionsScreenState extends ConsumerState<DirectionsScreen> {
             price: d.price,
             category: d.category,
             referral: d.referral,
+            kind: d.kind,
           );
         }
       }),
@@ -538,6 +593,68 @@ class _DirectionsScreenState extends ConsumerState<DirectionsScreen> {
     if (mounted && summary != null) _snack(summary!);
   }
 
+  /// «Заполнить из прайса лаборатории» (docs/ibn_sina/PLAN.md §4.7,
+  /// решение владельца 3): администратор отмечает позиции и правит цены,
+  /// система записывает только отмеченное — ОДНИМ пакетом, в направление
+  /// «Лабораторные анализы» этой клиники (заводит его, если нет), с видом
+  /// «Анализ». Дублей нет: позиция, чьё название уже есть в прайсе, не
+  /// выбирается, а перед записью прайс перечитывается.
+  Future<void> _seedLabPrice() async {
+    final kindsRepo = ref.read(referralKindsRepositoryProvider);
+    final repo = ref.read(servicesRepositoryProvider);
+    List<ServiceItem> current;
+    ReferralKindsLoad kinds;
+    setState(() => _busy = true);
+    try {
+      // С сервера, а не из кэша экрана: другое рабочее место могло только
+      // что завести те же услуги.
+      current = await repo.list();
+      kinds = await kindsRepo.load();
+    } catch (e) {
+      if (mounted) _snack(friendlyError(e), error: true);
+      return;
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+    if (!mounted) return;
+    final direction = findLabDirection(kinds);
+    final chosen = await showLabPriceSeedDialog(
+      context,
+      clinicServices: current,
+      direction: direction,
+    );
+    if (chosen == null || chosen.isEmpty || !mounted) return;
+    String? summary;
+    await _run(() async {
+      // Ещё раз — между открытием диалога и нажатием «Добавить» прошло
+      // время.
+      final fresh = await repo.list();
+      final toAdd = labPriceToAdd(chosen, fresh);
+      final skipped = chosen.length - toAdd.length;
+      if (toAdd.isEmpty) {
+        summary = 'Ничего не добавлено: отмеченные услуги уже есть в прайсе';
+        return;
+      }
+      final dir =
+          findLabDirection(await kindsRepo.load()) ??
+          await kindsRepo.create(name: kLabDirectionName);
+      await repo.addAll(<NewService>[
+        for (final c in toAdd)
+          NewService(
+            name: c.item.name,
+            price: c.price,
+            category: c.item.group,
+            referral: dir.key,
+            kind: kServiceKindAnalysis,
+          ),
+      ], summary: labSeedAuditSummary(toAdd));
+      summary =
+          'Добавлено услуг из прайса лаборатории: ${toAdd.length}'
+          '${skipped > 0 ? '; уже были в прайсе, пропущены: $skipped' : ''}';
+    });
+    if (mounted && summary != null) _snack(summary!);
+  }
+
   static String _seedSummary(
     StandardServicesPlan plan,
     int added,
@@ -627,6 +744,7 @@ class _DirectionCard extends StatelessWidget {
     required this.section,
     required this.servicesState,
     required this.busy,
+    this.readOnly = false,
     required this.paymentsOn,
     required this.costingOn,
     required this.targetOn,
@@ -645,6 +763,10 @@ class _DirectionCard extends StatelessWidget {
   /// Подпись вместо списка услуг, когда прайс неизвестен; `null` — загружен.
   final String? servicesState;
   final bool busy;
+
+  /// Чужая клиника владельца платформы: перестановка и правка направления
+  /// скрыты — правила их не примут.
+  final bool readOnly;
   final bool paymentsOn;
   final bool costingOn;
 
@@ -719,44 +841,46 @@ class _DirectionCard extends StatelessWidget {
                     ],
                   ),
                 ),
-                IconButton(
-                  tooltip: 'Выше',
-                  visualDensity: VisualDensity.compact,
-                  icon: const Icon(Icons.arrow_upward, size: 18),
-                  onPressed: busy ? null : onUp,
-                ),
-                IconButton(
-                  tooltip: 'Ниже',
-                  visualDensity: VisualDensity.compact,
-                  icon: const Icon(Icons.arrow_downward, size: 18),
-                  onPressed: busy ? null : onDown,
-                ),
-                PopupMenuButton<String>(
-                  tooltip: 'Действия с направлением',
-                  enabled: !busy,
-                  icon: const Icon(Icons.more_vert, size: 20),
-                  onSelected: (v) {
-                    if (v == 'edit') {
-                      onEdit();
-                    } else {
-                      onToggle();
-                    }
-                  },
-                  itemBuilder: (_) => [
-                    const PopupMenuItem(
-                      value: 'edit',
-                      child: Text('Переименовать / раздел'),
-                    ),
-                    PopupMenuItem(
-                      value: 'toggle',
-                      child: Text(
-                        k.active
-                            ? 'Скрыть направление'
-                            : 'Показать направление',
+                if (!readOnly) ...[
+                  IconButton(
+                    tooltip: 'Выше',
+                    visualDensity: VisualDensity.compact,
+                    icon: const Icon(Icons.arrow_upward, size: 18),
+                    onPressed: busy ? null : onUp,
+                  ),
+                  IconButton(
+                    tooltip: 'Ниже',
+                    visualDensity: VisualDensity.compact,
+                    icon: const Icon(Icons.arrow_downward, size: 18),
+                    onPressed: busy ? null : onDown,
+                  ),
+                  PopupMenuButton<String>(
+                    tooltip: 'Действия с направлением',
+                    enabled: !busy,
+                    icon: const Icon(Icons.more_vert, size: 20),
+                    onSelected: (v) {
+                      if (v == 'edit') {
+                        onEdit();
+                      } else {
+                        onToggle();
+                      }
+                    },
+                    itemBuilder: (_) => [
+                      const PopupMenuItem(
+                        value: 'edit',
+                        child: Text('Переименовать / раздел'),
                       ),
-                    ),
-                  ],
-                ),
+                      PopupMenuItem(
+                        value: 'toggle',
+                        child: Text(
+                          k.active
+                              ? 'Скрыть направление'
+                              : 'Показать направление',
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
               ],
             ),
             const SizedBox(height: 4),

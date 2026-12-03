@@ -33,6 +33,14 @@ enum ReceptionCashGate {
 
   /// Касса закрыта, исключения нет: операция недоступна до открытия смены.
   blocked,
+
+  /// Касса закрыта, но клиника разрешила платную ЗАПИСЬ без смены
+  /// (`register_priced_when_cash_closed`, C6) — утренний забор крови до
+  /// прихода кассира. Записать можно, оплатить — нет: посещение ждёт оплаты
+  /// в очереди, деньги принимает только открытая смена. Только у записи
+  /// ([registrationGate], [registrationFormGate]); у оплаты
+  /// ([paymentGate]) такого состояния нет.
+  registerOnly,
 }
 
 /// Можно ли записать приём с ценой [servicePrice].
@@ -40,13 +48,42 @@ enum ReceptionCashGate {
 /// Бесплатный приём (цены нет или она не больше нуля) и клиника без «Кассы»
 /// от кассы не зависят никогда — правило `visitCashOk` их пропускает, и
 /// экран не должен их останавливать.
+///
+/// [registerPricedWhenCashClosed] — флаг клиники (C6): при закрытой кассе
+/// запись не запрещена, а идёт без оплаты ([ReceptionCashGate.registerOnly]).
+/// Нет флага — как было: закрыто или только исключением.
 ReceptionCashGate registrationGate({
   required bool paymentsOn,
   required num? servicePrice,
   required CashAvailability cash,
+  bool registerPricedWhenCashClosed = false,
 }) {
   if (!paymentsOn || (servicePrice ?? 0) <= 0) return ReceptionCashGate.allowed;
-  return _gateOf(cash);
+  return _registration(_gateOf(cash), registerPricedWhenCashClosed);
+}
+
+/// Касса для формы записи — до того, как выбрана услуга.
+///
+/// В клинике с «Кассой» услуга в форме обязательна и в прайсе всегда дороже
+/// нуля, поэтому любая запись здесь платная: состояние кассы касается каждой
+/// (то же, что [registrationGate] с ценой).
+ReceptionCashGate registrationFormGate({
+  required bool paymentsOn,
+  required CashAvailability cash,
+  bool registerPricedWhenCashClosed = false,
+}) => paymentsOn
+    ? _registration(_gateOf(cash), registerPricedWhenCashClosed)
+    : ReceptionCashGate.allowed;
+
+/// Закрытая касса у клиники с флагом «платная запись без смены» — запись
+/// без оплаты, а не запрет и не исключение. Исключение «без смены» тогда
+/// не нужно для ЗАПИСИ (её разрешает сама клиника); оплату исключением
+/// держатель права по-прежнему проводит с плитки.
+ReceptionCashGate _registration(ReceptionCashGate g, bool registerPriced) {
+  if (!registerPriced) return g;
+  return g == ReceptionCashGate.allowed
+      ? ReceptionCashGate.allowed
+      : ReceptionCashGate.registerOnly;
 }
 
 /// Можно ли принять оплату приёма.
@@ -77,6 +114,17 @@ String? validateCashOverrideReason(String? reason) {
 
 /// Строка «касса закрыта» со ссылкой на кассу — в снэке.
 const String kReceptionCashClosed = 'Касса закрыта — откройте смену в Кассе.';
+
+/// Подпись кнопки записи, когда касса закрыта, а клиника разрешила платную
+/// запись без смены ([ReceptionCashGate.registerOnly]).
+const String kReceptionRegisterWithoutPayment = 'Записать без оплаты';
+
+/// Почему запись идёт без оплаты ([ReceptionCashGate.registerOnly]).
+const String kReceptionRegistrationWithoutPayment =
+    'Касса закрыта — оплату примут после открытия смены. Пациента можно '
+    'записать без оплаты: посещение встанет в очередь «ждёт оплаты», и '
+    'оплату проведут, когда кассир откроет смену. Так решено для этой '
+    'клиники.';
 
 /// Подпись неактивной кнопки «Зарегистрировать» при закрытой кассе.
 ///

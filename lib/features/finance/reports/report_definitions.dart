@@ -11,6 +11,7 @@ import '../domain/finance_ledger.dart';
 import '../domain/ledger_operation.dart';
 import 'report_context.dart';
 import 'report_engine.dart';
+import 'report_price_deviation.dart';
 import 'report_service_change.dart';
 import 'report_service_kpi.dart';
 
@@ -2924,7 +2925,8 @@ ReportData _buildReceivables(ReportContext ctx, Map<String, String?> f) {
                 v.mrn,
                 'visits/${v.id}',
               ),
-              'services': v.serviceName,
+              // У посещения из нескольких услуг — сводка строк.
+              'services': v.hasItems ? v.serviceLabel : v.serviceName,
               // Цена не указана — начислено и долг НЕИЗВЕСТНЫ (null), а не
               // ноль; оплачено же точно ничего: приём ждёт оплаты.
               'accrued': price,
@@ -2941,7 +2943,14 @@ ReportData _buildReceivables(ReportContext ctx, Map<String, String?> f) {
             details: () => <(String, String)>[
               ('Пациент', v.patientName),
               ('№ карты', v.mrn),
-              ('Услуга', v.serviceName ?? '—'),
+              // Посещение из нескольких услуг — каждая строкой, как в чеке.
+              if (v.hasItems)
+                (
+                  'Услуги',
+                  v.serviceLines.isEmpty ? '—' : v.serviceLines.join('\n'),
+                )
+              else
+                ('Услуга', v.serviceName ?? '—'),
               (
                 'Цена',
                 price == null
@@ -2970,7 +2979,8 @@ ReportData _buildReceivables(ReportContext ctx, Map<String, String?> f) {
               'patient': v.patientName.trim().isEmpty
                   ? 'Без имени'
                   : v.patientName.trim(),
-              'services': v.serviceName,
+              // У посещения из нескольких услуг — сводка строк.
+              'services': v.hasItems ? v.serviceLabel : v.serviceName,
             },
             marks: const <String>[
               'оплата проведена, но приём не отмечен оплаченным — это не '
@@ -2979,7 +2989,14 @@ ReportData _buildReceivables(ReportContext ctx, Map<String, String?> f) {
             details: () => <(String, String)>[
               ('Пациент', v.patientName),
               ('№ карты', v.mrn),
-              ('Услуга', v.serviceName ?? '—'),
+              // Посещение из нескольких услуг — каждая строкой, как в чеке.
+              if (v.hasItems)
+                (
+                  'Услуги',
+                  v.serviceLines.isEmpty ? '—' : v.serviceLines.join('\n'),
+                )
+              else
+                ('Услуга', v.serviceName ?? '—'),
               ('День приёма', reportDate(v.day)),
               ('Статус', v.statusLabel),
               (
@@ -4641,6 +4658,9 @@ final List<ReportDefinition> kFinanceReports = <ReportDefinition>[
   kReportRegistry,
   kReportAudit,
   kReportServiceKpi,
+  // 16. Отклонение цены от прайса — единственная защита цены строки,
+  // которую пишет клиент (docs/ibn_sina/PLAN.md §2.4, фаза 1).
+  kReportPriceDeviation,
 ];
 
 ReportDefinition? reportById(String id) {

@@ -129,6 +129,8 @@ class ClinicsScreen extends ConsumerWidget {
                                 _editPaidUntil(context, ref, r.clinic),
                             onEditReceptionPayment: () =>
                                 _editReceptionPayment(context, ref, r.clinic),
+                            onEditCashFlags: () =>
+                                _editCashFlags(context, ref, r.clinic),
                             onEdit: () => _editClinic(context, ref, r.clinic),
                           ),
                       ],
@@ -264,6 +266,31 @@ class ClinicsScreen extends ConsumerWidget {
     }
   }
 
+  /// «Касса: исключения» — флаги C6: деньги без открытой смены и платная
+  /// запись при закрытой кассе.
+  Future<void> _editCashFlags(
+    BuildContext context,
+    WidgetRef ref,
+    Clinic c,
+  ) async {
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (_) => _CashFlagsDialog(clinic: c),
+    );
+    if (saved == null || !context.mounted) return;
+    if (saved) _refreshAfterChange(ref, c);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          saved
+              ? 'Касса клиники «${c.name}»: сохранено.'
+              : 'Касса клиники «${c.name}»: изменений нет — ничего не '
+                    'записано.',
+        ),
+      ),
+    );
+  }
+
   /// Перечитать реестр, а если правили СВОЮ клинику — и её документ: по нему
   /// сайдбар строит меню, а оболочка — баннер оплаты.
   void _refreshAfterChange(WidgetRef ref, Clinic c) {
@@ -345,6 +372,7 @@ class _ClinicTile extends StatelessWidget {
     required this.onEditModules,
     required this.onEditPaid,
     required this.onEditReceptionPayment,
+    required this.onEditCashFlags,
     required this.onEdit,
     required this.onViewStaff,
     this.staffCount,
@@ -363,6 +391,7 @@ class _ClinicTile extends StatelessWidget {
   final VoidCallback onEditModules;
   final VoidCallback onEditPaid;
   final VoidCallback onEditReceptionPayment;
+  final VoidCallback onEditCashFlags;
   final VoidCallback onEdit;
   final VoidCallback onViewStaff;
 
@@ -439,6 +468,13 @@ class _ClinicTile extends StatelessWidget {
                             'Регистратура: оплата '
                             '${receptionPaymentLabel(clinic.receptionPayment)}',
                       ),
+                      // Исключение «без смены» — на карточке, когда его НЕТ:
+                      // владелец должен видеть, что у клиники касса без
+                      // исключений, не открывая диалог.
+                      if (!clinic.cashOverrideAllowed)
+                        const Pill(label: 'Без смены: запрещено'),
+                      if (clinic.registerPricedWhenCashClosed)
+                        const Pill(label: 'Запись при закрытой кассе'),
                     ],
                   ),
                 ],
@@ -452,6 +488,7 @@ class _ClinicTile extends StatelessWidget {
                 if (v == 'modules') onEditModules();
                 if (v == 'paid') onEditPaid();
                 if (v == 'reception_payment') onEditReceptionPayment();
+                if (v == 'cash_flags') onEditCashFlags();
                 if (v == 'edit') onEdit();
                 if (v == 'active') onToggleActive();
               },
@@ -466,6 +503,10 @@ class _ClinicTile extends StatelessWidget {
                 const PopupMenuItem(
                   value: 'reception_payment',
                   child: Text('Оплата в Регистратуре'),
+                ),
+                const PopupMenuItem(
+                  value: 'cash_flags',
+                  child: Text('Касса: исключения'),
                 ),
                 const PopupMenuItem(
                   value: 'edit',
@@ -706,6 +747,14 @@ void _showClinicDetail(
       DetailRow(
         'Оплата в Регистратуре',
         receptionPaymentLabel(c.receptionPayment),
+      ),
+      DetailRow(
+        'Деньги без открытой смены',
+        cashOverrideWord(c.cashOverrideAllowed),
+      ),
+      DetailRow(
+        'Платная запись при закрытой кассе',
+        cashOverrideWord(c.registerPricedWhenCashClosed),
       ),
       DetailRow('Сотрудников', staffCount?.toString() ?? ''),
       DetailRow.section('Модули'),
@@ -1619,6 +1668,158 @@ class _ReceptionPaymentDialogState
               : const Text('Сохранить'),
         ),
       ],
+    );
+  }
+}
+
+/// Подписи переключателей флагов кассы — одни на диалог и тесты.
+const String kCashOverrideSwitchLabel =
+    'Разрешить проводить деньги без открытой смены (с причиной)';
+const String kRegisterPricedSwitchLabel =
+    'Разрешить записывать платный визит при закрытой кассе';
+
+/// «Касса: исключения» — два решения владельца платформы о кассе клиники
+/// (C6, docs/ibn_sina/PLAN.md §2.4). Тот же порядок, что у «Оплаты в
+/// Регистратуре»: решение о деньгах клиники, поэтому только владелец
+/// платформы, только явная запись и строка в журнале клиники.
+///
+/// Сначала читается документ клиники: модель сводит «поля нет» к
+/// умолчанию, а здесь нужно сказать, что решение ещё не принималось.
+class _CashFlagsDialog extends ConsumerStatefulWidget {
+  const _CashFlagsDialog({required this.clinic});
+
+  final Clinic clinic;
+
+  @override
+  ConsumerState<_CashFlagsDialog> createState() => _CashFlagsDialogState();
+}
+
+class _CashFlagsDialogState extends ConsumerState<_CashFlagsDialog> {
+  late final Future<CashFlags> _load = ref
+      .read(clinicsRepositoryProvider)
+      .readCashFlags(widget.clinic.id);
+  bool? _override;
+  bool? _registerPriced;
+  bool _saving = false;
+
+  Future<void> _save(CashFlags was) async {
+    setState(() => _saving = true);
+    try {
+      final written = await ref
+          .read(clinicsRepositoryProvider)
+          .setCashFlags(
+            widget.clinic.id,
+            overrideAllowed: _override,
+            registerPriced: _registerPriced,
+          );
+      // `false` — ничего не меняли: не пишем и не рапортуем «сохранено».
+      if (mounted) Navigator.pop(context, written);
+    } catch (e) {
+      if (mounted) {
+        setState(() => _saving = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(friendlyError(e)),
+            backgroundColor: AppColors.red,
+          ),
+        );
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<CashFlags>(
+      future: _load,
+      builder: (context, snap) {
+        final was = snap.data;
+        return AlertDialog(
+          title: const Text('Касса: исключения'),
+          content: SizedBox(
+            width: 460,
+            child: was == null
+                ? (snap.hasError
+                      ? Text(
+                          'Не удалось прочитать клинику: '
+                          '${friendlyError(snap.error)} Флаги не показаны — '
+                          'это не значит, что их нет.',
+                        )
+                      : const SizedBox(
+                          height: 80,
+                          child: Center(child: CircularProgressIndicator()),
+                        ))
+                : _body(was),
+          ),
+          actions: [
+            TextButton(
+              onPressed: _saving ? null : () => Navigator.pop(context),
+              child: const Text('Отмена'),
+            ),
+            FilledButton(
+              onPressed: _saving || was == null ? null : () => _save(was),
+              child: _saving
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Text('Сохранить'),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _body(CashFlags was) {
+    final override = _override ?? was.effectiveOverride;
+    final registerPriced = _registerPriced ?? was.effectiveRegisterPriced;
+    final hasCash = widget.clinic.has(kModPayments);
+    return SingleChildScrollView(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            widget.clinic.name,
+            style: const TextStyle(fontSize: 12.5, color: AppColors.sub),
+          ),
+          const SizedBox(height: 8),
+          SwitchListTile(
+            value: override,
+            contentPadding: EdgeInsets.zero,
+            title: const Text(kCashOverrideSwitchLabel),
+            subtitle: Text(
+              'Сейчас: ${was.overrideLabel}. Выключено — оплату и возврат '
+              'при закрытой кассе не проведёт никто, даже супер-админ '
+              'клиники.',
+            ),
+            onChanged: _saving ? null : (v) => setState(() => _override = v),
+          ),
+          SwitchListTile(
+            value: registerPriced,
+            contentPadding: EdgeInsets.zero,
+            title: const Text(kRegisterPricedSwitchLabel),
+            subtitle: Text(
+              'Сейчас: ${was.registerPricedLabel}. Включено — Регистратура '
+              'записывает платный визит «ждёт оплаты» и до открытия смены '
+              '(утренний забор крови); деньги примут только после открытия '
+              'смены.',
+            ),
+            onChanged: _saving
+                ? null
+                : (v) => setState(() => _registerPriced = v),
+          ),
+          if (!hasCash) ...[
+            const SizedBox(height: 6),
+            const Text(
+              'У клиники выключен модуль «Касса»: денег в программе нет, и '
+              'флаги начнут действовать после его включения.',
+              style: TextStyle(fontSize: 12, color: AppColors.amber),
+            ),
+          ],
+        ],
+      ),
     );
   }
 }

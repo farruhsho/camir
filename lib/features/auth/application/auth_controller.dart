@@ -96,6 +96,8 @@ class AuthController extends Notifier<AuthState> {
       // своему профилю, а наше чтение затёрло его клиникой прежнего.
       ClinicScope.current = session.clinicId;
       ClinicScope.isPlatformAdmin = session.isPlatformAdmin;
+      // И домашнюю: по ней isForeign решает «только просмотр».
+      ClinicScope.homeClinic = session.clinicId;
       return;
     }
     ClinicScope.current = scope;

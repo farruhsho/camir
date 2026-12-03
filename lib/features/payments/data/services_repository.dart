@@ -44,24 +44,27 @@ class ServicesRepository {
   }
 
   /// Новая услуга. [referral] — ключ направления (`ReferralKind.key`);
-  /// `null` — «без направления», поле не пишется.
+  /// `null` — «без направления», поле не пишется. [kind] — вид услуги
+  /// ([kServiceKinds]); `null` — не указан, поле не пишется (как у всех
+  /// услуг до «Ибн Сина»).
   Future<void> add({
     required String name,
     required num price,
     String? category,
     String? referral,
+    String? kind,
   }) async {
-    final ref = await _col.add(<String, dynamic>{
-      'clinic_id': ClinicScope.current,
-      'name': name.trim(),
-      'price': price,
-      if (category != null && category.trim().isNotEmpty)
-        'category': category.trim(),
-      if (_blank(referral) != null) 'referral': _blank(referral),
-      'active': true,
-      'created_by': FirebaseAuth.instance.currentUser?.uid,
-      'created_at': FieldValue.serverTimestamp(),
-    });
+    final ref = await _col.add(
+      newServiceData(
+        clinicId: ClinicScope.current,
+        uid: FirebaseAuth.instance.currentUser?.uid,
+        name: name,
+        price: price,
+        category: category,
+        referral: referral,
+        kind: kind,
+      ),
+    );
     await logAudit(
       module: 'services',
       entity: 'service',
@@ -76,12 +79,16 @@ class ServicesRepository {
   /// трогается (поле не пишется). Так экран, который о направлениях не
   /// знает, не снимет привязку молча при правке цены. Перевести услугу можно
   /// в другое направление; «без направления» остаются только старые услуги.
+  ///
+  /// [kind] — так же: `null` — вид НЕ трогается. Экран, который о виде
+  /// услуги не знает (наполнение стандартными), не снимет его молча.
   Future<void> update(
     String id, {
     required String name,
     required num price,
     String? category,
     String? referral,
+    String? kind,
   }) async {
     await _col.doc(id).update(<String, dynamic>{
       'name': name.trim(),
@@ -90,6 +97,7 @@ class ServicesRepository {
           ? FieldValue.delete()
           : category.trim(),
       if (_blank(referral) != null) 'referral': _blank(referral),
+      if (_blank(kind) != null) 'kind': _blank(kind),
       'updated_by': FirebaseAuth.instance.currentUser?.uid,
       'updated_at': FieldValue.serverTimestamp(),
     });
@@ -104,8 +112,47 @@ class ServicesRepository {
         'name': name.trim(),
         'price': price,
         if (_blank(referral) != null) 'referral': _blank(referral),
+        if (_blank(kind) != null) 'kind': _blank(kind),
       },
     );
+  }
+
+  /// Несколько новых услуг ОДНИМ пакетом («Заполнить из прайса
+  /// лаборатории»). Пакет — всё или ничего: сбой на середине не оставляет
+  /// прайс наполовину заполненным, и повтор не задваивает уже записанное.
+  /// Одна запись журнала на пакет: тридцать семь строк «Добавлена услуга»
+  /// подряд в журнале не читаются. [summary] — что именно сделано, словами.
+  ///
+  /// Возвращает число записанных услуг.
+  Future<int> addAll(
+    List<NewService> services, {
+    required String summary,
+  }) async {
+    if (services.isEmpty) return 0;
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    final batch = _db.batch();
+    for (final s in services) {
+      batch.set(
+        _col.doc(),
+        newServiceData(
+          clinicId: ClinicScope.current,
+          uid: uid,
+          name: s.name,
+          price: s.price,
+          category: s.category,
+          referral: s.referral,
+          kind: s.kind,
+        ),
+      );
+    }
+    await batch.commit();
+    await logAudit(
+      module: 'services',
+      entity: 'service',
+      action: 'create',
+      summary: summary,
+    );
+    return services.length;
   }
 
   Future<void> setActive(String id, bool active) async {
@@ -128,4 +175,51 @@ class ServicesRepository {
     final s = v?.trim();
     return (s == null || s.isEmpty) ? null : s;
   }
+}
+
+/// Новая услуга для [ServicesRepository.addAll].
+class NewService {
+  const NewService({
+    required this.name,
+    required this.price,
+    this.category,
+    this.referral,
+    this.kind,
+  });
+
+  final String name;
+  final num price;
+  final String? category;
+  final String? referral;
+  final String? kind;
+}
+
+/// Документ новой услуги — один для [ServicesRepository.add] и
+/// [ServicesRepository.addAll]: две копии разошлись бы при первой правке
+/// (у одной появилось бы поле, которого нет у другой).
+Map<String, dynamic> newServiceData({
+  required String? clinicId,
+  required String? uid,
+  required String name,
+  required num price,
+  String? category,
+  String? referral,
+  String? kind,
+}) {
+  String? blank(String? v) {
+    final s = v?.trim();
+    return (s == null || s.isEmpty) ? null : s;
+  }
+
+  return <String, dynamic>{
+    'clinic_id': clinicId,
+    'name': name.trim(),
+    'price': price,
+    if (blank(category) != null) 'category': blank(category),
+    if (blank(referral) != null) 'referral': blank(referral),
+    if (blank(kind) != null) 'kind': blank(kind),
+    'active': true,
+    'created_by': uid,
+    'created_at': FieldValue.serverTimestamp(),
+  };
 }

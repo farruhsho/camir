@@ -334,6 +334,15 @@ class VisitRepository {
   /// права `cash.override`. [overrideReason] — причина такой записи; экран
   /// спрашивает её, когда `cashAvailabilityProvider` говорит
   /// «закрыта, доступно исключение», и она уходит в документ и в журнал.
+  ///
+  /// [items] — посещение из нескольких услуг (модуль «Несколько услуг в
+  /// посещении»): строки уходят в `items`, `service_price` — их итог,
+  /// `service_name` — сводка «ОАК, Глюкоза крови +3», `service_id` не
+  /// пишется (услуга не одна) — [serviceId]/[serviceName]/[servicePrice] при
+  /// этом не передают. Правила сумму строк не считают (нет циклов), поэтому
+  /// итог считает только эта функция, а расхождение ловит отчёт
+  /// «отклонение от прайса». `null` — прежний приём с одной услугой, ровно
+  /// как раньше.
   Future<Visit> create({
     String? patientId,
     required String mrn,
@@ -347,7 +356,26 @@ class VisitRepository {
     num? servicePrice,
     String? note,
     String? overrideReason,
+    List<VisitItem>? items,
   }) async {
+    // Содержимое документа — общей чистой функцией: её форму (строки, итог,
+    // сводка, отсутствие service_id) проверяет тест против контракта правил,
+    // а не только подделка репозитория в тестах экрана.
+    final content = visitContentFields(
+      patientId: patientId,
+      mrn: mrn,
+      patientName: patientName,
+      birthYear: birthYear,
+      phone: phone,
+      referral: referral,
+      referralName: referralName,
+      serviceId: serviceId,
+      serviceName: serviceName,
+      servicePrice: servicePrice,
+      note: note,
+      items: items,
+    );
+    servicePrice = content['service_price'] as num?;
     final day = todayIso();
     final uid = FirebaseAuth.instance.currentUser?.uid;
     final docRef = _col.doc();
@@ -381,24 +409,10 @@ class VisitRepository {
           'seq': next,
         }, SetOptions(merge: true));
         tx.set(docRef, <String, dynamic>{
-          if (_clean(patientId) != null) 'patient_id': _clean(patientId),
-          'mrn': mrn,
-          'patient_name': patientName,
-          'birth_year': birthYear,
-          if (_clean(phone) != null) 'phone': _clean(phone),
-          if (_clean(referral) != null) 'referral': _clean(referral),
-          // Снимок названия направления на момент записи — как service_name
-          // и service_price: переименование направления в справочнике не
-          // должно переписывать историю приёмов. Без ключа снимок не пишется.
-          if (_clean(referral) != null && _clean(referralName) != null)
-            'referral_name': _clean(referralName),
-          if (_clean(serviceId) != null) 'service_id': _clean(serviceId),
-          if (_clean(serviceName) != null) 'service_name': _clean(serviceName),
-          'service_price': ?servicePrice,
+          ...content,
           'status': kVisitAwaitingPayment,
           'queue_number': next,
           'day': day,
-          if (_clean(note) != null) 'note': _clean(note),
           ...cash,
           'clinic_id': ClinicScope.current,
           'created_by': uid,
@@ -743,11 +757,73 @@ class VisitRepository {
       changes: <String, dynamic>{'status': kVisitDone},
     );
   }
+}
 
-  static String? _clean(String? v) {
-    final t = v?.trim();
-    return (t == null || t.isEmpty) ? null : t;
+String? _cleanText(String? v) {
+  final t = v?.trim();
+  return (t == null || t.isEmpty) ? null : t;
+}
+
+/// Содержимое нового приёма — пациент, направление, услуга или строки,
+/// заметка — без статуса, талона, дня, полей кассы и автора (их добавляет
+/// [VisitRepository.create]).
+///
+/// Вынесено из `create` чистой функцией ради одного: форма документа
+/// посещения из нескольких услуг — это контракт с правилами (`visitItemsOk`:
+/// `items` списком 1..40, `service_price` — итог, `service_name` — сводка
+/// 1..200, `service_id` НЕТ). Раньше её проверяли только чтением кода:
+/// тесты экрана подменяют репозиторий, а тест правил собирает документ сам.
+///
+/// [items] — строки (тогда [serviceId]/[serviceName]/[servicePrice] не
+/// передают: итог и сводку считает эта функция — две правды о том, за что
+/// платит пациент, в документе быть не должно). Строки, которые правила или
+/// модель не примут, — [VisitException] словами ([visitItemsProblem]).
+Map<String, dynamic> visitContentFields({
+  String? patientId,
+  required String mrn,
+  required String patientName,
+  required int birthYear,
+  String? phone,
+  String? referral,
+  String? referralName,
+  String? serviceId,
+  String? serviceName,
+  num? servicePrice,
+  String? note,
+  List<VisitItem>? items,
+}) {
+  if (items != null) {
+    if (serviceId != null || serviceName != null || servicePrice != null) {
+      throw ArgumentError(
+        'Посещение со строками не несёт service_id/service_name/'
+        'service_price от вызывающего: их считает create()',
+      );
+    }
+    final problem = visitItemsProblem(items);
+    if (problem != null) throw VisitException(problem);
+    servicePrice = visitItemsTotal(items);
+    serviceName = visitItemsSummary(items);
   }
+  final ref = _cleanText(referral);
+  return <String, dynamic>{
+    if (_cleanText(patientId) != null) 'patient_id': _cleanText(patientId),
+    'mrn': mrn,
+    'patient_name': patientName,
+    'birth_year': birthYear,
+    if (_cleanText(phone) != null) 'phone': _cleanText(phone),
+    'referral': ?ref,
+    // Снимок названия направления на момент записи — как service_name и
+    // service_price: переименование направления в справочнике не должно
+    // переписывать историю приёмов. Без ключа снимок не пишется.
+    if (ref != null && _cleanText(referralName) != null)
+      'referral_name': _cleanText(referralName),
+    if (_cleanText(serviceId) != null) 'service_id': _cleanText(serviceId),
+    if (_cleanText(serviceName) != null)
+      'service_name': _cleanText(serviceName),
+    'service_price': ?servicePrice,
+    if (items != null) 'items': [for (final it in items) it.toMap()],
+    if (_cleanText(note) != null) 'note': _cleanText(note),
+  };
 }
 
 /// Приёмы на сегодня (все статусы, по возрастанию номера) — ЖИВАЯ подписка.

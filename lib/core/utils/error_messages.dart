@@ -43,7 +43,9 @@ String friendlyError(Object? error) {
   if (error is FirebaseException) {
     return switch (error.code) {
       'permission-denied' =>
-        _clinicLockMessage() ?? 'Недостаточно прав для этого действия.',
+        _foreignClinicMessage() ??
+            _clinicLockMessage() ??
+            'Недостаточно прав для этого действия.',
       'unavailable' || 'network-request-failed' =>
         'Нет связи с сервером. Проверьте интернет-соединение.',
       'not-found' => 'Запись не найдена (возможно, уже удалена).',
@@ -73,7 +75,8 @@ String friendlyError(Object? error) {
   final lower = raw.toLowerCase();
   if (lower.contains('permission-denied') ||
       lower.contains('insufficient permission')) {
-    return _clinicLockMessage() ??
+    return _foreignClinicMessage() ??
+        _clinicLockMessage() ??
         'Недостаточно прав. Проверьте роль сотрудника и правила доступа '
             'Firestore (см. README → Bootstrap).';
   }
@@ -103,6 +106,25 @@ String friendlyError(Object? error) {
       .replaceFirst(RegExp(r'^\[[^\]]+\]\s*'), '');
   return text.isEmpty ? 'Произошла ошибка. Повторите попытку.' : text;
 }
+
+/// Текст отказа правил для владельца платформы в ЧУЖОЙ клинике
+/// ([ClinicScope.isForeign]) или `null`.
+///
+/// ЗАЧЕМ. Владелец, переключившийся в клинику-арендатора, видел там кнопки
+/// записи, а сервер отвечал «Недостаточно прав для этого действия» — человек
+/// с самыми широкими правами в системе читал, что прав у него нет, и не
+/// узнавал настоящей причины: операционные данные правила дают писать
+/// только в домашнюю клинику (`createSameClinic()`), чужую — только читать.
+/// Текст говорит, ЧТО закрыто и КУДА переключиться, и не обещает, что дело
+/// в записи: отказ мог быть и на чтении выключенного модуля.
+const String kForeignClinicDeniedMessage =
+    'Сервер отказал: вы смотрите чужую клинику как владелец платформы — '
+    'здесь только просмотр. Записи пациентов, приёмов, денег и справочников '
+    'вносятся только в вашей домашней клинике; сотрудников, настройки '
+    'клиники и реестр клиник можно вести и отсюда.';
+
+String? _foreignClinicMessage() =>
+    ClinicScope.isForeign ? kForeignClinicDeniedMessage : null;
 
 /// Причина отказа правил, если клиника закрыта на запись целиком.
 ///

@@ -14,6 +14,7 @@ import '../features/audit/presentation/audit_log_screen.dart';
 import '../features/auth/application/auth_controller.dart';
 import '../features/auth/domain/auth_user.dart';
 import '../features/auth/presentation/login_screen.dart';
+import '../features/clinic_settings/presentation/clinic_settings_screen.dart';
 import '../features/clinics/data/clinics_repository.dart';
 import '../features/clinics/domain/clinic.dart';
 import '../features/clinics/presentation/clinic_suspended_screen.dart';
@@ -42,6 +43,7 @@ import '../features/splash/splash_screen.dart';
 import '../features/staff/presentation/my_signature_screen.dart';
 import '../features/staff/presentation/staff_screen.dart';
 import '../features/payments/presentation/cash_history_screen.dart';
+import '../features/visit_journal/presentation/visit_journal_screen.dart';
 
 final routerProvider = Provider<GoRouter>((ref) {
   final notifier = _RouterNotifier(ref);
@@ -104,6 +106,13 @@ final routerProvider = Provider<GoRouter>((ref) {
             onExit: confirmLeave,
             path: '/patients',
             builder: (_, _) => const PatientsScreen(),
+          ),
+          // Журнал посещений за период — вчерашний неоплаченный визит виден и
+          // оплачивается (через Регистратуру) или отменяется с причиной.
+          GoRoute(
+            onExit: confirmLeave,
+            path: '/visit-journal',
+            builder: (_, _) => const VisitJournalScreen(),
           ),
           GoRoute(
             onExit: confirmLeave,
@@ -201,6 +210,14 @@ final routerProvider = Provider<GoRouter>((ref) {
             onExit: confirmLeave,
             path: '/clinics',
             builder: (_, _) => const ClinicsScreen(),
+          ),
+          // Настройки клиники (реквизиты, логотип, бланки) — супер-админ
+          // клиники и владелец платформы; экран сверяет это сам, граница —
+          // правила `clinic_settings`.
+          GoRoute(
+            onExit: confirmLeave,
+            path: '/clinic-settings',
+            builder: (_, _) => const ClinicSettingsScreen(),
           ),
           // Журнал аудита (audit.read) и справочники (catalog.manage) —
           // Phase-1 экраны. Гейтинг через kAppDestinations + redirect.

@@ -56,6 +56,8 @@ class Clinic {
     this.active = true,
     this.createdAt,
     this.receptionPayment = kReceptionPayCashier,
+    this.cashOverrideAllowed = true,
+    this.registerPricedWhenCashClosed = false,
   }) : storedModules = storedModules ?? modules;
 
   /// Id документа `clinics/{id}` — он же `clinic_id` в данных этой клиники.
@@ -121,6 +123,30 @@ class Clinic {
 
   /// Регистрация платного приёма сразу проводит оплату тем же шагом.
   bool get payAtRegistration => receptionPayment == kReceptionPayAtRegistration;
+
+  /// Действует ли у клиники исключение «провести деньги без смены с
+  /// причиной» (`cash_override_allowed`, ведёт ТОЛЬКО владелец платформы).
+  ///
+  /// Правило владельца «касса закрыта — денег нет» критическое, а исключение
+  /// сегодня есть у любого супер-админа (`permAs`) и у держателей
+  /// `cash.override`. Клинике, которой оно не нужно («Ибн Сина»), его
+  /// выключают флагом: правила (`overrideOk`, ветка исключения
+  /// `visitCashOk`) отказывают, а экраны прячут кнопки «без смены» и
+  /// говорят почему. Нет поля — РАЗРЕШЕНО, как было: иначе выкатка отняла
+  /// бы исключение у «Цадмир (основная)», у которой поля нет. В документе
+  /// не `false` (в том числе мусор) — тоже разрешено: так же читают правила
+  /// (`!= false`).
+  final bool cashOverrideAllowed;
+
+  /// Можно ли записать ПЛАТНОЕ посещение «ждёт оплаты», когда смена кассы
+  /// не открыта (`register_priced_when_cash_closed`, ведёт ТОЛЬКО владелец
+  /// платформы) — утренний забор крови до прихода кассира. Деньги при этом
+  /// всё равно принимает только открытая смена.
+  ///
+  /// Нет поля — ЗАПРЕЩЕНО, как было: платная запись при закрытой кассе
+  /// отправляла пациента к окну, где оплату принять некому. Разрешает
+  /// только явное `true` (так же читают правила, `== true`).
+  final bool registerPricedWhenCashClosed;
 
   /// Справочный профиль клиники (метка, шаблон модулей и т.п.).
   ClinicType get typeInfo => clinicTypeFor(type);
@@ -208,6 +234,11 @@ class Clinic {
       active: map['active'] != false,
       createdAt: readTs(map['created_at']),
       receptionPayment: readReceptionPayment(map['reception_payment']),
+      // Только явное false выключает исключение, только явное true
+      // разрешает платную запись без смены — как в правилах (C6).
+      cashOverrideAllowed: map['cash_override_allowed'] != false,
+      registerPricedWhenCashClosed:
+          map['register_priced_when_cash_closed'] == true,
     );
   }
 }

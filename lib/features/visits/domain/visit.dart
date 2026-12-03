@@ -1,5 +1,6 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 
+import '../../../core/utils/formatters.dart';
 import '../../../core/widgets/koz_widgets.dart' show BadgeKind;
 // С префиксом: у приёма есть свой геттер `referralLabel`, и без префикса
 // вызов общей функции внутри класса разрешился бы в него.
@@ -88,6 +89,8 @@ class Visit {
     this.registerId,
     this.paymentId,
     this.overrideReason,
+    this.items,
+    this.itemsUnreadable = 0,
   });
 
   final String id;
@@ -184,6 +187,54 @@ class Visit {
   final String? doctorId;
   final String? doctorName;
 
+  /// Строки посещения из нескольких услуг (`items`, модуль «Несколько услуг
+  /// в посещении»). `null` — ключа в документе нет: это прежний приём с
+  /// одной услугой ([serviceId]/[serviceName]/[servicePrice]), и читается он
+  /// как раньше. У посещения со строками [servicePrice] — их итог, а
+  /// [serviceName] — краткая сводка («ОАК, Глюкоза крови +3»); [serviceId]
+  /// нет: услуга не одна.
+  ///
+  /// Только читаемые строки; нечитаемые сосчитаны в [itemsUnreadable] —
+  /// молча выбросить строку значило бы оплатить посещение без неё.
+  final List<VisitItem>? items;
+
+  /// Сколько строк [items] в документе не читаются (нет услуги, цена не
+  /// число, количество вне 1..99). Больше нуля — состав посещения
+  /// НЕИЗВЕСТЕН: оплату строками не проводим (см. [visitLinesProblem]).
+  final int itemsUnreadable;
+
+  /// Посещение из нескольких услуг (в документе есть `items`).
+  bool get hasItems => items != null || itemsUnreadable > 0;
+
+  /// Итог строк (сумма «цена × количество»); `null` — строк нет или часть
+  /// не читается: неизвестный итог — не ноль и не «сколько прочиталось».
+  num? get itemsTotal {
+    final list = items;
+    if (list == null || itemsUnreadable > 0) return null;
+    return visitItemsTotal(list);
+  }
+
+  /// Что показать в графе «Услуга»: у посещения со строками — записанная
+  /// сводка (её видел регистратор), без неё — сводка, собранная из строк;
+  /// у прежнего приёма — название его услуги. `null` — услуга не указана, и
+  /// экран говорит это словами, а не рисует пустое место.
+  String? get serviceLabel {
+    final name = serviceName?.trim();
+    if (name != null && name.isNotEmpty) return name;
+    final list = items;
+    if (list == null || list.isEmpty) return null;
+    return visitItemsSummary(list);
+  }
+
+  /// Строки посещения словами — «ОАК × 2 · 600 сом» — для деталей, отчёта
+  /// и окна оплаты. Пусто у прежнего приёма. Нечитаемые строки названы
+  /// отдельной строкой: список без них выглядел бы полным.
+  List<String> get serviceLines => <String>[
+    for (final it in items ?? const <VisitItem>[]) it.label,
+    if (itemsUnreadable > 0)
+      'Строк не читается: $itemsUnreadable — состав посещения неизвестен',
+  ];
+
   /// Русская подпись статуса.
   String get statusLabel => kVisitStatusLabels[status] ?? status;
 
@@ -265,6 +316,8 @@ class Visit {
       return (s == null || s.isEmpty) ? null : s;
     }
 
+    final parsed = _parseItems(map['items']);
+
     return Visit(
       id: map['id']?.toString() ?? '',
       patientId: str(map['patient_id']),
@@ -295,6 +348,8 @@ class Visit {
       registerId: str(map['register_id']),
       paymentId: str(map['payment_id']),
       overrideReason: str(map['override_reason']),
+      items: parsed?.items,
+      itemsUnreadable: parsed?.unreadable ?? 0,
     );
   }
 
@@ -322,5 +377,193 @@ class Visit {
     'queue_number': queueNumber,
     'day': day,
     if (note != null && note!.isNotEmpty) 'note': note,
+    if (items != null) 'items': [for (final it in items!) it.toMap()],
   };
+}
+
+/// Строки `items` документа: читаемые и число нечитаемых. `null` — ключа
+/// нет (прежний приём). Не список — весь состав нечитаем (одна «строка»).
+({List<VisitItem> items, int unreadable})? _parseItems(Object? raw) {
+  if (raw == null) return null;
+  if (raw is! List) return (items: const <VisitItem>[], unreadable: 1);
+  final out = <VisitItem>[];
+  var bad = 0;
+  for (final e in raw) {
+    final it = e is Map ? VisitItem.tryParse(e) : null;
+    if (it == null) {
+      bad++;
+    } else {
+      out.add(it);
+    }
+  }
+  return (items: List<VisitItem>.unmodifiable(out), unreadable: bad);
+}
+
+/// Пределы строк посещения — те же, что проверяют правила (C2, `visits`):
+/// клиент говорит о нарушении словами до записи, а не получает «недостаточно
+/// прав» от сервера.
+const int kVisitItemsMax = 40;
+const int kVisitItemQtyMax = 99;
+const int kVisitItemNameMax = 200;
+const int kVisitItemAnalysisTypesMax = 20;
+
+/// Цена одной единицы строки — строго меньше этого (как цена услуги).
+const num kVisitItemPriceLimit = 1000000000;
+
+/// Строка посещения из нескольких услуг (`visits.items[]`).
+///
+/// Цена — снимок прайса на момент записи, за ОДНУ единицу: переоценка услуги
+/// потом не переписывает посещение, как не переписывает его и название.
+/// [analysisTypeIds] — какие виды анализов эта услуга порождает (из
+/// `services.analysis_type_ids`): по ним лаборатория получит назначения.
+class VisitItem {
+  const VisitItem({
+    required this.serviceId,
+    required this.name,
+    required this.price,
+    this.qty = 1,
+    this.referral,
+    this.referralName,
+    this.analysisTypeIds = const <String>[],
+  });
+
+  /// Ссылка на `services/{id}` — по ней выручка раскладывается по прайсу.
+  final String serviceId;
+
+  /// Название услуги на момент записи.
+  final String name;
+
+  /// Цена ОДНОЙ единицы в сомах (снимок прайса).
+  final num price;
+
+  /// Количество, 1..[kVisitItemQtyMax].
+  final int qty;
+
+  /// Направление услуги (`ReferralKind.key`) и снимок его названия — у
+  /// каждой строки своё: посещение из нескольких услуг может идти в разные
+  /// разделы. `null` — услуга «без направления».
+  final String? referral;
+  final String? referralName;
+
+  /// Виды анализов (`analysis_types/{id}`), которые порождает услуга.
+  final List<String> analysisTypeIds;
+
+  /// Сумма строки: цена × количество.
+  num get subtotal => price * qty;
+
+  /// «ОАК × 2 · 600 сом» (количество — только больше одного).
+  String get label {
+    final n = qty > 1 ? '$name × $qty' : name;
+    return '$n · ${formatMoney(subtotal.toString())}';
+  }
+
+  Map<String, dynamic> toMap() => <String, dynamic>{
+    'service_id': serviceId,
+    'name': name,
+    'price': price,
+    'qty': qty,
+    if (referral != null && referral!.trim().isNotEmpty)
+      'referral': referral!.trim(),
+    if (referral != null &&
+        referral!.trim().isNotEmpty &&
+        referralName != null &&
+        referralName!.trim().isNotEmpty)
+      'referral_name': referralName!.trim(),
+    if (analysisTypeIds.isNotEmpty) 'analysis_type_ids': analysisTypeIds,
+  };
+
+  /// Строка из документа или `null`, если её нельзя прочитать честно: нет
+  /// услуги или названия, цена не число (или вне пределов), количество не
+  /// целое 1..99. Подставить «0 сом» или «1 шт.» значило бы выдать догадку
+  /// за состав посещения.
+  static VisitItem? tryParse(Map<dynamic, dynamic> m) {
+    String? str(dynamic v) {
+      if (v is! String) return null;
+      final t = v.trim();
+      return t.isEmpty ? null : t;
+    }
+
+    final id = str(m['service_id']);
+    final name = str(m['name']);
+    final price = m['price'];
+    final qty = m['qty'];
+    if (id == null || name == null) return null;
+    if (price is! num || !price.isFinite || price < 0) return null;
+    if (price >= kVisitItemPriceLimit) return null;
+    if (qty is! num || qty != qty.roundToDouble()) return null;
+    final q = qty.toInt();
+    if (q < 1 || q > kVisitItemQtyMax) return null;
+    final rawTypes = m['analysis_type_ids'];
+    return VisitItem(
+      serviceId: id,
+      name: name,
+      price: price,
+      qty: q,
+      referral: str(m['referral']),
+      referralName: str(m['referral_name']),
+      analysisTypeIds: rawTypes is List
+          ? <String>[
+              for (final t in rawTypes)
+                if (t is String && t.trim().isNotEmpty) t.trim(),
+            ]
+          : const <String>[],
+    );
+  }
+}
+
+/// Итог строк: сумма «цена × количество». Его пишут в `service_price`
+/// (правила считать сумму строк не могут — нет циклов; расхождение ловит
+/// отчёт «отклонение от прайса»).
+num visitItemsTotal(Iterable<VisitItem> items) =>
+    items.fold<num>(0, (s, it) => s + it.subtotal);
+
+/// Краткая сводка строк для `service_name` и списков: первые две услуги
+/// через запятую и «+N» за остальные — «ОАК, Глюкоза крови +3». Не длиннее
+/// [kVisitItemNameMax] символов (как `service_name`). `null` — строк нет.
+String? visitItemsSummary(List<VisitItem> items) {
+  if (items.isEmpty) return null;
+  final head = items.take(2).map((it) => it.name.trim()).join(', ');
+  final rest = items.length - 2;
+  final tail = rest > 0 ? ' +$rest' : '';
+  if (head.length + tail.length <= kVisitItemNameMax) return '$head$tail';
+  // Длинные названия: обрезаем голову, а «+N» оставляем — без него список
+  // выглядел бы короче, чем он есть.
+  final cut = kVisitItemNameMax - tail.length - 1;
+  return '${head.substring(0, cut).trimRight()}…$tail';
+}
+
+/// Почему строки [items] нельзя записать в посещение (`null` — можно).
+///
+/// Те же пределы, что у правил (C2): 1..[kVisitItemsMax] строк, название
+/// 1..[kVisitItemNameMax], цена ≥ 0 и меньше [kVisitItemPriceLimit],
+/// количество 1..[kVisitItemQtyMax], видов анализов не больше
+/// [kVisitItemAnalysisTypesMax].
+String? visitItemsProblem(List<VisitItem> items) {
+  if (items.isEmpty) return 'В посещении нет ни одной услуги.';
+  if (items.length > kVisitItemsMax) {
+    return 'В одном посещении — не больше $kVisitItemsMax услуг.';
+  }
+  for (final it in items) {
+    final n = it.name.trim();
+    if (it.serviceId.trim().isEmpty) {
+      return 'Услуга «$n» не из прайса — выберите её из списка.';
+    }
+    if (n.isEmpty || n.length > kVisitItemNameMax) {
+      return 'Название услуги — от 1 до $kVisitItemNameMax символов.';
+    }
+    if (!it.price.isFinite || it.price < 0) {
+      return 'У услуги «$n» нет цены — её нельзя записать.';
+    }
+    if (it.price >= kVisitItemPriceLimit) {
+      return 'Цена услуги «$n» слишком велика.';
+    }
+    if (it.qty < 1 || it.qty > kVisitItemQtyMax) {
+      return 'Количество услуги «$n» — от 1 до $kVisitItemQtyMax.';
+    }
+    if (it.analysisTypeIds.length > kVisitItemAnalysisTypesMax) {
+      return 'У услуги «$n» больше $kVisitItemAnalysisTypesMax видов '
+          'анализов.';
+    }
+  }
+  return null;
 }

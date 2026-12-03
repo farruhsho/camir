@@ -291,6 +291,7 @@ const ROLE_EXTRA_CODES = {
 const ALL_MODULES = [
   'patients',
   'reception',
+  'lab_reception',
   'cabinets',
   'payments',
   'kkm',
