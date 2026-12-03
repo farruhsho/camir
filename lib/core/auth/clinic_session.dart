@@ -21,6 +21,8 @@ import '../../features/finance/application/finance_providers.dart';
 import '../../features/inventory/data/categories_repository.dart';
 import '../../features/inventory/data/suppliers_repository.dart';
 import '../../features/inventory/data/warehouse_repository.dart';
+import '../../features/lab_refs/data/analysis_type_versions_repository.dart';
+import '../../features/lab_refs/domain/lab_workflow_gate.dart';
 import '../../features/patients/application/search_index_healer.dart';
 import '../../features/patients/presentation/patients_screen.dart';
 import '../../features/payments/application/cash_providers.dart';
@@ -110,6 +112,16 @@ final List<ProviderOrFamily> kClinicScopedProviders = <ProviderOrFamily>[
   // вошедший из клиники «через кассу» не должен получить приём денег при
   // регистрации по признаку прежней клиники ни на мгновение.
   payAtRegistrationProvider,
+  // «Лабораторный процесс» активной клиники — тот же довод, что у ККМ: он
+  // решает, откуда брать норму и флаг результата и как печатать бланк.
+  // Следующий вошедший из клиники без модуля («Цадмир (основная)») не должен
+  // получить флаги «по утверждённой версии» прежней клиники ни на мгновение.
+  labWorkflowOnProvider,
+  labWorkflowStateProvider,
+  // Утверждённые версии норм (фаза 2): нормы и источники ЭТОЙ клиники,
+  // keep-alive семейства — их читают и в пути записи результата.
+  approvedVersionProvider,
+  currentApprovedVersionProvider,
   // Список специалистов для выбора исполнителя при оплате. Поймано сторожем
   // (test/clinic_scope_guard_test.dart) в тот же день, когда провайдер
   // появился, — ровно для этого он и написан.

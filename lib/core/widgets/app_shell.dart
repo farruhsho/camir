@@ -13,6 +13,7 @@ import '../auth/clinic_scope.dart';
 import '../auth/clinic_session.dart';
 import '../auth/clinic_types.dart';
 import '../auth/module_access.dart';
+import '../auth/role_catalog.dart';
 import '../theme/app_colors.dart';
 import '../theme/app_typography.dart';
 import 'cadmir_logo.dart';
@@ -36,6 +37,7 @@ class AppDestination {
     this.label,
     this.route, {
     this.permissions = const <String>[],
+    this.explicitOnly = false,
   });
   final IconData icon;
   final IconData selectedIcon;
@@ -45,9 +47,23 @@ class AppDestination {
   /// Any-of permission codes that reveal this destination (empty = public).
   final List<String> permissions;
 
+  /// Права [permissions] проверяются ЯВНО ([hasExplicitPermission]), без
+  /// «супер-админу можно всё» из `AuthUser.can`.
+  ///
+  /// Для прав из [kExplicitOnlyPermissions] (утверждение норм): по `can`
+  /// супер-админ видел бы пункт «Утверждение норм», а правила отказали бы ему
+  /// в каждой версии — кнопка в никуда. Пункт с таким правом обязан стоять с
+  /// этим флагом (test/lab_refs_permission_guard_test.dart).
+  final bool explicitOnly;
+
   /// Visible when the user holds ANY of [permissions] (or it's public).
   bool allowedFor(AuthUser? user) =>
-      permissions.isEmpty || permissions.any((p) => user?.can(p) ?? false);
+      permissions.isEmpty ||
+      permissions.any(
+        (p) => explicitOnly
+            ? hasExplicitPermission(user, p)
+            : (user?.can(p) ?? false),
+      );
 }
 
 /// Single source of truth for shell navigation AND the router's role-aware
@@ -235,6 +251,20 @@ const kAppDestinations = <AppDestination>[
     '/analysis-types',
     permissions: ['catalog.manage'],
   ),
+  // Утверждение норм (модуль «Лабораторный процесс»): версии норм видов
+  // анализов с источником и именем утвердившего. Только ЯВНОЕ право
+  // lab.refs.approve — супер-админ без него пункта не видит (explicitOnly).
+  // Модуль закрыт, пока документ клиники не загружен
+  // (kModulesClosedWhileUnknown), — у «Цадмир» пункт не мелькает. После
+  // «Справочника анализов»: домом этот экран не становится ни у кого.
+  AppDestination(
+    Icons.verified_outlined,
+    Icons.verified,
+    'Утверждение норм',
+    '/lab-refs',
+    permissions: ['lab.refs.approve'],
+    explicitOnly: true,
+  ),
   // Справочник фиброскана — референсные пороги стадий/степеней.
   AppDestination(
     Icons.tune,
@@ -337,6 +367,9 @@ const Map<String, String> kRouteModule = <String, String>{
   '/fibroscan-refs': kModFibroscan,
   '/analyses': kModAnalyses,
   '/analysis-types': kModAnalyses,
+  // «Лабораторный процесс» — не «Лаборатория»: у «Цадмир (основная)»
+  // лаборатория есть, а утверждения норм нет.
+  '/lab-refs': kModLabWorkflow,
   '/inventory': kModInventory,
   '/audit': kModAudit,
   '/patients': kModPatients,
@@ -376,10 +409,18 @@ const Map<String, List<String>> kOffMenuRoutePermissions =
 /// себя как раньше, чтобы навигация не мигала на время загрузки; так же
 /// считает `moduleOnProvider`). Граница от этого не слабеет: коллекции
 /// выключенного модуля закрыты в firestore.rules.
+///
+/// Исключение — модули [kModulesClosedWhileUnknown] («Лабораторный процесс»):
+/// их разделы при незагруженной клинике ЗАКРЫТЫ. Пункт меню у «Цадмир» не
+/// мелькает на время загрузки, а прямой переход ведёт домой; когда документ
+/// придёт, гард пересчитается сам (роутер слушает документ клиники).
 bool routeEnabledForModules(String route, Set<String>? modules) {
   final module = kRouteModule[route];
   if (module == null) return true; // структурный раздел — не гейтится модулями
-  if (modules == null) return true; // клиника не загружена — без фильтра
+  if (modules == null) {
+    // клиника не загружена — без фильтра, кроме закрытых при неизвестности
+    return !kModulesClosedWhileUnknown.contains(module);
+  }
   return modules.contains(module);
 }
 

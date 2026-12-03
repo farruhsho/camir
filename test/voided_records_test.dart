@@ -121,6 +121,7 @@ void main() {
       // Точка на кривой АЛТ, за которой стоит задвоенный результат, опаснее
       // отсутствия точки: по динамике решают, работает ли терапия.
       final series = buildTrendSeries(
+        labWorkflow: false,
         analyses: [
           _a(id: 'a1', date: '2026-07-01', result: '40'),
           _a(id: 'a2', date: '2026-08-01', result: '900', voided: true),
@@ -133,6 +134,7 @@ void main() {
 
     test('погашенная панель не даёт точек ни по одному показателю', () {
       final series = buildTrendSeries(
+        labWorkflow: false,
         analyses: [
           _a(
             id: 'a1',
@@ -150,6 +152,7 @@ void main() {
 
     test('погашенный фиброскан не даёт точку LSM', () {
       final series = buildTrendSeries(
+        labWorkflow: false,
         analyses: const [],
         fibroscans: [
           _f(id: 'f1', date: '2026-07-01', lsm: 6.0),

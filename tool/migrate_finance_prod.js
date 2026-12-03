@@ -299,6 +299,7 @@ const ALL_MODULES = [
   'payroll',
   'encounters',
   'analyses',
+  'lab_workflow',
   'orders',
   'attachments',
   'messaging',

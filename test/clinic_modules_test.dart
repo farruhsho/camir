@@ -1088,13 +1088,20 @@ const Set<String> _modulesAfterV2 = <String>{
   kModFinance,
   kModKkm,
   kModLabReception,
+  kModLabWorkflow,
 };
 
 /// Модули, которых нет ни в одном шаблоне профиля: включает только
 /// владелец платформы. «ККМ» — кассового аппарата нет у каждой клиники.
 /// «Несколько услуг в посещении» — другая форма Регистратуры: у живой
 /// очереди «Цадмир (основная)» её появление сменило бы нажатия.
-const Set<String> _modulesOffByDefault = <String>{kModKkm, kModLabReception};
+/// «Лабораторный процесс» — флаг и норма только из утверждённой версии: новая
+/// клиника с ним не получила бы ни одного флага до утверждения норм.
+const Set<String> _modulesOffByDefault = <String>{
+  kModKkm,
+  kModLabReception,
+  kModLabWorkflow,
+};
 
 /// Момент «г.м.д ч:мин по Бишкеку» — в UTC, чтобы пояс машины, где идут
 /// тесты, ни на что не влиял.

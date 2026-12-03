@@ -25,6 +25,7 @@ import '../features/finance/presentation/kkm/kkm_screen.dart';
 import '../features/fibroscan/presentation/fibroscan_screen.dart';
 import '../features/fibroscan_refs/presentation/fibroscan_refs_screen.dart';
 import '../features/inventory/presentation/inventory_screen.dart';
+import '../features/lab_refs/presentation/lab_refs_screen.dart';
 import '../features/followup/presentation/followup_screen.dart';
 import '../features/icd/presentation/icd_screen.dart';
 import '../features/orders/presentation/orders_screen.dart';
@@ -236,6 +237,14 @@ final routerProvider = Provider<GoRouter>((ref) {
             path: '/icd',
             builder: (_, _) => const IcdScreen(),
           ),
+          // Утверждение норм (модуль «Лабораторный процесс», явное право
+          // lab.refs.approve): гард — kAppDestinations (explicitOnly) и
+          // kRouteModule; экран сверяет ворота сам.
+          GoRoute(
+            onExit: confirmLeave,
+            path: '/lab-refs',
+            builder: (_, _) => const LabRefsScreen(),
+          ),
           GoRoute(
             onExit: confirmLeave,
             path: '/fibroscan-refs',
@@ -276,6 +285,9 @@ final routerProvider = Provider<GoRouter>((ref) {
 /// не даёт петли редиректа.
 const Map<String, List<String>> kRoleHome = <String, List<String>>{
   roleLabTech: <String>['/analyses'],
+  // Заведующий лабораторией работает там же, где лаборант; у него есть
+  // visits.read, и по порядку меню он попадал бы в Регистратуру.
+  roleLabHead: <String>['/analyses'],
   roleStorekeeper: <String>['/inventory'],
   roleChiefAccountant: <String>['/finance', '/reports', '/payments'],
 };

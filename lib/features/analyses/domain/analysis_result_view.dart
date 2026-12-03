@@ -1,4 +1,6 @@
 import '../../analysis_types/domain/analysis_type.dart';
+import 'analysis_record.dart';
+import 'analysis_value.dart';
 
 /// Помощники отображения результата анализа поверх справочника видов
 /// ([AnalysisType]). Чистый Dart (без Flutter) — используется и экраном, и
@@ -30,6 +32,169 @@ AnalysisType? findAnalysisType(List<AnalysisType> types, String? name) {
   }
   return archived;
 }
+
+/// Вид анализа ЗАПИСИ: по id справочника, если запись его знает, иначе по
+/// названию — как раньше.
+///
+/// Запись, внесённая до появления `analysis_type_id`, ищет вид только по
+/// названию ([findAnalysisType]) — её поведение не меняется. Новая запись
+/// находит свой вид и после переименования: раньше переименование молча
+/// отрывало от старых результатов единицу, норму и флаг. Если вида с таким
+/// id в справочнике нет (не загрузился), — запасной поиск по названию.
+AnalysisType? findAnalysisTypeFor(
+  List<AnalysisType> types,
+  AnalysisRecord record,
+) {
+  final id = record.analysisTypeId;
+  if (id != null && id.isNotEmpty) {
+    for (final t in types) {
+      if (t.id == id) return t;
+    }
+  }
+  return findAnalysisType(types, record.analysisType);
+}
+
+/// Показ ОДИНОЧНОГО результата (не панели): строка значения, норма,
+/// заключение и — если заключения нет по причине — эта причина словами.
+class SingleResultView {
+  const SingleResultView({
+    required this.text,
+    required this.reference,
+    required this.flag,
+    this.note,
+  });
+
+  /// Значение с единицей; '' — результата нет.
+  final String text;
+
+  /// Норма для показа и печати; '' — показывать нечего.
+  final String reference;
+
+  /// Заключение по норме («выше нормы», «норма», «вне нормы»); '' — нет.
+  final String flag;
+
+  /// Почему заключения нет («нормы не утверждены», «пол не указан»).
+  final String? note;
+}
+
+/// Слова, которые показываются у результата без утверждённых норм —
+/// на экране ввода, в просмотре, в журнале и на черновой печати.
+const String kNormsNotApprovedText = 'референсные значения не утверждены';
+
+/// Записаны ли нормы этой записи БЕЗ утверждённой версии — одно правило для
+/// экрана, журнала (PDF, Excel) и печати.
+///
+/// Либо запись внесена по шаблону лаборатории без утверждённых норм
+/// (`template_version: null`, даже если модуль потом выключили), либо это
+/// клиника с «Лабораторным процессом», а у записи версии нет вовсе (ключа
+/// нет: внесена до включения модуля, старым клиентом или в первые секунды
+/// входа, пока документ клиники не пришёл). Первая версия проверяла второй
+/// случай только на печати: бланк выходил черновиком, а журнал и карточка
+/// показывали флаги, поставленные по черновым нормам справочника.
+bool analysisNormsUnapproved(AnalysisRecord r, {required bool labWorkflow}) =>
+    r.normsNotApproved || (labWorkflow && r.templateVersion == null);
+
+/// Запись для ПОКАЗА: при [analysisNormsUnapproved] — без норм, флагов и
+/// верхней границы (APRI) у значений, сколько бы их ни было записано.
+/// Иначе — та же запись.
+///
+/// У записей «Цадмир» (клиника без модуля, ключа версии нет) ничего не
+/// меняется — флаги из справочника, как раньше.
+AnalysisRecord withoutUnapprovedNorms(
+  AnalysisRecord r, {
+  required bool labWorkflow,
+}) {
+  if (!analysisNormsUnapproved(r, labWorkflow: labWorkflow)) return r;
+  AnalysisValue bare(AnalysisValue v) => AnalysisValue(
+    code: v.code,
+    name: v.name,
+    value: v.value,
+    text: v.text,
+    unit: v.unit,
+    qualifier: v.qualifier,
+  );
+  final rv = r.resultValue;
+  return r.copyWith(
+    results: [for (final v in r.results) bare(v)],
+    resultValue: rv == null ? null : bare(rv),
+  );
+}
+
+/// Одиночный результат для показа.
+///
+/// * Есть снимок ([AnalysisRecord.resultValue], клиника с «Лабораторным
+///   процессом»): единица, норма и заключение — из снимка, сделанного по
+///   УТВЕРЖДЁННОЙ версии норм в момент ввода. Справочник не читается: правка
+///   нормы потом не меняет выданное.
+/// * [labWorkflow] или запись из такой клиники без снимка: нормы и
+///   заключения НЕТ — черновые нормы справочника не применяются никогда.
+/// * Иначе (клиника без модуля) — ровно как раньше: единица, норма и флаг
+///   по текущему справочнику ([resultWithUnit], [referenceRange],
+///   [resultFlag]).
+SingleResultView singleResultView(
+  AnalysisRecord record,
+  AnalysisType? type, {
+  required bool labWorkflow,
+}) {
+  final unapproved = analysisNormsUnapproved(record, labWorkflow: labWorkflow);
+  final raw = record.result?.trim() ?? '';
+  final snap = unapproved
+      ? withoutUnapprovedNorms(record, labWorkflow: labWorkflow).resultValue
+      : record.resultValue;
+  if (snap != null) {
+    return SingleResultView(
+      text: raw.isEmpty && !snap.hasValue
+          ? ''
+          : (snap.hasValue ? snap.display : raw),
+      reference: snap.refLabel ?? '',
+      flag: snap.flagLabel,
+      note: unapproved ? kNormsNotApprovedText : snap.flagNote,
+    );
+  }
+  if (labWorkflow || record.templateTracked) {
+    return SingleResultView(
+      text: raw,
+      reference: '',
+      flag: '',
+      note: raw.isEmpty
+          ? null
+          : (record.templateVersion == null
+                ? kNormsNotApprovedText
+                : 'оценка нормы не сохранена'),
+    );
+  }
+  return SingleResultView(
+    text: resultWithUnit(record.result, type),
+    reference: referenceRange(type),
+    flag: resultFlag(record.result, type),
+  );
+}
+
+/// Названия видов для выпадашки «Вид анализа» в форме НОВОЙ записи.
+///
+/// Справочник пуст — у клиники без «Лабораторного процесса» стандартный
+/// гепатологический список [kAnalysisTypes], как раньше. В клинике с модулем
+/// — ПУСТО: экран говорит «справочник анализов не заполнен». Чужой список
+/// подсунул бы лаборатории «ПЦР ВГД» с нормами из кода, которых она не
+/// утверждала. Текущее значение [current] всегда в списке: выпадашка без
+/// своего значения падает.
+List<String> entryAnalysisTypeNames(
+  List<AnalysisType> active,
+  String? current, {
+  required bool labWorkflow,
+}) {
+  final names = active.isNotEmpty
+      ? active.map((t) => t.name).toList()
+      : (labWorkflow ? <String>[] : List<String>.from(kAnalysisTypes));
+  if (current != null && !names.contains(current)) names.add(current);
+  return names;
+}
+
+/// Слова для пустого справочника в клинике с «Лабораторным процессом».
+const String kLabCatalogEmptyText =
+    'Справочник анализов не заполнен — заполните его в «Справочнике '
+    'анализов». Стандартный список с нормами из программы в лаборатории не '
+    'применяется: нормы действуют только после утверждения.';
 
 /// Названия видов для выпадашки «Вид анализа» в правке СУЩЕСТВУЮЩЕЙ записи.
 ///

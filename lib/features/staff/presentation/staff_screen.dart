@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/auth/clinic_scope.dart';
+import '../../../core/auth/clinic_types.dart';
+import '../../lab_refs/domain/lab_workflow_gate.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
 import '../../../core/widgets/async_value_widget.dart';
@@ -287,6 +289,22 @@ class _AddStaffDialogState extends ConsumerState<_AddStaffDialog> {
   /// реестра; по умолчанию — собственная клиника админа, иначе первая активная.
   /// Строится ТОЛЬКО после загрузки списка — так `initialValue` гарантированно
   /// присутствует среди items (иначе Dropdown падает на ассерте).
+  /// «Лабораторный процесс» у клиники, в которую заводится сотрудник: своя
+  /// — по labWorkflowOnProvider (закрыт, пока не загружена); чужая (владелец
+  /// платформы выбрал её) — по документу из реестра; реестр не загружен —
+  /// роль показывается (владельца модули не ограничивают).
+  bool _targetLabWorkflowOn() {
+    final target = _clinicId ?? ClinicScope.current;
+    if (target == null || target == ClinicScope.current) {
+      return ref.watch(labWorkflowOnProvider);
+    }
+    for (final c
+        in ref.watch(clinicsProvider).valueOrNull ?? const <Clinic>[]) {
+      if (c.id == target) return c.has(kModLabWorkflow);
+    }
+    return true;
+  }
+
   Widget _clinicField() {
     final clinicsAsync = ref.watch(clinicsProvider);
     return clinicsAsync.when(
@@ -403,7 +421,10 @@ class _AddStaffDialogState extends ConsumerState<_AddStaffDialog> {
                   isDense: true,
                 ),
                 items: [
-                  for (final e in kRoleChoices.entries)
+                  for (final e in roleChoicesFor(
+                    labWorkflowOn: _targetLabWorkflowOn(),
+                    current: _role,
+                  ).entries)
                     DropdownMenuItem(value: e.key, child: Text(e.value)),
                 ],
                 onChanged: (v) => setState(() => _role = v ?? ''),

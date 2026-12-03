@@ -17,8 +17,10 @@
 // — ровно gt-v1paid из rules.test.js. Вариант клиники (VARIANTS) добавляет к
 // нему поля, которые меняют путь: модуль «Несколько услуг в посещении»
 // (lab_reception) для посещений из строк, флаги кассы фазы 1 «Ибн Сина»
-// (cash_override_allowed, register_priced_when_cash_closed). Без варианта —
-// документ ровно как в замере фазы 0, чтобы цифры можно было сравнить.
+// (cash_override_allowed, register_priced_when_cash_closed), модуль
+// «Лабораторный процесс» (lab_workflow, фаза 2) для утверждения норм и
+// результата по версии. Без варианта — документ ровно как в замере фазы 0,
+// чтобы цифры можно было сравнить.
 //
 // Запуск (нужен JDK в PATH, см. .claude/skills/cadmir-way/references/checks.md):
 //   cd test/rules
@@ -36,6 +38,7 @@ import { initializeTestEnvironment } from '@firebase/rules-unit-testing';
 import {
   doc,
   setDoc,
+  updateDoc,
   serverTimestamp,
   Timestamp,
   writeBatch,
@@ -76,6 +79,12 @@ const V1_MODULES = [
   'dashboard', 'reception', 'patients', 'analyses', 'fibroscan', 'inventory',
   'payments', 'audit', 'catalog',
 ];
+// «Заведующий лабораторией» (фаза 2 «Ибн Сина») — как ROLE_LAB_HEAD в
+// rules.test.js.
+const ROLE_LAB_HEAD = [
+  'analyses.read', 'analyses.write', 'patients.read', 'visits.read',
+  'catalog.manage', 'lab.refs.approve', 'inventory.read', 'inventory.write_off',
+];
 
 const REG = `${C}__main`;
 const SH = `${C}-sh`;
@@ -113,7 +122,40 @@ const VARIANTS = {
   ovTrue: { cash_override_allowed: true },
   // Флаг «платная запись при закрытой кассе».
   pricedClosed: { register_priced_when_cash_closed: true },
+  // «Лабораторный процесс» (фаза 2) в том же старом списке — самый дорогой
+  // документ клиники; у «Ибн Сина» список версии 2, он дешевле.
+  lab: { modules: [...V1_MODULES, 'lab_workflow'] },
 };
+
+// Шаблон бланка и его утверждённая версия (фаза 2) — без единиц и норм.
+const labType = () => ({
+  clinic_id: C, name: 'Коагулограмма', result_type: 'panel', options: [],
+  active: true, code: 'COAG', components: [{ code: 'PT', name: 'Протромбиновое время' }],
+});
+const labVersion = (typeId, n, uid) => ({
+  clinic_id: C, analysis_type_id: typeId, version: n,
+  snapshot: { name: 'Коагулограмма', result_type: 'panel' },
+  ref_source: 'Инструкция к набору реагентов, лот 0001',
+  ref_source_kind: 'reagent_insert', change_note: '', approved_by: uid,
+  approved_by_name: 'Заведующий лабораторией', approved_at: serverTimestamp(),
+});
+// Шаблон бланка в самом тяжёлом для правил виде: все поля шаблона у
+// предела (20 разделов по 100 знаков, 4 подписи, 12 ключей шапки,
+// 80 показателей) — так правило templateFieldsOk проверяет всё сразу.
+const fullTemplate = () => ({
+  ...labType(), code: 'X'.repeat(20), paper_title: 'X'.repeat(200),
+  material: 'X'.repeat(100), sections: Array(20).fill('X'.repeat(100)),
+  header_fields: Array(12).fill('material'), signers: Array(4).fill('X'.repeat(60)),
+  components: Array.from({ length: 80 }, (_, i) => ({
+    code: `C${i}`, name: `Показатель ${i}`, section: 'X'.repeat(100), order: i,
+    value_type: 'number',
+  })),
+});
+const labResult = (over = {}) => ({
+  clinic_id: C, patient_id: 'pat-m', patient_name: 'Петров',
+  analysis_type_name: 'Коагулограмма', result: '', date: dayKey(),
+  created_by: 'gt_rec_v1paid', created_at: serverTimestamp(), ...over,
+});
 
 async function seed(db, variant = 'base') {
   await setDoc(doc(db, 'clinics', C), {
@@ -125,6 +167,20 @@ async function seed(db, variant = 'base') {
   });
   await setDoc(doc(db, 'staff', 'gt_adm_v1paid'), {
     clinic_id: C, role: 'Администратор', permissions: ROLE_ADMINISTRATOR,
+  });
+  // full_name — то же, что пишет версия: правила сверяют approved_by_name с
+  // профилем (интеграция фазы 2).
+  await setDoc(doc(db, 'staff', 'gt_head_v1paid'), {
+    clinic_id: C, role: 'Заведующий лабораторией', permissions: ROLE_LAB_HEAD,
+    full_name: 'Заведующий лабораторией',
+  });
+  // Черновик шаблона (утверждение v1) и вид с утверждённой v1 (результат).
+  await setDoc(doc(db, 'analysis_types', 'at-d'), labType());
+  await setDoc(doc(db, 'analysis_types', 'at-m'), {
+    ...labType(), current_version: 1, current_version_id: 'at-m__v1',
+  });
+  await setDoc(doc(db, 'analysis_type_versions', 'at-m__v1'), {
+    ...labVersion('at-m', 1, 'x'), approved_at: Timestamp.now(),
   });
   await setDoc(doc(db, 'cash_shifts', SH), {
     clinic_id: C, register_id: REG, day: dayKey(), opening_amount: 0,
@@ -301,6 +357,28 @@ const PATHS = {
     });
     return b.commit();
   },
+  // Результат анализа старой формы («Цадмир»: без вида и версии).
+  analysisCreate: (db) => setDoc(doc(db, 'analyses', 'an-m1'), labResult({ result: '40' })),
+  // Результат по утверждённой версии норм (фаза 2): правило читает версию.
+  analysisCreateVersion: (db) => setDoc(doc(db, 'analyses', 'an-m2'),
+    labResult({ analysis_type_id: 'at-m', template_version: 1 })),
+  // Шаблон бланка (фаза 2): создание и сохранение правки всех полей.
+  templateCreate: (db) => setDoc(doc(db, 'analysis_types', 'at-new-m'), {
+    ...fullTemplate(), created_by: 'gt_rec_v1paid', created_at: serverTimestamp(),
+  }),
+  templateSave: (db) => updateDoc(doc(db, 'analysis_types', 'at-d'), {
+    ...fullTemplate(), updated_by: 'gt_rec_v1paid', updated_at: serverTimestamp(),
+  }),
+  // Утверждение норм (фаза 2): версия v1 + перевод вида одним пакетом.
+  approveNorms: (db) => {
+    const b = writeBatch(db);
+    b.set(doc(db, 'analysis_type_versions', 'at-d__v1'), labVersion('at-d', 1, 'gt_head_v1paid'));
+    b.update(doc(db, 'analysis_types', 'at-d'), {
+      current_version: 1, current_version_id: 'at-d__v1',
+      updated_by: 'gt_head_v1paid', updated_at: serverTimestamp(),
+    });
+    return b.commit();
+  },
   // Погашение счёта: новый платёж по счёту + закрытие счёта.
   invoicePaydown: (db) => {
     const b = writeBatch(db);
@@ -325,6 +403,7 @@ const PATH_UID = {
   visitCreateOverride: 'gt_adm_v1paid',
   refundByInvoiceOverride: 'gt_adm_v1paid',
   invoicePaydownOverride: 'gt_adm_v1paid',
+  approveNorms: 'gt_head_v1paid',
 };
 
 // Куда вставляется набивка: начало оператора allow, который пропускает
@@ -338,10 +417,23 @@ const ANCHORS = {
   paymentRefund: 'allow update: if (refundUpdate(id) || fiscalAttachUpdate())',
   invoiceRefund: 'allow update: if invoiceRefunding()',
   invoicePaying: 'allow update: if invoicePaying()',
+  // Фаза 2 «Ибн Сина». У правил до фазы 2 двух последних якорей нет —
+  // замер пишет «пути нет», а не падает.
+  analysesCreate: "allow create: if hasPerm('analyses.write') && moduleOn('analyses')",
+  versionCreate: 'allow create: if request.resource.data.keys().hasOnly(versionKeys())',
+  typeApprove: "allow update: if touched().hasOnly(['current_version',",
+  catalogCreate: "allow create: if hasPerm('catalog.manage') && moduleOn('analyses')",
+  // Правка вида: в фазе 2 проверка «номер версии не тронут» встала первой;
+  // до фазы 2 оператор начинался с hasPerm. Берётся тот вариант, что есть.
+  catalogUpdate: [
+    'allow update: if !touched().hasAny(typeVersionKeys())',
+    "allow update: if hasPerm('catalog.manage') && moduleOn('analyses')",
+  ],
 };
 
 // [путь, документ, пакет, якорь, вариант клиники]. Первые семь — ровно
-// таблица фазы 0 (docs/ibn_sina/budget.md), остальные — пути фазы 1.
+// таблица фазы 0 (docs/ibn_sina/budget.md), дальше — пути фазы 1, в конце
+// — лабораторные пути фазы 2 (результат, утверждение норм, шаблон бланка).
 const CASES = [
   ['Оплата приёма', 'платёж', 'visitPayment', 'paymentCreate', 'base'],
   ['Оплата приёма', 'приём', 'visitPayment', 'visitStatus', 'base'],
@@ -369,6 +461,13 @@ const CASES = [
   ['Возврат по счёту исключением', 'счёт', 'refundByInvoiceOverride', 'invoiceRefund', 'base'],
   ['Погашение исключением', 'платёж', 'invoicePaydownOverride', 'paymentCreate', 'base'],
   ['Погашение исключением', 'счёт', 'invoicePaydownOverride', 'invoicePaying', 'base'],
+  // Фаза 2 «Ибн Сина»: лабораторные пути (не денежные).
+  ['Результат, старая форма', 'результат', 'analysisCreate', 'analysesCreate', 'base'],
+  ['Результат по версии норм', 'результат', 'analysisCreateVersion', 'analysesCreate', 'lab'],
+  ['Утверждение норм', 'версия', 'approveNorms', 'versionCreate', 'lab'],
+  ['Утверждение норм', 'вид', 'approveNorms', 'typeApprove', 'lab'],
+  ['Шаблон бланка: создание', 'вид', 'templateCreate', 'catalogCreate', 'lab'],
+  ['Шаблон бланка: правка', 'вид', 'templateSave', 'catalogUpdate', 'lab'],
 ];
 
 function pad(n) {
@@ -378,8 +477,10 @@ function pad(n) {
 }
 
 function padded(rules, anchorKey, n) {
-  const anchor = ANCHORS[anchorKey];
+  const variants = [ANCHORS[anchorKey]].flat();
+  const anchor = variants.find((a) => rules.includes(a)) ?? variants[0];
   const parts = rules.split(anchor);
+  if (parts.length === 1) return null; // пути нет в этих правилах
   if (parts.length !== 2) {
     throw new Error(`якорь ${anchorKey} найден ${parts.length - 1} раз(а), нужен ровно 1`);
   }
@@ -409,6 +510,9 @@ async function attempt(rules, pathKey, variant) {
 }
 
 async function measure(rules, pathKey, anchorKey, variant) {
+  if (padded(rules, anchorKey, 0) === null) {
+    return { headroom: null, note: 'пути нет в этих правилах (якоря нет)' };
+  }
   const base = await attempt(padded(rules, anchorKey, 0), pathKey, variant);
   if (!base.ok) return { headroom: null, note: `без набивки отказ: ${base.message}` };
   // Ищем наибольшее N, при котором пакет проходит.

@@ -85,15 +85,18 @@ class ClinicSettingsRepository {
     }
     final uid = _auth.currentUser?.uid;
     final ref = _col.doc(draft.clinicId);
-    final changes = await _db.runTransaction<Map<String, Object?>>((tx) async {
+    // «Устарело» возвращается ЗНАЧЕНИЕМ (null) и бросается после
+    // транзакции: на Flutter web исключение, брошенное внутри обработчика
+    // runTransaction, приходит из JS-обёртки нетипизированной ошибкой, и
+    // вместо «настройки изменились, откройте заново» человек видел «Проверьте
+    // доступ и соединение» (тот же дефект нашёлся у утверждения норм, фаза 2).
+    final changes = await _db.runTransaction<Map<String, Object?>?>((tx) async {
       final snap = await tx.get(ref);
       final data = snap.data();
       final before = (snap.exists && data != null)
           ? ClinicSettings.fromMap(snap.id, data)
           : null;
-      if (clinicSettingsStale(base, before)) {
-        throw const ClinicSettingsStaleException();
-      }
+      if (clinicSettingsStale(base, before)) return null;
       final changes = clinicSettingsChanges(before, draft);
       if (changes.isEmpty) return changes;
       if (before == null) {
@@ -103,6 +106,7 @@ class ClinicSettingsRepository {
       }
       return changes;
     });
+    if (changes == null) throw const ClinicSettingsStaleException();
     if (changes.isEmpty) return changes;
     await logAudit(
       module: 'clinics',

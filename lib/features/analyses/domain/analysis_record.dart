@@ -34,6 +34,10 @@ class AnalysisRecord {
     required this.date,
     this.voided = false,
     this.voidReason,
+    this.analysisTypeId,
+    this.templateTracked = false,
+    this.templateVersion,
+    this.resultValue,
   });
 
   final String id;
@@ -72,6 +76,41 @@ class AnalysisRecord {
   /// Почему погашена. Обязательна при гашении (проверяют и правила Firestore).
   final String? voidReason;
 
+  /// Вид анализа по id справочника (`analysis_types/{id}`).
+  ///
+  /// Раньше запись знала вид только по НАЗВАНИЮ ([analysisType]): переименуй
+  /// вид — и у его старых результатов пропадали единица, норма и флаг.
+  /// Пишется у НОВЫХ результатов в любой клинике, когда вид известен; правила
+  /// не дают его сменить. У старых записей `null` — они ищут вид по
+  /// названию, как раньше ([findAnalysisTypeFor]).
+  final String? analysisTypeId;
+
+  /// Запись внесена в клинике с «Лабораторным процессом»: ключ
+  /// `template_version` в документе ЕСТЬ (числом или `null`).
+  ///
+  /// Отличает «нормы не утверждены» ([normsNotApproved]) от старой записи
+  /// «Цадмир», у которой ключа нет вовсе и нормы брались из справочника.
+  final bool templateTracked;
+
+  /// Номер УТВЕРЖДЁННОЙ версии норм вида (`analysis_type_versions/
+  /// {analysisTypeId}__v{N}`), по которой выставлены нормы и флаги этой
+  /// записи. `null` при [templateTracked] — версии на момент ввода не было:
+  /// флагов нет, норм нет, печать только черновиком.
+  final int? templateVersion;
+
+  /// Снимок ОДИНОЧНОГО результата (единица, норма, флаг, квалификатор) — у
+  /// записей клиники с «Лабораторным процессом».
+  ///
+  /// У одиночного вида флаг до сих пор считался на лету от ТЕКУЩЕГО
+  /// справочника: правка нормы меняла трактовку выданного результата. Снимок
+  /// закрывает это так же, как у показателей панели. `null` у старых записей
+  /// — они показываются по-прежнему.
+  final AnalysisValue? resultValue;
+
+  /// Нормы для этой записи не утверждены: внесена в клинике с
+  /// «Лабораторным процессом», когда утверждённой версии норм вида не было.
+  bool get normsNotApproved => templateTracked && templateVersion == null;
+
   /// Годна ли запись для клинических расчётов и графиков динамики.
   ///
   /// Отдельный признак, а не `hasResult`: результат у погашенной записи как
@@ -91,6 +130,11 @@ class AnalysisRecord {
   /// `null`, если ни один показатель не внесён. Раньше выгрузки брали только
   /// строку `result`, а у панели её нет — и выполненный ОАК из 18 чисел
   /// уходил в файл как «ожидается»: документ утверждал, что анализа нет.
+  ///
+  /// Значение без оценки несёт причину словами («(оценка невозможна: пол не
+  /// указан)»): журнал читают без экрана, и раньше неоценённое значение
+  /// утверждённой версии было не отличить от нормального. У записей
+  /// «Цадмир» причины нет — их строка прежняя.
   String? get panelLine {
     final filled = results.where((v) => v.hasValue);
     if (filled.isEmpty) return null;
@@ -99,7 +143,10 @@ class AnalysisRecord {
           (v) => [
             v.name,
             v.display,
-            if (v.isAbnormal) '(${v.flagLabel})',
+            if (v.isAbnormal)
+              '(${v.flagLabel})'
+            else if (v.unevaluatedNote != null)
+              '(${v.unevaluatedNote})',
           ].join(' '),
         )
         .join('; ');
@@ -108,6 +155,13 @@ class AnalysisRecord {
   /// Показатели с отклонением — для сводки «5 из 22 вне нормы».
   List<AnalysisValue> get abnormal =>
       results.where((v) => v.isAbnormal).toList();
+
+  /// Внесённые показатели БЕЗ оценки, у которых причина записана словами
+  /// ([AnalysisValue.unevaluatedNote]) — для плашки «без оценки: N» в
+  /// журнале: без неё панель, где креатинин не оценён, выглядела бы так же,
+  /// как панель, где всё в норме.
+  List<AnalysisValue> get unevaluated =>
+      results.where((v) => v.unevaluatedNote != null).toList();
 
   /// Есть ли критические значения — повод немедленно связаться с врачом.
   bool get hasCritical => results.any((v) => v.isCritical);
@@ -125,6 +179,8 @@ class AnalysisRecord {
     String? date,
     bool? voided,
     String? voidReason,
+    String? analysisTypeId,
+    AnalysisValue? resultValue,
   }) => AnalysisRecord(
     id: id ?? this.id,
     patientId: patientId ?? this.patientId,
@@ -138,6 +194,12 @@ class AnalysisRecord {
     date: date ?? this.date,
     voided: voided ?? this.voided,
     voidReason: voidReason ?? this.voidReason,
+    analysisTypeId: analysisTypeId ?? this.analysisTypeId,
+    // Версия норм записи не переписывается копией: она закреплена правилами
+    // и меняется только новой записью.
+    templateTracked: templateTracked,
+    templateVersion: templateVersion,
+    resultValue: resultValue ?? this.resultValue,
   );
 
   /// Разбор документа Firestore.
@@ -148,6 +210,9 @@ class AnalysisRecord {
   /// Это поведение зафиксировано тестом `analyses_record_test.dart`.
   factory AnalysisRecord.fromJson(Map<String, dynamic> json) {
     final rawResults = json['results'];
+    final rawValue = json['result_value'];
+    final rawVersion = json['template_version'];
+    final typeId = json['analysis_type_id'];
     return AnalysisRecord(
       id: json['id'] as String,
       patientId: json['patient_id'] as String?,
@@ -170,6 +235,18 @@ class AnalysisRecord {
       voidReason: (json['void_reason'] as String?)?.trim().isEmpty ?? true
           ? null
           : (json['void_reason'] as String).trim(),
+      analysisTypeId: typeId is String && typeId.trim().isNotEmpty
+          ? typeId.trim()
+          : null,
+      templateTracked: json.containsKey('template_version'),
+      // Только целое ≥ 1: иное значение не указывает ни на какую версию, и
+      // выдавать его за «утверждено» нельзя.
+      templateVersion: rawVersion is num && rawVersion >= 1
+          ? rawVersion.toInt()
+          : null,
+      resultValue: rawValue is Map
+          ? AnalysisValue.fromMap(rawValue.cast<String, dynamic>())
+          : null,
     );
   }
 
@@ -186,6 +263,11 @@ class AnalysisRecord {
     'date': date,
     if (voided) 'voided': true,
     if (voidReason != null) 'void_reason': voidReason,
+    // Новые ключи — только когда есть что писать: старая запись «Цадмир»
+    // сериализуется байт в байт как раньше.
+    if (analysisTypeId != null) 'analysis_type_id': analysisTypeId,
+    if (templateTracked) 'template_version': templateVersion,
+    if (resultValue != null) 'result_value': resultValue!.toMap(),
   };
 }
 

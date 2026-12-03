@@ -23,6 +23,8 @@ import '../../../core/widgets/detail_sheet.dart';
 import '../../../core/widgets/koz_widgets.dart';
 import '../../analyses/data/analyses_repository.dart';
 import '../../analyses/domain/analysis_record.dart';
+import '../../analyses/domain/analysis_result_view.dart';
+import '../../lab_refs/domain/lab_workflow_gate.dart';
 import '../../analyses/domain/analysis_value.dart';
 import '../../analysis_types/domain/ref_rule.dart';
 import '../../attachments/presentation/attachments_card.dart';
@@ -1157,7 +1159,13 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
         ? const <FibroscanRecord>[]
         : fibroscan.valueOrNull;
     if (a == null || f == null) return const SizedBox.shrink();
-    final series = buildTrendSeries(analyses: a, fibroscans: f);
+    // Флаги точек — по тому же правилу, что у журнала и печати: запись без
+    // утверждённых норм в лаборатории красилась бы по черновым нормам.
+    final series = buildTrendSeries(
+      analyses: a,
+      fibroscans: f,
+      labWorkflow: ref.watch(labWorkflowOnProvider),
+    );
     if (series.every((s) => !s.hasDynamics)) return const SizedBox.shrink();
     return Padding(
       padding: const EdgeInsets.only(bottom: 16),
@@ -1706,7 +1714,11 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
 
   /// «АЛТ 84 ↑» — показатель, значение и стрелка отклонения.
   static String _abnormalText(AnalysisValue v) {
-    final value = v.value != null ? _numStr(v.value!) : (v.text ?? '').trim();
+    // Квалификатор — часть значения: «<5» без «<» читалось бы как
+    // измеренные 5 (предел прибора выдавался за результат).
+    final value = v.value != null
+        ? '${v.qualifier ?? ''}${_numStr(v.value!)}'
+        : (v.text ?? '').trim();
     return [
       v.name,
       if (value.isNotEmpty) value,
@@ -1729,8 +1741,22 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
     // Ни одного внесённого показателя — значит, результат одной строкой
     // (`hasResult` выше гарантирует, что она есть). Без этой ветки панель со
     // строкой-результатом показала бы «Показателей: 0, все в норме».
+    // Нормы не утверждены (клиника с «Лабораторным процессом») — ни
+    // «все в норме», ни «отклонений не отмечено»: оценивать было не по чему,
+    // и это сказано (analysisNormsUnapproved — то же правило, что у журнала
+    // анализов и печати).
+    final unapproved = analysisNormsUnapproved(
+      r,
+      labWorkflow: ref.watch(labWorkflowOnProvider),
+    );
     final measured = r.results.where((v) => v.hasValue).toList();
-    if (measured.isEmpty) return 'Результат: ${(r.result ?? '').trim()}';
+    if (measured.isEmpty) {
+      final line = 'Результат: ${(r.result ?? '').trim()}';
+      return unapproved ? '$line — $kNormsNotApprovedText' : line;
+    }
+    if (unapproved) {
+      return 'Показателей: ${measured.length}; $kNormsNotApprovedText';
+    }
 
     final abnormal = r.abnormal;
     if (abnormal.isNotEmpty) {
@@ -1745,7 +1771,12 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
   }
 
   /// Детальный просмотр записи анализа — все поля через [showDetailSheet].
-  void _showAnalysisDetail(AnalysisRecord r) {
+  void _showAnalysisDetail(AnalysisRecord record) {
+    final lab = ref.read(labWorkflowOnProvider);
+    final unapproved = analysisNormsUnapproved(record, labWorkflow: lab);
+    // Без утверждённых норм — без норм и флагов у значений, даже если их
+    // кто-то записал (как в журнале анализов).
+    final r = withoutUnapprovedNorms(record, labWorkflow: lab);
     showDetailSheet(
       context,
       title: 'Анализ',
@@ -1766,6 +1797,14 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
         if (r.result != null && r.result!.isNotEmpty)
           DetailRow('Результат', r.result!),
         if (!r.hasResult) const DetailRow('Результат', 'ожидается'),
+        if (unapproved && r.hasResult)
+          const DetailRow(
+            'Нормы',
+            '$kNormsNotApprovedText — отклонения не отмечены',
+            strong: true,
+          )
+        else if (r.templateVersion != null)
+          DetailRow('Нормы', 'утверждённая версия № ${r.templateVersion}'),
         // Панель — построчно: значение, норма и отклонение из СНИМКА,
         // сделанного при выпуске результата (как в журнале анализов).
         if (r.isPanel) ...[
@@ -1777,6 +1816,8 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
                 v.display,
                 if (v.refLabel != null) '(норма ${v.refLabel})',
                 if (v.isAbnormal) '— ${v.flagLabel}',
+                // Почему без оценки — словами («пол не указан»).
+                if (!v.isAbnormal && v.flagNote != null) '— ${v.flagNote}',
               ].join(' '),
               strong: v.isAbnormal && !r.voided,
             ),

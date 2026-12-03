@@ -22,6 +22,8 @@ import '../../../core/widgets/koz_widgets.dart';
 import '../../analysis_types/data/analysis_types_repository.dart';
 import '../../analysis_types/domain/analysis_type.dart';
 import '../../auth/application/auth_controller.dart';
+import '../../clinics/data/clinics_repository.dart';
+import '../../lab_refs/domain/lab_workflow_gate.dart';
 import '../../orders/data/orders_repository.dart';
 import '../../orders/domain/lab_order.dart';
 import '../../patients/data/patients_repository.dart';
@@ -32,8 +34,10 @@ import '../domain/analysis_result_view.dart';
 import '../../service_costing/domain/auto_writeoff.dart';
 import '../domain/analysis_value.dart';
 import '../domain/fibrosis_index.dart';
+import '../domain/lab_values.dart';
 import 'analyses_journal_pdf.dart';
 import 'analysis_pdf.dart';
+import 'lab_norms_watch.dart';
 import 'panel_result_field.dart';
 import '../../../core/utils/date_range.dart';
 import '../../../core/utils/error_reporter.dart';
@@ -90,6 +94,15 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
   /// Значения панели (для видов с [AnalysisType.isPanel]). Собираются виджетом
   /// [PanelResultField] вместе с уже применённым флагом отклонения.
   List<AnalysisValue> _panelValues = const <AnalysisValue>[];
+
+  /// По какой версии норм измерены [_panelValues] в бланке лаборатории
+  /// (`0` — без утверждённой версии; `null` — не бланком лаборатории).
+  ///
+  /// Сетка пересоздаётся при новой версии норм, но значения прежней сетки
+  /// оставались в [_panelValues]: утвердили v2, пока лаборант вносил ОАК по
+  /// v1, — и запись уходила с template_version 2 и флагами v1 (или без
+  /// флагов, если вносили до утверждения) и печаталась номерным бланком.
+  int? _panelNormsVersion;
 
   /// Пол и возраст выбранного пациента — от них зависит референс, поэтому они
   /// нужны В МОМЕНТ ввода, а не только в карте. При ручном вводе (без карты)
@@ -276,6 +289,65 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
       setState(() => _error = 'Укажите корректную дату (ДД.ММ.ГГГГ)');
       return;
     }
+    // Клиника с «Лабораторным процессом»: вид — только из справочника, а
+    // нормы — утверждённая версия вида либо «не утверждено». Пока версия не
+    // загрузилась, результат не сохраняется: иначе он ушёл бы без норм,
+    // которые у вида утверждены.
+    // Пока неизвестно, лаборатория ли это, результат не пишется: прежний
+    // путь поставил бы флаги по черновым нормам справочника (см.
+    // labWorkflowState). У «Цадмир» это лишь первые секунды после входа.
+    final labState = ref.read(labWorkflowStateProvider);
+    if (labState == LabWorkflowState.unknown) {
+      setState(() => _error = kLabWorkflowUnknownSaveText);
+      return;
+    }
+    final labOn = labState == LabWorkflowState.on;
+    LabNorms? labNorms;
+    if (labOn) {
+      if (selectedType == null) {
+        setState(
+          () => _error =
+              'Вид «$_analysisType» не найден в справочнике анализов — '
+              'выберите вид из списка.',
+        );
+        return;
+      }
+      final av = labNormsOf(
+        ref,
+        labNormsSourceForEntry(selectedType),
+        listen: false,
+      );
+      labNorms = av.valueOrNull;
+      if (labNorms == null) {
+        setState(
+          () => _error = av.hasError
+              ? 'Утверждённые нормы вида не загрузились — результат не '
+                    'сохранён. Нажмите «Повторить» у бланка.'
+              : 'Утверждённые нормы вида ещё загружаются — подождите.',
+        );
+        return;
+      }
+      final nowVersion = labNorms.version;
+      if (labValuesStale(
+        values: _panelValues,
+        measuredWith: _panelNormsVersion,
+        current: nowVersion,
+      )) {
+        setState(() {
+          _panelValues = const <AnalysisValue>[];
+          _panelNormsVersion = null;
+          _error = labNormsChangedText(nowVersion);
+        });
+        return;
+      }
+    }
+    final link = newResultTemplateLink(labOn: labOn, norms: labNorms);
+    final isPanel = selectedType?.isPanel ?? false;
+    // Одиночный вид в клинике с модулем вводится строкой бланка: его снимок
+    // (единица, норма, флаг, квалификатор) — в `result_value`.
+    final labSingle = labOn && !isPanel && _panelValues.isNotEmpty
+        ? _panelValues.first
+        : null;
     setState(() {
       _saving = true;
       _error = null;
@@ -314,12 +386,20 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
             birthYear: int.parse(_birthYear.text.trim()),
             phone: assembleUzPhone(_phone.text),
             analysisType: _analysisType!,
-            result: _resultFor(selectedType),
-            results: (selectedType?.isPanel ?? false)
-                ? _panelValues
-                : const <AnalysisValue>[],
+            result: labOn
+                ? (labSingle == null ? null : labResultString(labSingle))
+                : _resultFor(selectedType),
+            results: isPanel ? _panelValues : const <AnalysisValue>[],
             orderId: match?.id,
             date: iso,
+            // Связь по id — у новой записи любой клиники, когда вид из
+            // справочника; запасной список без справочника id не имеет.
+            analysisTypeId: (selectedType?.id ?? '').isEmpty
+                ? null
+                : selectedType!.id,
+            trackTemplate: link.trackTemplate,
+            templateVersion: link.templateVersion,
+            resultValue: labOn && !isPanel ? labSingle : null,
           );
 
       var closed = false;
@@ -498,6 +578,9 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
     // пороги FIB-4/APRI заданы для вирусных гепатитов, и клинике другого
     // профиля такая строка в карточке анализа только мешала бы.
     final fibOn = ref.read(moduleOnProvider(kModFibrosisIndices));
+    // Клиника с «Лабораторным процессом»: нормы и флаги — только снимок
+    // утверждённой версии в записи; черновые нормы справочника не читаются.
+    final labOn = ref.read(labWorkflowOnProvider);
     var fib = FibrosisInputs(values: r.results, sources: const {});
     final pid = r.patientId;
     if (fibOn && pid != null && pid.isNotEmpty) {
@@ -521,15 +604,29 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
     final asOf = DateTime.tryParse(r.date) ?? DateTime.now();
     final age = approximateAge(birthYear: r.birthYear, now: asOf);
     final indexes = fibOn
-        ? calcFibrosisIndexes(values: fib.values, age: age)
+        ? calcFibrosisIndexes(
+            values: fib.values,
+            age: age,
+            approvedBoundsOnly: labOn,
+          )
         : const <FibrosisIndex>[];
     final gaps = fibOn
-        ? fibrosisIndexGaps(values: fib.values, age: age)
+        ? fibrosisIndexGaps(
+            values: fib.values,
+            age: age,
+            approvedBoundsOnly: labOn,
+          )
         : const <String>[];
 
-    final flag = resultFlag(r.result, type);
-    final reference = referenceRange(type);
+    final single = singleResultView(r, type, labWorkflow: labOn);
+    // Показатели панели — без флагов и норм, если нормы не утверждены
+    // (analysisNormsUnapproved): записанное по черновику не показывается.
+    final shown = withoutUnapprovedNorms(r, labWorkflow: labOn);
     final hasResult = (r.result ?? '').trim().isNotEmpty;
+    // Нормы не утверждены (или запись без версии норм в клинике с модулем)
+    // — говорим это одной строкой над результатом, а не пустотой в колонке
+    // нормы: пустота читалась бы как «отклонений нет».
+    final normsMissing = analysisPrintsAsDraft(r, labWorkflow: labOn);
     await showDetailSheet(
       context,
       title: r.analysisType,
@@ -556,26 +653,38 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
         const DetailRow.section('Анализ'),
         DetailRow('Вид анализа', r.analysisType),
         DetailRow('Дата', _dmyFromIso(r.date)),
+        if (normsMissing && r.hasResult)
+          const DetailRow(
+            'Нормы',
+            '$kNormsNotApprovedText — отклонения не отмечены, печать только '
+                'черновиком без номера',
+            strong: true,
+          )
+        else if (r.templateVersion != null)
+          DetailRow('Нормы', 'утверждённая версия № ${r.templateVersion}'),
         // Панель разворачивается построчно: показатель → значение, норма и
         // отклонение из СНИМКА, сделанного при выпуске результата.
         if (r.isPanel) ...[
-          for (final v in r.results)
+          for (final v in shown.results)
             DetailRow(
               v.name,
               [
                 v.display,
                 if (v.refLabel != null) '(норма ${v.refLabel})',
                 if (v.isAbnormal) '— ${v.flagLabel}',
+                // Почему без оценки — словами («пол не указан»). У записей
+                // клиник без модуля этой пометки нет.
+                if (!v.isAbnormal && v.flagNote != null) '— ${v.flagNote}',
               ].join(' '),
               strong: v.isAbnormal,
             ),
-          if (r.abnormal.isNotEmpty)
+          if (shown.abnormal.isNotEmpty)
             DetailRow(
               'Отклонений',
-              '${r.abnormal.length} из ${r.results.length}',
+              '${shown.abnormal.length} из ${shown.results.length}',
               strong: true,
             ),
-          if (r.hasCritical)
+          if (shown.hasCritical)
             const DetailRow(
               'Внимание',
               'Есть критические значения — срочная консультация врача',
@@ -606,11 +715,18 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
         ] else ...[
           DetailRow(
             'Результат',
-            hasResult ? resultWithUnit(r.result, type) : 'ожидается',
+            hasResult ? single.text : 'ожидается',
             strong: hasResult,
           ),
-          if (reference.isNotEmpty) DetailRow('Референс (норма)', reference),
-          if (flag.isNotEmpty) DetailRow('Заключение', flag, strong: true),
+          if (single.reference.isNotEmpty)
+            DetailRow('Референс (норма)', single.reference),
+          if (single.flag.isNotEmpty)
+            DetailRow('Заключение', single.flag, strong: true),
+          if (hasResult &&
+              single.flag.isEmpty &&
+              single.note != null &&
+              !normsMissing)
+            DetailRow('Оценка нормы', single.note!),
         ],
       ],
       extra: [
@@ -692,6 +808,11 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
   Future<void> Function(AnalysisRecord, AnalysisType?) _analysisPrinter() {
     final me = ref.read(authControllerProvider).user;
     final brand = ref.read(pdfBrandProvider);
+    // Три состояния, а не закрытый при неизвестности labWorkflowOnProvider:
+    // тот в первые секунды отвечал «не лаборатория», и запись лаборатории
+    // без ключа версии вышла бы номерным бланком с флагами по черновым
+    // нормам справочника.
+    final labState = ref.read(labWorkflowStateProvider);
     final messenger = ScaffoldMessenger.of(context);
     final errorColor = Theme.of(context).colorScheme.error;
     return (r, type) async {
@@ -711,6 +832,24 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
         );
         return;
       }
+      // Неизвестно, лаборатория ли это, а запись сама не решает (ключа
+      // версии нет) — не печатаем и не берём номер, говорим почему.
+      final labOn = labWorkflowForRecords([r], labState);
+      if (labOn == null) {
+        messenger.showSnackBar(
+          SnackBar(
+            content: const Text(kLabWorkflowUnknownPrintText),
+            backgroundColor: errorColor,
+          ),
+        );
+        return;
+      }
+      // Результат без утверждённых норм (клиника с «Лабораторным
+      // процессом») — только внутренний черновик: водяной знак, без норм и
+      // БЕЗ НОМЕРА. Номер не берётся вовсе: нумеруются бланки, выданные
+      // пациенту, а черновик не выдаётся, и дыра в нумерации от него была
+      // бы хуже, чем её отсутствие.
+      final draft = analysisPrintsAsDraft(r, labWorkflow: labOn);
       try {
         // Номер выдаётся В МОМЕНТ печати: нумеруются выданные бланки, а не
         // записи в журнале. Если счётчик недоступен, печать не блокируется —
@@ -719,19 +858,33 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
           r,
           type,
           brand: brand,
+          labWorkflow: labOn,
           // Номер не только присваивается, но и РЕГИСТРИРУЕТСЯ: иначе
           // предъявленный бланк не с чем сверить.
-          documentNumber: await issueDocumentNumber(
-            FirebaseFirestore.instance,
-            kind: 'analysis_result',
-            entity: 'analysis',
-            entityId: r.id,
-            patientName: r.fullName,
-          ),
+          documentNumber: draft
+              ? null
+              : await issueDocumentNumber(
+                  FirebaseFirestore.instance,
+                  kind: 'analysis_result',
+                  entity: 'analysis',
+                  entityId: r.id,
+                  patientName: r.fullName,
+                ),
           specialistName: me?.fullName,
           specialistPosition: me?.position,
           signaturePng: me?.signaturePng,
         );
+        if (draft) {
+          messenger.showSnackBar(
+            const SnackBar(
+              content: Text(
+                'Напечатан внутренний черновик без номера: референсные '
+                'значения не утверждены. Пациенту выдаётся бумажный бланк '
+                'лаборатории.',
+              ),
+            ),
+          );
+        }
       } catch (e) {
         messenger.showSnackBar(
           SnackBar(
@@ -783,7 +936,7 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
       }
       final type = fresh.analysisType == created.analysisType
           ? typeAtSave
-          : findAnalysisType(allTypes, fresh.analysisType);
+          : findAnalysisTypeFor(allTypes, fresh);
       await printer(fresh, type);
     };
   }
@@ -901,6 +1054,18 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
     final format = await pickExportFormat(context);
     if (format == null || !mounted) return;
 
+    // Журнал уходит из системы: пока неизвестно, лаборатория ли это, записи
+    // без ключа версии вышли бы с флагами по черновым нормам справочника
+    // (labWorkflowOnProvider при неизвестности отвечал «не лаборатория»).
+    final labOn = labWorkflowForRecords(
+      filtered,
+      ref.read(labWorkflowStateProvider),
+    );
+    if (labOn == null) {
+      _snack(kLabWorkflowUnknownPrintText, error: true);
+      return;
+    }
+
     try {
       if (format == ExportFormat.printPdf) {
         await printAnalysesJournal(
@@ -908,6 +1073,7 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
           types: types,
           periodLabel: periodLabel,
           brand: ref.read(pdfBrandProvider),
+          labWorkflow: labOn,
         );
       } else {
         // Те же колонки, что и в PDF-журнале (analyses_journal_pdf.dart):
@@ -921,22 +1087,16 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
         ];
         final rows = <List<Object?>>[];
         for (final r in filtered) {
-          final type = findAnalysisType(types, r.analysisType);
-          final String withFlag;
-          if (r.isPanel) {
-            // У панели результат живёт в показателях, а не в строке `result`.
-            // Раньше выполненная панель уходила в файл как «ожидается» —
-            // выгрузка утверждала, что анализа нет, когда он был. Теперь —
-            // перечень показателей с пометкой отклонения у каждого.
-            withFlag = r.panelLine ?? 'ожидается';
-          } else {
-            final hasResult = (r.result ?? '').trim().isNotEmpty;
-            final resultText = hasResult
-                ? resultWithUnit(r.result, type)
-                : 'ожидается';
-            final flag = resultFlag(r.result, type);
-            withFlag = flag.isEmpty ? resultText : '$resultText ($flag)';
-          }
+          final type = findAnalysisTypeFor(types, r);
+          // Та же ячейка, что в PDF-журнале (journalResultCell): у панели —
+          // перечень показателей с пометкой отклонения у каждого (раньше
+          // выполненная панель уходила в файл как «ожидается»); у одиночного
+          // — значение и заключение. Пометка о гашении — ниже, со значением.
+          final withFlag = journalResultCell(
+            r.copyWith(voided: false),
+            type,
+            labWorkflow: labOn,
+          );
           rows.add(<Object?>[
             _dmyFromIso(r.date),
             r.fullName,
@@ -1139,14 +1299,23 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
         ? 'Без карты анализ не попадёт в контроль наблюдения.'
         : 'Без карты анализ попадёт в карту пациента только при совпадении '
               'ФИО.';
-    // Имена для выпадашки: из справочника, иначе — стандартный список. Текущее
-    // выбранное значение всегда включаем, чтобы dropdown не упал.
-    final names = activeTypes.isNotEmpty
-        ? activeTypes.map((t) => t.name).toList()
-        : List<String>.from(kAnalysisTypes);
-    if (_analysisType != null && !names.contains(_analysisType)) {
-      names.add(_analysisType!);
-    }
+    // Имена для выпадашки: из справочника, иначе — стандартный список (в
+    // клинике с «Лабораторным процессом» — ничего: пустой справочник там
+    // «не заполнен», а не повод подсунуть чужой список). Текущее выбранное
+    // значение всегда включаем, чтобы dropdown не упал.
+    //
+    // Пока неизвестно, лаборатория ли это (labWorkflowState), запасного
+    // списка тоже нет: раньше в эти секунды лаборатория видела
+    // гепатологический список «Цадмир» (labWorkflowOnProvider закрыт при
+    // неизвестности, то есть отвечал «не лаборатория»).
+    final labState = ref.watch(labWorkflowStateProvider);
+    final labOn = labState == LabWorkflowState.on;
+    final labUnknown = labState == LabWorkflowState.unknown;
+    final names = entryAnalysisTypeNames(
+      activeTypes,
+      _analysisType,
+      labWorkflow: labOn || labUnknown,
+    );
     final selectedType = findAnalysisType(activeTypes, _analysisType);
 
     return AppCard(
@@ -1283,26 +1452,36 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
               ],
             ),
             const SizedBox(height: 12),
-            DropdownButtonFormField<String>(
-              key: ValueKey('type_$_formGen'),
-              initialValue: _analysisType,
-              isExpanded: true,
-              decoration: const InputDecoration(
-                labelText: 'Вид анализа',
-                isDense: true,
+            if (labOn && names.isEmpty)
+              const _CatalogEmptyNotice()
+            else if (labUnknown && names.isEmpty)
+              // «Не заполнен» сказать нельзя: неизвестно, лаборатория ли это.
+              const _LabLoadingNotice()
+            else
+              DropdownButtonFormField<String>(
+                key: ValueKey('type_$_formGen'),
+                initialValue: _analysisType,
+                isExpanded: true,
+                decoration: const InputDecoration(
+                  labelText: 'Вид анализа',
+                  isDense: true,
+                ),
+                items: [
+                  for (final t in names)
+                    DropdownMenuItem(value: t, child: Text(t)),
+                ],
+                validator: (v) => v == null ? 'Выберите вид анализа' : null,
+                onChanged: (v) => setState(() {
+                  _analysisType = v;
+                  // Смена вида сбрасывает несовместимый результат.
+                  _result.clear();
+                  _resultOption = null;
+                  // И значения прежней панели: сетка новой приходит пустой
+                  // (ключ поля — id вида), а «Сохранить» без правки сетки
+                  // записал бы показатели панели А под названием панели Б.
+                  _panelValues = const <AnalysisValue>[];
+                }),
               ),
-              items: [
-                for (final t in names)
-                  DropdownMenuItem(value: t, child: Text(t)),
-              ],
-              validator: (v) => v == null ? 'Выберите вид анализа' : null,
-              onChanged: (v) => setState(() {
-                _analysisType = v;
-                // Смена вида сбрасывает несовместимый результат.
-                _result.clear();
-                _resultOption = null;
-              }),
-            ),
             const SizedBox(height: 12),
             TextFormField(
               controller: _date,
@@ -1346,6 +1525,17 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
   /// количественный → число + единица + «живая» оценка нормы;
   /// качественный → выбор из вариантов; иначе → свободный текст.
   Widget _createResultField(AnalysisType? type) {
+    final labState = ref.watch(labWorkflowStateProvider);
+    // Неизвестно, лаборатория ли это, — бланка нет вовсе. Прежний бланк
+    // показал бы лаборатории нормы и флаги ЧЕРНОВИКА справочника (раньше
+    // здесь стоял labWorkflowOnProvider, закрытый при неизвестности).
+    if (labState == LabWorkflowState.unknown) return const _LabLoadingNotice();
+    // Клиника с «Лабораторным процессом»: и панель, и одиночный вид —
+    // строками бланка с нормами ТОЛЬКО из утверждённой версии. Свободного
+    // текста «вне справочника» здесь нет: вид без шаблона не выбрать.
+    if (labState == LabWorkflowState.on) {
+      return type == null ? const SizedBox.shrink() : _labResultField(type);
+    }
     if (type != null && type.isPanel) {
       return PanelResultField(
         // Ключ пересоздаёт поле при смене вида анализа или пациента: иначе в
@@ -1354,7 +1544,10 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
         type: type,
         patientSex: _patientSex,
         age: _patientAge,
-        onChanged: (v) => _panelValues = v,
+        onChanged: (v) {
+          _panelValues = v;
+          _panelNormsVersion = null;
+        },
         // Enter в последнем показателе — сохранить. Пока идёт сохранение,
         // второй Enter не должен завести дубликат.
         onSubmitLast: _saving ? null : () => _save(type),
@@ -1436,6 +1629,49 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
     );
   }
 
+  /// Бланк ввода по виду [type] в клинике с «Лабораторным процессом».
+  Widget _labResultField(AnalysisType type) {
+    final source = labNormsSourceForEntry(type);
+    return labNormsOf(ref, source).when(
+      skipLoadingOnRefresh: false,
+      loading: () => const Padding(
+        padding: EdgeInsets.symmetric(vertical: 8),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            LinearProgressIndicator(),
+            SizedBox(height: 6),
+            Text(
+              'Загружаются утверждённые нормы вида…',
+              style: TextStyle(fontSize: 12, color: AppColors.sub),
+            ),
+          ],
+        ),
+      ),
+      error: (e, _) => _LabNormsError(
+        message: e is StateError ? e.message : friendlyError(e),
+        onRetry: () => retryLabNorms(ref, source),
+      ),
+      data: (norms) => PanelResultField(
+        // Ключ — вид, ВЕРСИЯ норм и пациент: новая версия или другой
+        // пациент — новая сетка, значения прежней не переезжают.
+        key: ValueKey(
+          'lab_${type.id}_${norms.version ?? 0}_${_patientId ?? ''}_$_formGen',
+        ),
+        type: labEntryType(type, norms),
+        norms: norms,
+        patientSex: _patientSex,
+        age: _patientAge,
+        onChanged: (v) {
+          _panelValues = v;
+          _panelNormsVersion = norms.version ?? 0;
+        },
+        onSubmitLast: _saving ? null : () => _save(type),
+        showFibrosisIndexes: ref.watch(moduleOnProvider(kModFibrosisIndices)),
+      ),
+    );
+  }
+
   Widget _listCard(
     AsyncValue<AnalysisRecordList> records,
     List<AnalysisType> allTypes,
@@ -1501,10 +1737,7 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
                   children: [
                     ..._journalNotices(items),
                     for (final r in items)
-                      _recordTile(
-                        r,
-                        findAnalysisType(allTypes, r.analysisType),
-                      ),
+                      _recordTile(r, findAnalysisTypeFor(allTypes, r)),
                   ],
                 );
               },
@@ -1610,7 +1843,7 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
               color: AppColors.sub,
             ),
             for (final r in items)
-              _recordTile(r, findAnalysisType(allTypes, r.analysisType)),
+              _recordTile(r, findAnalysisTypeFor(allTypes, r)),
           ],
         );
       },
@@ -1623,7 +1856,15 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
     // показателях: внесённый ОАК из 18 чисел висел в журнале «ожидается», и
     // выполненный анализ было не отличить от невыполненного.
     final pending = !r.hasResult;
-    final flag = resultFlag(r.result, type);
+    final labOn = ref.watch(labWorkflowOnProvider);
+    final single = singleResultView(r, type, labWorkflow: labOn);
+    final flag = single.flag;
+    // Без утверждённых норм отсутствие плашки «вне нормы» ничего не значит —
+    // это сказано на самой плитке.
+    final normsMissing =
+        !pending && analysisPrintsAsDraft(r, labWorkflow: labOn);
+    // Плашки «вне нормы»/«критические» — по записи без неутверждённых норм.
+    final shown = withoutUnapprovedNorms(r, labWorkflow: labOn);
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
       child: Material(
@@ -1724,16 +1965,22 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
                           color: AppColors.ink,
                         ),
                       ),
-                      if (r.abnormal.isNotEmpty)
+                      if (shown.abnormal.isNotEmpty)
                         StatusBadge(
-                          'вне нормы: ${r.abnormal.length}',
+                          'вне нормы: ${shown.abnormal.length}',
                           kind: BadgeKind.warning,
                         ),
-                      if (r.hasCritical)
+                      if (shown.hasCritical)
                         const StatusBadge(
                           'критические',
                           kind: BadgeKind.danger,
                         ),
+                      // Не оценённые по причине («пол не указан»): без
+                      // плашки такая панель выглядела как «всё в норме».
+                      if (shown.unevaluated.isNotEmpty)
+                        StatusBadge('без оценки: ${shown.unevaluated.length}'),
+                      if (normsMissing)
+                        const StatusBadge('нормы не утверждены'),
                     ],
                   )
                 else
@@ -1741,7 +1988,7 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
                     children: [
                       Expanded(
                         child: Text(
-                          'Результат: ${resultWithUnit(r.result, type)}',
+                          'Результат: ${single.text}',
                           style: const TextStyle(
                             fontSize: 13,
                             color: AppColors.ink,
@@ -1749,6 +1996,14 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
                         ),
                       ),
                       if (flag.isNotEmpty) _flagBadge(flag),
+                      // Заключения нет по причине (снимок утверждённой
+                      // версии) — сказано; причина словами — в карточке.
+                      if (flag.isEmpty &&
+                          !normsMissing &&
+                          (single.note ?? '').trim().isNotEmpty)
+                        const StatusBadge('без оценки'),
+                      if (normsMissing)
+                        const StatusBadge('нормы не утверждены'),
                     ],
                   ),
               ],
@@ -1842,7 +2097,11 @@ class _JournalNotice extends StatelessWidget {
   }
 }
 
-/// Бейдж оценки нормы количественного результата.
+/// Бейдж оценки нормы результата.
+///
+/// Первые три — прежние подписи количественного результата. Остальные
+/// приходят только из снимка утверждённой нормы (клиника с «Лабораторным
+/// процессом»): критические значения и ответ-выбор «вне нормы».
 Widget _flagBadge(String flag) {
   switch (flag) {
     case 'норма':
@@ -1851,8 +2110,108 @@ Widget _flagBadge(String flag) {
       return const StatusBadge('выше нормы', kind: BadgeKind.danger);
     case 'ниже нормы':
       return const StatusBadge('ниже нормы', kind: BadgeKind.warning);
+    case 'вне нормы':
+      return const StatusBadge('вне нормы', kind: BadgeKind.warning);
+    case 'критически низкий':
+    case 'критически высокий':
+      return StatusBadge(flag, kind: BadgeKind.danger);
     default:
       return const SizedBox.shrink();
+  }
+}
+
+/// Настройки клиники ещё не загружены — бланка ввода нет, и это сказано
+/// (см. [kLabWorkflowLoadingText]).
+class _LabLoadingNotice extends ConsumerWidget {
+  const _LabLoadingNotice();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    // Не загрузилось — не «загружается»: прервавшаяся подписка сама не
+    // возобновится, поэтому рядом кнопка, которая подписывается заново.
+    final failed = ref.watch(currentClinicProvider).hasError;
+    return Container(
+      key: const ValueKey('lab_workflow_loading'),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: AppColors.line2,
+        borderRadius: BorderRadius.circular(AppColors.rField),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            failed ? kLabWorkflowFailedText : kLabWorkflowLoadingText,
+            style: const TextStyle(fontSize: 12.5, color: AppColors.ink),
+          ),
+          if (failed)
+            TextButton(
+              key: const ValueKey('lab_workflow_retry'),
+              onPressed: () => ref.invalidate(currentClinicProvider),
+              child: const Text('Повторить'),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Пустой справочник в клинике с «Лабораторным процессом» — словами вместо
+/// выпадашки видов. Раньше на этом месте появлялся стандартный
+/// гепатологический список с нормами из программы.
+class _CatalogEmptyNotice extends StatelessWidget {
+  const _CatalogEmptyNotice();
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: AppColors.amberBg,
+        borderRadius: BorderRadius.circular(AppColors.rField),
+      ),
+      child: const Text(
+        kLabCatalogEmptyText,
+        style: TextStyle(fontSize: 12.5, color: AppColors.ink),
+      ),
+    );
+  }
+}
+
+/// Утверждённые нормы вида не загрузились — словами и с «Повторить».
+class _LabNormsError extends StatelessWidget {
+  const _LabNormsError({required this.message, required this.onRetry});
+
+  final String message;
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: AppColors.redBg,
+        borderRadius: BorderRadius.circular(AppColors.rField),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            'Утверждённые нормы вида не загрузились: $message Результат '
+            'без них не сохраняется — иначе он ушёл бы без норм, которые '
+            'утверждены.',
+            style: const TextStyle(fontSize: 12, color: AppColors.red),
+          ),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton(
+              onPressed: onRetry,
+              child: const Text('Повторить'),
+            ),
+          ),
+        ],
+      ),
+    );
   }
 }
 
@@ -1979,6 +2338,21 @@ class _EditAnalysisDialogState extends ConsumerState<_EditAnalysisDialog> {
   bool _saving = false;
   String? _error;
 
+  /// Значения бланка, исправленные в черновике (клиника с «Лабораторным
+  /// процессом»). `null` — бланк не трогали: сохранённые значения и их
+  /// оценка остаются как есть.
+  List<AnalysisValue>? _labValues;
+
+  /// Коды строк сетки правки ([_labResultField]): сохранённые значения
+  /// других кодов при сохранении остаются (mergeEditedLabValues).
+  List<String> _labGridCodes = const <String>[];
+
+  /// Пол пациента из карты — для оценки исправленного значения по той же
+  /// утверждённой версии. Пока карта читается, бланк не показывается:
+  /// сетка, созданная без пола, оценила бы правку «без пола».
+  String? _patientSex;
+  bool _sexLoading = false;
+
   @override
   void initState() {
     super.initState();
@@ -1990,7 +2364,41 @@ class _EditAnalysisDialogState extends ConsumerState<_EditAnalysisDialog> {
     _resultOption = (r.result ?? '').trim().isEmpty ? null : r.result!.trim();
     _date = TextEditingController(text: _dmyFromIso(r.date));
     _analysisType = r.analysisType;
+    final pid = r.patientId;
+    if (pid != null &&
+        pid.isNotEmpty &&
+        (r.templateTracked || ref.read(labWorkflowOnProvider))) {
+      _sexLoading = true;
+      Future.microtask(() async {
+        try {
+          final p = await ref.read(patientsRepositoryProvider).byId(pid);
+          if (mounted) setState(() => _patientSex = p.sex);
+        } catch (e) {
+          // Пол не прочитался — оценка по полу будет «пол не указан», и это
+          // сказано у каждого такого показателя.
+          await reportError(e, module: 'analyses', operation: 'edit_sex');
+        } finally {
+          if (mounted) setState(() => _sexLoading = false);
+        }
+      });
+    }
   }
+
+  /// Правка идёт по бланку (клиника с модулем или запись из неё).
+  bool get _labEdit =>
+      widget.record.templateTracked || ref.read(labWorkflowOnProvider);
+
+  /// Запись без ключа версии, а неизвестно, лаборатория ли это: прежний
+  /// бланк правки показал бы нормы и флаг ЧЕРНОВИКА справочника. Как у
+  /// новой записи — бланка нет, сохранение отказывает словами. Запись с
+  /// ключом версии решает сама и правится всегда.
+  bool _gateUnknownFor(LabWorkflowState state) =>
+      !widget.record.templateTracked && state == LabWorkflowState.unknown;
+
+  /// Вид закреплён за записью: у неё есть `analysis_type_id`, а правила не
+  /// дают его сменить. Сменить одно название значило бы оставить запись,
+  /// у которой имя от одного вида, а нормы и связь — от другого.
+  bool get _typeLocked => widget.record.analysisTypeId != null;
 
   @override
   void dispose() {
@@ -2025,10 +2433,20 @@ class _EditAnalysisDialogState extends ConsumerState<_EditAnalysisDialog> {
       setState(() => _error = 'Укажите корректную дату (ДД.ММ.ГГГГ)');
       return;
     }
+    if (_gateUnknownFor(ref.read(labWorkflowStateProvider))) {
+      setState(() => _error = kLabWorkflowUnknownSaveText);
+      return;
+    }
     setState(() {
       _saving = true;
       _error = null;
     });
+    final lab = _labEdit;
+    final labValues = _labValues;
+    final isPanel = widget.record.isPanel || (selectedType?.isPanel ?? false);
+    final labSingle = lab && !isPanel && labValues != null
+        ? (labValues.isEmpty ? null : labValues.first)
+        : null;
     try {
       await ref
           .read(analysesRepositoryProvider)
@@ -2039,7 +2457,26 @@ class _EditAnalysisDialogState extends ConsumerState<_EditAnalysisDialog> {
             // Пустая строка очищает телефон; assembleUzPhone(...) даёт +996….
             phone: assembleUzPhone(_phone.text) ?? '',
             analysisType: _analysisType,
-            result: _resultFor(selectedType),
+            // Бланк не трогали — значения и их оценку не переписываем.
+            result: !lab
+                ? _resultFor(selectedType)
+                : (isPanel || labValues == null
+                      ? null
+                      : (labSingle == null
+                            ? ''
+                            : (labResultString(labSingle) ?? ''))),
+            // Сетка правки строится по ТЕКУЩЕМУ черновику (без версии) —
+            // значения строк, которых в нём уже нет, не стираются.
+            results: lab && isPanel && labValues != null
+                ? mergeEditedLabValues(
+                    stored: widget.record.results,
+                    edited: labValues,
+                    gridCodes: _labGridCodes,
+                  )
+                : null,
+            resultValue: labSingle,
+            clearResultValue:
+                lab && !isPanel && labValues != null && labSingle == null,
             date: iso,
           );
       if (mounted) Navigator.of(context).pop(true);
@@ -2064,12 +2501,17 @@ class _EditAnalysisDialogState extends ConsumerState<_EditAnalysisDialog> {
     // запись. Повторы названий убраны: см. editableAnalysisTypeNames.
     final allTypes =
         ref.watch(analysisTypesProvider).valueOrNull ?? const <AnalysisType>[];
+    // В клинике с «Лабораторным процессом» запасного списка нет — и пока
+    // неизвестно, лаборатория ли это, тоже (см. форму новой записи).
+    final labOff = ref.watch(labWorkflowStateProvider) == LabWorkflowState.off;
     final names = editableAnalysisTypeNames(
       allTypes,
       _analysisType,
-      fallback: kAnalysisTypes,
+      fallback: labOff ? kAnalysisTypes : const <String>[],
     );
-    final selectedType = findAnalysisType(allTypes, _analysisType);
+    final selectedType = _typeLocked
+        ? findAnalysisTypeFor(allTypes, widget.record)
+        : findAnalysisType(allTypes, _analysisType);
 
     return AlertDialog(
       title: const Text('Изменить запись'),
@@ -2129,20 +2571,27 @@ class _EditAnalysisDialogState extends ConsumerState<_EditAnalysisDialog> {
                 DropdownButtonFormField<String>(
                   initialValue: _analysisType,
                   isExpanded: true,
-                  decoration: const InputDecoration(
+                  decoration: InputDecoration(
                     labelText: 'Вид анализа',
                     isDense: true,
+                    helperText: _typeLocked
+                        ? 'Вид закреплён за записью. Выбран ошибочно — '
+                              'погасите запись и внесите заново.'
+                        : null,
+                    helperMaxLines: 2,
                   ),
                   items: [
                     for (final t in names)
                       DropdownMenuItem(value: t, child: Text(t)),
                   ],
                   validator: (v) => v == null ? 'Выберите вид анализа' : null,
-                  onChanged: (v) => setState(() {
-                    _analysisType = v;
-                    _result.clear();
-                    _resultOption = null;
-                  }),
+                  onChanged: _typeLocked
+                      ? null
+                      : (v) => setState(() {
+                          _analysisType = v;
+                          _result.clear();
+                          _resultOption = null;
+                        }),
                 ),
                 const SizedBox(height: 12),
                 TextFormField(
@@ -2199,6 +2648,10 @@ class _EditAnalysisDialogState extends ConsumerState<_EditAnalysisDialog> {
 
   /// Ввод результата по виду анализа (как в форме создания).
   Widget _resultField(AnalysisType? type) {
+    if (_gateUnknownFor(ref.watch(labWorkflowStateProvider))) {
+      return const _LabLoadingNotice();
+    }
+    if (_labEdit) return _labResultField(type);
     if (type != null && type.isQualitative) {
       final options = <String>[
         ...(type.options.isNotEmpty
@@ -2277,5 +2730,103 @@ class _EditAnalysisDialogState extends ConsumerState<_EditAnalysisDialog> {
         isDense: true,
       ),
     );
+  }
+
+  /// Правка черновика по бланку (клиника с «Лабораторным процессом»).
+  ///
+  /// Нормы — той версии, по которой запись ВНЕСЕНА (`template_version`), а
+  /// не текущей: утверждение новой версии или правка черновика не меняют
+  /// оценку уже внесённого результата. Без версии — «не утверждено». Бланк
+  /// заполняется сохранёнными значениями (`PanelResultField.initial`).
+  Widget _labResultField(AnalysisType? type) {
+    final r = widget.record;
+    if (_sexLoading) return const LinearProgressIndicator();
+    final source = labNormsSourceForRecord(
+      r,
+      labWorkflow: ref.watch(labWorkflowOnProvider),
+    );
+    return labNormsOf(ref, source).when(
+      skipLoadingOnRefresh: false,
+      loading: () => const LinearProgressIndicator(),
+      error: (e, _) => _LabNormsError(
+        message: e is StateError ? e.message : friendlyError(e),
+        onRetry: () => retryLabNorms(ref, source),
+      ),
+      data: (norms) {
+        // Без утверждённой версии строки берутся из черновика справочника;
+        // нет и его — исправлять показатели не по чему, и это сказано.
+        final AnalysisType? draft =
+            type ??
+            (norms.isApproved
+                ? AnalysisType.fromMap(<String, dynamic>{
+                    ...norms.snapshot!.toMap(),
+                    'id': r.analysisTypeId ?? '',
+                  })
+                : null);
+        if (draft == null) {
+          return Text(
+            'Вид «${r.analysisType}» не найден в справочнике — показатели '
+            'этой записи здесь не исправить.',
+            style: const TextStyle(fontSize: 12, color: AppColors.red),
+          );
+        }
+        final entry = labEntryType(draft, norms);
+        _labGridCodes = [for (final c in entry.components) c.code];
+        final asOf = DateTime.tryParse(r.date) ?? DateTime.now();
+        return PanelResultField(
+          key: ValueKey('edit_${r.id}_${norms.version ?? 0}'),
+          type: entry,
+          norms: norms,
+          patientSex: _patientSex,
+          age: approximateAge(
+            birthYear: int.tryParse(_birthYear.text.trim()),
+            now: asOf,
+          ),
+          initial: _initialValues(r, entry),
+          onChanged: (v) => _labValues = v,
+          showFibrosisIndexes: ref.watch(moduleOnProvider(kModFibrosisIndices)),
+        );
+      },
+    );
+  }
+
+  /// Сохранённые значения записи для бланка правки.
+  ///
+  /// У панели — её значения. У одиночного — снимок `result_value`, а у
+  /// записи без снимка — строка результата, разобранная в число или
+  /// оставленная словом, под кодом строки бланка.
+  static List<AnalysisValue> _initialValues(
+    AnalysisRecord r,
+    AnalysisType entry,
+  ) {
+    if (r.isPanel) return r.results;
+    if (entry.components.isEmpty) return const <AnalysisValue>[];
+    final c = entry.components.first;
+    final snap = r.resultValue;
+    if (snap != null) {
+      return [
+        AnalysisValue(
+          code: c.code,
+          name: c.name,
+          value: snap.value,
+          qualifier: snap.qualifier,
+          text: snap.text,
+        ),
+      ];
+    }
+    final raw = r.result?.trim() ?? '';
+    if (raw.isEmpty) return const <AnalysisValue>[];
+    // «<0,10» строкой — предел прибора: квалификатор и число.
+    final q = raw.isNotEmpty && kQualifiers.contains(raw[0]) ? raw[0] : null;
+    final n = parseResultNum(q == null ? raw : raw.substring(1));
+    return [
+      AnalysisValue(
+        code: c.code,
+        name: c.name,
+        value: n,
+        qualifier: n == null ? null : q,
+        text: n == null ? raw : null,
+      ),
+    ];
   }
 }

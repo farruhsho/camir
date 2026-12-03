@@ -1,5 +1,6 @@
 import '../../fibroscan/domain/fibroscan_record.dart';
 import 'analysis_record.dart';
+import 'analysis_result_view.dart' show withoutUnapprovedNorms;
 
 /// Точка на графике динамики показателя.
 class TrendPoint {
@@ -100,9 +101,18 @@ const String kTrendCap = 'CAP';
 ///
 /// Ряды с одной точкой сохраняются: одна точка — это ещё не динамика, но
 /// показать «последнее значение» полезно, а решение о показе принимает UI.
+///
+/// [labWorkflow] — у клиники сессии «Лабораторный процесс». Обязательный, а
+/// не со значением по умолчанию: запись без утверждённых норм
+/// (`analysisNormsUnapproved`) красит точки и подпись «Последнее: … · выше
+/// нормы» по флагам, поставленным по ЧЕРНОВЫМ нормам справочника. Экран,
+/// журнал, печать и сводка карты их снимали, а график — нет: правило было
+/// одно, но этого потребителя забыли. Теперь точка такой записи без флага
+/// (значение остаётся — динамику числа это не меняет).
 List<TrendSeries> buildTrendSeries({
   required List<AnalysisRecord> analyses,
   required List<FibroscanRecord> fibroscans,
+  required bool labWorkflow,
 }) {
   final buckets =
       <String, ({String name, String? unit, List<TrendPoint> pts})>{};
@@ -122,15 +132,21 @@ List<TrendSeries> buildTrendSeries({
     b.pts.add(TrendPoint(dateIso: dateIso, value: value, flag: flag));
   }
 
-  for (final r in analyses) {
+  for (final rec in analyses) {
     // Погашенная запись в график не идёт. Она заведена по ошибке, и точка на
     // кривой АЛТ, за которой стоит чужой или задвоенный результат, опаснее
     // отсутствия точки: по динамике решают, работает ли терапия.
-    if (r.voided) continue;
+    if (rec.voided) continue;
+    // Без утверждённых норм — без флагов (то же правило, что у журнала).
+    final r = withoutUnapprovedNorms(rec, labWorkflow: labWorkflow);
     if (r.isPanel) {
       for (final v in r.results) {
         final val = v.value;
         if (val == null) continue;
+        // «<0,10» — порог прибора, а не измерение (как «< 20» у строкового
+        // результата ниже): точка на кривой изображала бы значение, которого
+        // никто не мерил.
+        if (v.qualifier != null) continue;
         add(v.code, v.name, v.unit, r.date, val, flag: v.flag);
       }
       continue;
@@ -139,7 +155,17 @@ List<TrendSeries> buildTrendSeries({
     // разбирается в число — «положительно» и «ожидается» точками не станут.
     final parsed = _parseNumeric(r.result);
     if (parsed != null) {
-      add(r.analysisType, r.analysisType, null, r.date, parsed);
+      // Снимок одиночного результата (клиника с «Лабораторным процессом»)
+      // несёт флаг утверждённой нормы — точка красится по нему. У старых
+      // записей снимка нет, и точка, как раньше, без флага.
+      add(
+        r.analysisType,
+        r.analysisType,
+        null,
+        r.date,
+        parsed,
+        flag: r.resultValue?.flag,
+      );
     }
   }
 

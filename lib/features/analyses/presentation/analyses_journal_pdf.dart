@@ -56,12 +56,15 @@ String _todayIso() {
 /// [types] — справочник видов анализов для разрешения единицы и оценки нормы
 /// (может быть пустым — тогда единица/флаг опускаются); [periodLabel] —
 /// человекочитаемая подпись периода (например «за 19.07.2026» или
-/// «за период 12.07.2026 – 19.07.2026»).
+/// «за период 12.07.2026 – 19.07.2026»). [labWorkflow] — у клиники включён
+/// «Лабораторный процесс»: флаг одиночного результата берётся только из
+/// снимка утверждённой нормы в записи (см. [journalResultCell]).
 Future<void> printAnalysesJournal({
   required List<AnalysisRecord> records,
   required List<AnalysisType> types,
   required String periodLabel,
   required PdfBrand brand,
+  required bool labWorkflow,
 }) async {
   final font = await _loadCyrillic();
   final doc = pw.Document();
@@ -70,21 +73,16 @@ Future<void> printAnalysesJournal({
   const headers = <String>['Дата', 'ФИО', 'Г.р.', 'Вид анализа', 'Результат'];
   final data = <List<String>>[];
   for (final r in records) {
-    final type = findAnalysisType(types, r.analysisType);
-    final hasResult = (r.result ?? '').trim().isNotEmpty;
-    // У панели результат — в показателях, строки `result` у неё нет: без
-    // этой ветки выполненный ОАК печатался в журнал как «ожидается».
-    final panel = r.isPanel ? r.panelLine : null;
-    final resultText = r.voided
-        ? 'ПОГАШЕНО${r.voidReason != null ? ': ${r.voidReason}' : ''}'
-        : panel ?? (hasResult ? resultWithUnit(r.result, type) : 'ожидается');
-    final flag = r.voided || panel != null ? '' : resultFlag(r.result, type);
     data.add(<String>[
       _dmy(r.date),
       r.fullName,
       r.birthYear.toString(),
       r.analysisType,
-      flag.isEmpty ? resultText : '$resultText ($flag)',
+      journalResultCell(
+        r,
+        findAnalysisTypeFor(types, r),
+        labWorkflow: labWorkflow,
+      ),
     ]);
   }
 
@@ -142,6 +140,46 @@ Future<void> printAnalysesJournal({
     onLayout: (format) async => doc.save(),
     name: 'Журнал_анализов_${_todayIso()}',
   );
+}
+
+/// Ячейка «Результат» журнала (PDF и выгрузка Excel — одна функция).
+///
+/// У панели результат — в показателях, строки `result` у неё нет: без этой
+/// ветки выполненный ОАК печатался в журнал как «ожидается». Погашенная
+/// запись помечается словами: журнал уходит из системы, и погашенный
+/// результат не должен выглядеть действующим. Запись без утверждённых норм
+/// (клиника с «Лабораторным процессом») несёт пометку об этом: журнал читают
+/// без экрана, и отсутствие флага не должно читаться как «норма».
+String journalResultCell(
+  AnalysisRecord r,
+  AnalysisType? type, {
+  required bool labWorkflow,
+}) {
+  if (r.voided) {
+    return 'ПОГАШЕНО${r.voidReason != null ? ': ${r.voidReason}' : ''}';
+  }
+  // Без утверждённых норм — без флагов (даже записанных) и с пометкой:
+  // одно правило с печатью (analysisNormsUnapproved).
+  final unapproved = analysisNormsUnapproved(r, labWorkflow: labWorkflow);
+  final shown = withoutUnapprovedNorms(r, labWorkflow: labWorkflow);
+  final panel = shown.isPanel ? shown.panelLine : null;
+  final String text;
+  if (panel != null) {
+    text = panel;
+  } else if (r.hasResult) {
+    final view = singleResultView(r, type, labWorkflow: labWorkflow);
+    // Нет заключения по причине («оценка невозможна: пол не указан») —
+    // причина едет в журнал вместе со значением, как у показателя панели
+    // (panelLine). Пометку «не утверждены» добавляет строка ниже — второй
+    // раз её не пишем.
+    final note = view.note?.trim() ?? '';
+    text = view.flag.isNotEmpty
+        ? '${view.text} (${view.flag})'
+        : (note.isNotEmpty && !unapproved ? '${view.text} ($note)' : view.text);
+  } else {
+    text = 'ожидается';
+  }
+  return unapproved && r.hasResult ? '$text — $kNormsNotApprovedText' : text;
 }
 
 /// Шапка журнала: клиника, заголовок, период и итоговое количество.

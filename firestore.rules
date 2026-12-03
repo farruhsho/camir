@@ -134,6 +134,20 @@ service cloud.firestore {
       return s.get('is_superuser', false) == true
         || s.get('permissions', []).hasAny([p]);
     }
+    // Право ТОЛЬКО явным кодом в staff.permissions — без ветки is_superuser
+    // и без исключения для владельца платформы (фаза 2 «Ибн Сина», PLAN 2.5,
+    // 2.7). Для медицинского утверждения: нормы, по которым ставится флаг
+    // «выше/ниже нормы», утверждает специалист, чьё имя стоит в версии.
+    // Через hasPerm супер-админ клиники — администратор, не врач — получал
+    // бы это право молча, как и любое другое. Выдать код себе он может, но
+    // это смена прав (журнал), а имя утвердившего пишется в версию.
+    // Клиентское зеркало — hasExplicitPermission (role_catalog.dart).
+    function hasExplicitPerm(p) {
+      return hasStaff() && explicitWorkingAs(staffData(), p);
+    }
+    function explicitWorkingAs(s, p) {
+      return workingAs(s) && s.get('permissions', []).hasAny([p]);
+    }
 
     // ---- мульти-клиничность ----
     // Клиника текущего сотрудника. Вызывается только после isActive()/hasPerm()
@@ -1013,18 +1027,80 @@ service cloud.firestore {
       return resource.data.get('voided', false) == false;
     }
 
+    // Ссылка результата на вид и утверждённую версию норм (фаза 2 «Ибн
+    // Сина», PLAN 2.5). Оба поля НЕОБЯЗАТЕЛЬНЫ: записи «Цадмир» без них
+    // создаются, правятся и гасятся как раньше.
+    //
+    // template_version — номер утверждённой версии норм, по которой
+    // поставлены норма и флаг каждого значения (null — версии не было:
+    // флагов нет, на экране «референсные значения не утверждены»). Число
+    // допускается, только если версия analysis_type_versions/<вид>__v<N>
+    // существует и принадлежит клинике результата. Иначе ссылкой на
+    // несуществующую или чужую версию черновая норма выдавала бы себя за
+    // утверждённую: по template_version печать решает, черновик это без
+    // номера или бланк пациенту (L6). get() отсутствующей версии — ошибка
+    // вычисления, то есть отказ.
+    function analysisTemplateOk(d) {
+      return (d.get('analysis_type_id', null) == null
+              || d.analysis_type_id is string)
+        && (d.get('template_version', null) == null
+            || (d.template_version is int
+                && d.get('analysis_type_id', null) is string
+                && get(/databases/$(database)/documents/analysis_type_versions/$(d.analysis_type_id + '__v' + string(d.template_version))).data.clinic_id
+                     == d.clinic_id));
+    }
+    // Связь результата с видом и версией после записи не меняется: иначе
+    // правкой «перевешивали» бы уже внесённый результат на другую версию
+    // норм (флаг и норма значений сняты с прежней).
+    //
+    // У template_version сверяется и само НАЛИЧИЕ ключа, а не только
+    // значение через .get(…, null). Первая версия считала «поля нет» и null
+    // одним и тем же, а клиент их различает: ключ есть — запись внесена по
+    // шаблону лаборатории (null — без утверждённых норм, печать только
+    // черновиком); ключа нет — старая запись. Тогда любой с analyses.write
+    // одной правкой {template_version: null} превращал живой результат
+    // «Цадмир» в «нормы не утверждены» (флаг пропадал, бланк — черновиком),
+    // а deleteField() у черновика лаборатории делал его «старой записью»,
+    // которая печаталась номерным бланком без утверждённых норм. Вид у
+    // старой записи (поля нет) проставить можно — связь по id вместо
+    // названия; сменить — нет.
+    //
+    // У записи со связью по id закреплено и НАЗВАНИЕ вида (analysis_type).
+    // Новый клиент ищет вид по id, а старая вкладка, открытая до выкатки,
+    // в «Изменить запись» меняет только название: запись «Глюкоза» = 7,
+    // переименованная там в «АЛТ» = 35, читалась бы новым клиентом как
+    // «35 ммоль/л, норма 3,3–5,5, выше нормы» — единица, норма и вывод
+    // чужого анализа, в том числе на номерном бланке. Новый клиент вид такой
+    // записи не меняет (выбор вида закрыт), поэтому запрет его не задевает;
+    // у старой записи без id название по-прежнему правится.
+    function analysisLinkKept() {
+      return ('template_version' in request.resource.data)
+               == ('template_version' in resource.data)
+        && request.resource.data.get('template_version', null)
+               == resource.data.get('template_version', null)
+        && (request.resource.data.get('analysis_type_id', null)
+              == resource.data.get('analysis_type_id', null)
+            || (resource.data.get('analysis_type_id', null) == null
+                && request.resource.data.analysis_type_id is string))
+        && (resource.data.get('analysis_type_id', null) == null
+            || request.resource.data.get('analysis_type', null)
+                 == resource.data.get('analysis_type', null));
+    }
+
     // ---- анализы ----
     match /analyses/{id} {
       allow read: if hasPerm('analyses.read') && moduleOn('analyses')
         && (sameClinic() || isPlatform());
       allow create: if hasPerm('analyses.write') && moduleOn('analyses')
-        && createSameClinic();
+        && createSameClinic()
+        && analysisTemplateOk(request.resource.data);
       // Обычная правка — только живой записи и не трогая поля гашения:
       // проставить `voided` мимо обязательной причины нельзя.
       allow update: if hasPerm('analyses.write') && moduleOn('analyses')
         && sameClinic() && createSameClinic()
         && notVoided()
-        && !touched().hasAny(voidKeys());
+        && !touched().hasAny(voidKeys())
+        && analysisLinkKept();
       // Гашение вместо удаления. РАНЬШЕ ЗДЕСЬ БЫЛО `allow delete`, и любой, кто
       // может вносить результаты, мог стереть чужой анализ бесследно: строка
       // аудита оставалась, но само значение — по которому считали FIB-4 и
@@ -3176,12 +3252,63 @@ service cloud.firestore {
     // (отдельный ключ catalog с версии 2 модулей устарел). Чтение — без
     // модуля: название вида анализа нужно и тем, кто только читает старые
     // записи.
+    //
+    // ШАБЛОН БЛАНКА (фаза 2 «Ибн Сина», PLAN 2.5) — это тот же вид анализа с
+    // необязательными полями: code, paper_title, material, sections,
+    // header_fields, signers и показатели components. Старые виды «Цадмир»
+    // этих полей не пишут, и их запись (редактор, архив, «Заполнить из
+    // стандартного списка») проходит как раньше: проверка полей шаблона
+    // включается, только если запись их касается.
+    //
+    // current_version / current_version_id — номер утверждённой версии норм
+    // — пишет ТОЛЬКО пакет утверждения (третий allow update ниже) вместе с
+    // документом analysis_type_versions. Правкой справочника (catalog.manage
+    // — его держит и Ресепшен) номер не ставится и не сбрасывается: иначе
+    // черновик «становился» утверждённым без версии, источника и имени
+    // специалиста, или утверждённая версия молча снималась.
     match /analysis_types/{id} {
       allow read: if isActive() && (sameClinic() || isPlatform());
+      // id вида с «__» — это id черновика бланка '<клиника>__<код>'
+      // (labBlankDocId): префикс обязан быть клиникой документа. Без этого
+      // справочник ЧУЖОЙ клиники заводил у себя документ 'default__COAG'
+      // или '<id Ибн Сина>__URINE' раньше хозяина — и пакет «Заполнить
+      // черновики бланков» у хозяина отклонялся целиком («Недостаточно
+      // прав»), а причину клиент не видел: чужой документ он не читает.
+      // Тот же приём, что у counters. Обычные виды заводятся со случайным
+      // id без «__» и проверку не задевают.
       allow create: if hasPerm('catalog.manage') && moduleOn('analyses')
-        && createSameClinic();
-      allow update: if hasPerm('catalog.manage') && moduleOn('analyses')
-        && sameClinic() && createSameClinic();
+        && createSameClinic()
+        && (!id.matches('.*__.*')
+            || id.split('__')[0] == request.resource.data.clinic_id)
+        && !request.resource.data.keys().hasAny(typeVersionKeys())
+        && (!request.resource.data.keys().hasAny(templateKeys())
+            || templateFieldsOk(request.resource.data));
+      // Проверка «номер версии не тронут» — ПЕРВОЙ: у заведующего есть и
+      // catalog.manage, и пакет утверждения сначала проходит эту ветку.
+      // Стоя после hasPerm и moduleOn, она съедала запас предела в 1000
+      // выражений у правки вида в пакете утверждения (замер —
+      // docs/ibn_sina/budget.md, «Фаза 2»).
+      allow update: if !touched().hasAny(typeVersionKeys())
+        && hasPerm('catalog.manage') && moduleOn('analyses')
+        && sameClinic() && createSameClinic()
+        && (!touched().hasAny(templateKeys())
+            || templateFieldsOk(request.resource.data));
+      // Утверждение норм: номер версии вида переводится РОВНО на следующий
+      // и только в пакете с созданием этой версии (getAfter). Больше пакет
+      // в виде ничего не меняет — правка черновика идёт веткой выше, под
+      // своим правом. Кто утверждает — держатель ЯВНОГО lab.refs.approve
+      // (супер-админ без кода — нет), в клинике с модулем lab_workflow:
+      // модуль спрашивается у САМОЙ клиники (clinicHasModule), владелец
+      // платформы им не освобождается — иначе у него в «Цадмир» включались
+      // бы правила лаборатории.
+      allow update: if touched().hasOnly(['current_version',
+                                           'current_version_id',
+                                           'updated_by', 'updated_at'])
+        && hasExplicitPerm('lab.refs.approve')
+        && moduleOn('analyses')
+        && clinicHasModule(myClinic(), 'lab_workflow')
+        && sameClinic() && createSameClinic()
+        && typeVersionStep(id);
       // УДАЛЕНИЕ ЗАКРЫТО ВСЕМ (фаза 0 «Ибн Сина»). Раньше держатель
       // catalog.manage удалял вид анализа, а результаты связаны с видом ПО
       // НАЗВАНИЮ (findAnalysisType): у всех старых результатов этого вида
@@ -3190,6 +3317,157 @@ service cloud.firestore {
       // true + причина, AnalysisTypesRepository.archive): в выпадашках его
       // нет, а старые записи по-прежнему находят его и читаются как раньше.
       allow delete: if false;
+    }
+
+    // Поля вида, которые пишет только пакет утверждения норм.
+    function typeVersionKeys() {
+      return ['current_version', 'current_version_id'];
+    }
+    // Поля шаблона бланка (и список показателей): запись, которая их
+    // касается, проверяется templateFieldsOk. components здесь, хотя поле
+    // старое: у «Цадмир» его пишут только панели (ОАК — два десятка
+    // показателей), и потолок 80 их не задевает.
+    function templateKeys() {
+      return ['code', 'paper_title', 'material', 'sections', 'header_fields',
+              'signers', 'components'];
+    }
+    // Типы и размеры полей шаблона (контракт L2 фазы 2). Строка-раздел и
+    // подпись — каждая отдельно: лист в 10 000 символов вместо названия
+    // раздела ложился бы в каждую печать бланка. Ключи шапки — ровно
+    // kLabHeaderFields (сверяет test/rules_modules_guard_test.dart): шапку
+    // печатает клиент по этим ключам, а незнакомый ключ на печати пропал
+    // бы молча. Показатели (components) проверяются только числом: их поля
+    // правила не разбирают — 80 показателей по десятку ключей съели бы
+    // предел в 1000 выражений; форму показателя держит клиент.
+    function templateFieldsOk(d) {
+      return (d.get('code', null) == null
+              || (d.code is string && d.code.size() >= 1
+                  && d.code.size() <= 20))
+        && (d.get('paper_title', null) == null
+            || (d.paper_title is string && d.paper_title.size() <= 200))
+        && (d.get('material', null) == null
+            || (d.material is string && d.material.size() <= 100))
+        && (d.get('sections', null) == null
+            || textList(d.sections, 20, '[^\n]{0,100}(\n[^\n]{0,100})*'))
+        && (d.get('header_fields', null) == null
+            || (d.header_fields is list && d.header_fields.size() <= 12
+                && d.header_fields.hasOnly(['referred_by', 'institution',
+                     'registered_at', 'material', 'method', 'analyzer'])))
+        && (d.get('signers', null) == null
+            || textList(d.signers, 4, '[^\n]{0,60}(\n[^\n]{0,60})*'))
+        && (d.get('components', null) == null
+            || (d.components is list && d.components.size() <= 80));
+    }
+    // Список l — не длиннее n строк без перевода строки, каждая подходит под
+    // re (длина). ПОЧЕМУ ТАК, А НЕ ПО ЭЛЕМЕНТУ. Первая версия проверяла
+    // каждый элемент отдельно (l[i] is string && l[i].size() <= max, двадцать
+    // раз для разделов) — и правка шаблона с 20 разделами упёрлась в предел
+    // 1000 выражений: отказ заведующему со всеми правами. Склейка через
+    // перевод строки и обратный разрез — проверка типа за одно сравнение:
+    // join превращает число, true и null в строку, и разрез «5» уже не
+    // равен [5]; элемент с переводом строки режется на два и тоже не равен.
+    // Длину каждой строки держит регулярное выражение по склейке.
+    function textList(l, n, re) {
+      let j = l.join('\n');
+      return l is list && l.size() <= n
+        && (l.size() == 0 || (j.split('\n') == l && j.matches(re)));
+    }
+    // Вид tid переводится на версию N = прежняя + 1 (поля нет — 0), id
+    // версии — '<вид>__v<N>', и этот документ версии существует ПОСЛЕ пакета
+    // с тем же видом, номером и клиникой. Кто и когда — вошедший и время
+    // сервера (updated_by / updated_at пишутся этим же пакетом).
+    function typeVersionStep(tid) {
+      let n = request.resource.data.get('current_version', null);
+      let vid = tid + '__v' + string(n);
+      return n is int
+        && n == resource.data.get('current_version', 0) + 1
+        && request.resource.data.get('current_version_id', '') == vid
+        && request.resource.data.get('updated_by', '') == request.auth.uid
+        && request.resource.data.get('updated_at', null) == request.time
+        && versionMatches(
+             getAfter(/databases/$(database)/documents/analysis_type_versions/$(vid)).data,
+             tid, n, resource.data.clinic_id);
+    }
+    function versionMatches(v, tid, n, c) {
+      return v.analysis_type_id == tid && v.version == n && v.clinic_id == c;
+    }
+
+    // ---- утверждённые версии норм вида анализа (фаза 2 «Ибн Сина») ----
+    // (PLAN 2.5, 3.1; контракт L3)
+    //
+    // Версия — НЕИЗМЕННЫЙ снимок шаблона с нормами и единицами в момент
+    // утверждения: по нему ставятся норма и флаг каждого значения
+    // результата (analyses.template_version) и печатается бланк пациенту.
+    // Правка справочника после утверждения версию не меняет, поэтому
+    // уже внесённые результаты сохраняют свои нормы и флаги.
+    //
+    // * Создаётся ТОЛЬКО одним пакетом с переводом analysis_types/<вид> на
+    //   этот номер (get — до пакета, getAfter — после): номер ровно
+    //   следующий, id ровно '<вид>__v<N>'. Пропустить номер, переиспользовать
+    //   его или создать версию, на которую вид не указывает, нельзя.
+    // * Кто: держатель ЯВНОГО lab.refs.approve (hasExplicitPerm — без
+    //   is_superuser; владелец платформы не освобождён) в клинике вида, с
+    //   «Анализами» и lab_workflow. Модуль lab_workflow — без requires в
+    //   каталоге (PLAN 2.1, вариант 2): «Анализы» он требует тем, что стоит
+    //   только рядом с moduleOn('analyses'); это сверяет сторож
+    //   test/rules_modules_guard_test.dart.
+    // * Источник нормы обязателен: ref_source (документ, лот, версия — 3..300
+    //   символов) и вид источника из закрытого списка (kRefSourceKinds).
+    //   Бумажный бланк лаборатории источником не считается — на бланках
+    //   раздела 4 плана ошибки в единицах и нормах.
+    // * Кто и когда — вошедший (approved_by) и время сервера (approved_at);
+    //   набор ключей закрыт.
+    // * Правки и удаления нет ни у кого: «исправить норму» — это новая
+    //   версия N+1, а прежняя остаётся основанием уже выданных бланков.
+    match /analysis_type_versions/{id} {
+      allow read: if isActive() && (sameClinic() || isPlatform());
+      allow create: if request.resource.data.keys().hasOnly(versionKeys())
+        && hasExplicitPerm('lab.refs.approve')
+        && moduleOn('analyses')
+        && clinicHasModule(myClinic(), 'lab_workflow')
+        && createSameClinic()
+        && versionCreateOk(id, request.resource.data);
+      allow update, delete: if false;
+    }
+    function versionKeys() {
+      return ['clinic_id', 'analysis_type_id', 'version', 'snapshot',
+              'ref_source', 'ref_source_kind', 'change_note', 'approved_by',
+              'approved_by_name', 'approved_at'];
+    }
+    function versionCreateOk(vid, d) {
+      return d.analysis_type_id is string
+        && d.version is int && d.version >= 1
+        && vid == d.analysis_type_id + '__v' + string(d.version)
+        && d.snapshot is map
+        && d.ref_source is string && d.ref_source.trim().size() >= 3
+        && d.ref_source.size() <= 300
+        && d.ref_source_kind in ['reagent_insert', 'analyzer_manual',
+                                 'guideline', 'lab_validation']
+        && d.get('change_note', '') is string
+        && d.get('change_note', '').size() <= 500
+        && d.approved_by == request.auth.uid
+        // Имя утвердившего — из ЖИВОГО профиля (как created_by_name у
+        // audit), а не на слово: «Утвердил(а): …» в истории версий и на
+        // бланке читает человек, и первая версия правил принимала любую
+        // строку — заведующий вписывал в версию ФИО другого врача.
+        // Сравнение с обрезанным full_name: клиент пишет full_name.trim()
+        // из профиля, прочитанного в той же транзакции.
+        && d.approved_by_name is string
+        && d.approved_by_name.trim().size() >= 1
+        && d.approved_by_name.size() <= 120
+        && d.approved_by_name == staffData().get('full_name', '').trim()
+        && d.approved_at == request.time
+        && versionStepOk(vid, d,
+             get(/databases/$(database)/documents/analysis_types/$(d.analysis_type_id)).data,
+             getAfter(/databases/$(database)/documents/analysis_types/$(d.analysis_type_id)).data);
+    }
+    // before / after — вид до и после пакета: вид своей клиники, номер
+    // версии — следующий за прежним, и пакет переводит вид ровно на неё.
+    function versionStepOk(vid, d, before, after) {
+      return before.get('clinic_id', '') == d.clinic_id
+        && d.version == before.get('current_version', 0) + 1
+        && after.get('current_version', 0) == d.version
+        && after.get('current_version_id', '') == vid;
     }
 
     // ---- справочник МКБ-10 (каталог, свой на клинику) ----

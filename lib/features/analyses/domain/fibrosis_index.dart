@@ -164,9 +164,18 @@ FibrosisIndex? calcApri({
 /// ищутся по кодам [kCbcComponents] / [kLiverComponents], а верхняя граница
 /// нормы АСТ берётся из снимка референса в самом результате: именно она
 /// действовала на момент выпуска.
+///
+/// [approvedBoundsOnly] — клиника с «Лабораторным процессом»: верхняя граница
+/// АСТ берётся ТОЛЬКО из числа утверждённого правила ([AnalysisValue.refHigh]),
+/// подпись нормы не разбирается вовсе. Там подпись — печатный текст
+/// специалиста («М 0–40 / Ж 0–32»), и разбор взял бы последнее число —
+/// женскую границу для мужчины. Без утверждённых норм APRI не считается, и
+/// [fibrosisIndexGaps] говорит почему. Без флага (клиники без модуля) — как
+/// раньше, по подписи.
 List<FibrosisIndex> calcFibrosisIndexes({
   required List<AnalysisValue> values,
   required int? age,
+  bool approvedBoundsOnly = false,
 }) {
   final ast = numByCode(values, 'AST');
   final alt = numByCode(values, 'ALT');
@@ -178,11 +187,18 @@ List<FibrosisIndex> calcFibrosisIndexes({
 
   final apri = calcApri(
     ast: ast,
-    astUpperLimit: _upperLimitFromRef(valueByCode(values, 'AST')?.refLabel),
+    astUpperLimit: _astUpperLimit(values, approvedBoundsOnly),
     plt: plt,
   );
   if (apri != null) out.add(apri);
   return out;
+}
+
+/// Верхняя граница нормы АСТ для APRI — см. [calcFibrosisIndexes].
+num? _astUpperLimit(List<AnalysisValue> values, bool approvedBoundsOnly) {
+  final ast = valueByCode(values, 'AST');
+  if (approvedBoundsOnly) return ast?.refHigh;
+  return _upperLimitFromRef(ast?.refLabel);
 }
 
 /// Достаёт верхнюю границу из сохранённой подписи референса («0–40» → 40,
@@ -214,6 +230,7 @@ num? _upperLimitFromRef(String? refLabel) {
 List<String> fibrosisIndexGaps({
   required List<AnalysisValue> values,
   required int? age,
+  bool approvedBoundsOnly = false,
 }) {
   final ast = numByCode(values, 'AST');
   final alt = numByCode(values, 'ALT');
@@ -246,11 +263,17 @@ List<String> fibrosisIndexGaps({
   }
   if (plt != null &&
       ast != null &&
-      _upperLimitFromRef(valueByCode(values, 'AST')?.refLabel) == null) {
+      _astUpperLimit(values, approvedBoundsOnly) == null) {
     out.add(
-      'APRI не посчитан: у АСТ не сохранена верхняя граница нормы. Она '
-      'разная по полу и прибору, и без неё индекс сместился бы на десятки '
-      'процентов.',
+      approvedBoundsOnly
+          ? 'APRI не посчитан: у АСТ нет верхней границы нормы из '
+                'УТВЕРЖДЁННОЙ версии норм (нормы не утверждены, не заданы '
+                'числом или не подошли пациенту). Черновые нормы и подпись '
+                'нормы для индекса не берутся — иначе он сместился бы на '
+                'десятки процентов.'
+          : 'APRI не посчитан: у АСТ не сохранена верхняя граница нормы. Она '
+                'разная по полу и прибору, и без неё индекс сместился бы на '
+                'десятки процентов.',
     );
   }
   return out;
@@ -334,7 +357,12 @@ FibrosisInputs collectFibrosisInputs({
 
     for (final v in r.results) {
       final code = v.code.toUpperCase();
-      if (!codes.contains(code) || !v.hasValue) continue;
+      // Значение за пределом измерения («<5») — порог прибора, а не число:
+      // в формулу оно не идёт (см. [numByCode]) и не должно заслонять
+      // настоящее измерение из соседней записи.
+      if (!codes.contains(code) || !v.hasValue || v.qualifier != null) {
+        continue;
+      }
       final cur = best[code];
       // Свежее — лучше: ближе к опорной дате.
       if (cur == null || r.date.compareTo(cur.date) > 0) {

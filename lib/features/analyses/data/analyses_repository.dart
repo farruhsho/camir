@@ -244,6 +244,14 @@ class AnalysesRepository {
 
   /// Создаёт запись анализа. Пустые необязательные поля не пишутся. Штампует
   /// `created_by`.
+  ///
+  /// [analysisTypeId] — id вида в справочнике: пишется у новой записи любой
+  /// клиники, когда вид известен (по нему запись находит вид и после
+  /// переименования). [trackTemplate] — клиника с «Лабораторным процессом»:
+  /// тогда пишется и `template_version` — номер утверждённой версии норм,
+  /// по которой выставлены флаги, ИЛИ `null`, если версии нет («нормы не
+  /// утверждены»). Без модуля ключа нет вовсе, как раньше. [resultValue] —
+  /// снимок одиночного результата (только при модуле).
   Future<AnalysisRecord> create({
     String? patientId,
     required String fullName,
@@ -254,7 +262,15 @@ class AnalysesRepository {
     List<AnalysisValue> results = const <AnalysisValue>[],
     String? orderId,
     required String date,
+    String? analysisTypeId,
+    bool trackTemplate = false,
+    int? templateVersion,
+    AnalysisValue? resultValue,
   }) async {
+    // Номер версии без модуля не пишется никогда: у клиники без
+    // «Лабораторного процесса» нормы берутся из справочника, и ссылка на
+    // версию в такой записи была бы неправдой.
+    assert(trackTemplate || templateVersion == null);
     // Пустые показатели панели не пишем: «результат ожидается» — это ОТСУТСТВИЕ
     // значения, а не строка с пустыми полями.
     final filled = results.where((v) => v.hasValue).toList();
@@ -274,6 +290,11 @@ class AnalysesRepository {
       if (filled.isNotEmpty) 'results': filled.map((v) => v.toMap()).toList(),
       if (orderId != null && orderId.isNotEmpty) 'order_id': orderId,
       'date': date,
+      if (analysisTypeId != null && analysisTypeId.isNotEmpty)
+        'analysis_type_id': analysisTypeId,
+      if (trackTemplate) 'template_version': templateVersion,
+      if (trackTemplate && resultValue != null && resultValue.hasValue)
+        'result_value': resultValue.toMap(),
       'created_by': _uid,
       'created_at': FieldValue.serverTimestamp(),
     });
@@ -291,6 +312,12 @@ class AnalysesRepository {
   /// Дозаполняет/исправляет запись — обновляются ТОЛЬКО переданные поля
   /// (не переданные (`null`) остаются как есть). Позволяет внести результат
   /// позже или поправить опечатку. Штампует `updated_by` + `updated_at`.
+  ///
+  /// [resultValue] — новый снимок одиночного результата (клиника с
+  /// «Лабораторным процессом»); [clearResultValue] стирает его, когда
+  /// результат очищен. `analysis_type_id` и `template_version` здесь не
+  /// меняются никогда: правила их закрепили, а нормы записи — это нормы той
+  /// версии, по которой её внесли.
   Future<AnalysisRecord> update(
     String id, {
     String? result,
@@ -300,6 +327,8 @@ class AnalysesRepository {
     String? phone,
     String? fullName,
     int? birthYear,
+    AnalysisValue? resultValue,
+    bool clearResultValue = false,
   }) async {
     final data = <String, dynamic>{
       'updated_by': _uid,
@@ -322,6 +351,11 @@ class AnalysesRepository {
       data['full_name_norm'] = normalizeForSearch(fullName);
     }
     if (birthYear != null) data['birth_year'] = birthYear;
+    if (resultValue != null && resultValue.hasValue) {
+      data['result_value'] = resultValue.toMap();
+    } else if (clearResultValue || resultValue != null) {
+      data['result_value'] = null;
+    }
 
     // Прежнее значение читаем ДО перезаписи: правка идёт на месте, и после
     // update() старого результата не существует больше нигде. Раньше аудит

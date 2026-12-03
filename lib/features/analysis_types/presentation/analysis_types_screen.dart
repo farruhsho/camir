@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/auth/clinic_scope.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
 import '../../../core/widgets/async_value_widget.dart';
@@ -9,14 +10,35 @@ import '../../../core/widgets/confirm_dialog.dart';
 import '../../../core/widgets/koz_widgets.dart';
 import '../../../core/widgets/reason_dialog.dart';
 import '../../auth/application/auth_controller.dart';
+import '../../clinics/data/clinics_repository.dart';
+import '../../lab_refs/data/analysis_type_versions_repository.dart';
+import '../../lab_refs/domain/lab_workflow_gate.dart';
 import '../data/analysis_types_repository.dart';
 import '../domain/analysis_type.dart';
+import '../domain/template_status.dart';
+import 'lab_blank_seed_dialog.dart';
+import 'panel_template_editor.dart';
+
+/// Подпись пустого справочника в клинике с «Лабораторным процессом».
+const String kLabCatalogEmpty = 'Справочник анализов не заполнен';
 
 /// Экран «Виды анализов» — управление справочником лабораторных исследований
 /// (коллекция `analysis_types`). Определяет, как модуль «Анализы» вводит и
 /// трактует результат: качественный (выбор из вариантов) или количественный
 /// (число + единица и референсные границы). Доступ — у кого есть право
 /// `catalog.manage` (Ресепшен / супер-админ).
+///
+/// Фаза 2 «Ибн Сина». Панель («бланк») правится в редакторе шаблона
+/// ([openPanelTemplateEditor]): строки, разделы, вид значения, нормы по полу
+/// и возрасту. В клинике с модулем «Лабораторный процесс» дополнительно:
+///  * у каждого вида — состояние норм («черновик, нормы не утверждены» /
+///    «утверждена версия N» / «черновик изменён после версии N»);
+///  * кнопка «Заполнить черновики бланков лаборатории» (шесть бумажных
+///    бланков без норм) ВМЕСТО «Заполнить из стандартного списка»: нормы
+///    стандартного списка взяты из кода (`cbc_panel.dart`) и с бумагой
+///    лаборатории расходятся (PLAN §2.5).
+/// Без модуля («Цадмир») экран прежний: те же виды, то же окно одиночного
+/// вида, та же кнопка стандартного списка.
 class AnalysisTypesScreen extends ConsumerWidget {
   const AnalysisTypesScreen({super.key});
 
@@ -41,6 +63,22 @@ class AnalysisTypesScreen extends ConsumerWidget {
     }
 
     final types = ref.watch(analysisTypesProvider);
+    // Ворота «Лабораторного процесса» закрыты, пока документ клиники
+    // неизвестен (labWorkflowEnabled). Но кнопка стандартного списка — это
+    // ОБРАТНАЯ сторона тех же ворот: пока не знаем, лабораторная ли это
+    // клиника, нельзя предлагать и её — иначе у «Ибн Сина» в первые секунды
+    // после входа нормы из кода записались бы в справочник одним нажатием.
+    final lab = ref.watch(labWorkflowOnProvider);
+    final clinicAsync = ref.watch(currentClinicProvider);
+    // Документа нет (`null`) — тоже «неизвестно»: currentClinicProvider
+    // отвечает null и офлайн с пустым кэшем, и тогда на новом устройстве
+    // «Ибн Сина» получила бы кнопку норм из кода. Кнопка живёт только в
+    // пустом справочнике, а у «Цадмир» он не пуст — её экран не меняется.
+    final clinicKnown =
+        clinicAsync.hasValue &&
+        clinicAsync.value != null &&
+        clinicAsync.value!.id == ClinicScope.current;
+    final clinicMissing = clinicAsync.hasValue && clinicAsync.value == null;
     return Scaffold(
       backgroundColor: AppColors.bg,
       appBar: AppBar(
@@ -64,6 +102,18 @@ class AnalysisTypesScreen extends ConsumerWidget {
           onRetry: () => _refresh(ref),
           builder: (items) {
             if (items.isEmpty) {
+              if (lab) {
+                return _LabEmptyState(
+                  onSeed: () => _seedLab(context, ref, items),
+                );
+              }
+              if (!clinicKnown) {
+                return _ClinicLoadingState(
+                  failed:
+                      (clinicAsync.hasError && !clinicAsync.isLoading) ||
+                      clinicMissing,
+                );
+              }
               return _EmptyState(onSeed: () => _seed(context, ref));
             }
             // Архивные — отдельно и внизу: в выбор при вводе они не попадают,
@@ -80,11 +130,16 @@ class AnalysisTypesScreen extends ConsumerWidget {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
+                        if (lab)
+                          _LabBanner(
+                            onSeed: () => _seedLab(context, ref, items),
+                          ),
                         for (final t in live)
                           Padding(
                             padding: const EdgeInsets.only(bottom: 10),
                             child: _TypeCard(
                               type: t,
+                              lab: lab,
                               onTap: () => _edit(context, ref, t),
                               onActive: (v) => _setActive(context, ref, t, v),
                               onArchive: () => _archive(context, ref, t),
@@ -109,6 +164,7 @@ class AnalysisTypesScreen extends ConsumerWidget {
                               padding: const EdgeInsets.only(bottom: 10),
                               child: _TypeCard(
                                 type: t,
+                                lab: lab,
                                 onTap: () => _edit(context, ref, t),
                                 onActive: (v) => _setActive(context, ref, t, v),
                                 onArchive: () => _archive(context, ref, t),
@@ -133,21 +189,88 @@ class AnalysisTypesScreen extends ConsumerWidget {
     ref.invalidate(activeAnalysisTypesProvider);
   }
 
+  /// Правка или создание вида.
+  ///
+  /// Панель открывается в редакторе шаблона бланка: раньше её открывало
+  /// окно одиночного вида, показывало единицу и норму, которых у панели нет,
+  /// а при сохранении стирало их — показатели же поправить было негде. Новый
+  /// вид начинается с окна одиночного вида; выбор «Панель показателей»
+  /// ведёт дальше, в редактор, а не создаёт пустую панель, как раньше.
   Future<void> _edit(
     BuildContext context,
     WidgetRef ref,
     AnalysisType? existing,
   ) async {
-    final saved = await showDialog<bool>(
+    final lab = ref.read(labWorkflowOnProvider);
+    final all =
+        ref.read(analysisTypesProvider).valueOrNull ?? const <AnalysisType>[];
+    if (existing != null && existing.isPanel) {
+      final saved = await openPanelTemplateEditor(
+        context,
+        existing: existing,
+        lab: lab,
+        allTypes: all,
+      );
+      if (saved && context.mounted) {
+        _refresh(ref);
+        _snack(context, 'Изменения сохранены');
+      }
+      return;
+    }
+    final result = await showDialog<Object>(
       context: context,
-      builder: (_) => _TypeDialog(existing: existing),
+      builder: (_) => _TypeDialog(existing: existing, lab: lab),
     );
-    if (saved == true && context.mounted) {
+    if (!context.mounted) return;
+    if (result is _PanelNext) {
+      final saved = await openPanelTemplateEditor(
+        context,
+        initialName: result.name,
+        lab: lab,
+        allTypes: all,
+      );
+      if (saved && context.mounted) {
+        _refresh(ref);
+        _snack(context, 'Панель добавлена');
+      }
+      return;
+    }
+    if (result == true) {
       _refresh(ref);
       _snack(
         context,
         existing == null ? 'Вид анализа добавлен' : 'Изменения сохранены',
       );
+    }
+  }
+
+  /// «Заполнить черновики бланков лаборатории» — только в клинике с
+  /// «Лабораторным процессом». Пишется только то, что отмечено в диалоге.
+  Future<void> _seedLab(
+    BuildContext context,
+    WidgetRef ref,
+    List<AnalysisType> existing,
+  ) async {
+    final chosen = await showLabBlankSeedDialog(
+      context,
+      existing: existing,
+      clinicId: ClinicScope.current,
+    );
+    if (chosen == null || chosen.isEmpty || !context.mounted) return;
+    try {
+      final r = await ref
+          .read(analysisTypesRepositoryProvider)
+          .seedLabBlankDrafts(chosen);
+      if (!context.mounted) return;
+      _refresh(ref);
+      final parts = <String>[
+        if (r.added.isNotEmpty) 'Заведено черновиков: ${r.added.length}',
+        if (r.skipped.isNotEmpty)
+          'уже были в справочнике: ${r.skipped.join(', ')}',
+      ];
+      _snack(context, parts.isEmpty ? 'Ничего не заведено' : parts.join('; '));
+    } catch (e) {
+      if (context.mounted) _snack(context, friendlyError(e), error: true);
     }
   }
 
@@ -205,10 +328,15 @@ class AnalysisTypesScreen extends ConsumerWidget {
     WidgetRef ref,
     AnalysisType t,
   ) async {
+    // Раньше окно подтверждения возврата несло красную кнопку «Удалить» —
+    // подпись по умолчанию confirmDialog: сотрудник, возвращающий вид,
+    // видел предложение удалить его.
     final ok = await confirmDialog(
       context,
       title: 'Вернуть вид из архива?',
       message: 'Вид «${t.name}» снова будет предлагаться при вводе результата.',
+      confirmLabel: 'Вернуть',
+      danger: false,
     );
     if (!ok) return;
     try {
@@ -297,11 +425,165 @@ class _EmptyState extends StatelessWidget {
   }
 }
 
+/// Клиника с «Лабораторным процессом» и пустым справочником: стандартного
+/// списка с нормами из кода нет — только черновики бумажных бланков.
+class _LabEmptyState extends StatelessWidget {
+  const _LabEmptyState({required this.onSeed});
+
+  final VoidCallback onSeed;
+
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(28),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(
+              Icons.science_outlined,
+              size: 44,
+              color: AppColors.muted,
+            ),
+            const SizedBox(height: 12),
+            const Text(
+              kLabCatalogEmpty,
+              style: TextStyle(
+                fontWeight: FontWeight.w700,
+                color: AppColors.ink,
+              ),
+            ),
+            const SizedBox(height: 6),
+            const Text(
+              'Заведите бланки лаборатории черновиками (без норм) или '
+              'добавьте вид вручную кнопкой «Вид анализа». Нормы действуют '
+              'только после утверждения версии заведующим лабораторией.',
+              textAlign: TextAlign.center,
+              style: TextStyle(color: AppColors.sub),
+            ),
+            const SizedBox(height: 16),
+            SizedBox(
+              width: 340,
+              child: GradientButton(
+                label: kLabBlankSeedLabel,
+                icon: Icons.playlist_add,
+                onPressed: onSeed,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Документ клиники ещё не загружен: неизвестно, лабораторная ли это
+/// клиника, — ни одна кнопка наполнения не предлагается (см. сборку экрана).
+class _ClinicLoadingState extends StatelessWidget {
+  const _ClinicLoadingState({required this.failed});
+
+  /// Документ клиники не прочитался (а не «ещё грузится»).
+  final bool failed;
+
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(28),
+        child: Text(
+          failed
+              ? 'Справочник пуст. Настройки клиники не загрузились — какое '
+                    'наполнение ей подходит, неизвестно, поэтому кнопки '
+                    'наполнения скрыты. Добавьте вид вручную или обновите '
+                    'страницу.'
+              : 'Справочник пуст. Загружаем настройки клиники, чтобы '
+                    'предложить подходящее наполнение…',
+          textAlign: TextAlign.center,
+          style: const TextStyle(color: AppColors.sub),
+        ),
+      ),
+    );
+  }
+}
+
+/// Полоса над списком в клинике с «Лабораторным процессом».
+class _LabBanner extends StatelessWidget {
+  const _LabBanner({required this.onSeed});
+
+  final VoidCallback onSeed;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: AppColors.amberBg,
+        borderRadius: BorderRadius.circular(AppColors.rField),
+        border: Border.all(color: AppColors.amber.withValues(alpha: 0.4)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            'Нормы и флаг «вне нормы» действуют только из версии, которую '
+            'утвердил заведующий лабораторией. Правка вида меняет черновик.',
+            style: TextStyle(fontSize: 12.5, color: AppColors.ink),
+          ),
+          const SizedBox(height: 8),
+          OutlinedButton.icon(
+            onPressed: onSeed,
+            icon: const Icon(Icons.playlist_add, size: 18),
+            label: const Text(kLabBlankSeedLabel),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Состояние норм вида в клинике с «Лабораторным процессом».
+class _VersionStatusLine extends ConsumerWidget {
+  const _VersionStatusLine(this.type);
+
+  final AnalysisType type;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final TemplateVersionStatus status;
+    if (type.currentVersion == null) {
+      status = templateVersionStatus(type);
+    } else {
+      final v = ref.watch(currentApprovedVersionProvider(type.id));
+      final version = v.valueOrNull;
+      // Снимок другой версии (новую уже утвердили, а список видов ещё
+      // старый) с черновиком не сверяем: это сверка не с той версией.
+      final sameVersion = version?.version == type.currentVersion;
+      status = templateVersionStatus(
+        type,
+        snapshot: sameVersion ? version!.snapshot : null,
+        loading: v.isLoading && !v.hasValue,
+        failed: v.hasError,
+      );
+    }
+    final color = switch (status.state) {
+      TemplateVersionState.approved => AppColors.green,
+      TemplateVersionState.checking => AppColors.sub,
+      _ => AppColors.amber,
+    };
+    return Text(
+      status.text,
+      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: color),
+    );
+  }
+}
+
 /// Карточка вида анализа в списке: название, вид результата, единица/референс или
 /// варианты, переключатель активности и меню (изменить, в архив / из архива).
 class _TypeCard extends StatelessWidget {
   const _TypeCard({
     required this.type,
+    required this.lab,
     required this.onTap,
     required this.onActive,
     required this.onArchive,
@@ -309,6 +591,9 @@ class _TypeCard extends StatelessWidget {
   });
 
   final AnalysisType type;
+
+  /// Клиника с «Лабораторным процессом»: показывать состояние норм.
+  final bool lab;
   final VoidCallback onTap;
   final ValueChanged<bool> onActive;
   final VoidCallback onArchive;
@@ -324,6 +609,12 @@ class _TypeCard extends StatelessWidget {
         final high = type.refHigh == null ? '—' : _num(type.refHigh!);
         parts.add('норма: $low…$high');
       }
+    } else if (type.isPanel) {
+      parts.add(
+        type.components.isEmpty
+            ? 'показателей нет'
+            : 'показателей: ${type.components.length}',
+      );
     } else if (type.options.isNotEmpty) {
       parts.add(type.options.join(' / '));
     }
@@ -371,6 +662,10 @@ class _TypeCard extends StatelessWidget {
                   _subtitle,
                   style: const TextStyle(fontSize: 12.5, color: AppColors.sub),
                 ),
+                if (lab) ...[
+                  const SizedBox(height: 3),
+                  _VersionStatusLine(type),
+                ],
                 if (type.archived) ...[
                   const SizedBox(height: 3),
                   Text(
@@ -444,9 +739,12 @@ class _TypeCard extends StatelessWidget {
 /// список вариантов; для количественного — единица + референс (нижняя/верхняя
 /// граница нормы).
 class _TypeDialog extends ConsumerStatefulWidget {
-  const _TypeDialog({this.existing});
+  const _TypeDialog({this.existing, this.lab = false});
 
   final AnalysisType? existing;
+
+  /// Клиника с «Лабораторным процессом»: нормы — черновые, это сказано.
+  final bool lab;
 
   @override
   ConsumerState<_TypeDialog> createState() => _TypeDialogState();
@@ -516,6 +814,13 @@ class _TypeDialogState extends ConsumerState<_TypeDialog> {
     if (!_formKey.currentState!.validate()) return;
 
     final name = _name.text.trim();
+    // Новая панель собирается в редакторе шаблона: раньше здесь сразу
+    // писалась ПУСТАЯ панель — без единого показателя, ввести в неё было
+    // нечего.
+    if (_resultType == kResultPanel) {
+      Navigator.of(context).pop(_PanelNext(name));
+      return;
+    }
     List<String> options = const <String>[];
     String? unit;
     num? refLow;
@@ -595,6 +900,7 @@ class _TypeDialogState extends ConsumerState<_TypeDialog> {
                 TextFormField(
                   controller: _name,
                   textCapitalization: TextCapitalization.sentences,
+                  onChanged: (_) => setState(() {}),
                   decoration: const InputDecoration(
                     labelText: 'Название',
                     isDense: true,
@@ -603,6 +909,13 @@ class _TypeDialogState extends ConsumerState<_TypeDialog> {
                       ? 'Обязательное поле'
                       : null,
                 ),
+                if (renameChangesLegacyLookup(widget.existing, _name.text)) ...[
+                  const SizedBox(height: 6),
+                  const Text(
+                    kRenameWarning,
+                    style: TextStyle(fontSize: 11.5, color: AppColors.amber),
+                  ),
+                ],
                 const SizedBox(height: 12),
                 DropdownButtonFormField<String>(
                   initialValue: _resultType,
@@ -611,12 +924,16 @@ class _TypeDialogState extends ConsumerState<_TypeDialog> {
                     labelText: 'Вид результата',
                     isDense: true,
                   ),
+                  // Существующий одиночный вид в панель не превращается: у
+                  // него уже могут быть результаты, а панель без показателей
+                  // была бы пустой. Новую панель заводят новым видом.
                   items: [
                     for (final entry in kResultTypeLabels.entries)
-                      DropdownMenuItem(
-                        value: entry.key,
-                        child: Text(entry.value),
-                      ),
+                      if (widget.existing == null || entry.key != kResultPanel)
+                        DropdownMenuItem(
+                          value: entry.key,
+                          child: Text(entry.value),
+                        ),
                   ],
                   onChanged: (v) {
                     if (v != null) setState(() => _resultType = v);
@@ -625,6 +942,12 @@ class _TypeDialogState extends ConsumerState<_TypeDialog> {
                 const SizedBox(height: 12),
                 if (_resultType == kResultQualitative)
                   _optionsEditor()
+                else if (_resultType == kResultPanel)
+                  const Text(
+                    'Показатели панели, их единицы и нормы задаются на '
+                    'следующем шаге — в редакторе бланка.',
+                    style: TextStyle(fontSize: 12.5, color: AppColors.sub),
+                  )
                 else
                   _quantEditor(),
                 if (_error != null) ...[
@@ -654,7 +977,11 @@ class _TypeDialogState extends ConsumerState<_TypeDialog> {
                   height: 18,
                   child: CircularProgressIndicator(strokeWidth: 2),
                 )
-              : const Text('Сохранить'),
+              : Text(
+                  _resultType == kResultPanel
+                      ? 'Далее: показатели'
+                      : 'Сохранить',
+                ),
         ),
       ],
     );
@@ -774,6 +1101,14 @@ class _TypeDialogState extends ConsumerState<_TypeDialog> {
           'если референс не применяется.',
           style: TextStyle(fontSize: 11.5, color: AppColors.muted),
         ),
+        if (widget.lab) ...[
+          const SizedBox(height: 4),
+          const Text(
+            'Это черновая норма: флаг «вне нормы» ставится только по версии, '
+            'которую утвердил заведующий лабораторией.',
+            style: TextStyle(fontSize: 11.5, color: AppColors.amber),
+          ),
+        ],
       ],
     );
   }
@@ -784,4 +1119,12 @@ class _TypeDialogState extends ConsumerState<_TypeDialog> {
     if (t.isEmpty) return null;
     return _parseNum(t) == null ? 'Число' : null;
   }
+}
+
+/// Ответ окна нового вида «дальше — в редактор панели» с введённым
+/// названием.
+class _PanelNext {
+  const _PanelNext(this.name);
+
+  final String name;
 }

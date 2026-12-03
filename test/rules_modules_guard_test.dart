@@ -487,6 +487,257 @@ void main() {
     expect(problems, isEmpty, reason: problems.join('\n'));
   });
 
+  test('«Лабораторный процесс» (lab_workflow) — без requires, только рядом с '
+      '«Анализами» и только у самой клиники', () {
+    // PLAN 2.1, вариант 2 (фаза 2 «Ибн Сина»). Модуль в каталоге БЕЗ
+    // requires: клауза в moduleDepsOk стоила бы выражение на каждом
+    // moduleOn, в том числе на оплате приёма (docs/ibn_sina/budget.md).
+    // Зависимость от «Анализов» выражена местом проверки — сторож
+    // labWorkflowGateProblems. Поэтому сторож зависимостей выше молчит про
+    // lab_workflow ПО ЧЕСТНОЙ ПРИЧИНЕ — у модуля нет источников, — а не
+    // потому, что не видит его: это проверяется здесь явно.
+    final info = moduleInfo(_kLabWorkflow);
+    expect(
+      info,
+      isNotNull,
+      reason:
+          'В kModuleCatalog нет модуля «$_kLabWorkflow» '
+          '(lib/core/auth/clinic_types.dart, контракт L1 фазы 2).',
+    );
+    expect(info!.requires, isEmpty, reason: 'Вариант 2: без requires.');
+    expect(info.requiresAny, isEmpty);
+    expect(kModulesAddedInV2, isNot(contains(_kLabWorkflow)));
+    expect(
+      checkedModules(rules),
+      contains(_kLabWorkflow),
+      reason:
+          'Сторож зависимостей не видит проверку lab_workflow в правилах — '
+          'тогда он молчал бы о ней не по той причине.',
+    );
+    expect(
+      rules,
+      isNot(contains("m != '$_kLabWorkflow'")),
+      reason: 'Клауза lab_workflow в moduleDepsOk — это вариант 1, не 2.',
+    );
+    final problems = labWorkflowGateProblems(rules);
+    expect(problems, isEmpty, reason: problems.join('\n'));
+  });
+
+  test('сторож lab_workflow видит то, что охраняет', () {
+    // Целые правила — чистые: всё, что ниже краснеет, краснеет от порчи.
+    expect(labWorkflowGateProblems(rules), isEmpty);
+    String spoil(String from, String to) {
+      expect(rules, contains(from), reason: 'Фрагмент для порчи не найден.');
+      return rules.replaceFirst(from, to);
+    }
+
+    const versionsCreate =
+        "        && hasExplicitPerm('lab.refs.approve')\n"
+        "        && moduleOn('analyses')\n"
+        "        && clinicHasModule(myClinic(), 'lab_workflow')\n"
+        '        && createSameClinic()\n'
+        '        && versionCreateOk(id, request.resource.data);';
+    // 1) Версия норм создаётся без «Анализов»: lab_workflow держит
+    //    зависимость только тем, что стоит рядом с moduleOn('analyses').
+    expect(
+      labWorkflowGateProblems(
+        spoil(
+          versionsCreate,
+          versionsCreate.replaceFirst("        && moduleOn('analyses')\n", ''),
+        ),
+      ),
+      isNotEmpty,
+    );
+    // 2) Модуль через moduleOn: владелец платформы освобождён, и в «Цадмир»
+    //    у него включились бы правила лаборатории.
+    expect(
+      labWorkflowGateProblems(
+        spoil(
+          versionsCreate,
+          versionsCreate.replaceFirst(
+            "clinicHasModule(myClinic(), 'lab_workflow')",
+            "moduleOn('lab_workflow')",
+          ),
+        ),
+      ),
+      isNotEmpty,
+    );
+    // 3) Проверка ушла в функцию — сторож не видит, в каком allow она стоит.
+    expect(
+      labWorkflowGateProblems(
+        spoil(
+          versionsCreate,
+          versionsCreate.replaceFirst(
+            "clinicHasModule(myClinic(), 'lab_workflow')",
+            'labOn()',
+          ),
+        ).replaceFirst(
+          '    function versionKeys() {',
+          '    function labOn() {\n'
+              "      return clinicHasModule(myClinic(), 'lab_workflow');\n"
+              '    }\n'
+              '    function versionKeys() {',
+        ),
+      ),
+      isNotEmpty,
+    );
+    // 4) Версия норм вообще без модуля.
+    expect(
+      labWorkflowGateProblems(
+        spoil(
+          versionsCreate,
+          versionsCreate.replaceFirst(
+            "        && clinicHasModule(myClinic(), 'lab_workflow')\n",
+            '',
+          ),
+        ),
+      ),
+      isNotEmpty,
+    );
+    // 5) Модуль спрашивается не у клиники сотрудника.
+    expect(
+      labWorkflowGateProblems(
+        spoil(
+          versionsCreate,
+          versionsCreate.replaceFirst(
+            'clinicHasModule(myClinic(),',
+            'clinicHasModule(request.resource.data.clinic_id,',
+          ),
+        ),
+      ),
+      isNotEmpty,
+    );
+    // 6) Модуль спрятан во «ИЛИ» — он ничего не закрывает.
+    expect(
+      labWorkflowGateProblems(
+        spoil(
+          versionsCreate,
+          versionsCreate.replaceFirst(
+            "        && clinicHasModule(myClinic(), 'lab_workflow')\n"
+                '        && createSameClinic()\n',
+            "        && (clinicHasModule(myClinic(), 'lab_workflow')\n"
+                '            || createSameClinic())\n',
+          ),
+        ),
+      ),
+      isNotEmpty,
+    );
+    // 7) Ветка утверждения в analysis_types без «Анализов».
+    expect(
+      labWorkflowGateProblems(
+        spoil(
+          "        && hasExplicitPerm('lab.refs.approve')\n"
+              "        && moduleOn('analyses')\n"
+              "        && clinicHasModule(myClinic(), 'lab_workflow')\n"
+              '        && sameClinic() && createSameClinic()\n'
+              '        && typeVersionStep(id);',
+          "        && hasExplicitPerm('lab.refs.approve')\n"
+              "        && clinicHasModule(myClinic(), 'lab_workflow')\n"
+              '        && sameClinic() && createSameClinic()\n'
+              '        && typeVersionStep(id);',
+        ),
+      ),
+      isNotEmpty,
+    );
+    // 8) Сторож зависимостей сверяет lab_workflow с каталогом: клауза
+    //    «lab_workflow → Анализы» в правилах при каталоге без requires —
+    //    расхождение (вариант 1 без решения), а не «молча пройти».
+    expect(
+      moduleDepsProblems(
+        spoil(
+          "'lab_reception'])",
+          "'lab_reception', 'lab_workflow'])",
+        ).replaceFirst(
+          "\n          && (m != 'lab_reception' || rawHave(d, 'reception')));",
+          "\n          && (m != 'lab_reception' || rawHave(d, 'reception'))"
+              "\n          && (m != 'lab_workflow' || rawHave(d, 'analyses')));",
+        ),
+      ),
+      anyElement(contains('lab_workflow→analyses')),
+    );
+    // 9) Проверка двойными кавычками через moduleOn в чужом allow — тоже
+    //    красное (moduleOn освобождает владельца платформы, «Анализов»
+    //    рядом нет).
+    expect(
+      labWorkflowGateProblems(
+        spoil(
+          "      allow read: if isActive() && (sameClinic() || isPlatform());\n"
+              "      allow create: if hasPerm('catalog.manage') && createSameClinic();",
+          "      allow read: if isActive() && (sameClinic() || isPlatform())\n"
+              '        && moduleOn("lab_workflow");\n'
+              "      allow create: if hasPerm('catalog.manage') && createSameClinic();",
+        ),
+      ),
+      isNotEmpty,
+    );
+  });
+
+  test('списки лаборатории в правилах — ровно списки клиента', () {
+    // Ключи шапки бланка и виды источника нормы правила перечисляют
+    // литералом, а клиент — константой. Ключ, добавленный только в Dart,
+    // даёт отказ на сохранении шаблона или утверждении — у клиники, а не в
+    // тестах (эмулятор проверяет только то, о чём его спросили).
+    final problems = labListsProblems(rules, _dartSources());
+    expect(problems, isEmpty, reason: problems.join('\n'));
+
+    // Сторож видит то, что охраняет.
+    String spoil(String from, String to) {
+      expect(rules, contains(from), reason: 'Фрагмент для порчи не найден.');
+      return rules.replaceFirst(from, to);
+    }
+
+    expect(
+      labListsProblems(
+        spoil("'registered_at', 'material', ", "'registered_at', "),
+        _dartSources(),
+      ),
+      isNotEmpty,
+    );
+    expect(
+      labListsProblems(
+        spoil("'guideline', 'lab_validation']", "'guideline']"),
+        _dartSources(),
+      ),
+      isNotEmpty,
+    );
+    expect(
+      labListsProblems(
+        spoil("'approved_by_name', 'approved_at'];", "'approved_by_name'];"),
+        _dartSources(),
+      ),
+      isNotEmpty,
+    );
+    expect(
+      labListsProblems(
+        spoil(
+          'd.approved_by_name.size() <= 120',
+          'd.approved_by_name.size() <= 100',
+        ),
+        _dartSources(),
+      ),
+      isNotEmpty,
+    );
+    // Правила строже редактора: 19 разделов при kSectionsMax = 20.
+    expect(
+      labListsProblems(
+        spoil('textList(d.sections, 20,', 'textList(d.sections, 19,'),
+        _dartSources(),
+      ),
+      anyElement(contains('sections (число)')),
+    );
+    // Название раздела: правила 99 знаков, редактор 100.
+    expect(
+      labListsProblems(
+        spoil(
+          "textList(d.sections, 20, '[^\\n]{0,100}",
+          "textList(d.sections, 20, '[^\\n]{0,99}",
+        ),
+        _dartSources(),
+      ),
+      anyElement(contains('sections (длина)')),
+    );
+  });
+
   test('«ККМ» — модуль своих коллекций и требует «Кассу»', () {
     // Сторож выше сверяет правила с каталогом; здесь — что каталог и
     // список сторожа говорят про ККМ то, что решено (docs/finance/PLAN.md,
@@ -499,6 +750,367 @@ void main() {
 }
 
 String _lf(String s) => s.replaceAll('\r\n', '\n');
+
+/// Ключ модуля «Лабораторный процесс» (контракт L1 фазы 2 «Ибн Сина»).
+/// Строкой, а не константой clinic_types.dart: сторож обязан собираться и
+/// тогда, когда модуль из каталога пропал, — и сказать об этом словами.
+const String _kLabWorkflow = 'lab_workflow';
+
+/// Модули, которые правила ПРОВЕРЯЮТ: `moduleOn('…')` и
+/// `clinicHasModule(myClinic(), '…')`.
+Set<String> checkedModules(String rulesText) {
+  final text = _stripComments(_lf(rulesText));
+  return <String>{
+    // Кавычки обоих видов: язык правил принимает и "…", и проверка,
+    // написанная двойными, не должна выпадать из учёта (проверено поломкой:
+    // moduleOn("lab_workflow") в чужом allow сторож сначала не видел).
+    for (final m in RegExp(
+      r"""moduleOn\(['"]([a-z_]+)['"]\)""",
+    ).allMatches(text))
+      m.group(1)!,
+    for (final m in RegExp(
+      r"""clinicHasModule\(myClinic\(\),\s*['"]([a-z_]+)['"]\)""",
+    ).allMatches(text))
+      m.group(1)!,
+  };
+}
+
+/// Нарушения разметки модуля «Лабораторный процесс» (пусто — всё в порядке).
+///
+/// ЗАЧЕМ. PLAN 2.1, вариант 2: `lab_workflow` в каталоге БЕЗ `requires`, и
+/// сторож зависимостей ([moduleDepsProblems]) клаузы для него не требует.
+/// Зависимость от «Анализов» держится тем, что модуль проверяется ТОЛЬКО
+/// внутри `allow`, где уже есть `moduleOn('analyses')`. Без этого сторожа
+/// она потерялась бы молча: клиника с выключенными «Анализами» и забытым
+/// включённым lab_workflow утверждала бы нормы прямым запросом. И модуль
+/// спрашивается только у самой клиники (`clinicHasModule(myClinic(), …)`):
+/// `moduleOn` освобождает владельца платформы, и у него в «Цадмир»
+/// включились бы правила лаборатории.
+List<String> labWorkflowGateProblems(String rulesText) {
+  final problems = <String>[];
+  final text = _stripComments(_lf(rulesText));
+  final gate = RegExp(
+    r"clinicHasModule\(myClinic\(\),\s*'" + _kLabWorkflow + r"'\)",
+  );
+  // Упоминания — в кавычках ЛЮБОГО вида: moduleOn("lab_workflow") в
+  // другом allow (двойные кавычки, владелец платформы освобождён, без
+  // «Анализов») первая версия сторожа не считала и оставалась зелёной.
+  final mentioned = RegExp('[\'"]$_kLabWorkflow[\'"]').allMatches(text).length;
+  final gated = gate.allMatches(text).length;
+  if (gated == 0) {
+    problems.add('lab_workflow правила не проверяют нигде');
+  }
+  if (mentioned != gated) {
+    problems.add(
+      "lab_workflow упомянут $mentioned раз, а как «clinicHasModule("
+      "myClinic(), 'lab_workflow')» — $gated: модуль проверяют только у "
+      'самой клиники (moduleOn освобождает владельца платформы)',
+    );
+  }
+  final blocks = _matchBlocks(text);
+  var inAllows = 0;
+  for (final MapEntry(key: name, value: body) in blocks.entries) {
+    for (final a in _allows(body)) {
+      final n = gate.allMatches(a.condition).length;
+      if (n == 0) continue;
+      inAllows += n;
+      if (!_topLevelConjuncts(a.condition).contains("moduleOn('analyses')")) {
+        problems.add(
+          '$name: allow ${a.ops.join(', ')} проверяет lab_workflow без '
+          "«&& moduleOn('analyses')» на верхнем уровне — модуль без "
+          '«Анализов» (вариант 2 PLAN 2.1)',
+        );
+      }
+    }
+  }
+  if (inAllows != gated) {
+    problems.add(
+      'проверка lab_workflow стоит вне операторов allow (в функции): '
+      'сторож не видит, рядом ли с ней moduleOn(\'analyses\') — '
+      'пишите её прямо в allow',
+    );
+  }
+  final versions = blocks['analysis_type_versions'];
+  if (versions == null) {
+    problems.add('analysis_type_versions: match-блок не найден');
+  } else {
+    final writes = _allows(versions).where(
+      (a) => a.condition.trim() != 'false' && a.ops.any(_writeOps.contains),
+    );
+    if (writes.isEmpty) {
+      problems.add('analysis_type_versions: нет пишущего allow');
+    }
+    for (final a in writes) {
+      final top = _topLevelConjuncts(
+        a.condition,
+      ).map((c) => c.replaceAll(RegExp(r'\s+'), ' '));
+      if (!top.contains("clinicHasModule(myClinic(), '$_kLabWorkflow')")) {
+        problems.add(
+          'analysis_type_versions: allow ${a.ops.join(', ')} без «&& '
+          "clinicHasModule(myClinic(), 'lab_workflow')» на верхнем уровне — "
+          'версии норм создавались бы в клинике без модуля',
+        );
+      }
+    }
+  }
+  return problems;
+}
+
+/// Весь Dart-код `lib/` одной строкой (без комментариев `// …`).
+String _dartSources() {
+  final out = StringBuffer();
+  final files =
+      Directory('lib')
+          .listSync(recursive: true)
+          .whereType<File>()
+          .where((f) => f.path.endsWith('.dart'))
+          .toList()
+        ..sort((a, b) => a.path.compareTo(b.path));
+  for (final f in files) {
+    out.writeln(_stripComments(_lf(f.readAsStringSync())));
+  }
+  return out.toString();
+}
+
+Set<String> _quoted(String s) =>
+    RegExp(r"'([a-z_.]+)'").allMatches(s).map((m) => m.group(1)!).toSet();
+
+/// Расхождения закрытых списков и пределов лаборатории между правилами и
+/// клиентом (пусто — совпадают): ключи шапки бланка (`header_fields` ↔
+/// `kLabHeaderFields`), виды источника нормы (`ref_source_kind` ↔ ключи
+/// `kRefSourceKinds`), ключи документа версии (`versionKeys()` ↔
+/// `kVersionDocKeys`), пределы полей версии (↔ `kRefSourceMin/Max`,
+/// `kChangeNoteMax`, `kApproverNameMax`) и код права утверждения норм в
+/// каталоге прав.
+List<String> labListsProblems(String rulesText, String dart) {
+  final problems = <String>[];
+  final text = _stripComments(_lf(rulesText));
+
+  Set<String>? one(String what, RegExp re, String source) {
+    final all = re.allMatches(source).toList();
+    if (all.length != 1) {
+      problems.add('$what: найдено ${all.length} раз, нужен ровно 1');
+      return null;
+    }
+    return _quoted(all.single.group(1)!);
+  }
+
+  void same(String what, Set<String>? rules, Set<String>? client) {
+    if (rules == null || client == null) return;
+    if (rules.isEmpty ||
+        rules.length != client.length ||
+        !rules.containsAll(client)) {
+      problems.add(
+        '$what расходятся.\n'
+        '  правила: ${(rules.toList()..sort()).join(', ')}\n'
+        '  клиент:  ${(client.toList()..sort()).join(', ')}',
+      );
+    }
+  }
+
+  same(
+    'Ключи шапки бланка',
+    one(
+      'header_fields.hasOnly([…]) в firestore.rules',
+      RegExp(r'header_fields\.hasOnly\(\[([^\]]*)\]\)'),
+      text,
+    ),
+    one(
+      'kLabHeaderFields = […] в lib/ (контракт L2)',
+      RegExp(r'kLabHeaderFields\s*=\s*(?:<String>)?\s*\[([^\]]*)\]'),
+      dart,
+    ),
+  );
+
+  final kinds = RegExp(
+    r'kRefSourceKinds\s*=\s*(?:<String,\s*String>)?\s*\{([^}]*)\}',
+  ).allMatches(dart).toList();
+  Set<String>? clientKinds;
+  if (kinds.length != 1) {
+    problems.add(
+      'kRefSourceKinds = {…} в lib/ (контракт L9): найдено ${kinds.length} '
+      'раз, нужен ровно 1',
+    );
+  } else {
+    clientKinds = RegExp(
+      r"'([a-z_]+)'\s*:",
+    ).allMatches(kinds.single.group(1)!).map((m) => m.group(1)!).toSet();
+  }
+  same(
+    'Виды источника нормы',
+    one(
+      'ref_source_kind in […] в firestore.rules',
+      RegExp(r'ref_source_kind in \[([^\]]*)\]'),
+      text,
+    ),
+    clientKinds,
+  );
+
+  // Ключи документа версии: правила держат набор закрытым (hasOnly), и ключ,
+  // который клиент начнёт писать без правки правил, — отказ утверждающему.
+  same(
+    'Ключи документа версии норм',
+    one(
+      'function versionKeys() в firestore.rules',
+      RegExp(r'function versionKeys\(\)\s*\{\s*return\s*\[([^\]]*)\];'),
+      text,
+    ),
+    one(
+      'kVersionDocKeys = […] в lib/ (контракт L3)',
+      RegExp(r'kVersionDocKeys\s*=\s*(?:<String>)?\s*\[([^\]]*)\]'),
+      dart,
+    ),
+  );
+
+  // Пределы полей версии: клиент проверяет их до записи, чтобы человек
+  // видел, что исправить, а не «Недостаточно прав». Разойдутся — клиент
+  // пропустит то, что правила отклонят.
+  int? num1(String what, RegExp re, String source) {
+    final all = re.allMatches(source).toList();
+    if (all.length != 1) {
+      problems.add('$what: найдено ${all.length} раз, нужен ровно 1');
+      return null;
+    }
+    return int.parse(all.single.group(1)!);
+  }
+
+  for (final (what, ruleRe, dartName) in <(String, String, String)>[
+    (
+      'ref_source: не короче',
+      r'd\.ref_source\.trim\(\)\.size\(\) >= (\d+)',
+      'kRefSourceMin',
+    ),
+    (
+      'ref_source: не длиннее',
+      r'd\.ref_source\.size\(\) <= (\d+)',
+      'kRefSourceMax',
+    ),
+    (
+      'change_note: не длиннее',
+      r"d\.get\('change_note', ''\)\.size\(\) <= (\d+)",
+      'kChangeNoteMax',
+    ),
+    (
+      'approved_by_name: не длиннее',
+      r'd\.approved_by_name\.size\(\) <= (\d+)',
+      'kApproverNameMax',
+    ),
+  ]) {
+    final r = num1('$what в firestore.rules', RegExp(ruleRe), text);
+    final c = num1(
+      '$dartName в lib/',
+      RegExp('$dartName\\s*=\\s*(\\d+);'),
+      dart,
+    );
+    if (r != null && c != null && r != c) {
+      problems.add('$what: правила $r, клиент ($dartName) $c');
+    }
+  }
+
+  // Пределы полей шаблона бланка: редактор проверяет их до записи и может
+  // быть СТРОЖЕ правил (показателей — 60 против 80), но не мягче — иначе
+  // сохранение черновика падает целиком с «Недостаточно прав».
+  final sectionsRe = RegExp(
+    r"textList\(d\.sections, (\d+), '\[\^\\n\]\{0,(\d+)\}",
+  ).allMatches(text).toList();
+  final signersRe = RegExp(
+    r"textList\(d\.signers, (\d+), '\[\^\\n\]\{0,(\d+)\}",
+  ).allMatches(text).toList();
+  if (sectionsRe.length != 1 || signersRe.length != 1) {
+    problems.add(
+      'textList(d.sections|d.signers, n, …) в firestore.rules: найдено '
+      '${sectionsRe.length}/${signersRe.length}, нужно по одному',
+    );
+  }
+  for (final (what, rule, dartName) in <(String, int?, String)>[
+    (
+      'code',
+      num1(
+        'd.code.size() <= N в firestore.rules',
+        RegExp(r'd\.code\.size\(\) <= (\d+)'),
+        text,
+      ),
+      'kTypeCodeMax',
+    ),
+    (
+      'paper_title',
+      num1(
+        'd.paper_title.size() <= N в firestore.rules',
+        RegExp(r'd\.paper_title\.size\(\) <= (\d+)'),
+        text,
+      ),
+      'kPaperTitleMax',
+    ),
+    (
+      'material',
+      num1(
+        'd.material.size() <= N в firestore.rules',
+        RegExp(r'd\.material\.size\(\) <= (\d+)'),
+        text,
+      ),
+      'kMaterialMax',
+    ),
+    (
+      'header_fields',
+      num1(
+        'd.header_fields.size() <= N в firestore.rules',
+        RegExp(r'd\.header_fields\.size\(\) <= (\d+)'),
+        text,
+      ),
+      'kHeaderFieldsMax',
+    ),
+    (
+      'components',
+      num1(
+        'd.components.size() <= N в firestore.rules',
+        RegExp(r'd\.components\.size\(\) <= (\d+)'),
+        text,
+      ),
+      'kComponentsMax',
+    ),
+    (
+      'sections (число)',
+      sectionsRe.length == 1 ? int.parse(sectionsRe.single.group(1)!) : null,
+      'kSectionsMax',
+    ),
+    (
+      'sections (длина)',
+      sectionsRe.length == 1 ? int.parse(sectionsRe.single.group(2)!) : null,
+      'kSectionNameMax',
+    ),
+    (
+      'signers (число)',
+      signersRe.length == 1 ? int.parse(signersRe.single.group(1)!) : null,
+      'kSignersMax',
+    ),
+    (
+      'signers (длина)',
+      signersRe.length == 1 ? int.parse(signersRe.single.group(2)!) : null,
+      'kSignerMax',
+    ),
+  ]) {
+    final c = num1(
+      '$dartName в lib/',
+      RegExp('$dartName\\s*=\\s*(\\d+);'),
+      dart,
+    );
+    if (rule != null && c != null && c > rule) {
+      problems.add(
+        '$what: редактор ($dartName) пускает $c, а правила — $rule: '
+        'сохранение шаблона упадёт с «Недостаточно прав»',
+      );
+    }
+  }
+
+  if (text.contains("'lab.refs.approve'") &&
+      !dart.contains("'lab.refs.approve'")) {
+    problems.add(
+      'Правила проверяют lab.refs.approve, а в lib/ (role_catalog.dart) '
+      'такого кода нет — выдать его сотруднику нечем',
+    );
+  }
+  return problems;
+}
 
 /// Нарушения «посещение из строк — только с модулем lab_reception» (пусто —
 /// всё в порядке).
@@ -687,14 +1299,7 @@ List<String> moduleDepsProblems(String rulesText) {
   // каждом пути с moduleOn, в том числе на оплате приёма. Первый, кто
   // закроет модулем «Финансов» коллекцию, сделает его проверяемым — и
   // сторож потребует клаузу.
-  final checked = <String>{
-    for (final m in RegExp(r"moduleOn\('([a-z_]+)'\)").allMatches(text))
-      m.group(1)!,
-    for (final m in RegExp(
-      r"clinicHasModule\(myClinic\(\),\s*'([a-z_]+)'\)",
-    ).allMatches(text))
-      m.group(1)!,
-  };
+  final checked = checkedModules(text);
   if (!checked.contains(kModPayments) || checked.length < 10) {
     problems.add(
       'Разобрано всего ${checked.length} проверяемых модулей — сломан разбор '
@@ -782,6 +1387,11 @@ const Map<String, String> _gatedWrite = <String, String>{
   'services': kModPayments,
   'expense_categories': kModPayments,
   'analysis_types': kModAnalyses,
+  // Утверждённые версии норм (фаза 2 «Ибн Сина») читаются как сам вид:
+  // старый результат показывает норму своей версии и при выключенном
+  // модуле. Создание — функция «Анализов» (плюс lab_workflow у самой
+  // клиники, см. labWorkflowGateProblems).
+  'analysis_type_versions': kModAnalyses,
   'fibroscan_refs': kModFibroscan,
   'product_categories': kModInventory,
 };

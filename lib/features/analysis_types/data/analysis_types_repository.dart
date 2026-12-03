@@ -9,6 +9,7 @@ import '../../audit/data/audit_repository.dart';
 import '../domain/analysis_component.dart';
 import '../domain/analysis_type.dart';
 import '../domain/cbc_panel.dart';
+import '../domain/lab_blank_templates.dart';
 
 final analysisTypesRepositoryProvider = Provider<AnalysisTypesRepository>(
   (ref) => AnalysisTypesRepository(FirebaseFirestore.instance),
@@ -251,6 +252,120 @@ class AnalysisTypesRepository {
     return total;
   }
 
+  /// Создаёт вид-панель из редактора шаблона бланка. Возвращает id.
+  ///
+  /// Пишутся только поля шаблона ([templateCreateFields]); номер
+  /// утверждённой версии — никогда (его ставит только пакет утверждения).
+  Future<String> createTemplate(AnalysisType draft) async {
+    final ref = await _col.add(<String, dynamic>{
+      'clinic_id': ClinicScope.current,
+      ...templateCreateFields(draft),
+      'active': true,
+      'created_by': _uid,
+      'created_at': FieldValue.serverTimestamp(),
+    });
+    await logAudit(
+      module: 'analysis_types',
+      entity: 'analysis_type',
+      entityId: ref.id,
+      action: 'create',
+      summary:
+          'Добавлен шаблон бланка «${draft.name.trim()}» '
+          '(${draft.components.length} показ.)',
+    );
+    return ref.id;
+  }
+
+  /// Сохраняет правку шаблона [after] поверх прежнего состояния [before].
+  ///
+  /// Меняются только поля шаблона ([templateUpdateFields]): ни включённость,
+  /// ни архив, ни `current_version`/`current_version_id` этой записью не
+  /// трогаются — правила отклонили бы правку версии редактором справочника,
+  /// и сохранение черновика падало бы целиком.
+  Future<void> saveTemplate(AnalysisType before, AnalysisType after) async {
+    final w = templateUpdateFields(before, after);
+    await _col.doc(before.id).update(<String, dynamic>{
+      ...w.set,
+      for (final k in w.clear) k: FieldValue.delete(),
+      'updated_by': _uid,
+      'updated_at': FieldValue.serverTimestamp(),
+    });
+    await logAudit(
+      module: 'analysis_types',
+      entity: 'analysis_type',
+      entityId: before.id,
+      action: 'update',
+      summary:
+          'Изменён шаблон бланка «${after.name.trim()}» '
+          '(${after.components.length} показ.)',
+    );
+  }
+
+  /// Заводит выбранные черновики бумажных бланков лаборатории
+  /// (docs/ibn_sina/PLAN.md §4, контракт L7). Возвращает, что заведено и
+  /// что пропущено как уже существующее.
+  ///
+  /// Без дублей дважды:
+  ///  * перед записью справочник перечитывается с сервера, и бланк, чей код
+  ///    или название уже есть (в том числе в архиве), пропускается — пока
+  ///    диалог был открыт, его мог завести коллега;
+  ///  * id документа — `<клиника>__<код бланка>`: повторное нажатие или
+  ///    вторая вкладка пишут в тот же документ, а не заводят второй
+  ///    одноимённый вид. (Проверить «есть ли документ» транзакцией нельзя:
+  ///    правило чтения сверяет `clinic_id` документа, и чтение
+  ///    несуществующего отклоняется.)
+  ///
+  /// Одна запись журнала на весь пакет. Норм в черновиках нет (см.
+  /// `lab_blank_templates.dart`).
+  Future<LabBlankSeedResult> seedLabBlankDrafts(
+    List<LabBlankTemplate> chosen,
+  ) async {
+    final clinic = ClinicScope.current;
+    if (clinic == null || clinic.isEmpty) {
+      throw StateError('Клиника сессии не определена');
+    }
+    final fresh = await list();
+    // clinicId — чтобы черновик, чей документ уже есть под своим id (вид
+    // переименовали и сменили ему код), считался существующим: batch.set
+    // на тот же id иначе ПЕРЕЗАПИСАЛ бы его голым черновиком — правки
+    // специалиста пропали бы, архивный вид молча вернулся бы из архива.
+    final plan = planLabBlankSeed(fresh, templates: chosen, clinicId: clinic);
+    final toWrite = [
+      for (final r in plan)
+        if (!r.alreadyThere) r.template,
+    ];
+    final skipped = [
+      for (final r in plan)
+        if (r.alreadyThere) r.template.name,
+    ];
+    if (toWrite.isEmpty) {
+      return LabBlankSeedResult(added: const <String>[], skipped: skipped);
+    }
+    final batch = _db.batch();
+    final uid = _uid;
+    for (final t in toWrite) {
+      batch.set(_col.doc(labBlankDocId(clinic, t.code)), <String, dynamic>{
+        'clinic_id': clinic,
+        ...templateCreateFields(t.toType()),
+        'active': true,
+        'created_by': uid,
+        'created_at': FieldValue.serverTimestamp(),
+      });
+    }
+    await batch.commit();
+    final added = [for (final t in toWrite) t.name];
+    await logAudit(
+      module: 'analysis_types',
+      entity: 'analysis_type',
+      action: 'create',
+      summary:
+          'Заведены черновики бланков лаборатории (${added.length}): '
+          '${added.join(', ')}. Нормы не заведены: флаг «вне нормы» — только '
+          'после утверждения версии специалистом.',
+    );
+    return LabBlankSeedResult(added: added, skipped: skipped);
+  }
+
   // ── Внутреннее ──────────────────────────────────────────────────────────────
 
   /// Собирает общие поля документа из параметров. При [clearMissing] пустые
@@ -307,4 +422,61 @@ class AnalysisTypesRepository {
     }
     return out;
   }
+}
+
+/// Итог заведения черновиков бланков: названия заведённых и пропущенных
+/// (уже были в справочнике).
+class LabBlankSeedResult {
+  const LabBlankSeedResult({required this.added, required this.skipped});
+
+  final List<String> added;
+  final List<String> skipped;
+}
+
+/// Ключи документа вида, которые пишет редактор шаблона бланка.
+///
+/// Чего здесь НЕТ и почему:
+///  * `current_version`, `current_version_id` — пишет только пакет
+///    утверждения версии (контракт L3); правила не дают их коснуться правкой
+///    справочника;
+///  * `active`, `archived`, `archive_reason` — у них свои действия
+///    (тумблер, «В архив» с причиной); сохранение шаблона не должно молча
+///    вернуть вид из архива;
+///  * `clinic_id`, `created_*` — неизменны после создания.
+const Set<String> kTemplateEditorKeys = <String>{
+  'name',
+  'result_type',
+  'options',
+  'unit',
+  'ref_low',
+  'ref_high',
+  'components',
+  'code',
+  'paper_title',
+  'material',
+  'sections',
+  'header_fields',
+  'signers',
+};
+
+/// Поля нового документа шаблона (без штампов и `clinic_id`).
+Map<String, dynamic> templateCreateFields(AnalysisType t) =>
+    t.toMap()..removeWhere((k, _) => !kTemplateEditorKeys.contains(k));
+
+/// Правка шаблона: что записать ([TemplateUpdate.set]) и что стереть
+/// ([TemplateUpdate.clear]) — необязательные поля, которые были у [before] и
+/// которых нет у [after] (например, убрали код бланка). Стираются ТОЛЬКО
+/// такие: ключи, которых в документе не было, запись не задевает вовсе.
+TemplateUpdate templateUpdateFields(AnalysisType before, AnalysisType after) {
+  final set = templateCreateFields(after);
+  final had = templateCreateFields(before).keys.toSet();
+  return TemplateUpdate(set: set, clear: had.difference(set.keys.toSet()));
+}
+
+/// Запись правки шаблона: поля и стираемые ключи.
+class TemplateUpdate {
+  const TemplateUpdate({required this.set, required this.clear});
+
+  final Map<String, dynamic> set;
+  final Set<String> clear;
 }

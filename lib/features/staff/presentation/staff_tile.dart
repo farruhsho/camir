@@ -11,6 +11,7 @@ import '../../../core/widgets/confirm_dialog.dart';
 import '../../../core/widgets/detail_sheet.dart';
 import '../../../core/widgets/koz_widgets.dart';
 import '../../auth/application/auth_controller.dart';
+import '../../lab_refs/domain/lab_workflow_gate.dart';
 import '../data/staff_repository.dart';
 import '../domain/staff_member.dart';
 import 'staff_password_reset.dart';
@@ -25,6 +26,7 @@ const Map<String, String> kRoleChoices = <String, String>{
   roleRegistrar: roleRegistrar,
   roleCashier: roleCashier,
   roleLabTech: roleLabTech,
+  roleLabHead: roleLabHead,
   roleDoctor: roleDoctor,
   roleNurse: roleNurse,
   roleStorekeeper: roleStorekeeper,
@@ -33,6 +35,22 @@ const Map<String, String> kRoleChoices = <String, String>{
   roleChiefAccountant: roleChiefAccountant,
   roleDirector: roleDirector,
   roleSuperadmin: roleSuperadmin,
+};
+
+/// Роли для выпадашки сотрудника клиники.
+///
+/// «Заведующий лабораторией» — роль модуля «Лабораторный процесс»: у клиники
+/// без него («Цадмир (основная)») её в списке нет, и выбор роли выглядит как
+/// раньше. [labWorkflowOn] — модуль у клиники СОТРУДНИКА (закрыт, пока она
+/// не загружена). Уже назначенная роль [current] остаётся в списке: иначе
+/// выпадашка не показала бы текущее значение.
+Map<String, String> roleChoicesFor({
+  required bool labWorkflowOn,
+  String current = '',
+}) => <String, String>{
+  for (final e in kRoleChoices.entries)
+    if (e.key != roleLabHead || labWorkflowOn || current == roleLabHead)
+      e.key: e.value,
 };
 
 /// Код права → русская подпись для редактора «Права». Покрывает ВСЕ коды из
@@ -69,6 +87,10 @@ const Map<String, String> kPermissionLabels = <String, String>{
   'services.manage': 'Услуги: управление',
   'audit.read': 'Журнал: просмотр',
   'catalog.manage': 'Справочники: правка',
+  // Подпись — ровно контракт фазы 2 (L4). Право явное: супер-админ его
+  // флагом не получает (kExplicitOnlyPermissions), поэтому редактор прав
+  // показывает его отдельной галочкой и у супер-админа.
+  'lab.refs.approve': 'Утверждение референсных значений (норм)',
   // Подписи финансовых прав говорят, ЧТО человек сможет сделать с деньгами:
   // владелец выдаёт их точечно и должен понимать цену галочки.
   'finance.view': 'Финансы: обзор, аналитика и отчёты',
@@ -118,6 +140,7 @@ class StaffTile extends ConsumerWidget {
     final hidden = hiddenStaffPermissions(
       staff,
       kkmOn: ref.watch(kkmEnabledProvider),
+      labWorkflowOn: ref.watch(labWorkflowOnProvider),
     );
     final viewerIsPlatform =
         ref.watch(authControllerProvider).user?.isPlatformAdmin ?? false;
@@ -382,6 +405,13 @@ Future<void> changeStaffRole(
   StaffMember s,
 ) async {
   var role = kRoleChoices.containsKey(s.role) ? s.role : '';
+  // Сотрудник ЧУЖОЙ клиники (владелец платформы) — список полный: модули
+  // той клиники здесь не загружены, а владельца они не ограничивают.
+  final choices = roleChoicesFor(
+    labWorkflowOn:
+        s.clinicId != ClinicScope.current || ref.read(labWorkflowOnProvider),
+    current: role,
+  );
   final ok = await showDialog<bool>(
     context: context,
     builder: (ctx) => AlertDialog(
@@ -392,7 +422,7 @@ Future<void> changeStaffRole(
           isExpanded: true,
           decoration: const InputDecoration(labelText: 'Роль'),
           items: [
-            for (final e in kRoleChoices.entries)
+            for (final e in choices.entries)
               DropdownMenuItem(value: e.key, child: Text(e.value)),
           ],
           onChanged: (v) => setLocal(() => role = v ?? ''),
@@ -439,10 +469,57 @@ Future<void> changeStaffRole(
 /// Модули известны только у АКТИВНОЙ клиники (как у ставки процента выше):
 /// сотрудник другой клиники в смешанном списке владельца платформы — без
 /// скрытия.
-Set<String> hiddenStaffPermissions(StaffMember s, {required bool kkmOn}) {
+///
+/// Утверждение норм (`lab.refs.approve`) — модуль «Лабораторный процесс»: у
+/// клиники без него («Цадмир (основная)») галочки нет, и экран «Права»
+/// выглядит как раньше. [labWorkflowOn] — `labWorkflowOnProvider`: он
+/// закрыт, пока клиника не загружена, — тогда галочка тоже скрыта, но право
+/// в документе остаётся. По умолчанию `true` — прежние вызовы (только ККМ)
+/// ничего не прячут сверх прежнего.
+Set<String> hiddenStaffPermissions(
+  StaffMember s, {
+  required bool kkmOn,
+  bool labWorkflowOn = true,
+}) {
   if (s.clinicId != ClinicScope.current) return const <String>{};
-  return <String>{if (!kkmOn) 'kkm.manage'};
+  return <String>{
+    if (!kkmOn) 'kkm.manage',
+    if (!labWorkflowOn) 'lab.refs.approve',
+  };
 }
+
+/// Оговорка в редакторе прав супер-админа.
+///
+/// Раньше здесь всегда стояло «полный доступ независимо от этих прав», но
+/// утверждение норм (`lab.refs.approve`, [kExplicitOnlyPermissions]) флагом
+/// супер-админа не даётся ни в правилах, ни в клиенте — фраза обещала бы то,
+/// чего нет. У клиники без «Лабораторного процесса» право скрыто, и фраза
+/// прежняя.
+String superuserPermissionsNote({Set<String> hidden = const <String>{}}) {
+  final explicit = kExplicitOnlyPermissions
+      .where((c) => !hidden.contains(c))
+      .map((c) => '«${kPermissionLabels[c] ?? c}»')
+      .toList();
+  if (explicit.isEmpty) {
+    return 'Супер-админ имеет полный доступ независимо от этих прав.';
+  }
+  return 'Супер-админ имеет полный доступ независимо от этих прав, КРОМЕ '
+      '${explicit.join(', ')}: оно не даётся флагом супер-админа. '
+      '$kExplicitPermissionHint';
+}
+
+/// Подсказка под явным правом в редакторе.
+///
+/// Клиент берёт права сотрудника из его РОЛИ (`permissionsForRole`), а не из
+/// сохранённого списка, — так до фазы 5 (docs/ibn_sina/PLAN.md §2.7 п. 1).
+/// Галочка у сотрудника другой роли записывается и действует в правилах,
+/// но экран «Утверждение норм» ему не откроется; у супер-админа при входе
+/// список прав пересчитывается из роли и галочка снимается. Сказать это
+/// словами честнее, чем дать галочку, которая молча ничего не меняет.
+const String kExplicitPermissionHint =
+    'Экран «Утверждение норм» открывается сотрудникам с ролью '
+    '«Заведующий лабораторией». Галочка у сотрудника другой роли экран пока '
+    'не откроет — назначьте роль.';
 
 /// «Права» — тонкая настройка гранулярных прав поверх роли. Смена роли позже
 /// перезапишет их шаблоном роли (сообщаем это в диалоге).
@@ -451,7 +528,11 @@ Future<void> editStaffPermissions(
   WidgetRef ref,
   StaffMember s,
 ) async {
-  final hidden = hiddenStaffPermissions(s, kkmOn: ref.read(kkmEnabledProvider));
+  final hidden = hiddenStaffPermissions(
+    s,
+    kkmOn: ref.read(kkmEnabledProvider),
+    labWorkflowOn: ref.read(labWorkflowOnProvider),
+  );
   final saved = await showDialog<List<String>>(
     context: context,
     builder: (_) => _PermissionEditorDialog(staff: s, hidden: hidden),
@@ -550,7 +631,25 @@ String _permissionsSummary(
   StaffMember s, {
   Set<String> hidden = const <String>{},
 }) {
-  if (s.isSuperuser) return 'Полный доступ (супер-админ)';
+  if (s.isSuperuser) {
+    // «Полный доступ» без оговорки был бы неправдой там, где есть
+    // утверждение норм: его супер-админ флагом не получает.
+    final explicit = kExplicitOnlyPermissions
+        .where((c) => !hidden.contains(c))
+        .toList();
+    if (explicit.isEmpty) return 'Полный доступ (супер-админ)';
+    final held = explicit.where(s.permissions.contains).toList();
+    final missing = explicit.where((c) => !held.contains(c)).toList();
+    return <String>[
+      'Полный доступ (супер-админ)',
+      if (missing.isNotEmpty)
+        'кроме: ${missing.map((c) => kPermissionLabels[c] ?? c).join(', ')} '
+            '— только явным правом',
+      if (held.isNotEmpty)
+        'явно выдано: '
+            '${held.map((c) => kPermissionLabels[c] ?? c).join(', ')}',
+    ].join('; ');
+  }
   final active = kAssignablePermissions
       .where((c) => s.permissions.contains(c) && !hidden.contains(c))
       .toList();
@@ -613,11 +712,14 @@ class _PermissionEditorDialogState extends State<_PermissionEditorDialog> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               if (s.isSuperuser)
-                const Padding(
-                  padding: EdgeInsets.only(bottom: 8),
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
                   child: Text(
-                    'Супер-админ имеет полный доступ независимо от этих прав.',
-                    style: TextStyle(fontSize: 12.5, color: AppColors.amber),
+                    superuserPermissionsNote(hidden: widget.hidden),
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      color: AppColors.amber,
+                    ),
                   ),
                 ),
               const Text(
@@ -642,6 +744,12 @@ class _PermissionEditorDialogState extends State<_PermissionEditorDialog> {
                   contentPadding: EdgeInsets.zero,
                   controlAffinity: ListTileControlAffinity.leading,
                   title: Text(kPermissionLabels[code] ?? code),
+                  subtitle: kExplicitOnlyPermissions.contains(code)
+                      ? const Text(
+                          kExplicitPermissionHint,
+                          style: TextStyle(fontSize: 11.5),
+                        )
+                      : null,
                   value: _selected.contains(code),
                   onChanged: (on) => setState(() {
                     if (on == true) {

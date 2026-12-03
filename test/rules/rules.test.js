@@ -5517,6 +5517,14 @@ const ROLE_ACCOUNTANT = [
   'payments.read', 'services.read', 'visits.read', 'inventory.read',
   'cash.adjust', 'payroll.manage', 'kkm.manage',
 ];
+// «Заведующий лабораторией» (фаза 2 «Ибн Сина», контракт L4): работа
+// лаборанта, справочник бланков и ЯВНОЕ право утверждения норм. Ровно
+// roleLabHead из role_catalog.dart — сверяет тест «L4» фазы 2.
+// analyses.verify / analyses.approve добавит фаза 3 вместе с правилами.
+const ROLE_LAB_HEAD = [
+  'analyses.read', 'analyses.write', 'patients.read', 'visits.read',
+  'catalog.manage', 'lab.refs.approve', 'inventory.read', 'inventory.write_off',
+];
 
 const GT_CLINICS = {
   // Урезанная клиника: четыре модуля выключены явно (схема версии 2).
@@ -9578,6 +9586,7 @@ describe('Изоляция двух клиник: «Цадмир (основна
     'Главный бухгалтер': 'accountant', 'Администратор': 'admin',
     'Регистратор': 'registrar', 'Кассир': 'cashier', 'Лаборант': 'lab',
     'Врач': 'doctor', 'Медсестра': 'nurse', 'Кладовщик': 'store',
+    'Заведующий лабораторией': 'labhead',
   };
   const uidOf = (side, role) => `iso_${side}_${SLUG[role] ?? `r${ROLES.indexOf(role)}`}`;
   const uidIn = (c, role) => uidOf(sideOf(c), role);
@@ -10024,6 +10033,45 @@ describe('Изоляция двух клиник: «Цадмир (основна
         unit: 'Ед/л',
       })] },
     },
+    // Утверждённые версии норм (фаза 2): создаёт заведующий лабораторией
+    // своей клиники одним пакетом с переводом вида на номер версии; правки
+    // нет ни у кого. Виды для версий заводятся в before (extra): у
+    // iso-at-ver-* уже есть v1, iso-at-ver2-* — черновик под v1.
+    analysis_type_versions: {
+      id: (c) => `iso-at-ver-${c}__v1`,
+      seed: (c) => ({
+        clinic_id: c, analysis_type_id: `iso-at-ver-${c}`, version: 1,
+        snapshot: { name: 'Коагулограмма', result_type: 'panel' },
+        ref_source: 'Инструкция к набору реагентов', ref_source_kind: 'reagent_insert',
+        change_note: '', approved_by: 'x', approved_by_name: 'Заведующий',
+        approved_at: Timestamp.now(),
+      }),
+      extra: (c) => [
+        ['analysis_types', `iso-at-ver-${c}`, {
+          clinic_id: c, name: 'Коагулограмма', result_type: 'panel', active: true,
+          current_version: 1, current_version_id: `iso-at-ver-${c}__v1`,
+        }],
+        ['analysis_types', `iso-at-ver2-${c}`, {
+          clinic_id: c, name: 'Печёночный тест', result_type: 'panel', active: true,
+        }],
+      ],
+      reader: 'Медсестра',
+      create: { by: 'Заведующий лабораторией', writes: (c, u) => [
+        set('analysis_type_versions', `iso-at-ver2-${c}__v1`, {
+          clinic_id: c, analysis_type_id: `iso-at-ver2-${c}`, version: 1,
+          snapshot: { name: 'Печёночный тест', result_type: 'panel' },
+          ref_source: 'Руководство к анализатору', ref_source_kind: 'analyzer_manual',
+          change_note: '', approved_by: u,
+          approved_by_name: `Заведующий лабораторией ${c}`, // = catalogStaff.full_name
+          approved_at: sv(),
+        }),
+        upd('analysis_types', `iso-at-ver2-${c}`, {
+          current_version: 1, current_version_id: `iso-at-ver2-${c}__v1`,
+          updated_by: u, updated_at: sv(),
+        }),
+      ] },
+      update: null, // неизменны для всех
+    },
     icd_codes: {
       seed: (c) => ({ clinic_id: c, code: 'B18.2', name: 'Хронический вирусный гепатит C' }),
       reader: 'Медсестра',
@@ -10170,6 +10218,10 @@ describe('Изоляция двух клиник: «Цадмир (основна
         });
         await setDoc(doc(db, 'payments', `iso-pay2-${c}`), ISO.payments.seed(c));
         for (const [coll, spec] of Object.entries(ISO)) {
+          // Документы, на которые опирается строка таблицы (вид версии норм).
+          for (const [xc, xid, xdata] of spec.extra?.(c) ?? []) {
+            await setDoc(doc(db, xc, xid), xdata);
+          }
           if (!spec.seed) continue;
           await setDoc(doc(db, coll, docId(coll, c)), spec.seed(c));
         }
@@ -11268,6 +11320,701 @@ describe('Отчёт 15: чтения вклада', () => {
 
     it('зеркало: владелец платформы приостановленную клинику читает', async () => {
       await expectReads('k15_platform', K15OFF, ALL);
+    });
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ФАЗА 2 «ИБН СИНА»: конструктор бланков и утверждение норм
+// (docs/ibn_sina/PLAN.md: 2.1 вариант 2, 2.5, 2.7, 3.1, 3.2, 3.5, «Фаза 2»;
+// контракты L1–L5 фазы 2).
+//
+// Шаблон бланка — тот же вид анализа (analysis_types) с необязательными
+// полями. Нормы действуют только из УТВЕРЖДЁННОЙ версии
+// (analysis_type_versions): её создаёт держатель ЯВНОГО lab.refs.approve в
+// клинике с lab_workflow, одним пакетом с переводом вида на её номер.
+// Результат ссылается на вид и версию (analysis_type_id, template_version).
+// Главное условие фазы: «Цадмир (основная)» не меняется — у неё нет
+// lab_workflow, её виды и результаты старой формы пишутся как раньше.
+// Поэтому каждый новый отказ стоит рядом с зеркалом «кому нужно —
+// разрешено» тем же запросом с одним изменённым условием.
+//
+// Клиники и сотрудники — свои (префикс p2-). Каждый тест утверждения — на
+// своём виде: номер версии растёт, и общий вид связал бы тесты порядком.
+// Шаблоны в фикстурах — без единиц и норм: нормы не придумываются даже в
+// тестах.
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Фаза 2 «Ибн Сина»: конструктор бланков и утверждение норм', () => {
+  const LAB = 'p2-lab'; // «Ибн Сина»: «Анализы» + lab_workflow
+  const OTHER = 'p2-other'; // вторая лаборатория, та же схема
+  const LIVE = 'p2-live'; // как «Цадмир (основная)»: «Анализы», без lab_workflow
+  const NOAN = 'p2-noan'; // lab_workflow включён, «Анализы» выключены
+  const WITH_LW = [...new Set([...ALL_MODULE_KEYS, 'lab_workflow'])];
+  const NO_LW = ALL_MODULE_KEYS.filter((m) => !['lab_workflow', 'lab_reception'].includes(m));
+  const sv = serverTimestamp;
+  const T = dayKey();
+
+  // Заведующий — фикстурой ROLE_LAB_HEAD (зеркало role_catalog.dart, его
+  // сверяет тест «L4» ниже), а не catalogStaff: тесты правил не должны
+  // молча проверять другой набор прав, если каталог разойдётся с контрактом.
+  const head = (c, extra = {}) => ({
+    clinic_id: c, role: 'Заведующий лабораторией', full_name: `Заведующий ${c}`,
+    permissions: ROLE_LAB_HEAD, is_superuser: false, disabled: false, ...extra,
+  });
+  const platformIn = (home, extra = {}) => ({
+    ...catalogStaff(home, 'Супер-админ'), role: 'Владелец платформы',
+    is_platform_admin: true, ...extra,
+  });
+  const P2_STAFF = {
+    p2_head: head(LAB),
+    p2_headOther: head(OTHER),
+    p2_headLive: head(LIVE),
+    p2_headNoAn: head(NOAN),
+    p2_headOff: head(LAB, { disabled: true }),
+    p2_super: catalogStaff(LAB, 'Супер-админ'),
+    // Супер-админ, выдавший себе явный код: это смена прав (журнал), и
+    // тогда он утверждает — как любой держатель кода.
+    p2_superCode: catalogStaff(LAB, 'Супер-админ', { permissions: ['lab.refs.approve'] }),
+    p2_platform: platformIn(LAB),
+    p2_platformCode: platformIn(LAB, { permissions: ['lab.refs.approve'] }),
+    p2_platformLive: platformIn(LIVE, { permissions: ['lab.refs.approve'] }),
+    p2_lab: catalogStaff(LAB, 'Лаборант'),
+    p2_labLive: catalogStaff(LIVE, 'Лаборант'),
+    p2_reception: catalogStaff(LAB, 'Ресепшен'),
+    p2_receptionLive: catalogStaff(LIVE, 'Ресепшен'),
+    p2_nurse: catalogStaff(LAB, 'Медсестра'),
+    p2_nurseOther: catalogStaff(OTHER, 'Медсестра'),
+  };
+
+  // Снимок шаблона — без единиц и норм.
+  const snapshotOf = (name) => ({
+    name, result_type: 'panel', code: 'COAG', sections: ['Гемостаз'],
+    components: [{
+      code: 'PT', name: 'Протромбиновое время', section: 'Гемостаз', order: 1,
+      value_type: 'number',
+    }],
+  });
+  const versionDoc = (c, typeId, n, uid, over = {}) => ({
+    clinic_id: c, analysis_type_id: typeId, version: n,
+    snapshot: snapshotOf('Коагулограмма'),
+    ref_source: 'Инструкция к набору реагентов, лот 0001',
+    ref_source_kind: 'reagent_insert', change_note: '',
+    // Имя — ровно full_name профиля вошедшего: правила сверяют его с живым
+    // профилем (как created_by_name журнала).
+    approved_by: uid, approved_by_name: P2_STAFF[uid]?.full_name ?? 'Заведующий лабораторией',
+    approved_at: sv(), ...over,
+  });
+  /** Пакет утверждения: версия N вида + перевод вида на неё. */
+  const approve = (uid, c, typeId, n, {
+    over = {}, typePatch = {}, vid = `${typeId}__v${n}`, withType = true, withVersion = true,
+  } = {}) => {
+    const db = ctx(uid);
+    const b = writeBatch(db);
+    if (withVersion) {
+      b.set(doc(db, 'analysis_type_versions', vid), versionDoc(c, typeId, n, uid, over));
+    }
+    if (withType) {
+      b.update(doc(db, 'analysis_types', typeId), {
+        current_version: n, current_version_id: `${typeId}__v${n}`,
+        updated_by: uid, updated_at: sv(), ...typePatch,
+      });
+    }
+    return b.commit();
+  };
+  const draftType = (c, name = 'Коагулограмма') => ({
+    clinic_id: c, name, result_type: 'panel', options: [], active: true,
+    code: 'COAG', components: [{ code: 'PT', name: 'Протромбиновое время' }],
+    created_by: 'x', created_at: Timestamp.now(),
+  });
+  const approvedType = (c, typeId, n = 1) => ({
+    ...draftType(c), current_version: n, current_version_id: `${typeId}__v${n}`,
+  });
+  const seededVersion = (c, typeId, n = 1) => ({
+    ...versionDoc(c, typeId, n, 'x'), approved_at: Timestamp.now(),
+  });
+  // Черновики «Ибн Сина» — по одному на тест утверждения.
+  const LAB_DRAFTS = [
+    'p2-at-v1', 'p2-at-id', 'p2-at-by', 'p2-at-at', 'p2-at-key', 'p2-at-kind',
+    'p2-at-src', 'p2-at-notype', 'p2-at-nover', 'p2-at-super', 'p2-at-plat',
+    'p2-at-platcode', 'p2-at-labt', 'p2-at-foreign', 'p2-at-off', 'p2-at-patch',
+    'p2-at-snap', 'p2-at-modlive', 'p2-at-sizes', 'p2-at-hdr', 'p2-at-note',
+  ];
+  // Виды «Ибн Сина» с уже утверждённой v1.
+  const LAB_APPROVED = ['p2-at-v2', 'p2-at-reuse', 'p2-at-frozen', 'p2-at-res', 'p2-at-approved'];
+
+  const result = (c, uid, over = {}) => ({
+    clinic_id: c, patient_id: `p2-pat-${c}`, patient_name: 'Асанова А.',
+    analysis_type_name: 'Коагулограмма', date: T, result: '', created_by: uid,
+    created_at: sv(), ...over,
+  });
+  const voidPatch = (uid) => ({
+    voided: true, void_reason: 'Внесено ошибочно', voided_by: uid, voided_at: sv(),
+  });
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (cx) => {
+      const db = cx.firestore();
+      for (const [uid, data] of Object.entries(P2_STAFF)) {
+        await setDoc(doc(db, 'staff', uid), data);
+      }
+      const clinics = {
+        [LAB]: WITH_LW,
+        [OTHER]: WITH_LW,
+        [LIVE]: NO_LW,
+        [NOAN]: WITH_LW.filter((m) => !['analyses', 'orders', 'fibrosis_indices'].includes(m)),
+      };
+      for (const [c, modules] of Object.entries(clinics)) {
+        await setDoc(doc(db, 'clinics', c), {
+          name: `Клиника ${c}`, active: true, modules_v: 2, modules,
+        });
+      }
+      for (const id of LAB_DRAFTS) await setDoc(doc(db, 'analysis_types', id), draftType(LAB));
+      for (const id of LAB_APPROVED) {
+        await setDoc(doc(db, 'analysis_types', id), approvedType(LAB, id));
+        await setDoc(doc(db, 'analysis_type_versions', `${id}__v1`), seededVersion(LAB, id));
+      }
+      await setDoc(doc(db, 'analysis_types', 'p2-at-other'), approvedType(OTHER, 'p2-at-other'));
+      await setDoc(doc(db, 'analysis_type_versions', 'p2-at-other__v1'),
+        seededVersion(OTHER, 'p2-at-other'));
+      await setDoc(doc(db, 'analysis_types', 'p2-at-other-draft'), draftType(OTHER));
+      await setDoc(doc(db, 'analysis_types', 'p2-at-noan'), draftType(NOAN));
+      // «Цадмир»: вид старой формы (как пишет AnalysisTypesRepository.add) и
+      // черновик, который заведующий там утвердить не может.
+      await setDoc(doc(db, 'analysis_types', 'p2-at-live'), {
+        clinic_id: LIVE, name: 'Показатель Ц', result_type: 'quantitative',
+        options: [], unit: 'ед.', ref_low: 1, ref_high: 2, active: true,
+        created_by: 'x', created_at: Timestamp.now(),
+      });
+      // Черновики «Цадмир» — по одному на тест: общий вид связал бы тесты
+      // порядком (проверка поломкой это поймала — без модуля первый тест
+      // утверждал v1, и второй отказывал уже из-за занятого номера).
+      await setDoc(doc(db, 'analysis_types', 'p2-at-live-draft'), draftType(LIVE));
+      await setDoc(doc(db, 'analysis_types', 'p2-at-live-draft2'), draftType(LIVE));
+      // Результаты.
+      const seeded = (c, over = {}) => ({ ...result(c, 'x', over), created_at: Timestamp.now() });
+      await setDoc(doc(db, 'analyses', 'p2-an-linked'),
+        seeded(LAB, { analysis_type_id: 'p2-at-res', template_version: 1, result: '1' }));
+      await setDoc(doc(db, 'analyses', 'p2-an-draft'),
+        seeded(LAB, { analysis_type_id: 'p2-at-res', template_version: null, result: '1' }));
+      await setDoc(doc(db, 'analyses', 'p2-an-legacy'), seeded(LIVE, { result: '40' }));
+      await setDoc(doc(db, 'analyses', 'p2-an-legacy2'), seeded(LIVE, { result: '40' }));
+      await setDoc(doc(db, 'analyses', 'p2-an-legacy-lab'), seeded(LAB, { result: '40' }));
+      // Название вида — поле analysis_type (как пишет AnalysesRepository).
+      await setDoc(doc(db, 'analyses', 'p2-an-live-typed'), seeded(LIVE, {
+        analysis_type: 'Глюкоза', analysis_type_id: 'p2-at-live', result: '7',
+      }));
+      await setDoc(doc(db, 'analyses', 'p2-an-live-untyped'),
+        seeded(LIVE, { analysis_type: 'Глюкоза', result: '7' }));
+    });
+  });
+
+  describe('L4: роль «Заведующий лабораторией» и явное право lab.refs.approve', () => {
+    it('ROLE_LAB_HEAD — ровно roleLabHead из role_catalog.dart; явный код — только у неё', () => {
+      const cat = CATALOG_ROLES['Заведующий лабораторией'];
+      assert.ok(cat, 'в role_catalog.dart нет роли «Заведующий лабораторией» (контракт L4)');
+      assert.deepEqual([...cat].sort(), [...ROLE_LAB_HEAD].sort(),
+        'фикстура ROLE_LAB_HEAD и каталог разошлись: тесты проверяли бы несуществующего сотрудника');
+      assert.ok(!cat.includes('analyses.verify') && !cat.includes('analyses.approve'),
+        'analyses.verify / analyses.approve — фаза 3, вместе с правилами');
+      const holders = Object.entries(CATALOG_ROLES)
+        .filter(([, perms]) => perms.includes('lab.refs.approve')).map(([r]) => r);
+      assert.deepEqual(holders, ['Заведующий лабораторией'],
+        'lab.refs.approve у роли, которая нормы утверждать не должна');
+    });
+  });
+
+  describe('L3: утверждение версии норм (analysis_type_versions)', () => {
+    it('заведующий утверждает v1 одним пакетом с переводом вида', async () => {
+      await assertSucceeds(approve('p2_head', LAB, 'p2-at-v1', 1));
+      await testEnv.withSecurityRulesDisabled(async (cx) => {
+        const db = cx.firestore();
+        const t = (await getDoc(doc(db, 'analysis_types', 'p2-at-v1'))).data();
+        assert.equal(t.current_version, 1);
+        assert.equal(t.current_version_id, 'p2-at-v1__v1');
+        const v = (await getDoc(doc(db, 'analysis_type_versions', 'p2-at-v1__v1'))).data();
+        assert.equal(v.approved_by, 'p2_head');
+        assert.equal(v.clinic_id, LAB);
+      });
+    });
+
+    it('v2 после v1 — да; пропуск номера (v3 после v1) — нет', async () => {
+      await assertFails(approve('p2_head', LAB, 'p2-at-v2', 3));
+      await assertSucceeds(approve('p2_head', LAB, 'p2-at-v2', 2));
+    });
+
+    it('номер не переиспользуется: v1 при утверждённой v1 — отказ', async () => {
+      await assertFails(approve('p2_head', LAB, 'p2-at-reuse', 1));
+      await assertFails(approve('p2_head', LAB, 'p2-at-reuse', 1, { withType: false }));
+      await assertSucceeds(approve('p2_head', LAB, 'p2-at-reuse', 2));
+    });
+
+    it('id версии — ровно <вид>__v<N>', async () => {
+      await assertFails(approve('p2_head', LAB, 'p2-at-id', 1, { vid: 'p2-at-id__v01' }));
+      await assertFails(approve('p2_head', LAB, 'p2-at-id', 1, { vid: 'p2-at-id-v1' }));
+      await assertSucceeds(approve('p2_head', LAB, 'p2-at-id', 1));
+    });
+
+    it('утвердивший — только сам вошедший', async () => {
+      await assertFails(approve('p2_head', LAB, 'p2-at-by', 1, { over: { approved_by: 'p2_lab' } }));
+      await assertFails(approve('p2_head', LAB, 'p2-at-by', 1, { over: { approved_by_name: '' } }));
+      await assertFails(approve('p2_head', LAB, 'p2-at-by', 1, { over: { approved_by_name: '   ' } }));
+      // Чужое ФИО в версии — отказ: «Утвердил(а)» на бланке читает человек.
+      await assertFails(approve('p2_head', LAB, 'p2-at-by', 1, {
+        over: { approved_by_name: 'Врач Другой' },
+      }));
+      await assertFails(approve('p2_head', LAB, 'p2-at-by', 1, {
+        over: { approved_by_name: 'Заведующий p2-other' },
+      }));
+      // Своё ФИО — да (то же, что в профиле; клиент пишет full_name.trim()).
+      await assertSucceeds(approve('p2_head', LAB, 'p2-at-by', 1, {
+        over: { approved_by_name: P2_STAFF.p2_head.full_name },
+      }));
+    });
+
+    it('время утверждения — серверное, не клиента', async () => {
+      await assertFails(approve('p2_head', LAB, 'p2-at-at', 1, { over: { approved_at: Timestamp.now() } }));
+      await assertFails(approve('p2_head', LAB, 'p2-at-at', 1, { over: { approved_at: T } }));
+      await assertSucceeds(approve('p2_head', LAB, 'p2-at-at', 1));
+    });
+
+    it('набор ключей версии закрыт', async () => {
+      await assertFails(approve('p2_head', LAB, 'p2-at-key', 1, { over: { status: 'approved' } }));
+      await assertSucceeds(approve('p2_head', LAB, 'p2-at-key', 1));
+    });
+
+    it('вид источника — из закрытого списка; бумажный бланк источником не считается', async () => {
+      for (const kind of ['paper_form', 'Бланк лаборатории', '', 'guidelines']) {
+        await assertFails(approve('p2_head', LAB, 'p2-at-kind', 1, { over: { ref_source_kind: kind } }));
+      }
+      // Каждый из четырёх видов принимается (v1…v4 — по номеру на вид).
+      const kinds = ['reagent_insert', 'analyzer_manual', 'guideline', 'lab_validation'];
+      for (let i = 0; i < kinds.length; i++) {
+        await assertSucceeds(approve('p2_head', LAB, 'p2-at-kind', i + 1,
+          { over: { ref_source_kind: kinds[i] } }));
+      }
+    });
+
+    it('источник нормы обязателен: от 3 до 300 символов', async () => {
+      for (const src of ['ab', '      ', 'И'.repeat(301), 5, null]) {
+        await assertFails(approve('p2_head', LAB, 'p2-at-src', 1, { over: { ref_source: src } }));
+      }
+      await assertSucceeds(approve('p2_head', LAB, 'p2-at-src', 1, { over: { ref_source: 'Лот' } }));
+      await assertSucceeds(approve('p2_head', LAB, 'p2-at-src', 2,
+        { over: { ref_source: 'И'.repeat(300), change_note: 'Новый лот реагента' } }));
+    });
+
+    // Версия неизменна и видна в истории: примечание, записанное не строкой
+    // или в мегабайт, исправить потом нечем. Проверка в versionCreateOk
+    // работала, но ни один тест её не держал — снятие её оставляло набор
+    // зелёным (проверка поломкой ревью фазы 2, X2).
+    it('примечание к версии — строка не длиннее 500 символов', async () => {
+      for (const note of ['X'.repeat(501), 5, true, null, ['Новый лот']]) {
+        await assertFails(approve('p2_head', LAB, 'p2-at-note', 1, { over: { change_note: note } }));
+      }
+      await assertSucceeds(approve('p2_head', LAB, 'p2-at-note', 1,
+        { over: { change_note: 'X'.repeat(500) } }));
+      await assertSucceeds(approve('p2_head', LAB, 'p2-at-note', 2, { over: { change_note: '' } }));
+    });
+
+    it('версия без перевода вида в том же пакете — отказ', async () => {
+      await assertFails(approve('p2_head', LAB, 'p2-at-notype', 1, { withType: false }));
+      await assertSucceeds(approve('p2_head', LAB, 'p2-at-notype', 1));
+    });
+
+    it('перевод вида на номер без документа версии — отказ (заведующий, справочник, супер-админ)', async () => {
+      await assertFails(approve('p2_head', LAB, 'p2-at-nover', 1, { withVersion: false }));
+      const bump = { current_version: 1, current_version_id: 'p2-at-nover__v1' };
+      await assertFails(updateDoc(doc(ctx('p2_reception'), 'analysis_types', 'p2-at-nover'), bump));
+      await assertFails(updateDoc(doc(ctx('p2_super'), 'analysis_types', 'p2-at-nover'), bump));
+      await assertSucceeds(approve('p2_head', LAB, 'p2-at-nover', 1));
+    });
+
+    it('супер-админ без явного кода — отказ; тот же супер с кодом — да', async () => {
+      await assertFails(approve('p2_super', LAB, 'p2-at-super', 1));
+      await assertSucceeds(approve('p2_superCode', LAB, 'p2-at-super', 1));
+    });
+
+    it('владелец платформы без явного кода — отказ', async () => {
+      await assertFails(approve('p2_platform', LAB, 'p2-at-plat', 1));
+      await assertSucceeds(approve('p2_head', LAB, 'p2-at-plat', 1));
+    });
+
+    it('владелец платформы с кодом не освобождён от модуля: у его клиники без lab_workflow — отказ', async () => {
+      await assertFails(approve('p2_platformLive', LIVE, 'p2-at-live-draft', 1));
+      await assertSucceeds(approve('p2_platformCode', LAB, 'p2-at-platcode', 1));
+    });
+
+    it('лаборант — отказ', async () => {
+      await assertFails(approve('p2_lab', LAB, 'p2-at-labt', 1));
+      await assertSucceeds(approve('p2_head', LAB, 'p2-at-labt', 1));
+    });
+
+    it('заведующий ЧУЖОЙ клиники не утверждает вид этой клиники', async () => {
+      await assertFails(approve('p2_headOther', OTHER, 'p2-at-foreign', 1));
+      await assertFails(approve('p2_headOther', LAB, 'p2-at-foreign', 1));
+      await assertSucceeds(approve('p2_headOther', OTHER, 'p2-at-other-draft', 1));
+      await assertSucceeds(approve('p2_head', LAB, 'p2-at-foreign', 1));
+    });
+
+    it('«Цадмир»: без lab_workflow — отказ даже держателю явного кода', async () => {
+      await assertFails(approve('p2_headLive', LIVE, 'p2-at-live-draft2', 1));
+      await assertSucceeds(approve('p2_head', LAB, 'p2-at-modlive', 1));
+    });
+
+    it('lab_workflow без «Анализов» — отказ (вариант 2 PLAN 2.1)', async () => {
+      await assertFails(approve('p2_headNoAn', NOAN, 'p2-at-noan', 1));
+    });
+
+    it('отключённый заведующий — отказ', async () => {
+      await assertFails(approve('p2_headOff', LAB, 'p2-at-off', 1));
+      await assertSucceeds(approve('p2_head', LAB, 'p2-at-off', 1));
+    });
+
+    it('пакет утверждения меняет в виде только номер версии', async () => {
+      for (const typePatch of [
+        { name: 'Другое название' },
+        { components: [] },
+        { updated_by: 'p2_lab' },
+        { updated_at: Timestamp.now() },
+      ]) {
+        await assertFails(approve('p2_head', LAB, 'p2-at-patch', 1, { typePatch }));
+      }
+      await assertSucceeds(approve('p2_head', LAB, 'p2-at-patch', 1));
+    });
+
+    it('снимок шаблона — карта', async () => {
+      await assertFails(approve('p2_head', LAB, 'p2-at-snap', 1, { over: { snapshot: 'Коагулограмма' } }));
+      await assertSucceeds(approve('p2_head', LAB, 'p2-at-snap', 1));
+    });
+
+    it('версию не правит и не удаляет никто', async () => {
+      const ref = (uid) => doc(ctx(uid), 'analysis_type_versions', 'p2-at-frozen__v1');
+      for (const uid of ['p2_head', 'p2_super', 'p2_superCode', 'p2_platform', 'p2_platformCode']) {
+        await assertFails(updateDoc(ref(uid), { change_note: 'исправлено' }));
+        await assertFails(setDoc(ref(uid), versionDoc(LAB, 'p2-at-frozen', 1, uid)));
+        await assertFails(deleteDoc(ref(uid)));
+      }
+      await assertSucceeds(getDoc(ref('p2_head')));
+    });
+
+    it('версии читают свои и владелец платформы; чужая клиника — нет', async () => {
+      const v = (uid, id) => doc(ctx(uid), 'analysis_type_versions', id);
+      const listOf = (uid, c) => getDocs(query(collection(ctx(uid), 'analysis_type_versions'),
+        where('clinic_id', '==', c)));
+      await assertSucceeds(getDoc(v('p2_nurse', 'p2-at-res__v1')));
+      await assertSucceeds(getDoc(v('p2_lab', 'p2-at-res__v1')));
+      await assertSucceeds(listOf('p2_lab', LAB));
+      await assertFails(getDoc(v('p2_nurseOther', 'p2-at-res__v1')));
+      await assertFails(listOf('p2_nurseOther', LAB));
+      await assertSucceeds(getDoc(v('p2_nurseOther', 'p2-at-other__v1')));
+      await assertSucceeds(getDoc(v('p2_platform', 'p2-at-other__v1')));
+      await assertSucceeds(listOf('p2_platform', OTHER));
+    });
+  });
+
+  describe('L2: поля шаблона бланка в analysis_types', () => {
+    const fullTemplate = (c, uid, over = {}) => ({
+      clinic_id: c, name: 'Анализ мочи', result_type: 'panel', options: [], active: true,
+      code: 'URINE', paper_title: 'Анализ мочи', material: 'Моча',
+      sections: ['Физико-химические свойства', 'Микроскопия осадка'],
+      header_fields: ['referred_by', 'institution', 'registered_at', 'material', 'method', 'analyzer'],
+      signers: ['Исполнитель', 'Утвердил'],
+      components: [
+        { code: 'COLOR', name: 'Цвет', section: 'Физико-химические свойства', order: 1, value_type: 'text' },
+        {
+          code: 'PROT', name: 'Белок', section: 'Физико-химические свойства', order: 2,
+          value_type: 'posneg', options: ['+', '−'], normal_options: [],
+        },
+        {
+          code: 'LEU', name: 'Лейкоциты', section: 'Микроскопия осадка', order: 3,
+          value_type: 'semi_quant', options: ['единичные', 'немного', 'много'],
+          paper_label: '',
+        },
+      ],
+      created_by: uid, created_at: sv(), ...over,
+    });
+
+    it('справочник (catalog.manage) заводит черновик шаблона со всеми полями', async () => {
+      await assertSucceeds(setDoc(doc(ctx('p2_reception'), 'analysis_types', 'p2-at-tpl1'),
+        fullTemplate(LAB, 'p2_reception')));
+      await assertSucceeds(setDoc(doc(ctx('p2_head'), 'analysis_types', 'p2-at-tpl2'),
+        fullTemplate(LAB, 'p2_head')));
+    });
+
+    // id черновика бланка — '<клиника>__<код>' (labBlankDocId). Без сверки
+    // префикса справочник чужой клиники «занимал» id раньше хозяина, и
+    // пакет «Заполнить черновики бланков» у хозяина отклонялся целиком.
+    it('id черновика бланка <клиника>__<код> заводит только своя клиника', async () => {
+      // Чужая клиника занимает id «Ибн Сина» — отказ (A→B и B→A).
+      await assertFails(setDoc(doc(ctx('p2_headOther'), 'analysis_types', `${LAB}__SQ1`),
+        fullTemplate(OTHER, 'p2_headOther', { code: 'SQ1' })));
+      await assertFails(setDoc(doc(ctx('p2_reception'), 'analysis_types', `${OTHER}__SQ1`),
+        fullTemplate(LAB, 'p2_reception', { code: 'SQ1' })));
+      // «Цадмир» guessable: 'default'-подобный id живой клиники — тоже нет.
+      await assertFails(setDoc(doc(ctx('p2_reception'), 'analysis_types', `${LIVE}__SQ1`),
+        fullTemplate(LAB, 'p2_reception', { code: 'SQ1' })));
+      // Зеркало: свой префикс — да, у обеих клиник.
+      await assertSucceeds(setDoc(doc(ctx('p2_reception'), 'analysis_types', `${LAB}__SQ1`),
+        fullTemplate(LAB, 'p2_reception', { code: 'SQ1' })));
+      await assertSucceeds(setDoc(doc(ctx('p2_headOther'), 'analysis_types', `${OTHER}__SQ1`),
+        fullTemplate(OTHER, 'p2_headOther', { code: 'SQ1' })));
+    });
+
+    it('черновик не рождается «утверждённым» — ни у кого', async () => {
+      for (const uid of ['p2_reception', 'p2_super', 'p2_head', 'p2_platform']) {
+        await assertFails(setDoc(doc(ctx(uid), 'analysis_types', `p2-at-born-${uid}`),
+          fullTemplate(LAB, uid, { current_version: 1, current_version_id: `p2-at-born-${uid}__v1` })));
+        await assertFails(setDoc(doc(ctx(uid), 'analysis_types', `p2-at-born-${uid}`),
+          fullTemplate(LAB, uid, { current_version_id: `p2-at-born-${uid}__v1` })));
+      }
+      await assertSucceeds(setDoc(doc(ctx('p2_reception'), 'analysis_types', 'p2-at-born-ok'),
+        fullTemplate(LAB, 'p2_reception')));
+    });
+
+    it('правка справочника номер версии не ставит и не снимает', async () => {
+      const ref = (uid) => doc(ctx(uid), 'analysis_types', 'p2-at-approved');
+      for (const uid of ['p2_reception', 'p2_super', 'p2_head', 'p2_platform']) {
+        await assertFails(updateDoc(ref(uid), { current_version: 2 }));
+        await assertFails(updateDoc(ref(uid), { current_version_id: 'p2-at-approved__v9' }));
+        await assertFails(updateDoc(ref(uid), {
+          current_version: deleteField(), current_version_id: deleteField(),
+        }));
+      }
+      // Черновик утверждённого вида править можно: версия от этого не
+      // меняется, уже внесённые результаты держатся своей версии.
+      await assertSucceeds(updateDoc(ref('p2_reception'), {
+        paper_title: 'Коагулограмма №', updated_by: 'p2_reception', updated_at: sv(),
+      }));
+      await testEnv.withSecurityRulesDisabled(async (cx) => {
+        const t = (await getDoc(doc(cx.firestore(), 'analysis_types', 'p2-at-approved'))).data();
+        assert.equal(t.current_version, 1);
+      });
+    });
+
+    it('ключи шапки — только из kLabHeaderFields', async () => {
+      const ref = doc(ctx('p2_reception'), 'analysis_types', 'p2-at-hdr');
+      await assertFails(updateDoc(ref, { header_fields: ['referred_by', 'patient_phone'] }));
+      await assertFails(updateDoc(ref, { header_fields: ['referred_by', 1] }));
+      await assertSucceeds(updateDoc(ref, {
+        header_fields: ['referred_by', 'institution', 'registered_at', 'material', 'method', 'analyzer'],
+      }));
+    });
+
+    it('типы и размеры полей шаблона', async () => {
+      const ref = doc(ctx('p2_reception'), 'analysis_types', 'p2-at-sizes');
+      const bad = [
+        { code: '' }, { code: 'X'.repeat(21) }, { code: 12 },
+        { paper_title: 'X'.repeat(201) }, { paper_title: 5 },
+        { material: 'X'.repeat(101) }, { material: ['Моча'] },
+        { sections: 'Гемостаз' }, { sections: Array(21).fill('Раздел') },
+        { sections: ['X'.repeat(101)] }, { sections: ['Раздел', 7] },
+        { sections: ['Раздел\nвторая строка'] }, { sections: [null] },
+        { signers: 'Исполнитель' }, { signers: Array(5).fill('Подпись') },
+        { signers: ['X'.repeat(61)] }, { signers: [true] },
+        { header_fields: 'material' }, { header_fields: Array(13).fill('material') },
+        { components: {} }, { components: Array(81).fill({ code: 'C', name: 'Показатель' }) },
+      ];
+      for (const patch of bad) {
+        await assertFails(updateDoc(ref, patch));
+      }
+      const good = [
+        { code: 'X'.repeat(20) }, { paper_title: 'X'.repeat(200) }, { material: 'X'.repeat(100) },
+        { sections: Array(20).fill('X'.repeat(100)) }, { signers: Array(4).fill('X'.repeat(60)) },
+        { header_fields: Array(12).fill('material') },
+        { components: Array(80).fill({ code: 'C', name: 'Показатель' }) },
+        { code: null, paper_title: deleteField() },
+      ];
+      for (const patch of good) {
+        await assertSucceeds(updateDoc(ref, patch));
+      }
+    });
+
+    // Те же пределы при СОЗДАНИИ вида. Раньше их держали только тесты
+    // правки (updateDoc), и снятие проверки шаблона из allow create
+    // оставляло весь набор зелёным (проверка поломкой ревью фазы 2, X1):
+    // держатель справочника (это и Ресепшен) заводил бы бланк с ключом
+    // шапки 'patient_phone' (на печати пропал бы молча), разделом в
+    // 10 000 символов на каждом бланке или сотней показателей.
+    it('типы и размеры полей шаблона — и при создании вида', async () => {
+      const bad = [
+        { header_fields: ['referred_by', 'patient_phone'] }, { header_fields: ['referred_by', 1] },
+        { header_fields: Array(13).fill('material') },
+        { code: '' }, { code: 'X'.repeat(21) }, { paper_title: 'X'.repeat(201) },
+        { material: 'X'.repeat(101) },
+        { sections: ['X'.repeat(101)] }, { sections: Array(21).fill('Раздел') },
+        { sections: ['Раздел\nвторая строка'] },
+        { signers: [true] }, { signers: ['X'.repeat(61)] }, { signers: Array(5).fill('Подпись') },
+        { components: Array(81).fill({ code: 'C', name: 'Показатель' }) },
+      ];
+      for (const patch of bad) {
+        await assertFails(setDoc(doc(ctx('p2_reception'), 'analysis_types', 'p2-at-cr-bad'),
+          fullTemplate(LAB, 'p2_reception', patch)));
+      }
+      // Зеркало: то же у самого предела — заводится.
+      const good = [
+        { header_fields: Array(12).fill('material') },
+        { code: 'X'.repeat(20), paper_title: 'X'.repeat(200), material: 'X'.repeat(100) },
+        { sections: Array(20).fill('X'.repeat(100)), signers: Array(4).fill('X'.repeat(60)) },
+        { components: Array(80).fill({ code: 'C', name: 'Показатель' }) },
+      ];
+      for (let i = 0; i < good.length; i++) {
+        await assertSucceeds(setDoc(doc(ctx('p2_reception'), 'analysis_types', `p2-at-cr-good${i}`),
+          fullTemplate(LAB, 'p2_reception', good[i])));
+      }
+    });
+
+    it('«Цадмир»: вид старой формы заводится, правится, архивируется и заполняется списком — как раньше', async () => {
+      const u = 'p2_receptionLive';
+      const db = ctx(u);
+      await assertSucceeds(setDoc(doc(db, 'analysis_types', 'p2-at-live-new'), {
+        clinic_id: LIVE, name: 'Показатель Н', result_type: 'quantitative', options: [],
+        unit: 'ед.', ref_low: 1, ref_high: 2, active: true, created_by: u, created_at: sv(),
+      }));
+      const ref = doc(db, 'analysis_types', 'p2-at-live');
+      // Правка «целиком» с очисткой (AnalysisTypesRepository.update, clearMissing).
+      await assertSucceeds(updateDoc(ref, {
+        name: 'Показатель Ц', result_type: 'qualitative', options: ['+', '-'],
+        unit: deleteField(), ref_low: deleteField(), ref_high: deleteField(),
+        updated_by: u, updated_at: sv(),
+      }));
+      await assertSucceeds(updateDoc(ref, { active: false, updated_by: u, updated_at: sv() }));
+      await assertSucceeds(updateDoc(ref, {
+        archived: true, active: false, archive_reason: 'Не выполняется',
+        archived_by: u, archived_at: sv(), updated_by: u, updated_at: sv(),
+      }));
+      await assertSucceeds(updateDoc(ref, {
+        archived: false, active: true, archive_reason: deleteField(),
+        archived_by: deleteField(), archived_at: deleteField(), updated_by: u, updated_at: sv(),
+      }));
+      // «Заполнить из стандартного списка» (seedDefaults): строки и панель.
+      const b = writeBatch(db);
+      for (const name of ['Показатель 1', 'Показатель 2']) {
+        b.set(doc(collection(db, 'analysis_types')), {
+          clinic_id: LIVE, name, result_type: 'quantitative', options: [], active: true,
+          created_by: u, created_at: sv(),
+        });
+      }
+      b.set(doc(collection(db, 'analysis_types')), {
+        clinic_id: LIVE, name: 'Панель (панель)', result_type: 'panel', options: [],
+        components: Array.from({ length: 20 }, (_, i) => ({ code: `C${i}`, name: `Показатель ${i}` })),
+        active: true, created_by: u, created_at: sv(),
+      });
+      await assertSucceeds(b.commit());
+      // Удаления нет — ни у «Цадмир», ни у лаборатории.
+      await assertFails(deleteDoc(ref));
+      await assertFails(deleteDoc(doc(ctx('p2_reception'), 'analysis_types', 'p2-at-tpl1')));
+      await assertFails(deleteDoc(doc(ctx('p2_super'), 'analysis_types', 'p2-at-tpl1')));
+    });
+  });
+
+  describe('L5: результат ссылается на вид и утверждённую версию (analyses)', () => {
+    it('«Цадмир»: результат старой формы создаётся, правится и гасится как раньше', async () => {
+      const u = 'p2_labLive';
+      const ref = doc(ctx(u), 'analyses', 'p2-an-live1');
+      await assertSucceeds(setDoc(ref, result(LIVE, u, { result: '40' })));
+      await assertSucceeds(updateDoc(ref, { result: '41', updated_by: u, updated_at: sv() }));
+      await assertSucceeds(updateDoc(ref, voidPatch(u)));
+      // Погашенная запись заморожена — как и раньше.
+      await assertFails(updateDoc(ref, { result: '42' }));
+    });
+
+    it('«Цадмир»: новый результат несёт analysis_type_id — без версии норм', async () => {
+      const u = 'p2_labLive';
+      await assertSucceeds(setDoc(doc(ctx(u), 'analyses', 'p2-an-live2'),
+        result(LIVE, u, { analysis_type_id: 'p2-at-live', result: '5' })));
+      await assertFails(setDoc(doc(ctx(u), 'analyses', 'p2-an-live3'),
+        result(LIVE, u, { analysis_type_id: 5, result: '5' })));
+    });
+
+    it('«Цадмир» не ссылается на версию норм другой клиники', async () => {
+      const u = 'p2_labLive';
+      await assertFails(setDoc(doc(ctx(u), 'analyses', 'p2-an-live4'),
+        result(LIVE, u, { analysis_type_id: 'p2-at-res', template_version: 1 })));
+      await assertSucceeds(setDoc(doc(ctx(u), 'analyses', 'p2-an-live4'),
+        result(LIVE, u, { analysis_type_id: 'p2-at-res' })));
+    });
+
+    it('лаборатория: без утверждённой версии (null) и по версии своей клиники — да', async () => {
+      const u = 'p2_lab';
+      await assertSucceeds(setDoc(doc(ctx(u), 'analyses', 'p2-an-lab1'),
+        result(LAB, u, { analysis_type_id: 'p2-at-v1', template_version: null })));
+      await assertSucceeds(setDoc(doc(ctx(u), 'analyses', 'p2-an-lab2'),
+        result(LAB, u, { analysis_type_id: 'p2-at-res', template_version: 1 })));
+    });
+
+    it('версия чужой клиники, несуществующая, без вида или не целым — отказ', async () => {
+      const u = 'p2_lab';
+      const ref = doc(ctx(u), 'analyses', 'p2-an-lab3');
+      for (const over of [
+        { analysis_type_id: 'p2-at-other', template_version: 1 },
+        { analysis_type_id: 'p2-at-res', template_version: 7 },
+        { template_version: 1 },
+        { analysis_type_id: 'p2-at-res', template_version: '1' },
+        { analysis_type_id: 'p2-at-res', template_version: 1.5 },
+        { analysis_type_id: 5, template_version: 1 },
+      ]) {
+        await assertFails(setDoc(ref, result(LAB, u, over)));
+      }
+      await assertSucceeds(setDoc(ref, result(LAB, u, { analysis_type_id: 'p2-at-res', template_version: 1 })));
+    });
+
+    it('связь результата с видом и версией после записи не меняется', async () => {
+      const u = 'p2_lab';
+      const ref = doc(ctx(u), 'analyses', 'p2-an-linked');
+      for (const patch of [
+        { template_version: 2 }, { template_version: null }, { template_version: deleteField() },
+        { analysis_type_id: 'p2-at-v2' }, { analysis_type_id: deleteField() },
+      ]) {
+        await assertFails(updateDoc(ref, patch));
+      }
+      await assertSucceeds(updateDoc(ref, { result: '2', updated_by: u, updated_at: sv() }));
+      await assertSucceeds(updateDoc(ref, voidPatch(u)));
+    });
+
+    it('черновик без версии правкой «утверждённым» не становится', async () => {
+      const u = 'p2_lab';
+      const ref = doc(ctx(u), 'analyses', 'p2-an-draft');
+      await assertFails(updateDoc(ref, { template_version: 1 }));
+      // Снять ключ — тоже нет: без ключа клиент считает запись «старой» и
+      // печатает её номерным бланком, хотя норм не было (analysisLinkKept).
+      await assertFails(updateDoc(ref, { template_version: deleteField() }));
+      await assertSucceeds(updateDoc(ref, { result: '3', updated_by: u, updated_at: sv() }));
+    });
+
+    it('старая запись: вид проставить можно (один раз), версию — нет', async () => {
+      const live = (id) => doc(ctx('p2_labLive'), 'analyses', id);
+      await assertSucceeds(updateDoc(live('p2-an-legacy'), { analysis_type_id: 'p2-at-live' }));
+      await assertFails(updateDoc(live('p2-an-legacy'), { analysis_type_id: 'p2-at-live-draft' }));
+      await assertFails(updateDoc(live('p2-an-legacy2'), { analysis_type_id: 5 }));
+      // Ключ версии на старую запись не ставится даже null: клиент различает
+      // «ключа нет» (старая запись — флаги как раньше) и null (внесено по
+      // шаблону без утверждённых норм — флаг снят, печать черновиком). Первая
+      // версия правил их не различала, и правка {template_version: null}
+      // превращала живой результат «Цадмир» в черновик.
+      await assertFails(updateDoc(live('p2-an-legacy2'), { result: '41', template_version: null }));
+      await assertSucceeds(updateDoc(live('p2-an-legacy2'), { result: '41' }));
+      const lab = doc(ctx('p2_lab'), 'analyses', 'p2-an-legacy-lab');
+      await assertFails(updateDoc(lab, { analysis_type_id: 'p2-at-res', template_version: 1 }));
+      await assertSucceeds(updateDoc(lab, { analysis_type_id: 'p2-at-res' }));
+    });
+
+    it('у записи со связью по id название вида не меняется (старая вкладка после выкатки)', async () => {
+      const u = 'p2_labLive';
+      const typed = doc(ctx(u), 'analyses', 'p2-an-live-typed');
+      // Ровно правка старого клиента «Изменить запись»: название и результат.
+      await assertFails(updateDoc(typed, {
+        analysis_type: 'АЛТ', result: '35', updated_by: u, updated_at: sv(),
+      }));
+      await assertFails(updateDoc(typed, { analysis_type: deleteField() }));
+      // Зеркало: та же правка без смены названия (так пишет новый клиент —
+      // прежнее название целиком) проходит.
+      await assertSucceeds(updateDoc(typed, {
+        analysis_type: 'Глюкоза', result: '8', updated_by: u, updated_at: sv(),
+      }));
+      // Старая запись без id: название правится, как до фазы 2.
+      await assertSucceeds(updateDoc(doc(ctx(u), 'analyses', 'p2-an-live-untyped'), {
+        analysis_type: 'АЛТ', result: '35', updated_by: u, updated_at: sv(),
+      }));
     });
   });
 });

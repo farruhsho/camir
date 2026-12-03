@@ -791,7 +791,9 @@ String _notWorking(Clinic c) {
 /// «нет «Касса»» / «нужен один из: «Лаборатория», «Фиброскан»».
 String _missingDeps(ModuleInfo m, Set<String> working) {
   String q(String k) => '«${kModuleLabels[k] ?? k}»';
-  final missing = m.requires.where((k) => !working.contains(k)).toList();
+  final missing = moduleRequiresAll(
+    m,
+  ).where((k) => !working.contains(k)).toList();
   if (missing.isNotEmpty) return 'нет ${missing.map(q).join(', ')}';
   if (m.requiresAny.isNotEmpty && !m.requiresAny.any(working.contains)) {
     return 'нужен один из: ${m.requiresAny.map(q).join(', ')}';
@@ -1329,7 +1331,9 @@ class _ModulesDialogState extends ConsumerState<_ModulesDialog> {
   /// Каких модулей не хватает [m] при текущем выборе (`any` — достаточно
   /// одного из перечисленных) или `null`, если зависимости работают.
   ({String names, bool any})? _needs(ModuleInfo m, Set<String> working) {
-    final missing = m.requires.where((k) => !working.contains(k)).toList();
+    final missing = moduleRequiresAll(
+      m,
+    ).where((k) => !working.contains(k)).toList();
     if (missing.isNotEmpty) {
       return (names: missing.map(_q).join(', '), any: false);
     }

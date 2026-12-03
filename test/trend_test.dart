@@ -42,6 +42,7 @@ void main() {
   group('buildTrendSeries — источники', () {
     test('панельные значения группируются по коду показателя', () {
       final series = buildTrendSeries(
+        labWorkflow: false,
         analyses: [
           _panel('2026-01-10', [
             const AnalysisValue(code: 'ALT', name: 'АЛТ', value: 55),
@@ -59,6 +60,7 @@ void main() {
 
     test('точки сортируются хронологически независимо от порядка записей', () {
       final series = buildTrendSeries(
+        labWorkflow: false,
         analyses: [
           _panel('2026-06-10', [
             const AnalysisValue(code: 'ALT', name: 'АЛТ', value: 32),
@@ -76,6 +78,7 @@ void main() {
 
     test('фиброскан даёт ряды LSM и CAP', () {
       final series = buildTrendSeries(
+        labWorkflow: false,
         analyses: const [],
         fibroscans: [
           _fibro('2025-01-01', lsm: 7.2, cap: 250),
@@ -92,6 +95,7 @@ void main() {
 
     test('исторические строковые результаты подхватываются числом', () {
       final series = buildTrendSeries(
+        labWorkflow: false,
         analyses: [
           _single('2025-01-01', 'АЛТ', '55'),
           _single('2025-06-01', 'АЛТ', '32,5 Ед/л'),
@@ -104,6 +108,7 @@ void main() {
 
     test('нечисловые и пороговые результаты точками не становятся', () {
       final series = buildTrendSeries(
+        labWorkflow: false,
         analyses: [
           _single('2025-01-01', 'HBSAg маркер', 'положительно'),
           // «< 20 МЕ/мл» — это порог обнаружения, а не измерение: точка на
@@ -120,6 +125,7 @@ void main() {
   group('TrendSeries — динамика', () {
     test('delta и подпись изменения', () {
       final s = buildTrendSeries(
+        labWorkflow: false,
         analyses: const [],
         fibroscans: [
           _fibro('2025-01-01', lsm: 8.0),
@@ -135,6 +141,7 @@ void main() {
 
     test('без второго измерения динамики нет', () {
       final s = buildTrendSeries(
+        labWorkflow: false,
         analyses: const [],
         fibroscans: [_fibro('2025-01-01', lsm: 8.0)],
       ).first;
@@ -145,6 +152,7 @@ void main() {
 
     test('нулевое предыдущее значение не даёт деления на ноль', () {
       final s = buildTrendSeries(
+        labWorkflow: false,
         analyses: [
           _single('2025-01-01', 'ПЦР', '0'),
           _single('2025-06-01', 'ПЦР', '1500'),
@@ -158,6 +166,7 @@ void main() {
 
     test('равные значения — «без изменений»', () {
       final s = buildTrendSeries(
+        labWorkflow: false,
         analyses: const [],
         fibroscans: [
           _fibro('2025-01-01', lsm: 8.0),
@@ -170,6 +179,7 @@ void main() {
 
     test('min/max по ряду', () {
       final s = buildTrendSeries(
+        labWorkflow: false,
         analyses: const [],
         fibroscans: [
           _fibro('2025-01-01', lsm: 8.0),
@@ -187,6 +197,7 @@ void main() {
   group('Порядок рядов', () {
     test('профильные показатели центра идут первыми', () {
       final series = buildTrendSeries(
+        labWorkflow: false,
         analyses: [
           _panel('2026-01-01', const [
             AnalysisValue(code: 'BASO_PCT', name: 'Базофилы', value: 0.5),
@@ -204,6 +215,7 @@ void main() {
   group('Флаги на точках', () {
     test('флаг измерения переносится в точку графика', () {
       final s = buildTrendSeries(
+        labWorkflow: false,
         analyses: [
           _panel('2026-01-01', const [
             AnalysisValue(
