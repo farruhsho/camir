@@ -51,6 +51,10 @@ class ServicesRepository {
   /// [analysisTypeIds] — виды анализов, которые порождает услуга (фаза 3
   /// «Ибн Сина»: по ним регистрация создаёт назначения в лабораторию).
   /// `null` или пусто — поле не пишется.
+  ///
+  /// [priceFixed] — `false`: цену вводит регистратор при записи
+  /// ([ServiceItem.priceFixed]); `true` — поле не пишется (нет поля — цена
+  /// фиксированная, как у всех услуг до выключателя).
   Future<void> add({
     required String name,
     required num price,
@@ -58,6 +62,7 @@ class ServicesRepository {
     String? referral,
     String? kind,
     List<String>? analysisTypeIds,
+    bool priceFixed = true,
   }) async {
     final ref = await _col.add(
       newServiceData(
@@ -69,6 +74,7 @@ class ServicesRepository {
         referral: referral,
         kind: kind,
         analysisTypeIds: analysisTypeIds,
+        priceFixed: priceFixed,
       ),
     );
     await logAudit(
@@ -77,7 +83,8 @@ class ServicesRepository {
       entityId: ref.id,
       action: 'create',
       summary:
-          'Добавлена услуга «${name.trim()}» · ${formatMoney(price.toString())}',
+          'Добавлена услуга «${name.trim()}» · ${formatMoney(price.toString())}'
+          '${priceFixedAuditNote(priceFixed)}',
     );
   }
 
@@ -93,6 +100,11 @@ class ServicesRepository {
   /// трогается (экран без «Лабораторного процесса» о ней не знает и не
   /// должен стирать); список, в том числе пустой, — записывается как есть
   /// (пустой — «связь снята»).
+  ///
+  /// [priceFixed] — так же: `null` — выключатель «Фиксированная цена» НЕ
+  /// трогается (наполнение стандартными услугами о нём не знает и не должно
+  /// молча возвращать фиброскану фиксированную цену); `true`/`false` —
+  /// записывается.
   Future<void> update(
     String id, {
     required String name,
@@ -101,27 +113,30 @@ class ServicesRepository {
     String? referral,
     String? kind,
     List<String>? analysisTypeIds,
+    bool? priceFixed,
   }) async {
-    await _col.doc(id).update(<String, dynamic>{
-      'name': name.trim(),
-      'price': price,
-      'category': (category == null || category.trim().isEmpty)
-          ? FieldValue.delete()
-          : category.trim(),
-      if (_blank(referral) != null) 'referral': _blank(referral),
-      if (_blank(kind) != null) 'kind': _blank(kind),
-      if (analysisTypeIds != null)
-        'analysis_type_ids': cleanServiceAnalysisTypeIds(analysisTypeIds),
-      'updated_by': FirebaseAuth.instance.currentUser?.uid,
-      'updated_at': FieldValue.serverTimestamp(),
-    });
+    await _col
+        .doc(id)
+        .update(
+          serviceUpdateData(
+            uid: FirebaseAuth.instance.currentUser?.uid,
+            name: name,
+            price: price,
+            category: category,
+            referral: referral,
+            kind: kind,
+            analysisTypeIds: analysisTypeIds,
+            priceFixed: priceFixed,
+          ),
+        );
     await logAudit(
       module: 'services',
       entity: 'service',
       entityId: id,
       action: 'update',
       summary:
-          'Изменена услуга «${name.trim()}» · ${formatMoney(price.toString())}',
+          'Изменена услуга «${name.trim()}» · ${formatMoney(price.toString())}'
+          '${priceFixed == null ? '' : priceFixedAuditNote(priceFixed, changed: true)}',
       changes: <String, dynamic>{
         'name': name.trim(),
         'price': price,
@@ -129,6 +144,7 @@ class ServicesRepository {
         if (_blank(kind) != null) 'kind': _blank(kind),
         if (analysisTypeIds != null)
           'analysis_type_ids': cleanServiceAnalysisTypeIds(analysisTypeIds),
+        'price_fixed': ?priceFixed,
       },
     );
   }
@@ -222,6 +238,7 @@ Map<String, dynamic> newServiceData({
   String? referral,
   String? kind,
   List<String>? analysisTypeIds,
+  bool priceFixed = true,
 }) {
   String? blank(String? v) {
     final s = v?.trim();
@@ -237,10 +254,53 @@ Map<String, dynamic> newServiceData({
     if (blank(referral) != null) 'referral': blank(referral),
     if (blank(kind) != null) 'kind': blank(kind),
     if (types.isNotEmpty) 'analysis_type_ids': types,
+    // Только «не фиксированная»: у фиксированной документ прежний (нет поля
+    // — фиксированная), и старые сборки читают его так же.
+    if (!priceFixed) 'price_fixed': false,
     'active': true,
     'created_by': uid,
     'created_at': FieldValue.serverTimestamp(),
   };
+}
+
+/// Поля правки услуги для [ServicesRepository.update] — отдельной функцией,
+/// чтобы тест видел, что именно уходит в документ (`null` у [referral],
+/// [kind], [analysisTypeIds] и [priceFixed] — поле НЕ трогается).
+Map<String, dynamic> serviceUpdateData({
+  required String? uid,
+  required String name,
+  required num price,
+  String? category,
+  String? referral,
+  String? kind,
+  List<String>? analysisTypeIds,
+  bool? priceFixed,
+}) {
+  String? blank(String? v) {
+    final s = v?.trim();
+    return (s == null || s.isEmpty) ? null : s;
+  }
+
+  return <String, dynamic>{
+    'name': name.trim(),
+    'price': price,
+    'category': blank(category) ?? FieldValue.delete(),
+    'referral': ?blank(referral),
+    'kind': ?blank(kind),
+    if (analysisTypeIds != null)
+      'analysis_type_ids': cleanServiceAnalysisTypeIds(analysisTypeIds),
+    'price_fixed': ?priceFixed,
+    'updated_by': uid,
+    'updated_at': FieldValue.serverTimestamp(),
+  };
+}
+
+/// Пометка о цене в журнале действий: свободную цену видно и в строке
+/// журнала, а не только в «изменениях». [changed] — правка: тогда сказано и
+/// возвращение к фиксированной.
+String priceFixedAuditNote(bool priceFixed, {bool changed = false}) {
+  if (!priceFixed) return ' · цена вводится при регистрации';
+  return changed ? ' · цена фиксированная' : '';
 }
 
 /// Список видов анализов услуги для записи: без пустых строк и повторов, в

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show FilteringTextInputFormatter;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/theme/app_colors.dart';
@@ -32,7 +33,9 @@ typedef ReceptionLinesUpdate =
 /// владелец принимает регистрацию пятерых анализов с оплатой за шесть
 /// действий после выбора пациента. Список — тот же, что «Из прайса» в
 /// «Кассе» ([ServicePickerList]): поиск по названию и категории, услуга без
-/// цены видна словами «цена не задана» и не выбирается. Своей цены нет.
+/// цены видна словами «цена не задана» и не выбирается. Своей цены нет —
+/// кроме услуги с выключенной «Фиксированной ценой»: у её строки поле
+/// «Стоимость за ед., сом» с ценой прайса подсказкой.
 ///
 /// Под списком — выбранные строки: количество, «убрать», сумма строки и
 /// итог в сомах. Итог неизвестен (цену стёрли, услугу сняли с прайса, пока
@@ -79,6 +82,9 @@ class ReceptionLinesField extends StatelessWidget {
 
   void _remove(ReceptionLine line) =>
       onChanged((cur) => removeLine(cur, line.service.id));
+
+  void _setPrice(ReceptionLine line, String text) =>
+      onChanged((cur) => setLinePrice(cur, line.service.id, text));
 
   @override
   Widget build(BuildContext context) {
@@ -212,7 +218,13 @@ class ReceptionLinesField extends StatelessWidget {
                   // прайсе», и «нет цены» здесь было бы неправдой).
                   ? (lines.any((l) => currentService(l, catalog) == null)
                         ? 'неизвестен — части услуг нет в прайсе'
-                        : 'неизвестен — у части услуг нет цены')
+                        : lines.any(
+                            (l) =>
+                                !(currentService(l, catalog)?.hasPrice ??
+                                    false),
+                          )
+                        ? 'неизвестен — у части услуг нет цены'
+                        : 'неизвестен — стоимость введена неверно')
                   : formatMoney(total.toString()),
               key: const Key('reception-lines-total'),
               style: TextStyle(
@@ -228,69 +240,118 @@ class ReceptionLinesField extends StatelessWidget {
 
   Widget _lineRow(ReceptionLine l, ServiceItem? now) {
     final id = l.service.id;
-    final price = now?.price;
+    final price = lineUnitPrice(l, now);
+    final variable = now != null && now.hasPrice && !now.priceFixed;
     final String sum;
     if (now == null) {
       sum = 'нет в прайсе';
-    } else if (price == null) {
+    } else if (!now.hasPrice) {
       sum = kServiceNoPriceLabel;
+    } else if (price == null) {
+      sum = 'не введена';
     } else {
       sum = formatMoney((price * l.qty).toString());
     }
+    final row = Row(
+      children: [
+        Expanded(
+          child: Text(
+            now?.name ?? l.service.name,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(color: AppColors.ink),
+          ),
+        ),
+        IconButton(
+          key: Key('reception-line-minus-$id'),
+          tooltip: 'Меньше',
+          visualDensity: VisualDensity.compact,
+          icon: const Icon(Icons.remove, size: 18),
+          onPressed: l.qty > 1 ? () => _setQty(l, l.qty - 1) : null,
+        ),
+        Text(
+          '${l.qty}',
+          key: Key('reception-line-qty-$id'),
+          style: const TextStyle(fontWeight: FontWeight.w700),
+        ),
+        IconButton(
+          key: Key('reception-line-plus-$id'),
+          tooltip: 'Больше',
+          visualDensity: VisualDensity.compact,
+          icon: const Icon(Icons.add, size: 18),
+          onPressed: l.qty < kVisitItemQtyMax
+              ? () => _setQty(l, l.qty + 1)
+              : null,
+        ),
+        SizedBox(
+          width: 96,
+          child: Text(
+            sum,
+            textAlign: TextAlign.right,
+            style: TextStyle(
+              fontWeight: FontWeight.w700,
+              color: price == null ? AppColors.red : AppColors.ink,
+            ),
+          ),
+        ),
+        IconButton(
+          key: Key('reception-line-remove-$id'),
+          tooltip: 'Убрать',
+          visualDensity: VisualDensity.compact,
+          icon: const Icon(Icons.close, size: 18),
+          onPressed: () => _remove(l),
+        ),
+      ],
+    );
     return Padding(
       key: Key('reception-line-$id'),
       padding: const EdgeInsets.symmetric(vertical: 2),
-      child: Row(
-        children: [
-          Expanded(
-            child: Text(
-              now?.name ?? l.service.name,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(color: AppColors.ink),
+      child: !variable
+          ? row
+          : Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [row, _priceRow(l, now)],
             ),
-          ),
-          IconButton(
-            key: Key('reception-line-minus-$id'),
-            tooltip: 'Меньше',
-            visualDensity: VisualDensity.compact,
-            icon: const Icon(Icons.remove, size: 18),
-            onPressed: l.qty > 1 ? () => _setQty(l, l.qty - 1) : null,
-          ),
-          Text(
-            '${l.qty}',
-            key: Key('reception-line-qty-$id'),
-            style: const TextStyle(fontWeight: FontWeight.w700),
-          ),
-          IconButton(
-            key: Key('reception-line-plus-$id'),
-            tooltip: 'Больше',
-            visualDensity: VisualDensity.compact,
-            icon: const Icon(Icons.add, size: 18),
-            onPressed: l.qty < kVisitItemQtyMax
-                ? () => _setQty(l, l.qty + 1)
-                : null,
-          ),
-          SizedBox(
-            width: 96,
-            child: Text(
-              sum,
-              textAlign: TextAlign.right,
-              style: TextStyle(
-                fontWeight: FontWeight.w700,
-                color: price == null ? AppColors.red : AppColors.ink,
-              ),
-            ),
-          ),
-          IconButton(
-            key: Key('reception-line-remove-$id'),
-            tooltip: 'Убрать',
-            visualDensity: VisualDensity.compact,
-            icon: const Icon(Icons.close, size: 18),
-            onPressed: () => _remove(l),
-          ),
-        ],
-      ),
     );
   }
+
+  /// «Стоимость за ед., сом» строки услуги с нефиксированной ценой. Поле
+  /// живёт само (initialValue): ключ строки держит его между перестройками,
+  /// а набранное уходит в строку ([setLinePrice]) и в итог сразу.
+  Widget _priceRow(ReceptionLine l, ServiceItem now) => Padding(
+    padding: const EdgeInsets.only(top: 2, bottom: 6),
+    child: Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SizedBox(
+          width: 170,
+          child: TextFormField(
+            key: Key('reception-line-price-${l.service.id}'),
+            initialValue: l.priceText ?? servicePriceInput(now.price!),
+            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+            inputFormatters: [
+              FilteringTextInputFormatter.allow(RegExp(r'[0-9.,]')),
+            ],
+            decoration: const InputDecoration(
+              labelText: 'Стоимость за ед., сом',
+              isDense: true,
+            ),
+            validator: validateRegistrationPrice,
+            onChanged: (t) => _setPrice(l, t),
+          ),
+        ),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Text(
+              'Цена меняется. В прайсе — '
+              '${formatMoney(now.price.toString())}',
+              style: const TextStyle(fontSize: 12, color: AppColors.sub),
+            ),
+          ),
+        ),
+      ],
+    ),
+  );
 }

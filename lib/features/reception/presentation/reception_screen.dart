@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show FilteringTextInputFormatter;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
@@ -74,6 +75,12 @@ import 'reception_lines_field.dart';
 // такие строки шли «не разложено по прайсу». Редкие разовые случаи остались
 // в Кассе («Своя» строка платежа). «Свои услуги» — это направление, услуги
 // которого клиника заводит заранее с фиксированной ценой.
+//
+// Исключение — услуга с выключенной «Фиксированной ценой»
+// ([ServiceItem.priceFixed], решение владельца: у фиброскана сумма меняется).
+// Для неё под услугой поле «Стоимость услуги, сом» с ценой прайса
+// подсказкой; название, направление и ссылка на услугу — по-прежнему из
+// прайса, так что выручка по направлениям её не теряет.
 
 /// Значение неактивного пункта-пояснения «в прайсе нет …» (см.
 /// `_filterServices`). Выбрать его нельзя.
@@ -163,6 +170,11 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
   /// Ошибка поля «Услуга». У [DropdownMenu] нет валидатора формы, поэтому
   /// проверка «выбрана ли услуга» живёт в [_save].
   String? _serviceError;
+
+  /// «Стоимость услуги, сом» — сумма для услуги с нефиксированной ценой
+  /// ([ServiceItem.priceFixed] = false). При выборе услуги в поле ставится
+  /// цена прайса ([_prefillPrice]); у фиксированной поля нет.
+  final _servicePrice = TextEditingController();
 
   /// Строки посещения из нескольких услуг — форма модуля «Несколько услуг в
   /// посещении» ([_multiOn]). В форме одной услуги не используются.
@@ -340,6 +352,7 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
   void _onServiceTextChanged() {
     if (mounted && _serviceId != null && _serviceText.text.trim().isEmpty) {
       setState(() => _serviceId = null);
+      _servicePrice.clear();
     }
   }
 
@@ -383,6 +396,7 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
       _phone,
       _note,
       _serviceText,
+      _servicePrice,
       _overrideReason,
     ]) {
       c.dispose();
@@ -525,12 +539,36 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
 
   /// Определяет выбранную услугу (id прайса + имя + цену) из состояния формы.
   ///
-  /// Возвращает `(null, null, null)`, если услуга не выбрана. Цена — только
-  /// из прайса: ввести свою у стойки больше нельзя (см. начало файла).
+  /// Возвращает `(null, null, null)`, если услуга не выбрана. Цена — из
+  /// прайса; у услуги с нефиксированной ценой — введённая в «Стоимость
+  /// услуги» (`null`, если введена неверно), см. начало файла.
   (String?, String?, num?) _resolveService(List<ServiceItem> catalog) {
     final s = _selectedService(catalog);
     if (s == null) return (null, null, null);
-    return (s.id, s.name, s.price);
+    return (s.id, s.name, registrationPriceOf(s, _servicePrice.text));
+  }
+
+  /// Выбранная услуга, если цену её вводят при записи (поле «Стоимость
+  /// услуги» на экране), иначе `null`.
+  ServiceItem? _variablePriceService(List<ServiceItem> catalog) {
+    final s = _selectedService(catalog);
+    return (s != null && s.hasPrice && !s.priceFixed) ? s : null;
+  }
+
+  /// Выбор услуги [id]: у нефиксированной цены в «Стоимость услуги» встаёт
+  /// цена прайса — и при СМЕНЕ услуги тоже. Иначе сумма, набранная для
+  /// фиброскана, ушла бы с другой услугой, которую выбрали следом.
+  void _prefillPrice(List<ServiceItem> catalog, String? id) {
+    ServiceItem? s;
+    for (final x in catalog) {
+      if (x.id == id) s = x;
+    }
+    final p = s?.price;
+    if (s != null && !s.priceFixed && p != null) {
+      _servicePrice.text = servicePriceInput(p);
+    } else {
+      _servicePrice.clear();
+    }
   }
 
   /// Как поступить с оплатой приёма с ценой [price] — по настройке клиники,
@@ -642,7 +680,16 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
       // Выбранная же обязана определиться целиком: полуопределённая ушла бы
       // в приём названием без цены или ценой без названия.
       if (_serviceId != null && (serviceName == null || servicePrice == null)) {
-        setState(() => _error = 'Не удалось определить услугу');
+        // Неверную сумму обычно ловит поле «Стоимость услуги»; сюда — если
+        // цену сделали свободной, пока форма была открыта, и поля на экране
+        // ещё не было. Говорим, что ввести, а не «не удалось».
+        final variable = _variablePriceService(catalog);
+        setState(
+          () => _error = variable == null
+              ? 'Не удалось определить услугу'
+              : 'Стоимость услуги: '
+                    '${validateRegistrationPrice(_servicePrice.text) ?? 'введите сумму'}',
+        );
         return;
       }
     }
@@ -2170,6 +2217,7 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
       _phone,
       _note,
       _serviceText,
+      _servicePrice,
       // Причина исключения — решение про ЭТОТ приём; следующему пациенту
       // она не переходит.
       _overrideReason,
@@ -2420,11 +2468,24 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
     );
     final catalog =
         ref.watch(activeServicesProvider).valueOrNull ?? const <ServiceItem>[];
-    // Цена записи: выбранной услуги или итог строк. Итог неизвестен (у
-    // строки нет цены) — `null`: «оплатить N сом» на кнопке не будет.
+    // Цена записи: выбранной услуги (у нефиксированной — введённая) или
+    // итог строк. Итог неизвестен (у строки нет цены) — `null`: «оплатить
+    // N сом» на кнопке не будет.
+    final selected = multi ? null : _selectedService(catalog);
     final price = multi
         ? receptionLinesTotal(_lines, catalog)
-        : _selectedService(catalog)?.price;
+        : (selected == null
+              ? null
+              : registrationPriceOf(selected, _servicePrice.text));
+    // То же по ценам прайса, без набранных сумм.
+    final listPrice = multi
+        ? receptionLinesTotal(_lines, catalog, listPrices: true)
+        : selected?.price;
+    // Сумму нефиксированной услуги ещё набирают (или набрали неверно):
+    // услуга всё равно платная, и режим оплаты решается по цене прайса —
+    // иначе кнопка и блок оплаты мигали бы на каждой стёртой цифре. Саму
+    // сумму проверит поле стоимости при нажатии.
+    final entryPending = price == null && listPrice != null;
     // Оплата при регистрации — по настройке клиники, праву и цене ВЫБРАННОЙ
     // услуги: пока услуга не выбрана, кнопка — обычное «Зарегистрировать».
     // Запись без оплаты при закрытой кассе (C6) денег не берёт вовсе.
@@ -2434,7 +2495,7 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
             payAtRegistration: ref.watch(payAtRegistrationProvider),
             paymentsOn: paymentsOn,
             canPay: _canPayFor(user),
-            servicePrice: price,
+            servicePrice: price ?? listPrice,
           );
     return _SubmitState(
       multi: multi,
@@ -2442,6 +2503,7 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
       gate: gate,
       payMode: payMode,
       price: price,
+      priceEntryPending: entryPending,
       autoPay: autoPay,
       autoShift: autoShift,
     );
@@ -2558,7 +2620,7 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
     // выключена). В прежней форме — как было.
     final payBoxShown =
         payNow &&
-        price != null &&
+        (price != null || submit.priceEntryPending) &&
         !(multi && gate == ReceptionCashGate.blocked);
     return AppCard(
       child: Form(
@@ -2726,6 +2788,10 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
                 paymentsOn: paymentsOn,
                 referralsConfigured: selectable.isNotEmpty,
               ),
+              if (_variablePriceService(catalog) case final s?) ...[
+                const SizedBox(height: 12),
+                _servicePriceField(s),
+              ],
             ],
             if (payBoxShown) ...[
               const SizedBox(height: 12),
@@ -2816,6 +2882,34 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
           ],
         ),
       ),
+    );
+  }
+
+  /// «Стоимость услуги, сом» — только у услуги с нефиксированной ценой.
+  ///
+  /// Проверка — валидатором формы при нажатии (число больше нуля и меньше
+  /// 1 000 000 000, словами). Сумма отсюда уходит в приём (`service_price`),
+  /// в блок оплаты, в строку платежа и в чек — всё это берёт цену приёма.
+  Widget _servicePriceField(ServiceItem s) {
+    return TextFormField(
+      key: const Key('reception-service-price'),
+      controller: _servicePrice,
+      keyboardType: const TextInputType.numberWithOptions(decimal: true),
+      inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'[0-9.,]'))],
+      textInputAction: TextInputAction.done,
+      // Enter — «Зарегистрировать», как в «Телефоне».
+      onFieldSubmitted: (_) => _save(),
+      // Сумма — и на кнопке, и в блоке оплаты: перестроить их сразу.
+      onChanged: (_) => setState(() {}),
+      decoration: InputDecoration(
+        labelText: 'Стоимость услуги, сом',
+        helperText:
+            'Цена меняется. В прайсе — ${formatMoney(s.price.toString())}; '
+            'исправьте, если сумма другая',
+        helperMaxLines: 2,
+        isDense: true,
+      ),
+      validator: validateRegistrationPrice,
     );
   }
 
@@ -3042,7 +3136,10 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
       _serviceError = null;
     });
     // Текст — после: слушатель поля видит уже сброшенный выбор.
-    if (drop) _serviceText.clear();
+    if (drop) {
+      _serviceText.clear();
+      _servicePrice.clear();
+    }
   }
 
   /// Поле «Направление» — справочник клиники.
@@ -3220,10 +3317,13 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
             filterCallback: (entries, filter) =>
                 _filterServices(entries, filter, byId, byReferral: byReferral),
             searchCallback: _searchServices,
-            onSelected: (v) => setState(() {
-              _serviceId = v;
-              _serviceError = null;
-            }),
+            onSelected: (v) {
+              setState(() {
+                _serviceId = v;
+                _serviceError = null;
+              });
+              _prefillPrice(catalog, v);
+            },
             dropdownMenuEntries: _entriesFor(
               catalog,
               groups,
@@ -3246,7 +3346,7 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
   /// [quiet] — «Оплата без подтверждений»: окна «Чек» после оплаты не будет,
   /// и это сказано здесь же. [autoShift] — смена откроется сама при нажатии.
   Widget _payAtRegistrationBox(
-    num price, {
+    num? price, {
     bool quiet = false,
     ReceptionAutoShift autoShift = ReceptionAutoShift.notNeeded,
   }) {
@@ -3269,11 +3369,16 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          // Сумма нефиксированной услуги не введена — словами, а не «0 сом»
+          // и не цена прайса: возьмут ровно то, что введут в «Стоимость».
           Text(
-            'Оплата при регистрации · ${formatMoney(price.toString())}',
-            style: const TextStyle(
+            price == null
+                ? 'Оплата при регистрации · стоимость не введена'
+                : 'Оплата при регистрации · ${formatMoney(price.toString())}',
+            key: const Key('reception-pay-at-registration-sum'),
+            style: TextStyle(
               fontWeight: FontWeight.w700,
-              color: AppColors.ink,
+              color: price == null ? AppColors.amber : AppColors.ink,
             ),
           ),
           const SizedBox(height: 2),
@@ -3817,6 +3922,7 @@ class _SubmitState {
     required this.gate,
     required this.payMode,
     required this.price,
+    this.priceEntryPending = false,
     this.autoPay = false,
     this.autoShift = ReceptionAutoShift.notNeeded,
   });
@@ -3829,8 +3935,13 @@ class _SubmitState {
   final ReceptionCashGate gate;
   final RegistrationPayment payMode;
 
-  /// Цена записи: выбранной услуги или итог строк; `null` — неизвестна.
+  /// Цена записи: выбранной услуги (у нефиксированной — введённая) или
+  /// итог строк; `null` — неизвестна.
   final num? price;
+
+  /// Выбрана услуга с нефиксированной ценой, а сумма ещё не введена или
+  /// введена неверно: запись платная, но сколько — пока неизвестно.
+  final bool priceEntryPending;
 
   /// «Оплата без подтверждений» действует для этой записи.
   final bool autoPay;
