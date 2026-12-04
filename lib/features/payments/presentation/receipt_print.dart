@@ -193,6 +193,41 @@ Future<String> receiptStaffName(ProviderContainer c, String? uid) async {
 /// Модуль «ККМ» у клиники.
 bool receiptKkmOn(ProviderContainer c) => c.read(kkmEnabledProvider);
 
+/// Чек об оплате [p], проведённой только что: платёж подтверждён сервером,
+/// возвратов по нему ещё нет — печатается то, что на руках, без чтения с
+/// сервера. Одна функция для первой печати окна «Чек» и для автопечати
+/// Регистратуры без окна («Оплата без подтверждений»): чек не должен
+/// отличаться от того, каким путём он напечатан.
+Future<ReceiptPrintResult> printJustPaidReceipt(
+  ProviderContainer c,
+  Payment p, {
+  ReceiptPrintSettings? settings,
+}) async {
+  final kkmOn = receiptKkmOn(c);
+  final cashier = await receiptStaffName(c, p.createdBy);
+  return printReceiptDoc(
+    c,
+    receiptOfPayment(p, kkmOn: kkmOn, cashier: cashier),
+    settings: settings,
+  );
+}
+
+/// Автопечать рабочего места БЕЗ окна «Чек» (Регистратура, «Оплата без
+/// подтверждений»): `null` — на этом рабочем месте «Печатать чек сразу
+/// после оплаты» выключена (или хранилище отказало — тогда, как и в окне,
+/// умолчание «по кнопке»).
+///
+/// Окно «Чек» печатало сразу после оплаты при этой настройке; убрав окно,
+/// нельзя молча убрать и бумагу, которую рабочее место просило печатать.
+Future<ReceiptPrintResult?> autoPrintJustPaid(
+  ProviderContainer c,
+  Payment p,
+) async {
+  final read = await c.read(workstationPrefsProvider).readReceiptSettings();
+  if (!read.settings.autoPrint) return null;
+  return printJustPaidReceipt(c, p, settings: read.settings);
+}
+
 /// Без связи чек по сохранённому платежу не печатаем: без сервера не
 /// проверить, не вернули ли по нему деньги, — а чек возвращённого платежа,
 /// напечатанный как действующий, хуже никакого.

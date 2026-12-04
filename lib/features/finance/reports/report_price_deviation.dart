@@ -1,3 +1,4 @@
+import '../../../core/utils/formatters.dart' show formatMoney;
 import '../../payments/domain/payment.dart';
 import '../../payments/domain/receipt.dart' show receiptShortNo;
 import '../../visits/domain/visit.dart';
@@ -19,6 +20,10 @@ import 'report_engine.dart';
 ///
 /// Что в нём — каждая строка за период, у которой:
 ///  * цена отличается от ТЕКУЩЕЙ цены её услуги (`service_id`);
+///  * услуга с НЕфиксированной ценой (`services.price_fixed: false`), и
+///    сумму ввели при регистрации не ту, что в прайсе, — отдельной группой
+///    «Цена при регистрации (меняется)»: это не отклонение (цена такой
+///    услуги и должна меняться), но и не пропуск — число и сумма сказаны;
 ///  * нет ссылки на прайс («своя услуга»);
 ///  * услуга скрыта из прайса, удалена или в прайсе без цены;
 ///  * сверить нельзя (прайс не загрузился, скрыт правами или прочитан не
@@ -40,6 +45,11 @@ enum PriceLineState {
 
   /// Цена отличается.
   differs,
+
+  /// Цена отличается, но у услуги она НЕ фиксированная: сумму вводит
+  /// регистратор (фиброскан). Не отклонение — своя группа, с числом и
+  /// суммой, чтобы ничего не пропало молча.
+  variable,
 
   /// Нет `service_id` — «своя услуга», цену вписали от руки.
   custom,
@@ -66,6 +76,7 @@ const Map<PriceLineState, String> kPriceLineStateLabels =
     <PriceLineState, String>{
       PriceLineState.same: 'Совпадает с прайсом',
       PriceLineState.differs: 'Цена отличается',
+      PriceLineState.variable: 'Цена при регистрации (меняется)',
       PriceLineState.custom: 'Своя услуга — нет ссылки на прайс',
       PriceLineState.archived: 'Услуга скрыта из прайса',
       PriceLineState.missing: 'Услуги нет в прайсе',
@@ -127,6 +138,7 @@ class PriceCatalog {
     required this.state,
     this.prices = const <String, num?>{},
     this.active = const <String, bool>{},
+    this.fixed = const <String, bool>{},
   });
 
   /// Из источников отчёта 15 ([ReportContext.serviceKpi]); `null` — прайс не
@@ -140,12 +152,17 @@ class PriceCatalog {
       state: k.catalog,
       prices: k.servicePrices,
       active: k.serviceActive,
+      fixed: k.servicePriceFixed,
     );
   }
 
   final KpiSourceState state;
   final Map<String, num?> prices;
   final Map<String, bool> active;
+
+  /// id услуги → фиксированная ли цена; нет ключа — фиксированная (как у
+  /// документа без поля).
+  final Map<String, bool> fixed;
 
   bool get usable =>
       state == KpiSourceState.loaded || state == KpiSourceState.truncated;
@@ -172,7 +189,12 @@ PriceLineState priceLineState(PriceLine l, PriceCatalog c) {
   if (list == null) return PriceLineState.noListPrice;
   final price = l.price;
   if (price == null) return PriceLineState.unreadable;
-  return sameMoney(price, list) ? PriceLineState.same : PriceLineState.differs;
+  if (sameMoney(price, list)) return PriceLineState.same;
+  // Нефиксированная цена СЕЙЧАС: истории выключателя нет, как и истории
+  // цен (см. пояснения отчёта).
+  return c.fixed[id] == false
+      ? PriceLineState.variable
+      : PriceLineState.differs;
 }
 
 /// Строки платежей периода: по одной на строку чека.
@@ -410,10 +432,14 @@ ReportData _buildPriceDeviation(ReportContext ctx, Map<String, String?> f) {
   final showVisits = source != kPriceSourcePayment;
 
   final counts = <PriceLineState, int>{};
+  // Сумма строк «цена при регистрации» — по ВСЕМ строкам периода, а не по
+  // показанным: её говорит пояснение.
+  num variableSum = 0;
   final rows = <ReportRow>[];
   for (final l in lines) {
     final st = priceLineState(l, catalog);
     counts.update(st, (n) => n + 1, ifAbsent: () => 1);
+    if (st == PriceLineState.variable) variableSum += l.price! * l.qty;
     if (!all && st == PriceLineState.same) continue;
     final id = l.serviceId;
     // Цена прайса применима, только если у строки есть услуга; известна —
@@ -422,6 +448,9 @@ ReportData _buildPriceDeviation(ReportContext ctx, Map<String, String?> f) {
     final list = hasRef && catalog.usable ? catalog.prices[id] : null;
     final known = list != null && l.price != null;
     final diff = known ? l.price! - list : null;
+    // Нефиксированная цена — не отклонение: графы отклонения к строке не
+    // применимы (ключа нет), и в итог «Отклонение по строке» она не входит.
+    final deviation = hasRef && st != PriceLineState.variable;
     rows.add(
       ReportRow(
         id: l.id,
@@ -437,14 +466,15 @@ ReportData _buildPriceDeviation(ReportContext ctx, Map<String, String?> f) {
           // «Своя услуга» — сравнивать не с чем: графы не применимы (ключа
           // нет), а не «неизвестны».
           if (hasRef) 'listPrice': list,
-          if (hasRef) 'diff': diff,
-          if (hasRef) 'diffTotal': diff == null ? null : diff * l.qty,
+          if (deviation) 'diff': diff,
+          if (deviation) 'diffTotal': diff == null ? null : diff * l.qty,
           'amount': l.price == null ? null : l.price! * l.qty,
         },
         marks: <String>[
           if (st == PriceLineState.differs && diff != null)
             diff > 0 ? 'дороже прайса' : 'дешевле прайса',
           if (st == PriceLineState.custom) 'цена вписана от руки',
+          if (st == PriceLineState.variable) 'сумма введена при регистрации',
         ],
         search: '${l.document} ${id ?? ''}',
       ),
@@ -479,13 +509,20 @@ ReportData _buildPriceDeviation(ReportContext ctx, Map<String, String?> f) {
           'повод проверить, а не доказательство ошибки.',
       'Скидка — не отклонение: цена в строке сравнивается до скидки.',
       'Всего строк: ${lines.length}; совпадают — ${n(PriceLineState.same)}, '
-          'цена отличается — ${n(PriceLineState.differs)}, своих услуг — '
+          'цена отличается — ${n(PriceLineState.differs)}, цена при '
+          'регистрации — ${n(PriceLineState.variable)}, своих услуг — '
           '${n(PriceLineState.custom)}, скрыты из прайса — '
           '${n(PriceLineState.archived)}, нет в прайсе — '
           '${n(PriceLineState.missing)}, без цены в прайсе — '
           '${n(PriceLineState.noListPrice)}, не читаются — '
           '${n(PriceLineState.unreadable)}, сверить нельзя — '
           '${n(PriceLineState.unknown)}.',
+      if ((counts[PriceLineState.variable] ?? 0) > 0)
+        'Цена при регистрации (меняется): ${n(PriceLineState.variable)} '
+            'строк на ${formatMoney(variableSum.toString())}. У этих услуг '
+            'цена не фиксированная — сумму вводит регистратор, поэтому '
+            'расхождение с прайсом не отклонение и в «Отклонение по строке» '
+            'не входит. Выключатель смотрится по прайсу СЕЙЧАС.',
       if (showVisits)
         'Оплаченный приём сверяется по строкам своего чека '
             '(${visits.paid} за период), приём без чека — по своим строкам: '

@@ -199,5 +199,41 @@ void main() {
       expect(find.text('Средний чек · продаж нет'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
+
+    testWidgets('«Выручка по направлениям» — тем, кто видит деньги — $w px', (
+      tester,
+    ) async {
+      tester.view.physicalSize = size;
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+        _app(_data(DashboardMoneyResult(money: _money()))),
+      );
+      await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(
+        find.text('Выручка по направлениям'),
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      expect(find.text('Выручка по направлениям'), findsOneWidget);
+      // У этого директора нет права на прайс: разбивки нет — словами, без
+      // строк и без нулей, а прайс не запрашивается вовсе (иначе тест без
+      // Firebase увидел бы «не загрузился»).
+      expect(find.textContaining('прайс скрыт правами'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      // Деньги скрыты правами — карточки нет вовсе. Новый ключ — новый
+      // ProviderScope: подмену провайдера на месте Riverpod не перечитывает.
+      await tester.pumpWidget(
+        KeyedSubtree(
+          key: UniqueKey(),
+          child: _app(
+            _data(const DashboardMoneyResult(denied: kDashboardMoneyDenied)),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Выручка по направлениям'), findsNothing);
+    });
   }
 }

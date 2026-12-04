@@ -11,7 +11,6 @@ import '../../../core/utils/server_ack.dart';
 import '../data/payments_repository.dart';
 import '../domain/fiscal.dart';
 import '../domain/payment.dart';
-import '../domain/receipt.dart';
 import 'receipt_print.dart';
 import 'receipt_settings_dialog.dart';
 
@@ -115,13 +114,7 @@ class _PaymentReceiptDialogState extends ConsumerState<_PaymentReceiptDialog> {
     if (widget.afterPayment && _printed == null) {
       // Первый чек сразу после оплаты: платёж только что подтверждён
       // сервером, возвратов по нему ещё нет — печатаем то, что на руках.
-      final kkmOn = receiptKkmOn(c);
-      final cashier = await receiptStaffName(c, p.createdBy);
-      r = await printReceiptDoc(
-        c,
-        receiptOfPayment(p, kkmOn: kkmOn, cashier: cashier),
-        settings: settings,
-      );
+      r = await printJustPaidReceipt(c, p, settings: settings);
     } else {
       // Повтор или окно из реестра ККМ (платёж загружен раньше): по платежу
       // могли оформить возврат на другом месте — перечитываем с сервера,

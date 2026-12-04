@@ -174,6 +174,8 @@ class ServiceKpiSources {
     this.serviceNames = const <String, String>{},
     this.servicePrices = const <String, num?>{},
     this.serviceActive = const <String, bool>{},
+    this.serviceReferrals = const <String, String?>{},
+    this.servicePriceFixed = const <String, bool>{},
   });
 
   /// Ничего не загружали.
@@ -205,6 +207,18 @@ class ServiceKpiSources {
 
   /// Прайс: id услуги → в продаже ли (`active`, нет поля — да).
   final Map<String, bool> serviceActive;
+
+  /// Прайс: id услуги → ключ её направления (`services.referral`) СЕЙЧАС;
+  /// значение `null` — направление не назначено; нет ключа — услуги нет
+  /// среди прочитанных. Читает разрез «Доходы → По направлениям» — из тех
+  /// же документов прайса, без второго чтения.
+  final Map<String, String?> serviceReferrals;
+
+  /// Прайс: id услуги → фиксированная ли цена СЕЙЧАС (`price_fixed`, нет
+  /// поля — да; `readServicePriceFixed`). Нет ключа — услуги нет среди
+  /// прочитанных. Читает отчёт 16: у нефиксированной цены сумма, введённая
+  /// при регистрации, — не отклонение от прайса.
+  final Map<String, bool> servicePriceFixed;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

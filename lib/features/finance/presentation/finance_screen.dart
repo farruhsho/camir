@@ -27,6 +27,18 @@ class _FinanceTab {
   final bool periodBar;
 }
 
+/// Адрес «Финансов» с открытым отчётом [reportId] (и разрезом [view]):
+/// `/finance?report=income&view=direction`.
+///
+/// ЗАЧЕМ. «Подробнее» на дашборде раньше вело на «Обзор», и отчёт с
+/// нужным разрезом приходилось искать руками — «Доходы», затем «Разрез»,
+/// затем «По направлениям». Параметры адреса, а не общее состояние: адрес
+/// ничего не помнит после выхода и не требует сброса при смене клиники.
+String financeReportLocation(String reportId, {String? view}) => Uri(
+  path: '/finance',
+  queryParameters: <String, String>{'report': reportId, 'view': ?view},
+).toString();
+
 /// Раздел «Финансы и аналитика» (`/finance`, модуль `finance`).
 ///
 /// Вкладки по правам: «Обзор», «Смены», «Отчёты» — `finance.view`; «ККМ» —
@@ -34,8 +46,16 @@ class _FinanceTab {
 /// ([kkmEnabledProvider]): клиника без кассового аппарата вкладки не видит.
 /// Период — общий для вкладок ([financePeriodProvider]); вкладки берут его
 /// сами.
+///
+/// [openReport] — открыть сразу вкладку «Отчёты» с этим отчётом
+/// ([financeReportLocation]); [reportView] — его разрез. Отчёт, которого
+/// нет в списке (нет права, выключен модуль, неизвестный id), не
+/// открывается — показывается список с причинами, как обычно.
 class FinanceScreen extends ConsumerWidget {
-  const FinanceScreen({super.key});
+  const FinanceScreen({super.key, this.openReport, this.reportView});
+
+  final String? openReport;
+  final String? reportView;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -90,19 +110,31 @@ class FinanceScreen extends ConsumerWidget {
           periodBar: false,
         ),
       if (canView)
-        const _FinanceTab(
+        _FinanceTab(
           'Отчёты',
           Icons.table_chart_outlined,
-          FinanceReportsTab(),
+          FinanceReportsTab(
+            initialReport: openReport,
+            initialFilters: <String, String?>{
+              if (reportView != null) 'view': reportView,
+            },
+          ),
         ),
     ];
+    final reportsIndex = tabs.indexWhere((t) => t.label == 'Отчёты');
     final narrow = MediaQuery.sizeOf(context).width < kFinanceTabsNarrow;
 
     return DefaultTabController(
       // Набор вкладок зависит от прав: другой набор — другой контроллер,
       // иначе индекс выбранной вкладки указал бы не туда.
-      key: ValueKey<String>(tabs.map((t) => t.label).join('|')),
+      // Отчёт из адреса — в ключе: переход с дашборда на уже открытые
+      // «Финансы» иначе сохранил бы прежнюю вкладку.
+      key: ValueKey<String>(
+        '${tabs.map((t) => t.label).join('|')}#${openReport ?? ''}'
+        '#${reportView ?? ''}',
+      ),
       length: tabs.length,
+      initialIndex: openReport != null && reportsIndex >= 0 ? reportsIndex : 0,
       child: Scaffold(
         backgroundColor: context.fc.canvas,
         appBar: AppBar(

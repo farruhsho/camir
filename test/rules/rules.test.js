@@ -9057,6 +9057,35 @@ describe('Волна 8: направления, цена услуги, опла�
     });
   });
 
+  // «Оплата без подтверждений» (reception_auto_pay): правилами не читается и
+  // в clinicFieldsOk не проверяется — это решение о том, КАК Регистратура
+  // показывает оплату (без окна «Чек», смена открывается сама), а не о
+  // праве провести деньги: деньги и смена идут через те же правила, что и
+  // вручную, а клиент читает только явное true (мусор = выключено). Граница
+  // — кто пишет: только владелец платформы. Правила для поля не менялись;
+  // тест — сторож того, что так и осталось.
+  describe('Оплата без подтверждений — настройка владельца платформы', () => {
+    const setAuto = (uid, clinic, on) => updateDoc(doc(ctx(uid), 'clinics', clinic), {
+      reception_auto_pay: on, updated_by: uid, updated_at: serverTimestamp(),
+    });
+
+    it('владелец платформы включает и выключает — и своей, и чужой клинике', async () => {
+      await assertSucceeds(setAuto('r8_platform', R8A, true));
+      await assertSucceeds(setAuto('r8_platform', R8A, false));
+      await assertSucceeds(setAuto('r8_platform', R8B, true));
+      await assertSucceeds(setAuto('r8_platform', R8B, false));
+    });
+
+    it('супер-админ клиники, Ресепшен и Кассир сами себе не включают', async () => {
+      await assertFails(setAuto('r8_super', R8A, true));
+      await assertFails(setAuto('r8_superB', R8B, true));
+      await assertFails(setAuto('r8_reception', R8A, true));
+      await assertFails(setAuto('r8_cashier', R8A, true));
+      // И выключить за владельца — тоже нет.
+      await assertFails(setAuto('r8_super', R8A, false));
+    });
+  });
+
   describe('Приём: снимок названия направления', () => {
     it('приём с referral и referral_name записывается', async () => {
       await assertSucceeds(setDoc(doc(ctx('r8_registrar'), 'visits', 'r8-v1'), {

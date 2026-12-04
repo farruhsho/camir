@@ -7,7 +7,8 @@ import '../../../core/constants/period_scan.dart';
 import '../../../core/utils/error_reporter.dart';
 import '../../auth/application/auth_controller.dart';
 import '../../inventory/domain/stock_batch.dart';
-import '../../payments/domain/service_item.dart' show readServicePrice;
+import '../../payments/domain/service_item.dart'
+    show readServicePrice, readServicePriceFixed;
 import '../../service_costing/domain/service_material.dart';
 import '../domain/service_contribution.dart';
 
@@ -235,7 +236,22 @@ Future<ServiceKpiSources> loadServiceKpiSources(
     serviceActive: <String, bool>{
       for (final d in serviceDocs) d.id: d.data['active'] != false,
     },
+    serviceReferrals: <String, String?>{
+      for (final d in serviceDocs) d.id: _referralOf(d.data['referral']),
+    },
+    servicePriceFixed: <String, bool>{
+      for (final d in serviceDocs)
+        d.id: readServicePriceFixed(d.data['price_fixed']),
+    },
   );
+}
+
+/// Ключ направления услуги: непустая строка или `null` («без
+/// направления»). Не строка — тоже `null`: правила пишут сюда только
+/// строку, а число из ручной правки в консоли ключом направления не станет.
+String? _referralOf(Object? raw) {
+  final s = raw is String ? raw.trim() : '';
+  return s.isEmpty ? null : s;
 }
 
 ServiceMaterial _material(KpiDoc d) => ServiceMaterial(

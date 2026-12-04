@@ -18,6 +18,7 @@ import '../domain/finance_ledger.dart'
 import 'report_definitions.dart'
     show kFlowPartialMark, kReceivablePatientKey, kShiftRecomputeUnknownMark;
 import 'report_engine.dart';
+import 'report_income_direction.dart';
 import 'report_visuals.dart';
 
 /// Наглядная часть денежных отчётов (PLAN.md §5, отчёты 1–8).
@@ -49,11 +50,21 @@ const Set<String> _payInv = <String>{kSecPayments, kSecInvoices};
 const Set<String> _payRef = <String>{kSecPayments, kSecRefunds};
 
 /// Отчёт «Доходы»: по дням/неделям/месяцам — столбцы по календарю
-/// («Поступило | Начислено»), по услугам — рейтинг с группами ABC.
+/// («Поступило | Начислено»), по услугам и по направлениям — рейтинг с
+/// группами ABC.
 ReportVisual? incomeVisual(ReportVisualInput input) {
   if (input.data.isUnavailable) return null;
   final view = input.filters['view'] ?? 'day';
-  if (view == 'service') return _incomeServices(input);
+  if (view == 'service') return _incomeRanked(input, _kServiceRanking);
+  if (view == kIncomeViewDirection) {
+    // Без прайса разбивки нет (строк нет вовсе): причина — словами в
+    // таблице и предупреждениях, а пустой график с плитками «—» сказал бы
+    // меньше.
+    if (directionsUnavailableReason(input.ctx.directions) != null) {
+      return null;
+    }
+    return _incomeRanked(input, _kDirectionRanking);
+  }
   final unit = switch (view) {
     'week' => ReportTimeUnit.week,
     'month' => ReportTimeUnit.month,
@@ -420,18 +431,120 @@ ReportRow? _rowById(ReportVisualInput input, String id) {
   return null;
 }
 
-ReportVisual _incomeServices(ReportVisualInput input) {
+/// Слова и признаки рейтинга «Доходов» — общего у разрезов «По услугам» и
+/// «По направлениям»: числа, доли, группы ABC и остатки считаются одним
+/// кодом, различаются только подписи и то, какие строки — остатки.
+class _RankedCopy {
+  const _RankedCopy({
+    required this.chartId,
+    required this.isResidual,
+    required this.residualNote,
+    required this.refundsNote,
+    required this.hero,
+    required this.amountTitle,
+    required this.qtyTitle,
+    required this.unit,
+    required this.searchEmpty,
+    required this.periodEmpty,
+    required this.failedTitle,
+    required this.searchNote,
+    required this.footer,
+  });
+
+  final String chartId;
+
+  /// Строка — остаток под рейтингом (без полосы и без класса ABC).
+  final bool Function(String rowId) isResidual;
+
+  /// Пояснение остатка, входящего в начисленное, по id строки.
+  final String Function(String rowId) residualNote;
+
+  /// Пояснение строки «Возвраты без разбивки».
+  final String refundsNote;
+
+  /// Главная цифра и заголовки вариантов карточки.
+  final String hero;
+  final String amountTitle;
+  final String qtyTitle;
+
+  /// «услуг» / «направлений» — в разделителях ABC и подписи главной цифры.
+  final String unit;
+  final String searchEmpty;
+  final String periodEmpty;
+  final String failedTitle;
+
+  /// «услуги» / «направления» — в пометке поиска.
+  final String searchNote;
+  final String footer;
+}
+
+const _RankedCopy _kServiceRanking = _RankedCopy(
+  chartId: 'income-services',
+  isResidual: _serviceResidual,
+  residualNote: _serviceResidualNote,
+  refundsNote: 'не разложены по услугам, в начисленное не входят',
+  hero: 'Начислено по услугам',
+  amountTitle: 'Начислено по услугам',
+  qtyTitle: 'Оказано услуг',
+  unit: 'услуг',
+  searchEmpty: 'По запросу услуг нет',
+  periodEmpty: 'За период начислений по услугам нет',
+  failedTitle: 'Начислено по услугам не посчитано',
+  searchNote: 'услуги',
+  footer:
+      'Группа ABC — вклад услуги нарастающим итогом среди услуг '
+      'прайса: A — первые 80 %, B — следующие 15 %, C — '
+      'остальное; «не разложено» в группы не входит. Доли — от '
+      'всего начисленного.',
+);
+
+bool _serviceResidual(String id) =>
+    id == kUnlinkedKey || id == kUnallocatedRefundKey;
+
+String _serviceResidualNote(String id) => 'строки без услуги из прайса';
+
+const _RankedCopy _kDirectionRanking = _RankedCopy(
+  chartId: 'income-directions',
+  isResidual: _directionResidual,
+  residualNote: _directionResidualNote,
+  refundsNote: 'не отнесены к направлению, в начисленное не входят',
+  hero: 'Начислено по направлениям',
+  amountTitle: 'Начислено по направлениям',
+  qtyTitle: 'Оказано услуг по направлениям',
+  unit: 'направлений',
+  searchEmpty: 'По запросу направлений нет',
+  periodEmpty: 'За период начислений по направлениям нет',
+  failedTitle: 'Начислено по направлениям не посчитано',
+  searchNote: 'направления',
+  footer:
+      'Группа ABC — вклад направления нарастающим итогом среди '
+      'направлений: A — первые 80 %, B — следующие 15 %, C — остальное; '
+      'строки без направления в группы не входят. Доли — от всего '
+      'начисленного.',
+);
+
+bool _directionResidual(String id) => !isDirectionKey(id);
+
+/// Что за остаток — словами под рейтингом: «Без направления» не прячется в
+/// «прочих», а говорит, где это исправить.
+String _directionResidualNote(String id) => switch (id) {
+  kDirNoneKey => 'услугам прайса не назначено направление',
+  kDirCustomKey => 'строки со своей ценой, не из прайса',
+  kDirMissingKey => 'услуги нет в прайсе — направление неизвестно',
+  _ => 'сумма чека не равна сумме строк',
+};
+
+ReportVisual _incomeRanked(ReportVisualInput input, _RankedCopy copy) {
   final t = input.table;
   final c = input.completeness;
   final found = input.searching ? 'по найденным строкам' : null;
-  bool residual(ReportRow r) =>
-      r.id == kUnlinkedKey || r.id == kUnallocatedRefundKey;
-  final services = input.liveRows.where((r) => !residual(r)).toList();
+  bool residual(ReportRow r) => copy.isResidual(r.id);
+  final ranked = input.liveRows.where((r) => !residual(r)).toList();
   final rest = input.liveRows.where(residual).toList();
 
   List<RankedEntry> entries(String col) {
     final list = <RankedEntry>[
-      for (final r in services)
+      for (final r in ranked)
         RankedEntry(
           label: cellText(r, 'name'),
           value: cellNum(r, col),
@@ -463,7 +576,7 @@ ReportVisual _incomeServices(ReportVisualInput input) {
       ? RankedResidualSpec(
           label: cellText(r, 'name'),
           value: cellNum(r, 'refunds'),
-          note: 'не разложены по услугам, в начисленное не входят',
+          note: copy.refundsNote,
           inTotal: false,
           negative: true,
           rowId: r.id,
@@ -471,7 +584,7 @@ ReportVisual _incomeServices(ReportVisualInput input) {
       : RankedResidualSpec(
           label: cellText(r, 'name'),
           value: cellNum(r, col),
-          note: 'строки без услуги из прайса',
+          note: copy.residualNote(r.id),
           rowId: r.id,
         );
   final rawResidual = <RankedResidualSpec>[
@@ -499,7 +612,7 @@ ReportVisual _incomeServices(ReportVisualInput input) {
   // Группы ABC — из колонки отчёта, а не пересчётом: разделитель перед
   // первой строкой каждой группы.
   final abcOf = <String, ReportText>{
-    for (final r in services)
+    for (final r in ranked)
       if (r['abc'] is ReportText) r.id: r['abc']! as ReportText,
   };
   final dividers = <(int, String)>[];
@@ -521,7 +634,8 @@ ReportVisual _incomeServices(ReportVisualInput input) {
     if (cls.key == 'A') aShare = pct;
     dividers.add((
       i,
-      '${cls.key} — услуг: $n${pct == null ? '' : ' · $pct начисленного'}',
+      '${cls.key} — ${copy.unit}: $n'
+          '${pct == null ? '' : ' · $pct начисленного'}',
     ));
   }
 
@@ -529,16 +643,14 @@ ReportVisual _incomeServices(ReportVisualInput input) {
     if (items.isEmpty && rest.isEmpty) {
       return ReportChartProblem(
         kind: ReportProblemKind.empty,
-        title: input.searching
-            ? 'По запросу услуг нет'
-            : 'За период начислений по услугам нет',
+        title: input.searching ? copy.searchEmpty : copy.periodEmpty,
       );
     }
     if (items.isNotEmpty && items.every((e) => e.value == null)) {
       final failed = _payInv.where(c.isFailed).toList();
       return ReportChartProblem(
         kind: ReportProblemKind.failed,
-        title: 'Начислено по услугам не посчитано',
+        title: copy.failedTitle,
         message:
             '${failed.isEmpty ? 'Данные' : sectionNames(failed)} не '
             'загрузились — это НЕ ноль.',
@@ -571,18 +683,18 @@ ReportVisual _incomeServices(ReportVisualInput input) {
     ),
     if (input.searching)
       ReportChartNote(
-        'Поиск «${t.view.query.trim()}»: в рейтинге только найденные услуги '
-        '(${t.rowCount} из ${t.sourceCount}).',
+        'Поиск «${t.view.query.trim()}»: в рейтинге только найденные '
+        '${copy.searchNote} (${t.rowCount} из ${t.sourceCount}).',
         kind: ReportNoteKind.info,
       ),
   ];
 
   final chart = ReportChart(
-    id: 'income-services',
+    id: copy.chartId,
     variants: <ReportChartVariant>[
       ReportChartVariant(
         label: 'По сумме',
-        title: 'Начислено по услугам',
+        title: copy.amountTitle,
         subtitle: sharesPartial
             ? 'сом · нажмите строку — операции'
             : 'сом · доля от начисленного · нажмите строку — операции',
@@ -599,16 +711,11 @@ ReportVisual _incomeServices(ReportVisualInput input) {
         problem: problemOf(byAccrued),
         notes: notes,
         // Неполные данные — групп ABC и долей нет: пояснение не нужно.
-        footer: sharesPartial
-            ? null
-            : 'Группа ABC — вклад услуги нарастающим итогом среди услуг '
-                  'прайса: A — первые 80 %, B — следующие 15 %, C — '
-                  'остальное; «не разложено» в группы не входит. Доли — от '
-                  'всего начисленного.',
+        footer: sharesPartial ? null : copy.footer,
       ),
       ReportChartVariant(
         label: 'По количеству',
-        title: 'Оказано услуг',
+        title: copy.qtyTitle,
         subtitle: sharesPartial ? 'штук' : 'штук · доля от всех услуг',
         spec: RankedSpec(
           seriesKey: 'qty',
@@ -633,14 +740,14 @@ ReportVisual _incomeServices(ReportVisualInput input) {
   final avg = _averageCheck(input);
   return ReportVisual(
     hero: ReportFigureSpec(
-      label: 'Начислено по услугам',
+      label: copy.hero,
       period: reportPeriodShort(input.ctx.range),
       value: totalValue(t, 'accrued', c, _payInv),
       partial: totalPartial(t, 'accrued', c, _payInv),
       sub:
           found ??
           (abcA > 0 && !input.searching
-              ? 'услуг группы A: $abcA'
+              ? '${copy.unit} группы A: $abcA'
                     '${aShare == null ? '' : ' — дают $aShare начисленного'}'
               : null),
       delta: _deltaOf(input, 'accrued', _payInv),
