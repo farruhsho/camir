@@ -3,6 +3,9 @@ import 'package:cadmir/core/widgets/koz_widgets.dart';
 import 'package:cadmir/features/auth/domain/auth_user.dart';
 import 'package:cadmir/features/clinics/domain/clinic.dart';
 import 'package:cadmir/features/finance/domain/cash_register.dart';
+import 'package:cadmir/features/patients/data/patients_repository.dart';
+import 'package:cadmir/features/patients/domain/patient.dart';
+import 'package:cadmir/features/patients/domain/patient_duplicates.dart';
 import 'package:cadmir/features/payments/application/cash_providers.dart';
 import 'package:cadmir/features/payments/data/cash_register_repository.dart';
 import 'package:cadmir/features/payments/data/payments_repository.dart';
@@ -90,6 +93,60 @@ final kOldShift = CashShift(
   status: kShiftOpen,
   registerId: '${kClinicId}__main',
 );
+
+/// Картотека без Firestore: проверка дублей чистая; [onCheck] и
+/// [onCreate] отмечают порядок шагов записи нового пациента.
+class _OrderedPatients implements PatientsRepository {
+  _OrderedPatients(this.steps);
+
+  final List<String> steps;
+
+  @override
+  Future<DuplicateCheck> checkDuplicates(PatientDraft draft) async {
+    steps.add('duplicates');
+    return const DuplicateCheck(
+      matches: <DuplicateMatch>[],
+      gaps: <DuplicateGap>{},
+      unindexed: 0,
+    );
+  }
+
+  @override
+  Future<Patient> create({
+    required String lastName,
+    required String firstName,
+    String? middleName,
+    String? sex,
+    String? address,
+    String? pin,
+    String? email,
+    String? bloodGroup,
+    String? rhFactor,
+    String? allergies,
+    String? icdCode,
+    required int birthYear,
+    DateTime? birthDate,
+    String? phone,
+    String? disease,
+    String? referral,
+    String? consultation,
+    bool? messagingConsent,
+    String? duplicateNote,
+  }) async {
+    steps.add('patient');
+    return Patient(
+      id: 'pat-new',
+      mrn: '000900',
+      lastName: lastName,
+      firstName: firstName,
+      birthYear: birthYear,
+      birthDate: birthDate,
+    );
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
 
 void main() {
   group('чьё: только клиника СЕССИИ, только с «при регистрации»', () {
@@ -224,6 +281,21 @@ void main() {
       );
       expect(a.kind, AutoShiftKind.olderShiftsUnknown);
       expect(a.blocked, isTrue);
+    });
+
+    test('старые смены ещё читаются — «проверяю», а не «не удалось '
+        'проверить»', () {
+      final a = receptionAutoShift(
+        cash: closedCash(),
+        olderShifts: null,
+        canOpenShift: true,
+        olderShiftsLoading: true,
+      );
+      expect(a.kind, AutoShiftKind.olderShiftsLoading);
+      expect(a.text, contains('проверяю'));
+      expect(a.text, isNot(contains('не удалось')));
+      // Смена при этом сама ещё не открывается: «их нет» не утверждаем.
+      expect(a.willOpen, isFalse);
     });
 
     test('без связи и без права — не открывать', () {
@@ -443,6 +515,67 @@ void main() {
       expect(payments.calls.single['override_reason'], isNull);
       expect(find.byType(AlertDialog), findsNothing);
       expect(find.text('Оплачено: 800 сом · талон № 7'), findsOneWidget);
+    });
+
+    testWidgets('НОВЫЙ пациент при закрытой смене: дубли → смена → карта → '
+        'приём → оплата (без смены правила не примут приём, а карта без '
+        'приёма осталась бы висеть)', (tester) async {
+      wide(tester);
+      final steps = <String>[];
+      final visits = FakeVisits();
+      final payments = FakePayments();
+      final registers = FakeRegisters(
+        onOpen: () {
+          steps.add('shift');
+          expect(visits.created, isEmpty);
+          expect(payments.calls, isEmpty);
+        },
+      );
+      await tester.pumpWidget(
+        receptionApp(
+          user: kRegistrarWithPay,
+          clinic: testClinic(
+            receptionPayment: kReceptionPayAtRegistration,
+            receptionAutoPay: true,
+          ),
+          visits: visits,
+          payments: payments,
+          cash: closedCash(lastCounted: 12000),
+          prefill: null,
+          extraOverrides: <Override>[
+            cashRegisterRepositoryProvider.overrideWithValue(registers),
+            staleOpenShiftsProvider.overrideWith(
+              (ref) => Stream<List<CashShift>>.value(const <CashShift>[]),
+            ),
+            patientsRepositoryProvider.overrideWithValue(
+              _OrderedPatients(steps),
+            ),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.widgetWithText(TextFormField, 'Фамилия'),
+        'Асанова',
+      );
+      await tester.enterText(
+        find.widgetWithText(TextFormField, 'Имя'),
+        'Айгуль',
+      );
+      await tester.enterText(
+        find.widgetWithText(TextField, 'Дата рождения'),
+        '15.03.1980',
+      );
+      await tester.pumpAndSettle();
+      await fill(tester);
+      await press(tester);
+
+      expect(steps, <String>['duplicates', 'shift', 'patient']);
+      expect(registers.openings, <num>[12000]);
+      expect(visits.created, hasLength(1));
+      expect(visits.created.single['patient_id'], 'pat-new');
+      expect(payments.calls, hasLength(1));
+      expect(find.byType(AlertDialog), findsNothing);
     });
 
     testWidgets('держатель исключения при закрытой кассе — открывается '

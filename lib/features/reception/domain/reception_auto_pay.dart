@@ -67,8 +67,13 @@ enum AutoShiftKind {
   olderShiftOpen,
 
   /// Смена закрыта, а прочитать незакрытые смены прошлых дней не удалось
-  /// (грузятся, ошибка): «их нет» не утверждаем.
+  /// (ошибка): «их нет» не утверждаем.
   olderShiftsUnknown,
+
+  /// Смена закрыта, незакрытые смены прошлых дней ещё читаются. Это не
+  /// сбой: прежде на эти доли секунды форма показывала янтарное «не удалось
+  /// проверить…», хотя проверка просто шла.
+  olderShiftsLoading,
 
   /// Смена закрыта по данным этого устройства — связи с сервером нет, а
   /// открытие смены требует сервера.
@@ -118,6 +123,8 @@ class ReceptionAutoShift {
     AutoShiftKind.olderShiftsUnknown =>
       '$kAutoShiftNotOpening не удалось проверить, закрыты ли смены прошлых '
           'дней. Откройте смену в Кассе.',
+    AutoShiftKind.olderShiftsLoading =>
+      'Оплата без подтверждений: проверяю, закрыты ли смены прошлых дней…',
     AutoShiftKind.offline =>
       '$kAutoShiftNotOpening нет связи с сервером, а открыть смену можно '
           'только с ним.',
@@ -153,6 +160,7 @@ ReceptionAutoShift receptionAutoShift({
   required CashAvailability cash,
   required List<CashShift>? olderShifts,
   required bool canOpenShift,
+  bool olderShiftsLoading = false,
 }) {
   final closed =
       cash.status == CashStatus.closed ||
@@ -168,7 +176,11 @@ ReceptionAutoShift receptionAutoShift({
     return const ReceptionAutoShift._(AutoShiftKind.lastCountedUnknown);
   }
   if (olderShifts == null) {
-    return const ReceptionAutoShift._(AutoShiftKind.olderShiftsUnknown);
+    return ReceptionAutoShift._(
+      olderShiftsLoading
+          ? AutoShiftKind.olderShiftsLoading
+          : AutoShiftKind.olderShiftsUnknown,
+    );
   }
   if (olderShifts.isNotEmpty) {
     final days = <String>{for (final s in olderShifts) s.day}.toList()..sort();

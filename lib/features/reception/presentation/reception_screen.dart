@@ -474,6 +474,7 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
       cash: cash,
       // Ошибка или ещё не прочитано — «неизвестно», а не «смен нет».
       olderShifts: older.hasError || !older.hasValue ? null : older.value,
+      olderShiftsLoading: !older.hasError && !older.hasValue,
       // Смену открывает `payments.create` (правило cash_shifts), но сама
       // она открывается только ради оплаты при регистрации — значит, у
       // того, кто эту оплату проводит.
@@ -3344,14 +3345,24 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
   /// почему не откроется ([ReceptionAutoShift.text]).
   Widget _autoShiftNote(ReceptionAutoShift auto) {
     final opens = auto.willOpen;
+    // Проверка ещё идёт — серым, не янтарным: это не сбой.
+    final checking = auto.kind == AutoShiftKind.olderShiftsLoading;
     return Text(
       auto.text ?? '',
-      key: Key(opens ? 'reception-auto-shift' : 'reception-auto-shift-blocked'),
+      key: Key(
+        opens
+            ? 'reception-auto-shift'
+            : (checking
+                  ? 'reception-auto-shift-checking'
+                  : 'reception-auto-shift-blocked'),
+      ),
       style: TextStyle(
         fontSize: 12.5,
         height: 1.35,
         fontWeight: FontWeight.w600,
-        color: opens ? AppColors.tealDark : AppColors.amber,
+        color: opens
+            ? AppColors.tealDark
+            : (checking ? AppColors.sub : AppColors.amber),
       ),
     );
   }
