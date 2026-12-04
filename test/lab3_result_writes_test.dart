@@ -656,8 +656,9 @@ void main() {
         'updated_by': 'u-tech',
         'updated_at': _t,
       });
-      // Уже «в работе» — назначение не трогается (шаг на месте правила
-      // маршрута отклонили бы).
+      // Уже «в работе» — ПРАВКА черновика назначение не трогает (шаг на
+      // месте правила маршрута отклонили бы). Новый результат с фазы 4
+      // переставляет замок result_id всегда — lab4_revision_test.dart.
       final y = p('in_progress', done: false);
       expect(y.withResult, isNull);
       expect(y.before, isNull);
@@ -679,11 +680,23 @@ void main() {
       expect(x.withResult!['status'], 'resulted');
     });
 
-    test('исправление: назначение уже закрыто — не трогается', () {
+    test('правка при закрытом назначении — не трогается; новый результат '
+        '(фаза 4, Q2) — переставляет только замок', () {
       final x = p('resulted', done: true);
       expect(x.refusal, isNull);
       expect(x.before, isNull);
       expect(x.withResult, isNull);
+      final y = planOrderStep(
+        orderStatus: 'resulted',
+        done: true,
+        resultId: 'r2',
+        clinicId: 'ibs',
+        uid: 'u-tech',
+        serverTime: _t,
+        create: true,
+      );
+      expect(y.withResult?['status'], 'resulted');
+      expect(y.withResult?['result_id'], 'r2');
     });
 
     test('материал не взят / отменено / неизвестно — отказ словами', () {
@@ -707,12 +720,18 @@ void main() {
       }
     });
 
-    test('проверенный/утверждённый — отказ: исправление гашением', () {
+    test('проверенный/утверждённый — отказ: утверждённый исправляется '
+        'новой редакцией (фаза 4), проверенный — после утверждения', () {
       final x = planLabEntry(
         orderStatus: 'resulted',
         forOrder: [_rec(kResultApproved)],
       );
-      expect(x.refusal, contains('погасить с причиной'));
+      expect(x.refusal, contains('Исправить (новая редакция)'));
+      final y = planLabEntry(
+        orderStatus: 'resulted',
+        forOrder: [_rec(kResultVerified)],
+      );
+      expect(y.refusal, contains('ждёт утверждения'));
     });
 
     test('прежний погашен — вносится новый, и это сказано', () {

@@ -38,6 +38,24 @@ const String kLabBlankDraftFooter =
 /// Пометка дубликата — крупно под заголовком и в колонтитуле.
 const String kLabBlankDuplicateMark = 'ДУБЛИКАТ';
 
+/// Пометка бланка, заменённого бланком исправленной редакции (фаза 4), —
+/// крупно под заголовком и в колонтитуле: бумага с прежним значением не
+/// должна выглядеть действующей.
+const String kLabBlankReplacedMark = 'ЗАМЕНЁН';
+
+/// Строка выдачи взамен (фаза 4): «Выдан взамен № 2026-000042».
+String labBlankReplacesLine(String number) => 'Выдан взамен № $number';
+
+/// Отклонение словами — для копии, где цвет и жирный шрифт теряются
+/// (Word-копия, фаза 4); `null` — отклонения нет.
+String? labFlagWords(String? flag) => switch (flag) {
+  null || kFlagNormal => null,
+  kFlagAbnormalOption => 'вне нормы',
+  // Флаг вне списка: на PDF он жирный (isAbnormalFlag), значит, и словами
+  // — отклонение, а не молчание.
+  _ => kFlagLabels[flag] ?? 'вне нормы',
+};
+
 /// Заголовок бланка над названием исследования.
 const String kLabBlankTitle = 'Результат лабораторного исследования';
 
@@ -95,6 +113,7 @@ class LabBlankRow {
     this.abnormal = false,
     this.critical = false,
     this.notMeasured = false,
+    this.flagWords,
   });
 
   final String name;
@@ -109,6 +128,10 @@ class LabBlankRow {
   final bool abnormal;
   final bool critical;
   final bool notMeasured;
+
+  /// Отклонение словами («выше нормы», «вне нормы»); `null` — нет. На PDF
+  /// его заменяют пометка и жирный шрифт с расшифровкой под таблицей.
+  final String? flagWords;
 }
 
 /// Раздел таблицы.
@@ -151,6 +174,8 @@ class LabBlankContent {
     required this.analysisTitle,
     required this.studyLine,
     this.duplicateLine,
+    this.replacesLine,
+    this.replacement,
     required this.patientRows,
     required this.studyRows,
     required this.sections,
@@ -182,6 +207,15 @@ class LabBlankContent {
 
   /// «Дубликат бланка № …, выданного …» — только у дубликата.
   final String? duplicateLine;
+
+  /// «Выдан взамен № …» — у выдачи взамен (фаза 4), и у её дубликата.
+  final String? replacesLine;
+
+  /// Бланк заменён бланком исправленной редакции (фаза 4) — только у
+  /// дубликата и Word-копии заменённого бланка.
+  final LabBlankReplacement? replacement;
+
+  bool get replaced => replacement != null;
 
   final List<(String, String)> patientRows;
   final List<(String, String)> studyRows;
@@ -222,6 +256,9 @@ class LabBlankContent {
     if (draft) kLabBlankDraftWatermark,
     if (duplicate) kLabBlankDuplicateMark,
     ?duplicateLine,
+    ?replacesLine,
+    if (replaced) kLabBlankReplacedMark,
+    ?replacement?.blankLine,
     for (final r in [...patientRows, ...studyRows]) ...[r.$1, r.$2],
     ...kLabBlankTableHeader,
     for (final s in sections) ...[
@@ -254,12 +291,17 @@ class LabBlankContent {
 /// 05.12» не сходился ни с реестром, ни со своим дубликатом «от 04.12».
 /// У первого бланка дата печати — та же дата выдачи (печатается сразу);
 /// у дубликата — [printedDateLabel] (сегодня).
+///
+/// «Выдан взамен № …» — из записи реестра (`replaces_number` сверяют
+/// правила), а не из снимка. [replaced] — бланк заменён исправленной
+/// редакцией (только у дубликата).
 LabBlankContent? labBlankContentFromIssue(
   LabIssueRecord issue, {
   required bool duplicate,
   required String printedDateLabel,
   String? logoPng,
   String? stampPng,
+  LabBlankReplacement? replaced,
 }) {
   final snapshot = issue.snapshot;
   final issuedAt = issue.issuedAt;
@@ -275,6 +317,8 @@ LabBlankContent? labBlankContentFromIssue(
     printedDateLabel: duplicate ? printedDateLabel : issued,
     logoPng: logoPng,
     stampPng: stampPng,
+    replacesNumber: issue.isReplacement ? issue.replacesNumber : null,
+    replaced: duplicate ? replaced : null,
   );
 }
 
@@ -285,7 +329,11 @@ LabBlankContent? labBlankContentFromIssue(
 ///   выдаче (у предварительного игнорируются: черновик номера не несёт,
 ///   даже если вызывающий его передал);
 /// * [printedDateLabel] — сегодня по Бишкеку;
-/// * [logoPng], [stampPng] — картинки клиники, взятые при печати.
+/// * [logoPng], [stampPng] — картинки клиники, взятые при печати;
+/// * [replacesNumber] — номер бланка, который заменяет эта выдача (фаза 4);
+/// * [replaced] — этот бланк заменён бланком исправленной редакции.
+///
+/// У предварительного бланка нет ни «взамен», ни «заменён»: он не выдаётся.
 LabBlankContent labBlankContent(
   Map<String, dynamic> snapshot, {
   required LabBlankMode mode,
@@ -294,6 +342,8 @@ LabBlankContent labBlankContent(
   required String printedDateLabel,
   String? logoPng,
   String? stampPng,
+  String? replacesNumber,
+  LabBlankReplacement? replaced,
 }) {
   final draft = mode == LabBlankMode.draft;
   final clinic = _map(snapshot['clinic']);
@@ -355,6 +405,7 @@ LabBlankContent labBlankContent(
           abnormal: isAbnormalFlag(flag),
           critical: isCriticalFlag(flag),
           notMeasured: notMeasured,
+          flagWords: labFlagWords(flag),
         ),
       );
     }
@@ -385,6 +436,8 @@ LabBlankContent labBlankContent(
   }
 
   final effectiveNumber = draft ? null : _s(number);
+  final replaces = draft ? null : _s(replacesNumber);
+  final replacement = draft ? null : replaced;
   final shortCode = _s(clinic['short_code']);
   final qrDate = issuedDateLabel ?? printedDateLabel;
   final safeName = fullName.replaceAll(RegExp(r'\s+'), '_');
@@ -401,6 +454,8 @@ LabBlankContent labBlankContent(
         ? 'Дубликат бланка № $effectiveNumber'
               '${issuedDateLabel == null ? '' : ', выданного $issuedDateLabel'}'
         : null,
+    replacesLine: replaces == null ? null : labBlankReplacesLine(replaces),
+    replacement: replacement,
     patientRows: <(String, String)>[
       ('Пациент:', fullName),
       ..._birthRows(patient),
@@ -456,6 +511,7 @@ LabBlankContent labBlankContent(
     ].join(' · '),
     fileName: <String>[
       if (draft) 'ПРЕДВАРИТЕЛЬНЫЙ',
+      if (replacement != null) 'ЗАМЕНЁН',
       if (mode == LabBlankMode.duplicate) 'ДУБЛИКАТ',
       'Бланк',
       ?effectiveNumber,
@@ -568,12 +624,14 @@ Future<Uint8List> buildLabBlankPdf(
                     ? kLabBlankDraftWatermark
                     : <String>[
                         if (c.number != null) 'Бланк № ${c.number}',
+                        ?c.replacesLine,
                         if (c.duplicate) 'Дубликат',
+                        if (c.replaced) 'Заменён',
                       ].join(' · '),
                 style: pw.TextStyle(
                   fontSize: 8,
-                  color: c.draft ? _red : _sub,
-                  fontWeight: c.draft ? pw.FontWeight.bold : null,
+                  color: c.draft || c.replaced ? _red : _sub,
+                  fontWeight: c.draft || c.replaced ? pw.FontWeight.bold : null,
                 ),
               ),
             ),
@@ -609,6 +667,23 @@ Future<Uint8List> buildLabBlankPdf(
           child: pw.Text(c.studyLine, style: const pw.TextStyle(fontSize: 11)),
         ),
         if (c.draft) _banner(kLabBlankDraftWatermark),
+        if (c.replacesLine != null)
+          pw.Center(
+            child: pw.Text(
+              c.replacesLine!,
+              style: pw.TextStyle(fontSize: 11, fontWeight: pw.FontWeight.bold),
+            ),
+          ),
+        if (c.replacement != null) ...[
+          _banner(kLabBlankReplacedMark),
+          pw.Center(
+            child: pw.Text(
+              c.replacement!.blankLine,
+              textAlign: pw.TextAlign.center,
+              style: const pw.TextStyle(fontSize: 9, color: _red),
+            ),
+          ),
+        ],
         if (c.duplicate) ...[
           _banner(kLabBlankDuplicateMark),
           if (c.duplicateLine != null)

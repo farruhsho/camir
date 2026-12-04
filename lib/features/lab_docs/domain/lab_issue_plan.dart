@@ -3,8 +3,8 @@
 ///
 /// ЗАЧЕМ ЧИСТАЯ. Что именно уходит пациенту с номером, — медицинское
 /// решение, и проверять его надо тестом, а не глазами: транзакцию без
-/// эмулятора не запустить. Транзакция (`issueLabDocumentNumber`) только
-/// читает документы и пишет то, что решено здесь.
+/// эмулятора не запустить. Транзакция (`LabDocumentsRepository.issue`)
+/// только читает документы и пишет то, что решено здесь.
 library;
 
 import '../../../core/pdf/document_number.dart' show LabIssuePlan;
@@ -13,6 +13,7 @@ import '../../analyses/domain/analysis_record.dart';
 import '../../analyses/domain/result_status.dart' show resultStatusLabel;
 import '../../lab_refs/domain/analysis_type_version.dart';
 import 'lab_blank_snapshot.dart';
+import 'lab_issue_writes.dart';
 
 /// Почему результат печатается только предварительным бланком (без номера,
 /// QR и подписей), словами; `null` — номерной бланк выдать можно.
@@ -76,6 +77,16 @@ LabIssuePlan planLabIssue({
       'Результат погашен — бланк по нему не выдаётся.',
     );
   }
+  // Заменён редакцией (фаза 4) — значение признано ошибочным тем, кто его
+  // исправил: новый номерной бланк по нему выдать значило бы вручить
+  // пациенту заведомо неверную цифру как действующую.
+  if (record.isSuperseded) {
+    return LabIssuePlan.refused(
+      'Результат исправлен редакцией ${record.replacedByRevisionNo} — '
+      'бланк по прежней редакции не выдаётся. Печатайте исправленную '
+      'редакцию.',
+    );
+  }
   final draft = labBlankDraftReason(record);
   if (draft != null) {
     return LabIssuePlan.refused(
@@ -118,5 +129,84 @@ LabIssuePlan planLabIssue({
           ? studyNumberOf(year, seq)
           : null,
     ),
+  );
+}
+
+/// Шаг транзакции выдачи фазы 4: решение [planLabIssue] плюс вид выдачи
+/// (первичная или взамен, [planLabIssueKind]) и редакция результата.
+class LabBlankIssueStep {
+  const LabBlankIssueStep.refused(String this.refusal)
+    : patientId = null,
+      snapshot = null,
+      issuedByName = null,
+      revision = 1,
+      replaces = null;
+
+  const LabBlankIssueStep.ready({
+    required String this.patientId,
+    required Map<String, dynamic> this.snapshot,
+    required String this.issuedByName,
+    required this.revision,
+    this.replaces,
+  }) : refusal = null;
+
+  final String? refusal;
+  final String? patientId;
+  final Map<String, dynamic>? snapshot;
+  final String? issuedByName;
+
+  /// Редакция результата (1 — первая).
+  final int revision;
+
+  /// Маркер прежней редакции, чей бланк заменяется; `null` — первичная.
+  final LabIssueMarker? replaces;
+}
+
+/// [planLabIssue] + вид выдачи по результату, прочитанному В транзакции.
+///
+/// [lookedUpFor] и [previous] — для какого выданного предшественника в
+/// транзакции читали маркер выдачи и что прочитали ([planLabIssueKind]).
+LabBlankIssueStep planLabBlankIssue({
+  required String analysisId,
+  required Map<String, dynamic>? analysis,
+  required Map<String, dynamic>? staff,
+  required String clinicId,
+  required AnalysisTypeVersion? version,
+  required LabBlankPatient? patient,
+  required PdfBrand brand,
+  String? shortCode,
+  required String? Function(int year, int seq) studyNumberOf,
+  required String? lookedUpFor,
+  required LabIssueMarker? previous,
+}) {
+  final base = planLabIssue(
+    analysisId: analysisId,
+    analysis: analysis,
+    staff: staff,
+    clinicId: clinicId,
+    version: version,
+    patient: patient,
+    brand: brand,
+    shortCode: shortCode,
+    studyNumberOf: studyNumberOf,
+  );
+  if (base.refusal != null) return LabBlankIssueStep.refused(base.refusal!);
+  // Документ уже разобран planLabIssue — здесь он разбирается так же.
+  final record = AnalysisRecord.fromJson(<String, dynamic>{
+    ...analysis!,
+    'id': analysisId,
+  });
+  final kind = planLabIssueKind(
+    ancestorId: record.issuedAncestorId,
+    lookedUpFor: lookedUpFor,
+    previous: previous,
+  );
+  if (kind.refusal != null) return LabBlankIssueStep.refused(kind.refusal!);
+  return LabBlankIssueStep.ready(
+    patientId: base.patientId!,
+    snapshot: base.snapshot!,
+    issuedByName: base.issuedByName!,
+    revision: record.revisionNo,
+    replaces: kind.replaces,
   );
 }

@@ -316,72 +316,10 @@ class LabIssuePlan {
   final String? issuedByName;
 }
 
-/// Итог транзакции выдачи: либо записи, либо отказ словами.
-///
-/// ЗНАЧЕНИЕМ, а не исключением из обработчика: на Flutter web исключение
-/// изнутри `runTransaction` приходит из JS-обёртки нетипизированным, и
-/// человек видел бы «проверьте соединение» вместо причины (тот же довод,
-/// что у `ApprovalTxOutcome`).
-class LabIssueOutcome {
-  const LabIssueOutcome.refused(String this.refusal) : writes = null;
-  const LabIssueOutcome.issued(LabIssueWrites this.writes) : refusal = null;
-
-  final String? refusal;
-  final LabIssueWrites? writes;
-}
-
-/// Выдаёт номер лабораторному бланку: ОДНОЙ транзакцией шаг счётчика
-/// `counters/<клиника>__docs-<год>` и запись о выдаче со снимком.
-///
-/// В транзакции читаются счётчик, результат анализа `analyses/<analysisId>`
-/// и свой профиль `staff/<uid>`; [plan] по ним решает, выдавать ли (статус
-/// «утверждено», не погашен, есть версия норм) и строит снимок. Транзакции
-/// нужен сервер: офлайн она отказывает сразу, и «выдано» значит «записано на
-/// сервере», а не «лежит в очереди кэша».
-///
-/// Ошибки связи и отказ правил — исключением (их показывают
-/// `friendlyError`); отказ по существу — [LabIssueOutcome.refused].
-Future<LabIssueOutcome> issueLabDocumentNumber(
-  FirebaseFirestore db, {
-  required String clinicId,
-  required int year,
-  required String uid,
-  required String analysisId,
-  required int layoutVersion,
-  required LabIssuePlan Function(
-    Map<String, dynamic>? analysis,
-    Map<String, dynamic>? staff,
-  )
-  plan,
-}) {
-  final counterRef = db
-      .collection('counters')
-      .doc(labDocsCounterId(clinicId, year));
-  final analysisRef = db.collection('analyses').doc(analysisId);
-  final staffRef = db.collection('staff').doc(uid);
-  return db.runTransaction<LabIssueOutcome>((tx) async {
-    final counter = await tx.get(counterRef);
-    final analysis = await tx.get(analysisRef);
-    final staff = await tx.get(staffRef);
-    final step = plan(
-      analysis.exists ? analysis.data() : null,
-      staff.exists ? staff.data() : null,
-    );
-    if (step.refusal != null) return LabIssueOutcome.refused(step.refusal!);
-    final w = buildLabIssueWrites(
-      clinicId: clinicId,
-      year: year,
-      counterSeq: (counter.data()?['seq'] as num?)?.toInt(),
-      analysisId: analysisId,
-      patientId: step.patientId!,
-      snapshot: step.snapshot!,
-      layoutVersion: layoutVersion,
-      issuedBy: uid,
-      issuedByName: step.issuedByName!,
-      serverTime: FieldValue.serverTimestamp(),
-    );
-    tx.set(counterRef, w.counterDoc, SetOptions(merge: true));
-    tx.set(db.collection('document_issues').doc(w.issueId), w.issueDoc);
-    return LabIssueOutcome.issued(w);
-  });
-}
+// Здесь была `issueLabDocumentNumber` (и её итог `LabIssueOutcome`) —
+// выдача фазы 3: шаг счётчика и запись о выдаче БЕЗ маркера результата.
+// С фазы 4 правила требуют маркер `lab_issue_markers/<результат>` тем же
+// пакетом (один бланк на результат), и такая выдача отклоняется целиком.
+// Удалена при интеграции фазы 4а, чтобы её не «вернули» в экран: выдача —
+// только `LabDocumentsRepository.issue` (сторож —
+// test/lab4_issue_writes_test.dart).

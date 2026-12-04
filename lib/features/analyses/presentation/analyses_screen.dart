@@ -39,6 +39,7 @@ import '../domain/analysis_result_view.dart';
 import '../../service_costing/domain/auto_writeoff.dart';
 import '../domain/analysis_value.dart';
 import '../domain/fibrosis_index.dart';
+import '../domain/lab_revision.dart';
 import '../domain/lab_values.dart';
 import '../domain/result_status.dart';
 import 'analyses_journal_pdf.dart';
@@ -618,6 +619,24 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
     // Возраст — НА ДАТУ АНАЛИЗА, а не на сегодня: FIB-4 линеен по возрасту, и
     // счёт «на сегодня» заставлял индекс архивной записи расти каждый год сам
     // по себе, меняя трактовку уже выданного результата.
+    // История редакций (фаза 4): у исправления и у заменённого — цепочка
+    // по результатам того же назначения (только фильтры равенства). Не
+    // прочиталась — сказано словами, а не «редакций нет».
+    RevisionChain? chain;
+    String? chainError;
+    final chainOrder = r.orderId;
+    if ((r.isRevision || r.isSuperseded) && chainOrder != null) {
+      try {
+        final forOrder = await ref
+            .read(analysesRepositoryProvider)
+            .listForOrder(chainOrder);
+        chain = revisionChain(r, forOrder);
+      } catch (e) {
+        chainError = friendlyError(e);
+      }
+      if (!mounted) return;
+    }
+
     final asOf = DateTime.tryParse(r.date) ?? DateTime.now();
     final age = approximateAge(birthYear: r.birthYear, now: asOf);
     final indexes = fibOn && !fibHeld
@@ -654,6 +673,15 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
     final writable = !ClinicScope.isForeign;
     final editable = writable && canEdit(r, user, labWorkflow: labOn);
     final voidable = writable && canVoid(r, user, labWorkflow: labOn);
+    // «Исправить (новая редакция)» — у утверждённого результата лаборатории,
+    // держателю ввода и назначений (контракт Q1). У «Цадмир» модуля нет —
+    // кнопки нет никогда.
+    final revisable = canStartRevision(
+      r,
+      user,
+      labWorkflow: labOn,
+      foreign: ClinicScope.isForeign,
+    );
     final shortCode = labOn ? ref.read(studyNoShortCodeProvider) : null;
     await showDetailSheet(
       context,
@@ -669,7 +697,23 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
             'Учёт',
             'Не участвует в расчётах и графиках динамики',
           ),
+        ] else if (r.isSuperseded) ...[
+          // Заменённый редакцией — так же первым: значение признано
+          // ошибочным тем, кто его исправил (фаза 4).
+          DetailRow.section('Заменён редакцией ${r.replacedByRevisionNo}'),
+          DetailRow(
+            'Замена',
+            supersededLine(r, meId: user?.id, meName: user?.fullName) ?? '',
+            strong: true,
+          ),
+          const DetailRow(
+            'Учёт',
+            'Не участвует в расчётах, графиках, выгрузке и печати. Выданный '
+                'по нему бланк остаётся в реестре как заменённый.',
+          ),
         ],
+        if (revisionLine(r) != null)
+          DetailRow('Редакция', revisionLine(r)!, strong: true),
         const DetailRow.section('Пациент'),
         DetailRow('ФИО', r.fullName, strong: true),
         DetailRow(
@@ -716,7 +760,7 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
             DetailRow('Комментарий лаборанта', r.labComment!),
           if (r.conclusion != null)
             DetailRow('Заключение', r.conclusion!, strong: true),
-          if (!r.isApproved && !r.voided)
+          if (!r.isApproved && !r.outOfUse)
             const DetailRow(
               'Бланк пациенту',
               'не выдаётся, пока результат не утверждён — печатается только '
@@ -798,6 +842,29 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
               !normsMissing)
             DetailRow('Оценка нормы', single.note!),
         ],
+        // История редакций одного исследования — от первой к действующей.
+        if (chain != null || chainError != null) ...[
+          const DetailRow.section('История редакций'),
+          if (chainError != null)
+            DetailRow(
+              'Не прочитана',
+              '$chainError — это не значит, что других редакций нет.',
+            )
+          else ...[
+            for (final c in chain!.items)
+              DetailRow(
+                c.id == r.id ? 'Эта запись' : 'Редакция ${c.revisionNo}',
+                revisionChainRow(c),
+                strong: c.id == r.id,
+              ),
+            if (chain.broken)
+              const DetailRow(
+                'Неполная',
+                'ссылка на редакцию ведёт к записи, которой нет среди '
+                    'прочитанных результатов назначения',
+              ),
+          ],
+        ],
       ],
       extra: [
         // У погашенной записи действий нет вовсе. Раньше «Печать» здесь
@@ -809,7 +876,7 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
         // «Погасить» видит только тот, кого пустят правила; у
         // проверенного и утверждённого правки нет — только гашение с
         // причиной (исправление).
-        if (!r.voided)
+        if (!r.outOfUse)
           Builder(
             builder: (sheetCtx) => Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -823,6 +890,18 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
                   },
                 ),
                 const SizedBox(height: 10),
+                if (revisable) ...[
+                  OutlinedButton.icon(
+                    key: const ValueKey('detail_revise'),
+                    icon: const Icon(Icons.edit_note, size: 18),
+                    label: const Text('Исправить (новая редакция)'),
+                    onPressed: () {
+                      Navigator.of(sheetCtx).pop();
+                      _startRevision(r);
+                    },
+                  ),
+                  const SizedBox(height: 10),
+                ],
                 if (!_isLinked(r) &&
                     writable &&
                     canLinkToCard(r, user, labWorkflow: labOn)) ...[
@@ -874,6 +953,20 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
                     ],
                   ),
               ],
+            ),
+          )
+        // Заменённый редакцией — ссылка на заменившую: исправление видно
+        // из старой записи, а не только из новой.
+        else if (r.isSuperseded && !r.voided)
+          Builder(
+            builder: (sheetCtx) => OutlinedButton.icon(
+              key: const ValueKey('detail_open_revision'),
+              icon: const Icon(Icons.arrow_forward, size: 18),
+              label: Text('Открыть редакцию ${r.replacedByRevisionNo}'),
+              onPressed: () {
+                Navigator.of(sheetCtx).pop();
+                _openById(r.supersededById!, type);
+              },
             ),
           )
         // Исправление в фазе 3: погашенный результат по назначению вносится
@@ -940,6 +1033,18 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
               'Запись погашена — бланк по ней не выдаётся. '
               'Если нужен бланк, внесите анализ заново.',
             ),
+            backgroundColor: errorColor,
+          ),
+        );
+        return;
+      }
+      // Заменённый редакцией (фаза 4) — так же: новый бланк по исправленному
+      // значению выдал бы ошибку пациенту второй раз. Выданный раньше бланк
+      // повторяется дубликатом из реестра (с пометкой «заменён»).
+      if (r.isSuperseded) {
+        messenger.showSnackBar(
+          SnackBar(
+            content: Text(supersededPrintText(r.replacedByRevisionNo)),
             backgroundColor: errorColor,
           ),
         );
@@ -1234,22 +1339,22 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
           // выполненная панель уходила в файл как «ожидается»); у одиночного
           // — значение и заключение. Пометка о гашении — ниже, со значением.
           final withFlag = journalResultCell(
-            r.copyWith(voided: false),
+            r.withoutRetirementMarks(),
             type,
             labWorkflow: labOn,
           );
+          // Пометка погашенного или заменённого редакцией (фаза 4) — та же,
+          // что в PDF-журнале.
+          final retired = journalRetiredMark(r);
           rows.add(<Object?>[
             _dmyFromIso(r.date),
             r.fullName,
             r.birthYear,
             r.analysisType,
             // Выгрузка уходит из системы и живёт своей жизнью, поэтому пометка
-            // едет вместе со значением: файл, где погашенный результат
-            // выглядит как действующий, опаснее отсутствия файла.
-            r.voided
-                ? '$withFlag — ПОГАШЕНО'
-                      '${r.voidReason != null ? ': ${r.voidReason}' : ''}'
-                : withFlag,
+            // едет вместе со значением: файл, где погашенный или исправленный
+            // результат выглядит как действующий, опаснее отсутствия файла.
+            retired != null ? '$withFlag — $retired' : withFlag,
           ]);
         }
         await exportRowsToXlsx(
@@ -1304,13 +1409,32 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
   /// опереться при назначении лечения. Он остаётся видимым и перечёркнутым, а
   /// из расчётов (FIB-4, динамика) выбывает.
   Future<void> _confirmVoid(AnalysisRecord r) async {
-    // Исправление утверждённого результата в фазе 3 — гашение с причиной и
-    // новая запись по тому же назначению (редакции — фаза 4). Сказать это
-    // до гашения: иначе заведующий искал бы «Изменить», которого у
-    // утверждённого нет.
-    final correction = r.statusTracked && r.orderId != null
-        ? ' Чтобы исправить результат, после гашения внесите его заново по '
-              'тому же назначению — номер исследования сохранится.'
+    // Исправление утверждённого результата с фазы 4 — новой редакцией:
+    // история исправления и выданный бланк («взамен») сохраняются. Гашение —
+    // для записи, заведённой по ошибке; после него результат вносится
+    // заново по тому же назначению. Сказать это до гашения.
+    final correction = r.isRevision
+        // Редакция: гашение не возвращает заменённый ею результат (он
+        // заморожен) — по исследованию не останется действующего. Сказать
+        // до гашения (интеграция фазы 4а).
+        ? ' Это редакция ${r.revisionNo}: погашение НЕ вернёт результат, '
+              'который она заменила, — он останется заменённым, и по '
+              'исследованию не будет действующего результата, пока его не '
+              'внесут заново по назначению. Если в редакции ошибка — '
+              'исправьте её значения («Изменить»), а не гасите.'
+        : r.statusTracked && r.orderId != null
+        ? (r.isApproved
+              // Ревью фазы 4а: бланк результата, внесённого заново после
+              // погашенного выданного, правила выпускают только «взамен»
+              // его — сказать это заранее.
+              ? ' Если нужно исправить значение — закройте это окно и нажмите '
+                    '«Исправить (новая редакция)»: исправление и выданный '
+                    'бланк останутся связанными. Гасят запись, заведённую по '
+                    'ошибке; после гашения результат вносится заново по тому '
+                    'же назначению, и если по этой записи бланк уже выдан, '
+                    'новый бланк выйдет «взамен» него.'
+              : ' Чтобы исправить результат, после гашения внесите его заново '
+                    'по тому же назначению — номер исследования сохранится.')
         : '';
     final reason = await askReason(
       context,
@@ -1373,6 +1497,36 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
       }
       final saved = await openLabResultEntry(context, ref, order: order);
       if (saved && mounted) _invalidateAfterMutation();
+    } catch (e) {
+      if (mounted) _snack(friendlyError(e), error: true);
+    }
+  }
+
+  /// «Исправить (новая редакция)» (фаза 4): причина, затем бланк ввода со
+  /// значениями исправляемого.
+  Future<void> _startRevision(AnalysisRecord r) async {
+    try {
+      final saved = await openLabResultRevision(context, ref, record: r);
+      if (saved && mounted) _invalidateAfterMutation();
+    } catch (e) {
+      if (mounted) _snack(friendlyError(e), error: true);
+    }
+  }
+
+  /// Открыть запись [id] (редакцию, заменившую показанную) — свежим чтением.
+  Future<void> _openById(String id, AnalysisType? type) async {
+    try {
+      final rec = await ref.read(analysesRepositoryProvider).byId(id);
+      if (!mounted) return;
+      if (rec == null) {
+        _snack(
+          'Редакция не найдена — возможно, у вас нет к ней доступа или список '
+          'устарел.',
+          error: true,
+        );
+        return;
+      }
+      await _openDetail(rec, type);
     } catch (e) {
       if (mounted) _snack(friendlyError(e), error: true);
     }
@@ -2127,12 +2281,13 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
                         r.fullName,
                         style: TextStyle(
                           fontWeight: FontWeight.w700,
-                          color: r.voided ? AppColors.sub : AppColors.ink,
+                          color: r.outOfUse ? AppColors.sub : AppColors.ink,
                           // Перечёркнутое имя видно боковым зрением при
                           // пролистывании — раньше такой записи в журнале не
                           // было вовсе, и теперь она не должна затеряться
-                          // среди действующих.
-                          decoration: r.voided
+                          // среди действующих. Заменённая редакцией (фаза
+                          // 4) — так же, как погашенная.
+                          decoration: r.outOfUse
                               ? TextDecoration.lineThrough
                               : null,
                         ),
@@ -2141,6 +2296,13 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
                     if (r.voided) ...[
                       const Pill(
                         label: 'погашено',
+                        color: AppColors.red,
+                        bg: AppColors.redBg,
+                      ),
+                      const SizedBox(width: 6),
+                    ] else if (r.isSuperseded) ...[
+                      const Pill(
+                        label: 'заменён',
                         color: AppColors.red,
                         bg: AppColors.redBg,
                       ),
@@ -2165,6 +2327,26 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
                         color: AppColors.red,
                       ),
                     ),
+                  )
+                else if (r.isSuperseded)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Text(
+                      supersededLine(
+                            r,
+                            meId: ref.watch(authControllerProvider).user?.id,
+                            meName: ref
+                                .watch(authControllerProvider)
+                                .user
+                                ?.fullName,
+                          ) ??
+                          '',
+                      key: ValueKey('tile_superseded_${r.id}'),
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        color: AppColors.red,
+                      ),
+                    ),
                   ),
                 const SizedBox(height: 4),
                 Text(
@@ -2175,14 +2357,14 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
                     // Запись без карты не видна карте пациента (кроме
                     // совпадения ФИО) и контролю наблюдения — лаборант
                     // должен видеть, какие из них привязать (меню «⋮»).
-                    if (!_isLinked(r) && !r.voided) 'без карты',
+                    if (!_isLinked(r) && !r.outOfUse) 'без карты',
                   ].join('  ·  '),
                   style: const TextStyle(fontSize: 12.5, color: AppColors.sub),
                 ),
                 // Статус результата и номер исследования (фаза 3) — у
                 // клиники с «Лабораторным процессом» и её записей. Запись
                 // без статуса там — «статус не вёлся», НЕ «утверждено».
-                if ((labOn || r.statusTracked) && !r.voided)
+                if ((labOn || r.statusTracked) && !r.outOfUse)
                   Padding(
                     padding: const EdgeInsets.only(top: 4),
                     child: Wrap(
@@ -2190,6 +2372,18 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
                       runSpacing: 4,
                       crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
+                        // Редакция (исправление) — номером и причиной: рядом в
+                        // журнале стоит заменённая.
+                        if (revisionLine(r) != null)
+                          Text(
+                            revisionLine(r)!,
+                            key: ValueKey('tile_revision_${r.id}'),
+                            style: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: AppColors.ink,
+                            ),
+                          ),
                         StatusBadge(
                           resultStatusLabel(r),
                           kind: r.isApproved
@@ -2292,7 +2486,9 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
     // не дадут, а печать погашенного результата запрещена. Раньше здесь
     // оставался пункт «Печать», и бланк уходил к пациенту как действующий.
     // Место под кнопку сохраняем, чтобы даты в журнале стояли ровно.
-    if (r.voided) return const SizedBox(width: 40);
+    // Заменённая редакцией (фаза 4) — так же: её не правят, не гасят и не
+    // печатают; заменившая открывается из карточки записи.
+    if (r.outOfUse) return const SizedBox(width: 40);
     // Пункты — по правам, как у правил (result_status.dart): в лаборатории
     // лаборант без ввода, врач и директор видят только «Печать»; у
     // проверенного и утверждённого результата правки и привязки нет —
@@ -2304,6 +2500,12 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
     final writable = !ClinicScope.isForeign;
     final editable = writable && canEdit(r, user, labWorkflow: labOn);
     final voidable = writable && canVoid(r, user, labWorkflow: labOn);
+    final revisable = canStartRevision(
+      r,
+      user,
+      labWorkflow: labOn,
+      foreign: !writable,
+    );
     return PopupMenuButton<String>(
       key: ValueKey('tile_menu_${r.id}'),
       tooltip: 'Действия',
@@ -2314,6 +2516,7 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
         if (v == 'print') _print(r, type);
         if (v == 'link') _linkToCard(r);
         if (v == 'void') _confirmVoid(r);
+        if (v == 'revise') _startRevision(r);
       },
       itemBuilder: (_) => [
         if (!_isLinked(r) &&
@@ -2347,6 +2550,16 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
             title: Text('Печать'),
           ),
         ),
+        if (revisable)
+          const PopupMenuItem(
+            value: 'revise',
+            child: ListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              leading: Icon(Icons.edit_note),
+              title: Text('Исправить (новая редакция)'),
+            ),
+          ),
         if (voidable)
           const PopupMenuItem(
             value: 'void',
@@ -2361,6 +2574,12 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
     );
   }
 }
+
+/// Печать заменённого редакцией результата (фаза 4) — отказ словами.
+String supersededPrintText(int revisionNo) =>
+    'Результат заменён редакцией $revisionNo — бланк по нему не выдаётся. '
+    'Печатается действующая редакция; выданный раньше бланк повторяется '
+    'дубликатом из «Выданных бланков» с пометкой «заменён».';
 
 /// Строка «Индексы фиброза» у не утверждённого результата лаборатории.
 const String kFibrosisHeldUnapprovedText =

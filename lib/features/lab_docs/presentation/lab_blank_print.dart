@@ -36,17 +36,22 @@ import '../../orders/domain/study_number.dart';
 import '../../patients/data/patients_repository.dart';
 import '../../patients/domain/patient.dart';
 import '../data/lab_documents_repository.dart';
+import '../docx/lab_blank_docx_save.dart';
 import '../domain/lab_blank_snapshot.dart';
 import '../domain/lab_issue_plan.dart';
 import '../domain/lab_issue_record.dart';
+import '../domain/lab_issue_writes.dart' show LabIssueMarker;
 import 'lab_blank_pdf.dart';
 
 /// Печатает бланк результата [record] клиники с «Лабораторным процессом».
 ///
 /// * Результат утверждён и внесён по утверждённой версии норм — номерной
-///   бланк: если по результату бланк уже выдан, печатается ДУБЛИКАТ той
-///   выдачи (тот же номер, из сохранённого снимка); иначе одной
-///   транзакцией номер и запись о выдаче со снимком, затем печать.
+///   бланк: если по результату бланк уже выдан (маркер выдачи, фаза 4),
+///   печатается ДУБЛИКАТ той выдачи (тот же номер, из сохранённого снимка;
+///   у заменённого редакцией — с пометкой «Заменён»); иначе одной
+///   транзакцией номер, запись о выдаче со снимком и маркер, затем печать.
+///   Исправленная редакция, чей прежний результат уже выдан, получает
+///   новый номер «Выдан взамен № …».
 /// * Иначе — предварительный бланк: водяной знак «ПРЕДВАРИТЕЛЬНЫЙ, НЕ
 ///   УТВЕРЖДЁН», без номера, без QR и без факсимиле (строки подписи и
 ///   «М.П.» остаются пустыми — пациенту такой бланк не выдаётся).
@@ -83,6 +88,7 @@ LabBlankPrinter labBlankPrinter(BuildContext context, WidgetRef ref) {
     versions: ref.read(analysisTypeVersionsRepositoryProvider),
     messenger: ScaffoldMessenger.of(context),
     errorColor: Theme.of(context).colorScheme.error,
+    docx: labBlankDocxExporter(context, ref),
   );
 }
 
@@ -105,6 +111,7 @@ class LabBlankPrinter {
     required AnalysisTypeVersionsRepository versions,
     required ScaffoldMessengerState messenger,
     required Color errorColor,
+    required LabBlankDocxExporter docx,
   }) : _db = db,
        _user = user,
        _brand = brand,
@@ -116,7 +123,8 @@ class LabBlankPrinter {
        _patients = patients,
        _versions = versions,
        _messenger = messenger,
-       _errorColor = errorColor;
+       _errorColor = errorColor,
+       _docx = docx;
 
   final FirebaseFirestore _db;
   final AuthUser? _user;
@@ -130,6 +138,7 @@ class LabBlankPrinter {
   final AnalysisTypeVersionsRepository _versions;
   final ScaffoldMessengerState _messenger;
   final Color _errorColor;
+  final LabBlankDocxExporter _docx;
 
   /// Короткий код клиники — только из настроек ЭТОЙ клиники.
   String? get _shortCode {
@@ -137,12 +146,21 @@ class LabBlankPrinter {
     return s != null && s.clinicId == ClinicScope.current ? s.shortCode : null;
   }
 
-  void _say(String text, {bool error = false}) => _messenger.showSnackBar(
-    SnackBar(
-      content: Text(text),
-      backgroundColor: error ? _errorColor : null,
-      duration: Duration(seconds: error ? 8 : 5),
-    ),
+  void _say(String text, {bool error = false, SnackBarAction? action}) =>
+      _messenger.showSnackBar(
+        SnackBar(
+          content: Text(text),
+          backgroundColor: error ? _errorColor : null,
+          duration: Duration(seconds: error ? 8 : (action != null ? 10 : 5)),
+          action: action,
+        ),
+      );
+
+  /// «Word-копия» рядом с напечатанным бланком (фаза 4): редактируемая
+  /// копия ТОГО ЖЕ выданного бланка [issueId] — из его снимка.
+  SnackBarAction _wordAction(String issueId) => SnackBarAction(
+    label: 'Word-копия',
+    onPressed: () => unawaited(_docx.export(issueId)),
   );
 
   /// Отказ печатать до чтения чего-либо — словами; `null` — можно.
@@ -154,15 +172,11 @@ class LabBlankPrinter {
           '«Лабораторный процесс».',
   };
 
+  /// Погашенная и заменённая редакцией запись решаются в [_print] по
+  /// записи С СЕРВЕРА (фаза 4): запись на экране могла устареть, а у
+  /// заменённой, по которой бланк уже выдан, печатается дубликат с пометкой
+  /// «Заменён» — по одной записи экрана этого не решить.
   Future<void> print(AnalysisRecord record) async {
-    if (record.voided) {
-      _say(
-        'Запись погашена — бланк по ней не выдаётся. Если нужен бланк, '
-        'внесите анализ заново.',
-        error: true,
-      );
-      return;
-    }
     final gate = _gateRefusal();
     if (gate != null) {
       _say(gate, error: true);
@@ -195,7 +209,19 @@ class LabBlankPrinter {
       'id': snap.id,
     });
     if (record.voided) {
-      _say('Запись погашена — бланк по ней не выдаётся.', error: true);
+      _say(
+        'Запись погашена — бланк по ней не выдаётся. Если нужен бланк, '
+        'внесите анализ заново.',
+        error: true,
+      );
+      return;
+    }
+    // Заменён редакцией (фаза 4) — выбывает из печати так же, как
+    // погашенный: ни номерного, ни предварительного бланка с цифрой,
+    // которую исправили. Исключение — бланк, уже выданный по нему: его
+    // дубликат (бумага нужна архиву) печатается с пометкой «Заменён».
+    if (record.isSuperseded) {
+      await _printSuperseded(record);
       return;
     }
     final draftReason = labBlankDraftReason(record);
@@ -309,32 +335,78 @@ class LabBlankPrinter {
       return;
     }
 
-    // Бланк по этому результату уже выдан — тот же номер, дубликат.
+    // Бланк по этому результату уже выдан — тот же номер, дубликат. Ищется
+    // по маркеру выдачи (фаза 4): «один бланк на результат» теперь держат
+    // правила, и маркер указывает на ту выдачу, что ушла пациенту.
     final existing = await _docs.issueForAnalysis(record.id);
     if (existing != null) {
       await _duplicateOf(existing, user: user, record: record);
       return;
     }
 
+    // Исправленная редакция: если бланк по прежней выдан, новый номер
+    // выдаётся ВЗАМЕН него (контракт Q4). Маркер прежней редакции читает
+    // сама транзакция — по тем же данным, что сверят правила.
     final clinicId = ClinicScope.current ?? '';
-    final outcome = await _docs.issue(
-      clinicId: clinicId,
-      year: clinicToday().year,
-      uid: user.id,
-      analysisId: record.id,
-      layoutVersion: kLabBlankLayoutVersion,
-      plan: (analysis, staff) => planLabIssue(
-        analysisId: record.id,
-        analysis: analysis,
-        staff: staff,
+    final LabBlankIssueOutcome outcome;
+    try {
+      outcome = await _docs.issue(
         clinicId: clinicId,
-        version: version,
-        patient: patient,
-        brand: _brand,
-        shortCode: _shortCode,
-        studyNumberOf: studyNumberOf,
-      ),
-    );
+        year: clinicToday().year,
+        uid: user.id,
+        analysisId: record.id,
+        layoutVersion: kLabBlankLayoutVersion,
+        plan: (analysis, staff, lookedUpFor, previous) => planLabBlankIssue(
+          analysisId: record.id,
+          analysis: analysis,
+          staff: staff,
+          clinicId: clinicId,
+          version: version,
+          patient: patient,
+          brand: _brand,
+          shortCode: _shortCode,
+          studyNumberOf: studyNumberOf,
+          lookedUpFor: lookedUpFor,
+          previous: previous,
+        ),
+      );
+    } catch (e) {
+      // Другое рабочее место выдало бланк по этому результату в ту же
+      // секунду: маркер уже есть, и правила отклонили второй номер. Человек
+      // видит, что случилось, а не «недостаточно прав».
+      LabIssueMarker? now;
+      try {
+        now = await _docs.markerFor(record.id);
+      } catch (_) {
+        now = null;
+      }
+      if (now != null) {
+        _say(
+          'Бланк по этому результату только что выдан другим рабочим местом '
+          '(№ ${now.number}) — второй номер не выдаётся. Нажмите «Печать» ещё '
+          'раз: напечатается дубликат.',
+          error: true,
+        );
+        return;
+      }
+      rethrow;
+    }
+    // Другое рабочее место выдало бланк, пока этот искал: тот же номер —
+    // дубликатом, а не второй номер.
+    final already = outcome.existing;
+    if (already != null) {
+      final issued = await _docs.getIssue(already.issueId);
+      if (issued == null) {
+        _say(
+          'По результату выдан бланк № ${already.number}, но его запись в '
+          'реестре не прочитана — напечатайте его из «Выданные бланки».',
+          error: true,
+        );
+        return;
+      }
+      await _duplicateOf(issued, user: user, record: record);
+      return;
+    }
     final w = outcome.writes;
     if (w == null) {
       _say(outcome.refusal ?? 'Бланк не выдан.', error: true);
@@ -385,7 +457,32 @@ class LabBlankPrinter {
       return;
     }
     _log(record.patientId, w.number);
-    _say('Выдан бланк № ${w.number}.');
+    _say(
+      w.isReplacement
+          ? 'Выдан бланк № ${w.number} взамен № ${w.replaces!.number}.'
+          : 'Выдан бланк № ${w.number}.',
+      action: _wordAction(w.issueId),
+    );
+  }
+
+  /// Результат [record] заменён редакцией: дубликат уже выданного бланка с
+  /// пометкой «Заменён» — или отказ словами, если бланк не выдавали.
+  Future<void> _printSuperseded(AnalysisRecord record) async {
+    final refusal =
+        'Результат исправлен редакцией ${record.replacedByRevisionNo} — '
+        'бланк по прежней редакции не выдаётся. Печатайте исправленную '
+        'редакцию.';
+    final user = _user;
+    if (user == null || ClinicScope.isForeign) {
+      _say(refusal, error: true);
+      return;
+    }
+    final issued = await _docs.issueForAnalysis(record.id);
+    if (issued == null) {
+      _say(refusal, error: true);
+      return;
+    }
+    await _duplicateOf(issued, user: user, record: record);
   }
 
   /// Печатает дубликат выдачи [issueId].
@@ -437,7 +534,7 @@ class LabBlankPrinter {
     AnalysisRecord? record,
   }) async {
     final snapshot = issue.snapshot;
-    if (!issue.isIssue || snapshot == null) {
+    if (!issue.isNumberedIssue || snapshot == null) {
       _say(
         'Бланк № ${issue.number} выдан прежним путём — его снимка нет, и '
         'дубликат не печатается: печатать пришлось бы из живой записи, а это '
@@ -467,6 +564,10 @@ class LabBlankPrinter {
       );
       return;
     }
+    // Заменён редакцией (фаза 4) — дубликат ПЕЧАТАЕТСЯ, но с пометкой
+    // «Заменён» (ниже, после сверки снимка): в отличие от погашенного,
+    // заменённый бланк не ошибка реестра, а прежняя редакция.
+    final superseded = fresh.isSuperseded;
     // Результат погашен после выдачи — дубликат ошибочного бланка не
     // выдаётся: по нему могли бы назначить лечение.
     if (fresh.voided) {
@@ -491,6 +592,17 @@ class LabBlankPrinter {
       );
       return;
     }
+    // Результат исправлен редакцией (фаза 4) — дубликат прежнего бланка
+    // печатается (бумага бывает нужна архиву), но с пометкой «Заменён» и
+    // номером нового бланка: иначе дубликат выглядел бы действующим.
+    final LabBlankReplacement? replaced = superseded
+        ? await _docs.replacementInfo(
+            issue.id,
+            revision: fresh.replacedByRevisionNo,
+            supersededById: fresh.supersededById,
+            orderId: fresh.orderId,
+          )
+        : null;
     // PDF собирается ДО записи о дубликате: раньше запись ложилась первой, и
     // при сбое сборки в реестре оставался дубликат, которого никто не
     // печатал (интеграция фазы 3). Снимок уже на руках — номер не нужен.
@@ -500,6 +612,7 @@ class LabBlankPrinter {
       printedDateLabel: labDateLabel(DateTime.now()),
       logoPng: _brand.logoPng,
       stampPng: _brand.stampPng,
+      replaced: replaced,
     );
     if (content == null) {
       _say(
@@ -514,10 +627,14 @@ class LabBlankPrinter {
     await _layout(bytes, content.fileName);
     _log(issue.patientId, issue.number);
     _say(
-      record != null
+      replaced != null
+          ? 'Напечатан дубликат бланка № ${issue.number} с пометкой '
+                '«Заменён»: ${replaced.blankLine}'
+          : record != null
           ? 'Бланк по этому результату уже выдан (№ ${issue.number}) — '
                 'напечатан дубликат с тем же номером.'
           : 'Напечатан дубликат бланка № ${issue.number}.',
+      action: _wordAction(issue.id),
     );
   }
 

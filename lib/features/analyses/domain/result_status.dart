@@ -18,8 +18,8 @@
 /// ```
 ///
 /// Значения и связь с шаблоном правятся только в `draft`/`done`; `approved`
-/// неизменен, кроме гашения с причиной (исправление в фазе 3 — погасить и
-/// внести заново; редакции — фаза 4). Ничего не утверждается само.
+/// неизменен, кроме гашения с причиной и пометки о замене новой редакцией
+/// (фаза 4, `lab_revision.dart`). Ничего не утверждается само.
 library;
 
 import '../../../core/auth/clinic_types.dart' show kClinicUtcOffset;
@@ -81,11 +81,14 @@ String resultStatusLabel(AnalysisRecord r) =>
 /// истории»): врач, открывший карту, видит, утверждён ли результат, а не
 /// только цифры. `null` — не показывать: «Цадмир» (статусов нет — экран
 /// живой клиники прежний) и погашенная запись (у неё своя строка причины).
+/// Заменённая редакцией (фаза 4) — «Заменён редакцией N»: утверждённой она
+/// была, но читать её как действующую нельзя.
 ///
 /// Раньше карта показывала черновик лаборатории так же, как утверждённый
 /// результат (интеграция фазы 3).
 String? patientCardStatusLine(AnalysisRecord r, {required bool labWorkflow}) {
   if (r.voided) return null;
+  if (r.isSuperseded) return 'Заменён редакцией ${r.replacedByRevisionNo}';
   if (!r.statusTracked) return labWorkflow ? kResultStatusNotTracked : null;
   if (r.isApproved) return kResultStatusLabels[kResultApproved];
   return '${resultStatusLabel(r)}, не утверждено';
@@ -140,7 +143,8 @@ bool actionsByRole(AnalysisRecord r, {required bool labWorkflow}) =>
 /// ролью ([actionsByRole]); у записи «Цадмир» решают правила, как раньше.
 bool canEdit(AnalysisRecord r, AuthUser? user, {required bool labWorkflow}) =>
     user != null &&
-    !r.voided &&
+    // Погашенная и заменённая редакцией заморожены целиком.
+    !r.outOfUse &&
     kEditableResultStatuses.contains(r.status) &&
     (!actionsByRole(r, labWorkflow: labWorkflow) || user.can('analyses.write'));
 
@@ -165,8 +169,16 @@ bool canLinkToCard(
 /// * Остальные — `analyses.write`, как всегда; у записи «Цадмир» решают
 ///   правила ([actionsByRole]).
 bool canVoid(AnalysisRecord r, AuthUser? user, {required bool labWorkflow}) {
-  if (user == null || r.voided) return false;
-  if (r.isApproved) {
+  // Заменённую редакцией не гасят: из учёта она уже выбыла, а гашение
+  // сделало бы выданный по ней бланк в реестре «недействительным» вместо
+  // «заменён» — история исправления потерялась бы (фаза 4).
+  if (user == null || r.outOfUse) return false;
+  // Редакция (фаза 4) — в любом статусе, как утверждённый: её заменённый
+  // результат заморожен навсегда, и гашение редакции выводит его из учёта
+  // бесповоротно. Так и в правилах (интеграция фазы 4а): лаборант без
+  // analyses.approve гасил черновик редакции и тем самым — утверждённый
+  // результат, который гасить ему нельзя.
+  if (r.isApproved || r.isRevision) {
     return hasExplicitPermission(user, kAnalysesApprovePermission);
   }
   return !actionsByRole(r, labWorkflow: labWorkflow) ||
@@ -181,7 +193,7 @@ bool canVoid(AnalysisRecord r, AuthUser? user, {required bool labWorkflow}) {
 /// не участвует.
 bool canVerify(AnalysisRecord r, AuthUser? user, {bool fourEyes = true}) =>
     hasExplicitPermission(user, kAnalysesVerifyPermission) &&
-    !r.voided &&
+    !r.outOfUse &&
     r.status == kResultDone;
 
 /// Можно ли [user] УТВЕРДИТЬ результат [r]: из `verified` — правом
@@ -208,6 +220,10 @@ String? approvalBlock(
     return kNoApproveRightText;
   }
   if (r.voided) return 'Запись погашена — утверждать нечего.';
+  if (r.isSuperseded) {
+    return 'Результат заменён редакцией ${r.replacedByRevisionNo} — '
+        'утверждается действующая редакция.';
+  }
   final needsVerify = r.status == kResultDone;
   if (r.status != kResultVerified && !needsVerify) {
     return r.isApproved

@@ -17,6 +17,7 @@ import '../../../core/widgets/koz_widgets.dart';
 import '../../auth/application/auth_controller.dart';
 import '../data/analyses_repository.dart';
 import '../domain/analysis_record.dart';
+import '../domain/lab_revision.dart';
 import '../domain/result_status.dart';
 import 'lab_result_entry.dart';
 import 'lab_results_providers.dart';
@@ -150,6 +151,9 @@ class _ResultTile extends ConsumerWidget {
         title: Text('${r.fullName} · ${r.analysisType}'),
         subtitle: Text(
           [
+            // Редакция (фаза 4) — первой: лаборант видит, что дописывает
+            // исправление уже выданного результата, и почему.
+            ?revisionLine(r),
             studyNoLabel(shortCode, year: r.studyYear, seq: r.studyNo),
             'дата ${_dmy(r.date)}',
             if (r.performedByName != null) 'выполнил(а) ${r.performedByName}',

@@ -672,6 +672,42 @@ void main() {
     );
   });
 
+  test('сторож lab_workflow видит маркеры выдачи без модуля (фаза 4а)', () {
+    const markersCreate =
+        "      allow create: if hasPermOpen('analyses.read') && moduleOn('analyses')\n"
+        "        && clinicHasModule(myClinic(), 'lab_workflow')\n"
+        '        && createSameClinic()\n'
+        '        && labMarkerOk(aid, request.resource.data);';
+    expect(
+      rules,
+      contains(markersCreate),
+      reason: 'Фрагмент для порчи не найден.',
+    );
+    // Маркер без модуля — красное (раньше сторож смотрел только версии норм).
+    expect(
+      labWorkflowGateProblems(
+        rules.replaceFirst(
+          markersCreate,
+          markersCreate.replaceFirst(
+            "        && clinicHasModule(myClinic(), 'lab_workflow')\n",
+            '',
+          ),
+        ),
+      ),
+      anyElement(contains('lab_issue_markers')),
+    );
+    // И маркеры — модуль «Анализы» в каждом allow (без него — красное).
+    expect(
+      moduleGateProblems(
+        rules.replaceFirst(
+          markersCreate,
+          markersCreate.replaceFirst(" && moduleOn('analyses')", ''),
+        ),
+      ),
+      anyElement(contains('lab_issue_markers')),
+    );
+  });
+
   test('фаза 3: прежние пути закрыты в клинике с «Лабораторным процессом»', () {
     final problems = labOldPathProblems(rules);
     expect(problems, isEmpty, reason: problems.join('\n'));
@@ -696,7 +732,8 @@ void main() {
     // 1) Результат прежней формы снова создаётся в лаборатории — мимо
     //    проверки и утверждения.
     const analysesOld =
-        '      allow create: if !request.resource.data.keys().hasAny(labResultKeys())\n'
+        "      allow create: if !('status' in request.resource.data)\n"
+        '        && !request.resource.data.keys().hasAny(labResultKeys())\n'
         '$closer'
         "        && hasPerm('analyses.write')";
     expect(
@@ -749,10 +786,11 @@ void main() {
         "            || hasPermOpen('encounters.read'))\n"
         '        && createSameClinic()';
     // Прежняя ветка реестра начинается с запрета вида и id выдачи
-    // лаборатории (ревью фазы 3) — закрытие модулем идёт третьим условием.
+    // лаборатории (ревью фазы 3; вид выдачи взамен — фаза 4а) — закрытие
+    // модулем идёт третьим условием.
     const issuesHead =
         "      allow create: if !(request.resource.data.get('kind', '') in "
-        "['issue', 'reprint'])\n"
+        "['issue', 'reprint', 'replacement'])\n"
         "        && !id.matches('.*__docs-[0-9]{4}__.*')\n";
     const issuesOld = '$issuesHead$closer        && $issuesNext';
     expect(
@@ -900,6 +938,47 @@ void main() {
         _dartSources(),
       ),
       anyElement(contains('sections (длина)')),
+    );
+    // Фаза 4а: ключ маркера, ключ выдачи взамен, предел причины.
+    expect(
+      labListsProblems(
+        spoil(
+          "'number', 'created_at',\n              'created_by'];",
+          "'number', 'created_at'];",
+        ),
+        _dartSources(),
+      ),
+      anyElement(contains('маркера выдачи')),
+    );
+    expect(
+      labListsProblems(
+        spoil(
+          "'issued_at', 'replaces_issue_id',\n              'replaces_number'];",
+          "'issued_at', 'replaces_issue_id'];",
+        ),
+        _dartSources(),
+      ),
+      anyElement(contains('выдачи взамен')),
+    );
+    expect(
+      labListsProblems(
+        spoil(
+          'n.correction_reason.trim().size() >= 5',
+          'n.correction_reason.trim().size() >= 10',
+        ),
+        _dartSources(),
+      ),
+      anyElement(contains('correction_reason: не короче')),
+    );
+    expect(
+      labListsProblems(
+        spoil(
+          'n.correction_reason.size() <= 500',
+          'n.correction_reason.size() <= 400',
+        ),
+        _dartSources(),
+      ),
+      anyElement(contains('correction_reason: не длиннее')),
     );
   });
 
@@ -1126,15 +1205,21 @@ List<String> labWorkflowGateProblems(String rulesText) {
       'пишите её прямо в allow',
     );
   }
-  final versions = blocks['analysis_type_versions'];
-  if (versions == null) {
-    problems.add('analysis_type_versions: match-блок не найден');
-  } else {
-    final writes = _allows(versions).where(
+  // Коллекции, которые существуют ТОЛЬКО у лаборатории: каждая запись в
+  // них — под lab_workflow самой клиники. Версии норм (фаза 2) и маркеры
+  // выдачи (фаза 4, Q3): маркер без модуля «занимал» бы номер бланка
+  // результата в клинике, где выдачи лаборатории нет вовсе.
+  for (final name in _kLabOnlyCollections) {
+    final body = blocks[name];
+    if (body == null) {
+      problems.add('$name: match-блок не найден');
+      continue;
+    }
+    final writes = _allows(body).where(
       (a) => a.condition.trim() != 'false' && a.ops.any(_writeOps.contains),
     );
     if (writes.isEmpty) {
-      problems.add('analysis_type_versions: нет пишущего allow');
+      problems.add('$name: нет пишущего allow');
     }
     for (final a in writes) {
       final top = _topLevelConjuncts(
@@ -1142,15 +1227,21 @@ List<String> labWorkflowGateProblems(String rulesText) {
       ).map((c) => c.replaceAll(RegExp(r'\s+'), ' '));
       if (!top.contains("clinicHasModule(myClinic(), '$_kLabWorkflow')")) {
         problems.add(
-          'analysis_type_versions: allow ${a.ops.join(', ')} без «&& '
+          '$name: allow ${a.ops.join(', ')} без «&& '
           "clinicHasModule(myClinic(), 'lab_workflow')» на верхнем уровне — "
-          'версии норм создавались бы в клинике без модуля',
+          'записи лаборатории создавались бы в клинике без модуля',
         );
       }
     }
   }
   return problems;
 }
+
+/// Коллекции только лаборатории (см. [labWorkflowGateProblems]).
+const List<String> _kLabOnlyCollections = <String>[
+  'analysis_type_versions',
+  'lab_issue_markers',
+];
 
 /// Весь Dart-код `lib/` одной строкой (без комментариев `// …`).
 String _dartSources() {
@@ -1395,6 +1486,71 @@ List<String> labListsProblems(String rulesText, String dart) {
         '$what: редактор ($dartName) пускает $c, а правила — $rule: '
         'сохранение шаблона упадёт с «Недостаточно прав»',
       );
+    }
+  }
+
+  // Фаза 4а «Ибн Сина»: ключи маркера выдачи (Q3) и выдачи взамен (Q4)
+  // правила держат закрытыми (hasOnly) — ключ, который клиент начнёт писать
+  // без правки правил, это отказ КАЖДОЙ выдаче бланка. Список выдачи взамен
+  // в Dart собран из списка выдачи (`...kLabIssueDocKeys`) — раскрываем.
+  Set<String>? dartList(String name) {
+    final got = one(
+      '$name = […] в lib/',
+      RegExp('$name\\s*=\\s*(?:<String>)?\\s*\\[([^\\]]*)\\]'),
+      dart,
+    );
+    if (got == null) return null;
+    final all = RegExp(
+      '$name\\s*=\\s*(?:<String>)?\\s*\\[([^\\]]*)\\]',
+    ).firstMatch(dart)!.group(1)!;
+    final spread = RegExp(r'\.\.\.(k[A-Za-z]+)').allMatches(all);
+    return <String>{...got, for (final m in spread) ...?dartList(m.group(1)!)};
+  }
+
+  same(
+    'Ключи маркера выдачи (lab_issue_markers)',
+    one(
+      'function labMarkerKeys() в firestore.rules',
+      RegExp(r'function labMarkerKeys\(\)\s*\{\s*return\s*\[([^\]]*)\];'),
+      text,
+    ),
+    dartList('kLabIssueMarkerKeys'),
+  );
+  same(
+    'Ключи выдачи взамен',
+    one(
+      'function replacementKeys() в firestore.rules',
+      RegExp(r'function replacementKeys\(\)\s*\{\s*return\s*\[([^\]]*)\];'),
+      text,
+    ),
+    dartList('kLabReplacementDocKeys'),
+  );
+  // Причина исправления редакции (Q1): клиент обязан сказать «короче 5» или
+  // «длиннее 500» словами до записи, а не получить «Недостаточно прав».
+  // Имя переменной документа не важно: при интеграции фазы 4а проверка
+  // причины переехала с документа редакции (`d`) на правку заменяемого
+  // (`n` — редакция после пакета), и сторож, искавший ровно `d.`, молча
+  // перестал бы находить границы.
+  for (final (what, ruleRe, dartName) in <(String, String, String)>[
+    (
+      'correction_reason: не короче',
+      r'\b\w\.correction_reason\.trim\(\)\.size\(\) >= (\d+)',
+      'kCorrectionReasonMin',
+    ),
+    (
+      'correction_reason: не длиннее',
+      r'\b\w\.correction_reason\.size\(\) <= (\d+)',
+      'kCorrectionReasonMax',
+    ),
+  ]) {
+    final r = num1('$what в firestore.rules', RegExp(ruleRe), text);
+    final c = num1(
+      '$dartName в lib/',
+      RegExp('$dartName\\s*=\\s*(\\d+);'),
+      dart,
+    );
+    if (r != null && c != null && r != c) {
+      problems.add('$what: правила $r, клиент ($dartName) $c');
     }
   }
 
@@ -1664,6 +1820,10 @@ const Map<String, String> _gatedAll = <String, String>{
   'payroll_runs': kModPayroll,
   'encounters': kModEncounters,
   'analyses': kModAnalyses,
+  // Маркеры «по результату бланк выдан» (фаза 4 «Ибн Сина», Q3): часть
+  // выдачи бланка результата — модуль «Анализы» (плюс lab_workflow у самой
+  // клиники на записи, см. labWorkflowGateProblems).
+  'lab_issue_markers': kModAnalyses,
   'orders': kModOrders,
   'attachments': kModAttachments,
   'products': kModInventory,

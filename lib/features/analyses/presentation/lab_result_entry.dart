@@ -7,6 +7,11 @@
 /// — тот, кто нажал; назначение «результат внесён») — одним пакетом с шагом
 /// назначения. «Проверить» и «утвердить» здесь нет: это другое рабочее
 /// место и другое право (`approval_worklist.dart`).
+///
+/// Тот же бланк вносит и НОВУЮ РЕДАКЦИЮ утверждённого результата (фаза 4,
+/// `openLabResultRevision`): заполнен значениями исправляемого, нормы — его
+/// утверждённая версия, сохраняется черновиком или «Готово» одним пакетом с
+/// пометкой «заменён» у старого и замком назначения (`lab_revision.dart`).
 library;
 
 import 'package:flutter/material.dart';
@@ -19,6 +24,7 @@ import '../../../core/auth/module_access.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
 import '../../../core/utils/server_ack.dart';
+import '../../../core/widgets/reason_dialog.dart';
 import '../../analysis_types/data/analysis_types_repository.dart';
 import '../../analysis_types/domain/analysis_type.dart';
 import '../../auth/application/auth_controller.dart';
@@ -32,6 +38,7 @@ import '../domain/analysis_record.dart';
 import '../domain/analysis_result_view.dart';
 import '../domain/analysis_value.dart';
 import '../domain/fibrosis_index.dart' show approximateAge;
+import '../domain/lab_revision.dart';
 import '../domain/lab_values.dart';
 import '../domain/result_status.dart';
 import '../domain/result_writes.dart';
@@ -59,15 +66,54 @@ Future<bool> openLabResultEdit(
   required AnalysisRecord record,
 }) => _open(context, record: record);
 
+/// «Исправить (новая редакция)» утверждённого результата [record] (фаза 4,
+/// контракт Q1): сначала причина (обязательна, [kCorrectionReasonMin]–
+/// [kCorrectionReasonMax] символов — как в правилах), затем бланк ввода,
+/// заполненный значениями исправляемого. `true` — редакция записана.
+///
+/// Сохраняется черновиком или «Готово» и дальше идёт обычным путём —
+/// проверка и утверждение другим сотрудником. Ничего не утверждается само.
+Future<bool> openLabResultRevision(
+  BuildContext context,
+  WidgetRef ref, {
+  required AnalysisRecord record,
+}) async {
+  final reason = await askReason(
+    context,
+    title: 'Исправить результат новой редакцией?',
+    message:
+        '«${record.analysisType}» — ${record.fullName}. Будет заведена '
+        'редакция ${record.revisionNo + 1}: её снова проверят и утвердят. '
+        'Нынешний результат останется в карте как «заменён редакцией '
+        '${record.revisionNo + 1}» и выбудет из расчётов, графиков, выгрузки '
+        'и печати. Выданный по нему бланк останется в реестре; новый бланк '
+        'выйдет «взамен». Причина попадёт в результат и в журнал.',
+    label: 'Причина исправления',
+    hint: 'ошибка ввода, повторное исследование…',
+    confirmText: 'Дальше — к бланку',
+    minLength: kCorrectionReasonMin,
+    maxLength: kCorrectionReasonMax,
+  );
+  if (reason == null || !context.mounted) return false;
+  return _open(context, revisionOf: record, correctionReason: reason);
+}
+
 Future<bool> _open(
   BuildContext context, {
   LabOrder? order,
   AnalysisRecord? record,
+  AnalysisRecord? revisionOf,
+  String? correctionReason,
 }) async {
   final saved = await showDialog<bool>(
     context: context,
     barrierDismissible: false,
-    builder: (_) => LabResultEntryDialog(order: order, record: record),
+    builder: (_) => LabResultEntryDialog(
+      order: order,
+      record: record,
+      revisionOf: revisionOf,
+      correctionReason: correctionReason,
+    ),
   );
   return saved == true;
 }
@@ -79,14 +125,31 @@ const String kLabSavePendingText =
     'в очереди и уйдёт сам, как только связь появится. НЕ вносите его '
     'повторно: проверьте список «Результаты» позже.';
 
-/// Диалог ввода/правки результата лаборатории. Ровно одно из [order] и
-/// [record].
+/// Диалог ввода/правки результата лаборатории. Ровно одно из [order],
+/// [record] и [revisionOf] (новая редакция — с [correctionReason]).
 class LabResultEntryDialog extends ConsumerStatefulWidget {
-  const LabResultEntryDialog({super.key, this.order, this.record})
-    : assert((order == null) != (record == null));
+  const LabResultEntryDialog({
+    super.key,
+    this.order,
+    this.record,
+    this.revisionOf,
+    this.correctionReason,
+  }) : assert(
+         (order == null ? 0 : 1) +
+                 (record == null ? 0 : 1) +
+                 (revisionOf == null ? 0 : 1) ==
+             1,
+       ),
+       assert(revisionOf == null || correctionReason != null);
 
   final LabOrder? order;
   final AnalysisRecord? record;
+
+  /// Исправляемый утверждённый результат (новая редакция, фаза 4).
+  final AnalysisRecord? revisionOf;
+
+  /// Причина исправления — уже спрошена ([openLabResultRevision]).
+  final String? correctionReason;
 
   @override
   ConsumerState<LabResultEntryDialog> createState() =>
@@ -105,6 +168,9 @@ class _LabResultEntryDialogState extends ConsumerState<LabResultEntryDialog> {
 
   ResultOrderLink? _link;
   AnalysisRecord? _existing;
+
+  /// Исправляемый результат, ПЕРЕЧИТАННЫЙ с сервера (новая редакция).
+  AnalysisRecord? _revisionOf;
   Patient? _patient;
   AnalysisType? _type;
 
@@ -149,9 +215,56 @@ class _LabResultEntryDialogState extends ConsumerState<LabResultEntryDialog> {
     final repo = ref.read(analysesRepositoryProvider);
     try {
       AnalysisRecord? existing;
+      AnalysisRecord? revisionOf;
       ResultOrderLink? link;
       final order = widget.order;
-      if (order != null) {
+      if (widget.revisionOf != null) {
+        // Новая редакция: исправляемый, его назначение и все результаты
+        // назначения — СВЕЖИМ чтением, и все проверки пакета (личность,
+        // замок назначения, «один действующий») — до того, как лаборант
+        // начнёт вносить значения.
+        final fresh = await repo.byId(widget.revisionOf!.id);
+        if (fresh == null) {
+          return _refuse('Запись не найдена — обновите список.');
+        }
+        final block = revisionBlock(fresh);
+        if (block != null) return _refuse(block);
+        link = await repo.orderLink(fresh.orderId!);
+        if (link == null) {
+          return _refuse(
+            'Назначение исправляемого результата не найдено — редакция не '
+            'заводится. Сообщите администратору.',
+          );
+        }
+        final forOrder = await repo.listForOrder(link.orderId);
+        if (forOrder.unreadable > 0) {
+          return _refuse(
+            'По назначению есть результаты, которые не удалось прочитать '
+            '(${forOrder.unreadable}) — редакция не заводится. Сообщите '
+            'администратору.',
+          );
+        }
+        final check = buildRevisionWrites(
+          fresh,
+          RevisionValues.copyOf(fresh),
+          widget.correctionReason ?? '',
+          const ResultSigner(uid: '-', name: '-'),
+          newId: '${fresh.id}__check',
+          order: link,
+          forOrder: forOrder,
+          clinicId: '-',
+          done: false,
+          serverTime: 0,
+          // Проверка «можно ли начать» пакет не пишет: выданный
+          // предшественник отказа не даёт, его маркер читает сохранение.
+          oldIssued: false,
+          // Значения ещё не внесены — «редакция ничего не меняет» здесь не
+          // отказ; его скажет сохранение.
+          requireChange: false,
+        );
+        if (check.refusal != null) return _refuse(check.refusal!);
+        revisionOf = fresh;
+      } else if (order != null) {
         // Назначение — СВЕЖИМ чтением: статус мог смениться с тех пор, как
         // строился список, а номер исследования копируется в результат.
         link = await repo.orderLink(order.id);
@@ -170,7 +283,13 @@ class _LabResultEntryDialogState extends ConsumerState<LabResultEntryDialog> {
             'Сообщите администратору.',
           );
         }
-        final plan = planLabEntry(orderStatus: link.status, forOrder: forOrder);
+        // Замок назначения (Q2): новый результат правила примут, только
+        // если прежний `result_id` пуст или погашен — сказать до бланка.
+        final plan = planLabEntry(
+          orderStatus: link.status,
+          forOrder: forOrder,
+          orderResultId: link.resultId,
+        );
         if (plan.refusal != null) return _refuse(plan.refusal!);
         existing = plan.edit;
         if (plan.note != null) _notes.add(plan.note!);
@@ -182,12 +301,18 @@ class _LabResultEntryDialogState extends ConsumerState<LabResultEntryDialog> {
         if (fresh.voided) {
           return _refuse('Запись погашена — правка невозможна.');
         }
+        if (fresh.isSuperseded) {
+          return _refuse(
+            'Запись заменена редакцией ${fresh.replacedByRevisionNo} — '
+            'правится действующая редакция.',
+          );
+        }
         if (fresh.status != kResultDraft && fresh.status != kResultDone) {
           return _refuse(
             'Правится только черновик или «Готово» (сейчас: '
-            '${resultStatusLabel(fresh)}). Исправить проверенный или '
-            'утверждённый результат можно так: погасить с причиной и внести '
-            'заново.',
+            '${resultStatusLabel(fresh)}). Утверждённый результат '
+            'исправляется новой редакцией («Исправить (новая редакция)»); '
+            'проверенный — после утверждения или гашением с причиной.',
           );
         }
         existing = fresh;
@@ -206,7 +331,8 @@ class _LabResultEntryDialogState extends ConsumerState<LabResultEntryDialog> {
       }
 
       // Пациент — для пола и возраста (от них зависит норма) и ФИО.
-      final pid = existing?.patientId ?? link?.patientId;
+      final pid =
+          existing?.patientId ?? revisionOf?.patientId ?? link?.patientId;
       Patient? patient;
       if (pid != null && pid.isNotEmpty) {
         try {
@@ -222,7 +348,7 @@ class _LabResultEntryDialogState extends ConsumerState<LabResultEntryDialog> {
           );
         }
       }
-      if (existing == null && patient == null) {
+      if (existing == null && revisionOf == null && patient == null) {
         return _refuse(
           'Карта пациента по назначению не найдена — результат по нему не '
           'внести. Сообщите администратору.',
@@ -231,7 +357,10 @@ class _LabResultEntryDialogState extends ConsumerState<LabResultEntryDialog> {
 
       // Вид — только из справочника (фаза 2): по id, иначе по названию.
       final types = await ref.read(analysisTypesProvider.future);
-      final typeId = existing?.analysisTypeId ?? link?.analysisTypeId;
+      final typeId =
+          existing?.analysisTypeId ??
+          revisionOf?.analysisTypeId ??
+          link?.analysisTypeId;
       AnalysisType? type;
       if (typeId != null) {
         for (final t in types) {
@@ -251,9 +380,11 @@ class _LabResultEntryDialogState extends ConsumerState<LabResultEntryDialog> {
       }
       type ??= findAnalysisType(
         types,
-        existing?.analysisType ?? link?.analysisTypeName,
+        existing?.analysisType ??
+            revisionOf?.analysisType ??
+            link?.analysisTypeName,
       );
-      if (existing == null && type == null) {
+      if (existing == null && revisionOf == null && type == null) {
         return _refuse(
           'Вид «${link?.analysisTypeName ?? '?'}» не найден в справочнике '
           'анализов — бланка для ввода нет. Заведите вид или проверьте '
@@ -264,11 +395,18 @@ class _LabResultEntryDialogState extends ConsumerState<LabResultEntryDialog> {
       if (!mounted) return;
       setState(() {
         _existing = existing;
+        _revisionOf = revisionOf;
         _link = link;
         _patient = patient;
         _type = type;
-        _comment.text = existing?.labComment ?? '';
-        final y = patient?.birthYear ?? existing?.birthYear ?? 0;
+        // Комментарий исправляемого — в редакцию как есть: лаборант правит
+        // его вместе со значениями (у редакции он подписан заново).
+        _comment.text = existing?.labComment ?? revisionOf?.labComment ?? '';
+        final y =
+            patient?.birthYear ??
+            existing?.birthYear ??
+            revisionOf?.birthYear ??
+            0;
         _birthYear.text = y > 0 ? '$y' : '';
         _loading = false;
       });
@@ -281,9 +419,10 @@ class _LabResultEntryDialogState extends ConsumerState<LabResultEntryDialog> {
   String? get _sex => _patient?.sex;
 
   /// Дата результата — день взятия материала по Бишкеку; без отметки о
-  /// взятии — сегодня.
+  /// взятии — сегодня. У редакции — дата исправляемого: исследование то же.
   String get _date =>
       _existing?.date ??
+      _revisionOf?.date ??
       (_link?.collectedAt != null
           ? clinicTodayIso(_link!.collectedAt)
           : clinicTodayIso());
@@ -319,8 +458,84 @@ class _LabResultEntryDialogState extends ConsumerState<LabResultEntryDialog> {
       clinicId: '',
       uid: null,
       serverTime: 0,
+      // Новый результат и редакция всегда переставляют замок назначения
+      // (Q2) — без права на назначение их не записать.
+      create: _existing == null,
     );
     return plan.before != null || plan.withResult != null;
+  }
+
+  /// Новая редакция: собрать значения и записать пакет (Q1).
+  Future<void> _saveRevision(
+    AnalysisRecord old,
+    AnalysisType entry, {
+    required bool done,
+    required List<AnalysisValue>? values,
+  }) async {
+    final repo = ref.read(analysesRepositoryProvider);
+    final messenger = ScaffoldMessenger.of(context);
+    final navigator = Navigator.of(context);
+    final signer = await repo.currentSigner();
+    if (signer == null) {
+      setState(() => _error = kSignerNoNameText);
+      return;
+    }
+    final isPanel =
+        entry.components.length > 1 || (_type?.isPanel ?? old.isPanel);
+    final RevisionValues revisionValues;
+    if (values == null) {
+      // Бланк не трогали — значения исправляемого как есть (исправляется,
+      // например, комментарий): снимок норм и флагов — той же версии.
+      revisionValues = RevisionValues.copyOf(old);
+    } else if (isPanel) {
+      revisionValues = RevisionValues(
+        results: mergeEditedLabValues(
+          stored: old.results,
+          edited: values,
+          gridCodes: _gridCodes,
+        ),
+      );
+    } else {
+      final single = values.isEmpty ? null : values.first;
+      revisionValues = RevisionValues(
+        result: single == null ? null : labResultString(single),
+        resultValue: single,
+      );
+    }
+    // Редакция без изменений не заводится (её проверяет и сборка пакета —
+    // здесь, чтобы сказать до чтений с сервера).
+    if (revisionChangesNothing(
+      old,
+      revisionValues,
+      labComment: _comment.text,
+    )) {
+      setState(() => _error = kRevisionUnchangedText);
+      return;
+    }
+    final id = await repo.saveLabRevision(
+      old: old,
+      signer: signer,
+      done: done,
+      reason: widget.correctionReason ?? '',
+      values: revisionValues,
+      labComment: _comment.text,
+    );
+    ref.invalidate(labResultsWorklistProvider);
+    ref.invalidate(approvalWorklistProvider);
+    ref.invalidate(analysesListProvider);
+    ref.invalidate(openOrdersProvider);
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(
+          'Редакция ${old.revisionNo + 1} записана '
+          '(${done ? '«Готово» — ждёт проверки и утверждения' : 'черновик'}). '
+          'Прежний результат заменён и выбыл из расчётов; бланк пациенту — '
+          'после утверждения редакции.',
+        ),
+      ),
+    );
+    assert(id.isNotEmpty);
+    navigator.pop(true);
   }
 
   Future<void> _save(
@@ -330,18 +545,30 @@ class _LabResultEntryDialogState extends ConsumerState<LabResultEntryDialog> {
   }) async {
     if (_saving) return;
     final existing = _existing;
+    final revisionOf = _revisionOf;
     final values = _values;
-    final filled = (values ?? existing?.results ?? const <AnalysisValue>[])
-        .where((v) => v.hasValue)
-        .toList();
-    final hasStored = existing != null && existing.hasResult;
+    final filled =
+        (values ??
+                existing?.results ??
+                revisionOf?.results ??
+                const <AnalysisValue>[])
+            .where((v) => v.hasValue)
+            .toList();
+    // У редакции «сохранённое» — значения исправляемого, которыми бланк
+    // заполнен: «Готово» без правки значений — их повтор, а не пустота.
+    final hasStored =
+        (existing != null && existing.hasResult) ||
+        (revisionOf != null && revisionOf.hasResult);
     if (done && filled.isEmpty && !(values == null && hasStored)) {
       setState(
         () => _error = 'Нет ни одного значения — отметить «Готово» нечего.',
       );
       return;
     }
-    if (existing == null && filled.isEmpty && _comment.text.trim().isEmpty) {
+    if (existing == null &&
+        revisionOf == null &&
+        filled.isEmpty &&
+        _comment.text.trim().isEmpty) {
       setState(() => _error = 'Внесите хотя бы одно значение или комментарий.');
       return;
     }
@@ -359,7 +586,9 @@ class _LabResultEntryDialogState extends ConsumerState<LabResultEntryDialog> {
       return;
     }
     final birthYear = int.tryParse(_birthYear.text.trim());
-    if (existing == null && (birthYear == null || birthYear < 1900)) {
+    if (existing == null &&
+        revisionOf == null &&
+        (birthYear == null || birthYear < 1900)) {
       setState(() => _error = 'Укажите год рождения пациента (ГГГГ).');
       return;
     }
@@ -388,6 +617,10 @@ class _LabResultEntryDialogState extends ConsumerState<LabResultEntryDialog> {
     final messenger = ScaffoldMessenger.of(context);
     final navigator = Navigator.of(context);
     try {
+      if (revisionOf != null) {
+        await _saveRevision(revisionOf, entry, done: done, values: values);
+        return;
+      }
       final signer = await repo.currentSigner();
       if (signer == null) {
         setState(() => _error = kSignerNoNameText);
@@ -400,7 +633,12 @@ class _LabResultEntryDialogState extends ConsumerState<LabResultEntryDialog> {
           ? (values.isEmpty ? null : values.first)
           : null;
       final link = _link;
-      final orderStepWasNeeded = _orderStepNeeded(done: done);
+      // Закрывает ли эта запись назначение — по статусу ДО записи
+      // (orderClosedByResult): «нужна ли правка назначения» с фазы 4 у
+      // создания всегда «да» (замок), и по ней списание шло повторно.
+      final closesOrder =
+          link != null &&
+          orderClosedByResult(orderStatus: link.status, done: done);
       final id = await repo.saveLabResult(
         existing: existing,
         signer: signer,
@@ -456,8 +694,7 @@ class _LabResultEntryDialogState extends ConsumerState<LabResultEntryDialog> {
       // результат не отменяет — он назван словами.
       String? writeOffNote;
       final serviceId = link?.serviceId;
-      if (done &&
-          orderStepWasNeeded &&
+      if (closesOrder &&
           serviceId != null &&
           ref.read(moduleOnProvider(kModCosting))) {
         try {
@@ -465,7 +702,7 @@ class _LabResultEntryDialogState extends ConsumerState<LabResultEntryDialog> {
               .read(serviceMaterialsRepositoryProvider)
               .writeOffFor(
                 serviceId: serviceId,
-                reason: 'По норме: ${link?.analysisTypeName ?? _type?.name}',
+                reason: 'По норме: ${link.analysisTypeName ?? _type?.name}',
               );
           if (!w.isEmpty) writeOffNote = w.summary;
         } catch (e) {
@@ -521,15 +758,23 @@ class _LabResultEntryDialogState extends ConsumerState<LabResultEntryDialog> {
       );
     }
     final existing = _existing;
+    final revisionOf = _revisionOf;
     final type = _type;
-    final source = existing == null
+    // Редакция оценивается нормами ИСПРАВЛЯЕМОГО (его утверждённая версия):
+    // исправляются значения, а не нормы, и бланк «взамен» должен совпадать
+    // с прежним во всём, кроме исправленного.
+    final normsRecord = existing ?? revisionOf;
+    final source = normsRecord == null
         ? labNormsSourceForEntry(type!)
-        : labNormsSourceForRecord(existing, labWorkflow: true);
+        : labNormsSourceForRecord(normsRecord, labWorkflow: true);
     final normsAv = labNormsOf(ref, source);
     final width = MediaQuery.sizeOf(context).width;
     return AlertDialog(
       title: Text(
-        existing == null
+        revisionOf != null
+            ? 'Исправление: ${revisionOf.analysisType} — редакция '
+                  '${revisionOf.revisionNo + 1}'
+            : existing == null
             ? 'Результат: ${type?.name ?? _link?.analysisTypeName ?? ''}'
             : 'Результат: ${existing.analysisType}',
       ),
@@ -590,7 +835,7 @@ class _LabResultEntryDialogState extends ConsumerState<LabResultEntryDialog> {
   }
 
   AnalysisType? _entryType(LabNorms norms) {
-    final existing = _existing;
+    final existing = _existing ?? _revisionOf;
     final draft =
         _type ??
         (norms.isApproved && existing != null
@@ -604,7 +849,8 @@ class _LabResultEntryDialogState extends ConsumerState<LabResultEntryDialog> {
 
   Widget _header() {
     final link = _link;
-    final existing = _existing;
+    final revisionOf = _revisionOf;
+    final existing = _existing ?? revisionOf;
     final p = _patient;
     final shortCode = ref.watch(studyNoShortCodeProvider);
     final studyNo = studyNoLabel(
@@ -630,8 +876,26 @@ class _LabResultEntryDialogState extends ConsumerState<LabResultEntryDialog> {
       if (link != null || existing?.orderId != null) ('Исследование', studyNo),
       if (link != null || existing?.orderId != null)
         ('Материал взят', labMomentLabel(collected)),
-      if (existing != null) ('Статус', resultStatusLabel(existing)),
-      if (existing?.performedByName != null)
+      if (revisionOf != null) ...[
+        (
+          'Редакция',
+          '${revisionOf.revisionNo + 1} — исправление: '
+              '${widget.correctionReason ?? ''}',
+        ),
+        (
+          'Исправляется',
+          [
+            'редакция ${revisionOf.revisionNo}, ${resultStatusLabel(revisionOf)}',
+            if (revisionOf.approvedByName != null)
+              'утвердил(а) ${revisionOf.approvedByName}',
+            labMomentLabel(revisionOf.approvedAt),
+          ].join(' · '),
+        ),
+      ] else if (existing != null)
+        ('Статус', resultStatusLabel(existing)),
+      if (revisionOf == null && existing?.isRevision == true)
+        ('Редакция', revisionLine(existing!)!),
+      if (revisionOf == null && existing?.performedByName != null)
         (
           'Выполнил(а)',
           '${existing!.performedByName} · ${labMomentLabel(existing.performedAt)}',
@@ -665,7 +929,8 @@ class _LabResultEntryDialogState extends ConsumerState<LabResultEntryDialog> {
 
   Widget _form(LabNorms norms) {
     final entry = _entryType(norms);
-    final existing = _existing;
+    final revisionOf = _revisionOf;
+    final existing = _existing ?? revisionOf;
     if (entry == null) {
       return Text(
         'Вид «${existing?.analysisType ?? ''}» не найден в справочнике — '
@@ -681,6 +946,7 @@ class _LabResultEntryDialogState extends ConsumerState<LabResultEntryDialog> {
         Text(
           norms.isApproved
               ? 'Нормы: утверждённая версия № ${norms.version}'
+                    '${revisionOf != null ? ' — как в исправляемом результате' : ''}'
               : 'Нормы: $kNormsNotApprovedText — отклонения не отмечаются, '
                     'номерной бланк пациенту не выдаётся',
           style: TextStyle(
@@ -748,6 +1014,7 @@ class _LabResultEntryDialogState extends ConsumerState<LabResultEntryDialog> {
     final canMoveOrder = user.can('orders.write');
     final existing = _existing;
     final isDone = existing?.status == kResultDone;
+    final revision = _revisionOf != null;
     bool allowed(bool done) => canMoveOrder || !_orderStepNeeded(done: done);
     final draftOk = allowed(false);
     // У черновика по назначению, которое не прочитано (нет права
@@ -762,7 +1029,7 @@ class _LabResultEntryDialogState extends ConsumerState<LabResultEntryDialog> {
           onPressed: _saving || !draftOk
               ? null
               : () => _save(norms, entry, done: false),
-          child: const Text('Сохранить черновик'),
+          child: Text(revision ? 'Черновик редакции' : 'Сохранить черновик'),
         ),
       Tooltip(
         message: doneOk

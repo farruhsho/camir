@@ -6,7 +6,9 @@ import '../../../core/pdf/document_number.dart';
 import '../../../core/utils/date_range.dart';
 import '../../analyses/domain/analysis_record.dart';
 import '../domain/lab_blank_snapshot.dart' show kLabBlankLayoutVersion;
+import '../domain/lab_issue_plan.dart' show LabBlankIssueStep;
 import '../domain/lab_issue_record.dart';
+import '../domain/lab_issue_writes.dart';
 
 final labDocumentsRepositoryProvider = Provider<LabDocumentsRepository>(
   (ref) => LabDocumentsRepository(FirebaseFirestore.instance),
@@ -32,6 +34,36 @@ final labIssueAnalysisProvider = FutureProvider.autoDispose
           ref.watch(labDocumentsRepositoryProvider).analysisOf(analysisId),
     );
 
+/// Чем заменён бланк [LabReplacementKey.issueId], чей результат исправлен
+/// редакцией, — для плитки заменённого бланка («Заменён: выдан № …», фаза
+/// 4): выдача взамен и что с исследованием сейчас — действующий бланк, бланк
+/// ещё не выдан или действующего результата нет
+/// ([LabDocumentsRepository.replacementInfo]). autoDispose + family:
+/// читается только у плиток заменённых бланков, если действующей новой
+/// выдачи нет среди прочитанных за период. Ключ — запись (равенство по
+/// полям).
+final labBlankReplacementProvider = FutureProvider.autoDispose
+    .family<LabBlankReplacement, LabReplacementKey>(
+      (ref, k) => ref
+          .watch(labDocumentsRepositoryProvider)
+          .replacementInfo(
+            k.issueId,
+            revision: k.revision,
+            supersededById: k.supersededById,
+            orderId: k.orderId,
+          ),
+    );
+
+/// Ключ [labBlankReplacementProvider]: выдача заменённого бланка, номер
+/// исправившей редакции, id редакции, заменившей результат бланка, и
+/// назначение исследования (по нему читаются все его результаты).
+typedef LabReplacementKey = ({
+  String issueId,
+  int revision,
+  String? supersededById,
+  String? orderId,
+});
+
 /// Страница реестра вместе с признаком «прочитаны не все».
 ///
 /// Молчание об усечении — это утверждение «других выдач не было»: бланк,
@@ -52,10 +84,11 @@ class LabIssuesPage {
 
 /// Выдача бланков лаборатории и реестр (`document_issues`, контракт P4).
 ///
-/// Запись — только два пути: [issue] (номер и запись о выдаче ОДНИМ пакетом
-/// со счётчиком) и [reprint] (дубликат с тем же номером). Правки и
-/// удаления записей о выдаче нет нигде: реестр, который можно переписать,
-/// ничего не подтверждает.
+/// Запись — только два пути: [issue] (номер, запись о выдаче — первичной
+/// или взамен — и маркер результата ОДНИМ пакетом со счётчиком) и
+/// [reprint] (дубликат с тем же номером). Правки и удаления записей о
+/// выдаче и маркеров нет нигде: реестр, который можно переписать, ничего
+/// не подтверждает.
 class LabDocumentsRepository {
   LabDocumentsRepository(this._db);
 
@@ -68,15 +101,62 @@ class LabDocumentsRepository {
   /// дней работы лаборатории; больше — экран говорит «сузьте период».
   static const int kPeriodLimit = 200;
 
-  /// Первая выдача по результату [analysisId] или `null` — бланк по нему ещё
-  /// не выдавали.
+  // Имя коллекции — литералом: сторож изоляции клиник
+  // (test/clinic_query_guard_test.dart) разбирает только collection('…');
+  // через константу маркеры были для него слепым пятном. С константой
+  // kLabIssueMarkersCollection литерал сверяет
+  // test/lab4_issue_writes_test.dart.
+  CollectionReference<Map<String, dynamic>> get _markers =>
+      _db.collection('lab_issue_markers');
+
+  /// Маркер выдачи по результату [analysisId] или `null` — бланк по нему
+  /// не выдавали (фаза 4, контракт Q3).
   ///
-  /// С СЕРВЕРА: «не выдавали» по кэшу офлайн значило бы выдать второй номер
-  /// тому же результату. Только фильтры равенства — составной индекс не
-  /// нужен. Если выдач несколько (две печати одновременно — правила не умеют
-  /// запретить второй номер тому же результату), берётся самая ранняя: её
-  /// номер — тот, что ушёл первым.
+  /// ЗАПРОСОМ по клинике сессии, а не чтением документа
+  /// `lab_issue_markers/<id>`: запросу правила отвечают одинаково для «нет
+  /// маркера» и «маркер есть» своей клиники. Чтение отсутствующего маркера
+  /// документом правила тоже разрешают — но только по результату своей
+  /// клиники (им пользуется транзакция [issue]); прежний комментарий здесь
+  /// утверждал, что такое чтение отклоняется, и читатель мог «вернуть»
+  /// правило — тогда отказ получала бы каждая первая выдача. С СЕРВЕРА:
+  /// «не выдавали» по офлайн-кэшу значило бы выдавать второй номер. Только
+  /// равенства — составной индекс не нужен.
+  Future<LabIssueMarker?> markerFor(String analysisId) async {
+    final snap = await _markers
+        .where('clinic_id', isEqualTo: ClinicScope.current)
+        .where('analysis_id', isEqualTo: analysisId)
+        .get(const GetOptions(source: Source.server));
+    for (final d in snap.docs) {
+      final m = LabIssueMarker.fromMap(d.id, d.data());
+      if (m != null && d.id == labIssueMarkerId(analysisId)) return m;
+    }
+    return null;
+  }
+
+  /// Выдача (первичная или взамен) по результату [analysisId] или `null` —
+  /// бланк по нему ещё не выдавали.
+  ///
+  /// Сначала маркер (фаза 4): «один бланк на результат» теперь держат
+  /// правила, и маркер указывает ровно на ту выдачу, что ушла пациенту.
+  /// Маркера нет — запрос записей фазы 3, выданных до маркеров (у них
+  /// маркера нет и не будет): если выдач несколько (две печати одновременно
+  /// — правила фазы 3 этого не запрещали), берётся самая ранняя — её номер
+  /// ушёл первым. С СЕРВЕРА — по той же причине, что [markerFor].
   Future<LabIssueRecord?> issueForAnalysis(String analysisId) async {
+    final marker = await markerFor(analysisId);
+    if (marker != null) {
+      final issue = await getIssue(marker.issueId);
+      if (issue == null) {
+        // Маркер и выдача пишутся одним пакетом — расхождение значит
+        // повреждение базы. Второй номер в таком состоянии не выдаётся.
+        throw LabDocsException(
+          'По результату выдан бланк № ${marker.number}, но его запись в '
+          'реестре не найдена — новый номер не выдан. Сообщите '
+          'администратору.',
+        );
+      }
+      return issue;
+    }
     final snap = await _col
         .where('clinic_id', isEqualTo: ClinicScope.current)
         .where('analysis_id', isEqualTo: analysisId)
@@ -86,6 +166,81 @@ class LabDocumentsRepository {
       for (final d in snap.docs) LabIssueRecord.fromMap(d.id, d.data()),
     ]..sort((a, b) => a.number.compareTo(b.number));
     return found.isEmpty ? null : found.first;
+  }
+
+  /// Выдача взамен бланка [issueId] или `null` — новый бланк не выдан.
+  ///
+  /// С сервера и по всему реестру клиники: «новый бланк не выдан» по кэшу
+  /// или по одному периоду было бы неправдой. Только равенства.
+  Future<LabIssueRecord?> replacementOf(String issueId) async {
+    final snap = await _col
+        .where('clinic_id', isEqualTo: ClinicScope.current)
+        .where('replaces_issue_id', isEqualTo: issueId)
+        .get(const GetOptions(source: Source.server));
+    final found = <LabIssueRecord>[
+      for (final d in snap.docs)
+        if (d.data()['kind'] == kLabReplacementKind)
+          LabIssueRecord.fromMap(d.id, d.data()),
+    ]..sort((a, b) => a.number.compareTo(b.number));
+    return found.isEmpty ? null : found.first;
+  }
+
+  /// Что известно о бланке, заменившем выдачу [issueId], — для пометки
+  /// «Заменён» на плитке реестра, дубликате и Word-копии. [revision] —
+  /// редакция, которой исправлен результат; [supersededById] — её id
+  /// (`superseded_by_id` результата бланка); [orderId] — назначение
+  /// исследования. Не прочиталось — так и сказано
+  /// ([LabBlankReplacement.lookupFailed]), а не «новый бланк не выдан».
+  ///
+  /// Выдача «взамен» этого бланка и что с исследованием СЕЙЧАС — по всем
+  /// результатам назначения ([resolveBlankReplacement], ревью фазы 4а).
+  /// Раньше шли по цепочке редакций и останавливались на первом выданном
+  /// бланке и на погашенной редакции: «действующим» называли бланк
+  /// редакции, заменённой следующей, а после погашенной редакции и
+  /// результата, внесённого заново и выданного, — «действующего результата
+  /// нет». Номер «взамен» недействительного бланка (его редакцию погасили)
+  /// назван «взамен», но действующим — только бланк действующего результата.
+  Future<LabBlankReplacement> replacementInfo(
+    String issueId, {
+    required int revision,
+    String? supersededById,
+    String? orderId,
+  }) async {
+    try {
+      return await resolveBlankReplacement(
+        revision: revision,
+        supersededById: supersededById,
+        orderId: orderId,
+        direct: () => replacementOf(issueId),
+        resultsOfOrder: resultsOfOrder,
+        issuedNumberOf: (id) async => (await markerFor(id))?.number,
+        limit: kRevisionChainLimit,
+      );
+    } catch (_) {
+      return LabBlankReplacement(revision: revision, lookupFailed: true);
+    }
+  }
+
+  /// Сколько редакций подряд проходит [replacementInfo]: исправление
+  /// утверждённого — событие редкое, двадцать редакций одного исследования
+  /// — уже повреждение данных; сказано «не прочитан».
+  static const int kRevisionChainLimit = 20;
+
+  /// Все результаты назначения [orderId] С СЕРВЕРА: «действующего
+  /// результата нет» и «бланк не выдан» по офлайн-кэшу были бы неправдой.
+  /// Запись, которая не разобралась, — исключение: по части результатов
+  /// действующий не определить. Только равенства — составной индекс не
+  /// нужен.
+  Future<List<AnalysisRecord>> resultsOfOrder(String orderId) async {
+    final snap = await _db
+        .collection('analyses')
+        .where('clinic_id', isEqualTo: ClinicScope.current)
+        .where('order_id', isEqualTo: orderId)
+        .get(const GetOptions(source: Source.server));
+    return <AnalysisRecord>[
+      for (final d in snap.docs)
+        AnalysisRecord.fromJson(<String, dynamic>{...d.data(), 'id': d.id}),
+    ];
   }
 
   /// Запись о выдаче [issueId] с сервера; `null` — её нет.
@@ -98,27 +253,104 @@ class LabDocumentsRepository {
     return LabIssueRecord.fromMap(d.id, data);
   }
 
-  /// Выдаёт номерной бланк — см. [issueLabDocumentNumber].
-  Future<LabIssueOutcome> issue({
+  /// Выдаёт номерной бланк: ОДНОЙ транзакцией шаг счётчика
+  /// `counters/<клиника>__docs-<год>`, запись о выдаче со снимком
+  /// (первичная или взамен) и маркер результата
+  /// `lab_issue_markers/<analysisId>` (фаза 4, контракты Q3, Q4).
+  ///
+  /// В транзакции читаются счётчик, результат, свой профиль, маркер ЭТОГО
+  /// результата и — у результата с выданным предшественником — маркер
+  /// предшественника. Маркер этого результата уже есть (другое рабочее
+  /// место выдало бланк, пока этот искал) —
+  /// [LabBlankIssueOutcome.alreadyIssued], а не второй номер: транзакция,
+  /// чей прочитанный маркер изменился до записи, повторяется и видит его.
+  /// Отсутствие маркера держат и правила (`!exists` до пакета). Маркер
+  /// предшественника читается ЗДЕСЬ, по `issued_ancestor_id` из прочитанного
+  /// в транзакции результата (ревью фазы 4а; раньше — по `supersedes_id`,
+  /// и «взамен» знала только редакция ближайшего заменённого), — выдача
+  /// «взамен» решается по тем же данным, что сверят правила. Чтение
+  /// отсутствующего маркера правила разрешают (`resource == null`). [plan]
+  /// по прочитанному решает, выдавать ли и как. Транзакции нужен сервер:
+  /// офлайн она отказывает сразу.
+  ///
+  /// Ошибки связи и отказ правил — исключением (их показывают
+  /// `friendlyError`); отказ по существу — [LabBlankIssueOutcome.refused].
+  Future<LabBlankIssueOutcome> issue({
     required String clinicId,
     required int year,
     required String uid,
     required String analysisId,
     required int layoutVersion,
-    required LabIssuePlan Function(
+    required LabBlankIssueStep Function(
       Map<String, dynamic>? analysis,
       Map<String, dynamic>? staff,
+      String? lookedUpFor,
+      LabIssueMarker? previous,
     )
     plan,
-  }) => issueLabDocumentNumber(
-    _db,
-    clinicId: clinicId,
-    year: year,
-    uid: uid,
-    analysisId: analysisId,
-    layoutVersion: layoutVersion,
-    plan: plan,
-  );
+  }) {
+    final counterRef = _db
+        .collection('counters')
+        .doc(labDocsCounterId(clinicId, year));
+    final analysisRef = _db.collection('analyses').doc(analysisId);
+    final staffRef = _db.collection('staff').doc(uid);
+    final ownMarkerRef = _markers.doc(labIssueMarkerId(analysisId));
+    return _db.runTransaction<LabBlankIssueOutcome>((tx) async {
+      final counter = await tx.get(counterRef);
+      final analysis = await tx.get(analysisRef);
+      final staff = await tx.get(staffRef);
+      final own = await tx.get(ownMarkerRef);
+      if (own.exists) {
+        final m = LabIssueMarker.fromMap(own.id, own.data());
+        return m == null
+            ? const LabBlankIssueOutcome.refused(
+                'Маркер выдачи по этому результату повреждён — новый номер не '
+                'выдан. Сообщите администратору.',
+              )
+            : LabBlankIssueOutcome.alreadyIssued(m);
+      }
+      final data = analysis.exists ? analysis.data() : null;
+      final previousId = labIssuedAncestorIdOf(data);
+      LabIssueMarker? previous;
+      if (previousId != null) {
+        final pm = await tx.get(_markers.doc(labIssueMarkerId(previousId)));
+        previous = pm.exists ? LabIssueMarker.fromMap(pm.id, pm.data()) : null;
+        if (pm.exists && previous == null) {
+          return const LabBlankIssueOutcome.refused(
+            'Маркер выдачи прежнего результата повреждён — бланк взамен не '
+            'выдан. Сообщите администратору.',
+          );
+        }
+      }
+      final step = plan(
+        data,
+        staff.exists ? staff.data() : null,
+        previousId,
+        previous,
+      );
+      if (step.refusal != null) {
+        return LabBlankIssueOutcome.refused(step.refusal!);
+      }
+      final w = buildLabBlankIssueWrites(
+        clinicId: clinicId,
+        year: year,
+        counterSeq: (counter.data()?['seq'] as num?)?.toInt(),
+        analysisId: analysisId,
+        patientId: step.patientId!,
+        revision: step.revision,
+        snapshot: step.snapshot!,
+        layoutVersion: layoutVersion,
+        issuedBy: uid,
+        issuedByName: step.issuedByName!,
+        serverTime: FieldValue.serverTimestamp(),
+        replaces: step.replaces,
+      );
+      tx.set(counterRef, w.counterDoc, SetOptions(merge: true));
+      tx.set(_col.doc(w.issueId), w.issueDoc);
+      tx.set(_markers.doc(w.markerId), w.markerDoc);
+      return LabBlankIssueOutcome.issued(w);
+    });
+  }
 
   /// Записывает дубликат выдачи [issue] и возвращает его id.
   ///
@@ -143,7 +375,11 @@ class LabDocumentsRepository {
       final fresh = await tx.get(issueRef);
       final staff = await tx.get(staffRef);
       final data = fresh.data();
-      if (!fresh.exists || data == null || data['kind'] != kLabIssueKind) {
+      // Дубликат — у выдачи с новым номером: первичной или взамен (фаза 4).
+      if (!fresh.exists ||
+          data == null ||
+          (data['kind'] != kLabIssueKind &&
+              data['kind'] != kLabReplacementKind)) {
         return 'Исходная запись о выдаче не найдена — дубликат не напечатан.';
       }
       final name = staff.data()?['full_name'];
@@ -248,6 +484,29 @@ class LabDocumentsRepository {
       return null;
     }
   }
+}
+
+/// Итог транзакции выдачи: либо записи, либо отказ словами.
+///
+/// ЗНАЧЕНИЕМ, а не исключением из обработчика: на Flutter web исключение
+/// изнутри `runTransaction` приходит из JS-обёртки нетипизированным, и
+/// человек видел бы «проверьте соединение» вместо причины.
+class LabBlankIssueOutcome {
+  const LabBlankIssueOutcome.refused(String this.refusal)
+    : writes = null,
+      existing = null;
+  const LabBlankIssueOutcome.issued(LabBlankIssueWrites this.writes)
+    : refusal = null,
+      existing = null;
+
+  /// По результату бланк уже выдан (маркер есть) — печатается дубликат.
+  const LabBlankIssueOutcome.alreadyIssued(LabIssueMarker this.existing)
+    : refusal = null,
+      writes = null;
+
+  final String? refusal;
+  final LabBlankIssueWrites? writes;
+  final LabIssueMarker? existing;
 }
 
 /// Отказ выдачи или дубликата — словами для человека.

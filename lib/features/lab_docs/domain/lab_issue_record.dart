@@ -9,6 +9,7 @@ import 'package:cloud_firestore/cloud_firestore.dart' show Timestamp;
 import '../../../core/search/patient_search_index.dart' show normalizeForSearch;
 import '../../analyses/domain/analysis_record.dart';
 import 'lab_blank_snapshot.dart' show labSnapshotMismatches;
+import 'lab_issue_writes.dart' show kLabReplacementKind;
 
 /// Запись о выдаче бланка.
 ///
@@ -30,13 +31,16 @@ class LabIssueRecord {
     this.snapshot,
     this.legacyPatientName,
     this.legacyKind,
+    this.revision,
+    this.replacesIssueId,
+    this.replacesNumber,
   });
 
   final String id;
   final String number;
 
-  /// [kLabIssueKind], [kLabReprintKind] или вид прежнего пути
-  /// (`analysis_result` и т. п.).
+  /// [kLabIssueKind], [kLabReplacementKind], [kLabReprintKind] или вид
+  /// прежнего пути (`analysis_result` и т. п.).
   final String kind;
   final String? refIssueId;
   final String? analysisId;
@@ -47,24 +51,44 @@ class LabIssueRecord {
   /// Серверное время выдачи; `null` — запись ещё не подтверждена сервером.
   final DateTime? issuedAt;
 
-  /// Снимок бланка (только у [kLabIssueKind]).
+  /// Снимок бланка (только у выдачи — [kLabIssueKind] и
+  /// [kLabReplacementKind]).
   final Map<String, dynamic>? snapshot;
 
   /// ФИО из записи прежнего пути (`patient_name`).
   final String? legacyPatientName;
   final String? legacyKind;
 
+  /// Редакция результата, по которой выдан бланк (`revision`); `null` — не
+  /// записана (дубликат, прежний путь).
+  final int? revision;
+
+  /// Выдача взамен (фаза 4): какой бланк она заменяет — id записи о выдаче
+  /// и номер. У прочих записей `null`.
+  final String? replacesIssueId;
+  final String? replacesNumber;
+
+  /// Первичная выдача (новый номер по первой выданной редакции).
   bool get isIssue => kind == kLabIssueKind;
+
+  /// Выдача взамен: новый номер исправленной редакции, заменяющий бланк
+  /// прежней ([replacesNumber]).
+  bool get isReplacement => kind == kLabReplacementKind;
+
+  /// Запись о выдаче с новым номером и снимком — первичная или взамен
+  /// (не дубликат и не прежний путь).
+  bool get isNumberedIssue => isIssue || isReplacement;
+
   bool get isReprint => kind == kLabReprintKind;
 
   /// Запись прежнего пути — без снимка.
-  bool get isLegacy => !isIssue && !isReprint;
+  bool get isLegacy => !isNumberedIssue && !isReprint;
 
   /// По какой выдаче печатается дубликат: сама выдача или та, на которую
   /// ссылается дубликат; `null` — дубликат не печатается (прежний путь,
   /// выдача без снимка).
   String? get duplicateSourceId {
-    if (isIssue) return snapshot == null ? null : id;
+    if (isNumberedIssue) return snapshot == null ? null : id;
     if (isReprint) return refIssueId;
     return null;
   }
@@ -106,6 +130,7 @@ class LabIssueRecord {
 
     final kind = str(m['kind']) ?? '';
     final snap = m['snapshot'];
+    final rev = m['revision'];
     return LabIssueRecord(
       id: id,
       number: str(m['number']) ?? '',
@@ -120,9 +145,21 @@ class LabIssueRecord {
           ? <String, dynamic>{for (final e in snap.entries) '${e.key}': e.value}
           : null,
       legacyPatientName: str(m['patient_name']),
-      legacyKind: kind == kLabIssueKind || kind == kLabReprintKind
+      legacyKind:
+          kind == kLabIssueKind ||
+              kind == kLabReplacementKind ||
+              kind == kLabReprintKind
           ? null
           : kind,
+      revision: rev is num && rev >= 1 && rev == rev.truncate()
+          ? rev.toInt()
+          : null,
+      replacesIssueId: kind == kLabReplacementKind
+          ? str(m['replaces_issue_id'])
+          : null,
+      replacesNumber: kind == kLabReplacementKind
+          ? str(m['replaces_number'])
+          : null,
     );
   }
 }
@@ -167,8 +204,18 @@ bool labIssueMatches(
 Map<String, LabIssueRecord> labIssueOriginals(Iterable<LabIssueRecord> items) =>
     <String, LabIssueRecord>{
       for (final r in items)
-        if (r.isIssue) r.id: r,
+        if (r.isNumberedIssue) r.id: r,
     };
+
+/// Выдачи взамен среди [items] по id ЗАМЕНЁННОЙ выдачи — чтобы плитка
+/// заменённого бланка назвала номер нового, не спрашивая сервер, когда
+/// новый бланк выдан в том же периоде.
+Map<String, LabIssueRecord> labIssueReplacements(
+  Iterable<LabIssueRecord> items,
+) => <String, LabIssueRecord>{
+  for (final r in items)
+    if (r.isReplacement && r.replacesIssueId != null) r.replacesIssueId!: r,
+};
 
 /// Действителен ли выданный бланк — по его результату, перечитанному с
 /// сервера.
@@ -186,6 +233,11 @@ enum LabIssueValidityKind {
   /// Результата нет (или он другой клиники) — действительность не
   /// подтверждена.
   missing,
+
+  /// Результат исправлен новой редакцией (фаза 4): бланк ЗАМЕНЁН. Он не
+  /// подделка и не ошибка реестра — его дубликат печатается (бумага бывает
+  /// нужна архиву), но с пометкой «Заменён» и номером нового бланка.
+  replaced,
 }
 
 class LabIssueValidity {
@@ -197,9 +249,206 @@ class LabIssueValidity {
   final String? text;
 
   bool get valid => kind == LabIssueValidityKind.valid;
+
+  /// Бланк недействителен: результат погашен или снимок не сходится — ни
+  /// дубликата, ни Word-копии. Заменённый редакцией бланк сюда НЕ входит.
+  bool get invalid =>
+      kind == LabIssueValidityKind.voided ||
+      kind == LabIssueValidityKind.mismatch;
+}
+
+/// Чем заменён выданный бланк: его результат исправлен новой редакцией
+/// (фаза 4). Едет пометкой «Заменён» на плитке реестра, на дубликате и в
+/// Word-копии — бумага с прежним значением не должна выглядеть действующей.
+///
+/// Две части: [byNumber] — бланк, выданный «взамен» ЭТОГО (прямая замена,
+/// Q4), и что с исследованием СЕЙЧАС ([resolveBlankReplacement] — по всем
+/// результатам назначения, ревью фазы 4а):
+/// * действующий результат есть и выдан — [currentNumber] (его редакция
+///   [currentRevision]; [currentReentered] — он внесён заново после
+///   погашенного, а не редакцией);
+/// * действующий есть, бланк по нему ещё не выдан — [currentRevision] без
+///   [currentNumber];
+/// * действующего нет — [voidedRevision]: последняя редакция цепочки
+///   погашена ([voidReason]).
+///
+/// Раньше путь по цепочке редакций останавливался на первом выданном
+/// бланке и на погашенной редакции: бланк редакции, заменённой следующей,
+/// назывался «действующим», а после погашенной редакции и результата,
+/// внесённого заново и выданного, старый бланк говорил «действующего
+/// результата нет, бланк не выдан» — неправду тому, кто проверяет бланк
+/// по номеру. Ничего не известно, кроме [byNumber] (плитка нашла новый
+/// бланк в том же периоде), — как раньше.
+class LabBlankReplacement {
+  const LabBlankReplacement({
+    this.byNumber,
+    this.revision,
+    this.lookupFailed = false,
+    this.currentNumber,
+    this.currentRevision,
+    this.currentReentered = false,
+    this.voidedRevision,
+    this.voidReason,
+  });
+
+  /// Номер бланка «взамен» этого; `null` — такого нет или не прочитан
+  /// ([lookupFailed]).
+  final String? byNumber;
+
+  /// Номер редакции, которой исправлен результат; `null` — неизвестен.
+  final int? revision;
+
+  /// Реестр или результаты исследования не прочитаны (нет связи): «не
+  /// выдан» и «действующего нет» сказать нельзя — говорится «не прочитан».
+  final bool lookupFailed;
+
+  /// Номер бланка действующего результата исследования; `null` — бланк по
+  /// нему не выдан (при [currentRevision]) или действующего нет.
+  final String? currentNumber;
+
+  /// Редакция действующего результата исследования; `null` — действующего
+  /// нет ([voidedRevision]) или о нём ничего не известно.
+  final int? currentRevision;
+
+  /// Действующий результат внесён заново по назначению (после погашенного),
+  /// а не редакцией этого.
+  final bool currentReentered;
+
+  /// Редакция цепочки, которая погашена, — действующего результата нет.
+  final int? voidedRevision;
+  final String? voidReason;
+
+  String get _rev => revision == null ? '' : ' (редакция $revision)';
+
+  String get _current => currentReentered
+      ? 'результат внесён заново'
+      : 'редакция ${currentRevision ?? '?'}';
+
+  String get _why => (voidReason ?? '').trim().isEmpty
+      ? ''
+      : ' (причина: ${voidReason!.trim()})';
+
+  /// Строка плитки реестра.
+  String get registerLine => _describe(register: true);
+
+  /// Строка на бланке (дубликат, Word-копия).
+  String get blankLine => _describe(register: false);
+
+  String _describe({required bool register}) {
+    final lead = register ? 'Заменён' : 'Бланк заменён';
+    final by = byNumber;
+    final cur = currentNumber;
+    if (lookupFailed) {
+      final where = register
+          ? 'проверьте связь и обновите список'
+          : 'смотрите реестр выданных бланков';
+      return by != null
+          ? '$lead: выдан № $by взамен — результат исправлен$_rev; '
+                'действующий бланк исследования не прочитан — $where.'
+          : '$lead: результат исправлен$_rev; номер нового бланка не '
+                'прочитан — $where.';
+    }
+    // Бланк «взамен» этого и есть действующий (или о текущем ничего не
+    // известно — плитка нашла его среди прочитанных за период).
+    if (by != null &&
+        (cur == by ||
+            (cur == null &&
+                currentRevision == null &&
+                voidedRevision == null))) {
+      final again = cur == by && currentReentered
+          ? ', затем внесён заново по назначению'
+          : '';
+      return register
+          ? 'Заменён: выдан № $by — результат исправлен$_rev$again.'
+          : 'Бланк заменён: результат исправлен$_rev$again, выдан бланк '
+                '№ $by.';
+    }
+    final head = by != null
+        ? '$lead: выдан № $by взамен — результат исправлен$_rev'
+        : '$lead: результат исправлен$_rev';
+    if (cur != null) {
+      return '$head; действующий бланк — № $cur ($_current)'
+          '${by == null ? ', выдан без пометки «взамен» этого' : ''}.';
+    }
+    if (currentRevision != null) {
+      return '$head; бланк по действующему результату ($_current) ещё не '
+          'выдан.';
+    }
+    if (voidedRevision != null) {
+      return '$head, но редакция $voidedRevision погашена$_why — '
+          'действующего результата по исследованию нет.';
+    }
+    return '$head; бланк по исправленной редакции ещё не выдан.';
+  }
+}
+
+/// Что с исследованием после того, как результат бланка заменён редакцией
+/// [supersededById] (редакция [revision]), — по ВСЕМ результатам его
+/// назначения [orderId] (ревью фазы 4а).
+///
+/// * [direct] — выдача «взамен» этого бланка ([LabBlankReplacement.byNumber]);
+/// * [resultsOfOrder] — все результаты назначения С СЕРВЕРА (бросает, если
+///   какие-то не прочитаны: «действующего нет» по части было бы неправдой);
+/// * [issuedNumberOf] — номер бланка результата по его маркеру.
+///
+/// Действующий результат исследования — единственный не погашенный и не
+/// заменённый (один на назначение держат правила, замок Q2): его бланк —
+/// действующий, даже если он внесён заново после погашенной редакции.
+/// Действующего нет — названа погашенная редакция конца цепочки. Два
+/// действующих, оборванная цепочка, петля, нет назначения — «не прочитан»,
+/// а не догадка. Чистая функция над чтениями (в тестах — подмена).
+Future<LabBlankReplacement> resolveBlankReplacement({
+  required int revision,
+  required String? supersededById,
+  required String? orderId,
+  required Future<LabIssueRecord?> Function() direct,
+  required Future<List<AnalysisRecord>> Function(String orderId) resultsOfOrder,
+  required Future<String?> Function(String analysisId) issuedNumberOf,
+  int limit = 20,
+}) async {
+  final by = (await direct())?.number;
+  LabBlankReplacement failed() =>
+      LabBlankReplacement(byNumber: by, revision: revision, lookupFailed: true);
+  if (orderId == null || supersededById == null) return failed();
+  final results = await resultsOfOrder(orderId);
+  final byId = <String, AnalysisRecord>{for (final r in results) r.id: r};
+  // Цепочка редакций за результатом бланка: от исправившей до последней.
+  final chain = <String>{};
+  AnalysisRecord? end;
+  for (String? id = supersededById; id != null;) {
+    final next = byId[id];
+    if (next == null || chain.length >= limit || !chain.add(id)) {
+      return failed();
+    }
+    end = next;
+    id = next.supersededById;
+  }
+  final live = results.where((r) => !r.outOfUse).toList();
+  if (live.length > 1) return failed();
+  if (live.length == 1) {
+    final cur = live.single;
+    return LabBlankReplacement(
+      byNumber: by,
+      revision: revision,
+      currentNumber: await issuedNumberOf(cur.id),
+      currentRevision: cur.revisionNo,
+      currentReentered: !chain.contains(cur.id),
+    );
+  }
+  if (end == null || !end.voided) return failed();
+  return LabBlankReplacement(
+    byNumber: by,
+    revision: revision,
+    voidedRevision: end.revisionNo,
+    voidReason: end.voidReason,
+  );
 }
 
 /// Действительность выдачи (или дубликата) [r] по результату [a].
+///
+/// [replacement] — что известно о новом бланке, если результат заменён
+/// редакцией (фаза 4); не передан — «новый бланк не выдан» с номером
+/// редакции из результата.
 ///
 /// ЗАЧЕМ (ревью фазы 3). Реестр показывал «Выдан» зелёным и тогда, когда
 /// результат после выдачи погасили как ошибочный: предъявленный бланк,
@@ -209,13 +458,21 @@ class LabIssueValidity {
 /// утверждённым результатом ([labSnapshotMismatches]): выдача с
 /// подменённым снимком тоже недействительна. У дубликата своего снимка
 /// нет — сверяется гашение.
-LabIssueValidity labIssueValidity(LabIssueRecord r, AnalysisRecord? a) {
+LabIssueValidity labIssueValidity(
+  LabIssueRecord r,
+  AnalysisRecord? a, {
+  LabBlankReplacement? replacement,
+}) {
   if (a == null) {
     return const LabIssueValidity(
       LabIssueValidityKind.missing,
       'Результат бланка не найден — действительность не подтверждена.',
     );
   }
+  // Заменён ли редакцией — решается ПОСЛЕ гашения и сверки снимка (ниже):
+  // погашенный и подменённый бланки недействительны, даже если результат
+  // ещё и исправляли.
+  final superseded = a.isSuperseded;
   if (a.voided) {
     final why = a.voidReason == null ? '' : ' (причина: ${a.voidReason})';
     return LabIssueValidity(
@@ -225,7 +482,7 @@ LabIssueValidity labIssueValidity(LabIssueRecord r, AnalysisRecord? a) {
     );
   }
   final snap = r.snapshot;
-  if (r.isIssue && snap != null) {
+  if (r.isNumberedIssue && snap != null) {
     final m = labSnapshotMismatches(snap, a);
     if (m.isNotEmpty) {
       return LabIssueValidity(
@@ -234,6 +491,17 @@ LabIssueValidity labIssueValidity(LabIssueRecord r, AnalysisRecord? a) {
         '(${m.join(', ')}) — бланк недействителен. Сообщите администратору.',
       );
     }
+  }
+  // Заменён редакцией — ПОСЛЕ сверки снимка: заменённый результат правила
+  // держат неизменным (меняются только пометки замены), и подменённый
+  // снимок старого бланка обязан остаться «Недействителен», а не стать
+  // законным «Заменён».
+  if (superseded) {
+    return LabIssueValidity(
+      LabIssueValidityKind.replaced,
+      (replacement ?? LabBlankReplacement(revision: a.replacedByRevisionNo))
+          .registerLine,
+    );
   }
   return const LabIssueValidity(LabIssueValidityKind.valid);
 }

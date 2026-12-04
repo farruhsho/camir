@@ -211,6 +211,41 @@ void main() {
     });
   });
 
+  group('Редакция в «Утверждении» (фаза 4)', () {
+    testWidgets('утверждающий видит «Редакция N — исправление: причина»; у '
+        'первой записи строки нет', (tester) async {
+      await _tall(tester);
+      final revision = AnalysisRecord.fromJson(<String, dynamic>{
+        ..._r('rev', status: 'done', date: '2026-12-02').toJson(),
+        'id': 'rev',
+        'supersedes_id': 'old',
+        'revision': 2,
+        'correction_reason': 'Ошибка ввода: 9,0 вместо 7,2',
+      });
+      await tester.pumpWidget(
+        _app(
+          user: _head,
+          records: [
+            revision,
+            _r('first', status: 'done', date: '2026-12-01'),
+          ],
+          repo: _FakeRepo(),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<Text>(find.byKey(const ValueKey('approval_revision_rev')))
+            .data,
+        'Редакция 2 — исправление: Ошибка ввода: 9,0 вместо 7,2',
+      );
+      expect(
+        find.byKey(const ValueKey('approval_revision_first')),
+        findsNothing,
+      );
+    });
+  });
+
   group('Заведующий: порядок, значения, кнопки', () {
     testWidgets('самые давние сверху; номер исследования, исполнитель, '
         'значение с нормой и флагом из снимка', (tester) async {

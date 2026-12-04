@@ -33,6 +33,7 @@ import '../../attachments/presentation/attachments_card.dart';
 import '../../messaging/domain/patient_message.dart';
 import '../../therapy/presentation/courses_card.dart';
 import '../../messaging/presentation/send_message_dialog.dart';
+import '../../analyses/domain/lab_revision.dart';
 import '../../analyses/domain/result_status.dart';
 import '../../analyses/domain/trend.dart';
 import '../../auth/application/auth_controller.dart';
@@ -1191,8 +1192,10 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
         series: series,
         // Черновики и «готово» лаборатории в график не идут (ревью фазы
         // 3) — сказано, сколько их; у «Цадмир» статусов нет, строки нет.
+        // Заменённые редакцией (фаза 4) — не «не вошедшие»: их место на
+        // кривой заняла исправленная редакция, когда её утвердят.
         unapprovedLeftOut: a
-            .where((r) => !r.voided && r.unapprovedLabResult && r.hasResult)
+            .where((r) => !r.outOfUse && r.unapprovedLabResult && r.hasResult)
             .length,
       ),
     );
@@ -1715,9 +1718,14 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
                           r,
                           labWorkflow: ref.watch(labWorkflowOnProvider),
                         ),
+                        // Редакция (фаза 4) — номером и причиной: история
+                        // исправлений видна прямо в карте, рядом с заменённой.
+                        if (!r.outOfUse) ?revisionLine(r),
                         _analysisSummary(r),
                       ].join(' · '),
-                      voided: r.voided,
+                      // Заменённая редакцией — перечёркнута, как погашенная.
+                      voided: r.outOfUse,
+                      voidedLabel: r.voided ? 'погашено' : 'заменён',
                       badgeColor: AppColors.blue,
                       badgeBg: AppColors.blueBg,
                       onTap: () => _showAnalysisDetail(r),
@@ -1768,6 +1776,13 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
   /// бы выдать незнание за здоровый результат.
   String _analysisSummary(AnalysisRecord r) {
     if (r.voided) return 'Причина: ${r.voidReason ?? 'не указана'}';
+    // Заменённая редакцией (фаза 4): когда и кем — вместо значений, как у
+    // погашенной причина вместо значений.
+    if (r.isSuperseded) {
+      final me = ref.watch(authControllerProvider).user;
+      return '${labMomentLabel(r.supersededAt)} · '
+          '${revisionWhoLabel(r, meId: me?.id, meName: me?.fullName)}';
+    }
     if (!r.hasResult) return 'Результат ожидается';
     // Ни одного внесённого показателя — значит, результат одной строкой
     // (`hasResult` выше гарантирует, что она есть). Без этой ветки панель со
@@ -1822,7 +1837,26 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
             'Учёт',
             'Не участвует в расчётах и графиках динамики',
           ),
+        ] else if (r.isSuperseded) ...[
+          // Заменённая редакцией (фаза 4) — так же первой строкой.
+          DetailRow.section('Заменён редакцией ${r.replacedByRevisionNo}'),
+          DetailRow(
+            'Замена',
+            supersededLine(
+                  r,
+                  meId: ref.read(authControllerProvider).user?.id,
+                  meName: ref.read(authControllerProvider).user?.fullName,
+                ) ??
+                '',
+            strong: true,
+          ),
+          const DetailRow(
+            'Учёт',
+            'Не участвует в расчётах, графиках динамики, выгрузке и печати',
+          ),
         ],
+        if (revisionLine(r) != null)
+          DetailRow('Редакция', revisionLine(r)!, strong: true),
         DetailRow('Дата', _isoToDmy(r.date)),
         DetailRow('Вид анализа', r.analysisType, strong: true),
         if (r.result != null && r.result!.isNotEmpty)
@@ -1850,15 +1884,15 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
                 // Почему без оценки — словами («пол не указан»).
                 if (!v.isAbnormal && v.flagNote != null) '— ${v.flagNote}',
               ].join(' '),
-              strong: v.isAbnormal && !r.voided,
+              strong: v.isAbnormal && !r.outOfUse,
             ),
           if (r.abnormal.isNotEmpty)
             DetailRow(
               'Отклонений',
               '${r.abnormal.length} из ${r.results.length}',
-              strong: !r.voided,
+              strong: !r.outOfUse,
             ),
-          if (r.hasCritical && !r.voided)
+          if (r.hasCritical && !r.outOfUse)
             const DetailRow(
               'Внимание',
               'Есть критические значения — срочная консультация врача',
@@ -1888,6 +1922,9 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
     required Color badgeBg,
     VoidCallback? onTap,
     bool voided = false,
+    // Подпись плашки выбывшей записи: «погашено» или «заменён» (редакция
+    // анализа, фаза 4).
+    String voidedLabel = 'погашено',
   }) {
     final row = Container(
       padding: const EdgeInsets.all(12),
@@ -1916,8 +1953,8 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
                 ),
               ),
               if (voided) ...[
-                const Pill(
-                  label: 'погашено',
+                Pill(
+                  label: voidedLabel,
                   color: AppColors.red,
                   bg: AppColors.redBg,
                 ),

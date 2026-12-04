@@ -63,6 +63,13 @@ class AnalysisRecord {
     this.conclusionAt,
     this.createdBy,
     this.valueEditors = const <String>[],
+    this.supersedesId,
+    this.supersededById,
+    this.supersededAt,
+    this.supersededBy,
+    this.revision,
+    this.correctionReason,
+    this.issuedAncestorId,
   });
 
   final String id;
@@ -200,6 +207,51 @@ class AnalysisRecord {
   final String? conclusionBy;
   final DateTime? conclusionAt;
 
+  // ── Редакции (фаза 4 «Ибн Сина», контракт Q1) ──────────────────────────
+  //
+  // Утверждённый результат лаборатории не правится на месте: исправление —
+  // НОВЫЙ документ-редакция с причиной, который снова проходит «готово →
+  // проверено → утверждено». До фазы 4 ошибку утверждённого исправляли
+  // гашением и новой записью, и в карте не было видно, что новая запись
+  // исправляет старую, а старый бланк — чем он заменён. У записей «Цадмир»
+  // этих ключей нет никогда.
+
+  /// Какой результат исправляет эта редакция (`supersedes_id`).
+  final String? supersedesId;
+
+  /// Какой редакцией заменён этот результат (`superseded_by_id`). Заменённый
+  /// остаётся видимым, но выбывает из расчётов, графиков, выгрузки и
+  /// печати так же, как погашенный ([outOfUse]).
+  final String? supersededById;
+
+  /// Когда заменён — время сервера пакета редакции.
+  final DateTime? supersededAt;
+
+  /// Кто начал редакцию (uid; ФИО в этой записи не хранится — см.
+  /// `revisionWhoLabel`).
+  final String? supersededBy;
+
+  /// Номер редакции (`revision`). У первой записи ключа нет — это редакция
+  /// 1 ([revisionNo]); у исправления — N + 1.
+  final int? revision;
+
+  /// Причина исправления (`correction_reason`) — обязательна у редакции.
+  final String? correctionReason;
+
+  /// Ближайший прежний результат ЭТОГО исследования, по которому выдан
+  /// номерной бланк (`issued_ancestor_id`, ревью фазы 4а). Тогда бланк этого
+  /// результата выходит только «взамен» того: правила требуют выдачу
+  /// `replacement` с номером из маркера предшественника. Ставится при
+  /// создании (редакция — по заменяемому, результат заново — по погашенному)
+  /// и не меняется. `null` — выданного предшественника нет.
+  ///
+  /// ЗАЧЕМ. Раньше «взамен» решала одна ссылка редакции `supersedes_id`:
+  /// погашенный выданный результат, внесённый заново, и редакция 3 поверх
+  /// невыданной редакции 2 получали обычный второй номер — у пациента два
+  /// бланка одного исследования, и ни один не говорил, что другой
+  /// недействителен.
+  final String? issuedAncestorId;
+
   /// Статус результата ведётся (ключ `status` со значением из списка).
   bool get statusTracked => status != null;
 
@@ -221,12 +273,38 @@ class AnalysisRecord {
   /// проверял. До утверждения не считается ничего.
   bool get unapprovedLabResult => statusTracked && !isApproved;
 
+  /// Результат заменён новой редакцией (фаза 4, контракт Q1).
+  bool get isSuperseded => supersededById != null;
+
+  /// Запись — исправление другой (редакция 2, 3, …).
+  bool get isRevision => supersedesId != null;
+
+  /// Номер редакции: без ключа `revision` — первая.
+  int get revisionNo => revision ?? 1;
+
+  /// Номер редакции, которой заменена эта запись: следующий за её
+  /// собственным (пакет редакции пишет `revision = N + 1`).
+  int get replacedByRevisionNo => revisionNo + 1;
+
+  /// Запись выбыла из учёта: погашена ИЛИ заменена редакцией.
+  ///
+  /// ЗАЧЕМ ОДИН ПРИЗНАК. Заменённый результат по сути — тот же
+  /// недействительный: врач, исправивший АЛТ 900 на 90, не должен увидеть
+  /// 900 на кривой, в FIB-4, в выгрузке журнала или на новом бланке. Каждое
+  /// место, где проверяли `voided`, теперь обязано решить и про замену —
+  /// сторож `lab4_out_of_use_guard_test.dart` падает на `.voided` без
+  /// упоминания замены (кроме перечисленных в нём мест, где речь именно о
+  /// гашении: причина, «внести заново», запись гашения).
+  bool get outOfUse => voided || isSuperseded;
+
   /// Годна ли запись для клинических расчётов и графиков динамики.
   ///
   /// Отдельный признак, а не `hasResult`: результат у погашенной записи как
   /// раз ЕСТЬ — именно поэтому её нельзя молча оставить в выборке. Не
   /// утверждённый результат лаборатории ([unapprovedLabResult]) — тоже нет.
-  bool get isUsable => !voided && hasResult && !unapprovedLabResult;
+  /// Заменённый редакцией ([isSuperseded], фаза 4) — тоже нет: его значение
+  /// признано ошибочным тем, кто его исправил.
+  bool get isUsable => !outOfUse && hasResult && !unapprovedLabResult;
 
   /// Запись — панель (есть хотя бы один показатель).
   bool get isPanel => results.isNotEmpty;
@@ -337,6 +415,64 @@ class AnalysisRecord {
     conclusionAt: conclusionAt,
     createdBy: createdBy,
     valueEditors: valueEditors,
+    // Редакция — как есть: копия для показа не может ни «отменить» замену,
+    // ни приписать её (см. [withoutRetirementMarks] — только для ячейки
+    // значений выгрузки, где пометка едет рядом).
+    supersedesId: supersedesId,
+    supersededById: supersededById,
+    supersededAt: supersededAt,
+    supersededBy: supersededBy,
+    revision: revision,
+    correctionReason: correctionReason,
+    issuedAncestorId: issuedAncestorId,
+  );
+
+  /// Копия БЕЗ пометок «погашено»/«заменено» — только чтобы собрать ячейку
+  /// значений выгрузки, к которой пометка дописывается рядом (журнал в
+  /// Excel). Для расчётов и печати не годится: там такая копия выдала бы
+  /// недействительное за действующее.
+  AnalysisRecord withoutRetirementMarks() => AnalysisRecord(
+    id: id,
+    patientId: patientId,
+    fullName: fullName,
+    birthYear: birthYear,
+    phone: phone,
+    analysisType: analysisType,
+    result: result,
+    results: results,
+    orderId: orderId,
+    date: date,
+    analysisTypeId: analysisTypeId,
+    templateTracked: templateTracked,
+    templateVersion: templateVersion,
+    resultValue: resultValue,
+    status: status,
+    visitId: visitId,
+    studyNo: studyNo,
+    studyYear: studyYear,
+    collectedAt: collectedAt,
+    performedBy: performedBy,
+    performedByName: performedByName,
+    performedAt: performedAt,
+    verifiedBy: verifiedBy,
+    verifiedByName: verifiedByName,
+    verifiedAt: verifiedAt,
+    approvedBy: approvedBy,
+    approvedByName: approvedByName,
+    approvedByPosition: approvedByPosition,
+    approvedAt: approvedAt,
+    labComment: labComment,
+    labCommentBy: labCommentBy,
+    labCommentAt: labCommentAt,
+    conclusion: conclusion,
+    conclusionBy: conclusionBy,
+    conclusionAt: conclusionAt,
+    createdBy: createdBy,
+    valueEditors: valueEditors,
+    supersedesId: supersedesId,
+    revision: revision,
+    correctionReason: correctionReason,
+    issuedAncestorId: issuedAncestorId,
   );
 
   /// Разбор документа Firestore.
@@ -413,6 +549,15 @@ class AnalysisRecord {
       conclusionAt: _ts(json['conclusion_at']),
       createdBy: _str(json['created_by']),
       valueEditors: _strList(json['value_editors']),
+      supersedesId: _str(json['supersedes_id']),
+      supersededById: _str(json['superseded_by_id']),
+      supersededAt: _ts(json['superseded_at']),
+      supersededBy: _str(json['superseded_by']),
+      // Только целое ≥ 1 (как номер версии норм): иное значение не
+      // указывает ни на какую редакцию.
+      revision: _posInt(json['revision']),
+      correctionReason: _str(json['correction_reason']),
+      issuedAncestorId: _str(json['issued_ancestor_id']),
     );
   }
 
@@ -482,6 +627,15 @@ class AnalysisRecord {
     if (conclusion != null) 'conclusion': conclusion,
     if (conclusionBy != null) 'conclusion_by': conclusionBy,
     if (conclusionAt != null) 'conclusion_at': conclusionAt,
+    // Редакции (фаза 4) — только когда есть: запись «Цадмир» и запись
+    // лаборатории без исправлений сериализуются байт в байт как раньше.
+    if (supersedesId != null) 'supersedes_id': supersedesId,
+    if (supersededById != null) 'superseded_by_id': supersededById,
+    if (supersededAt != null) 'superseded_at': supersededAt,
+    if (supersededBy != null) 'superseded_by': supersededBy,
+    if (revision != null) 'revision': revision,
+    if (correctionReason != null) 'correction_reason': correctionReason,
+    if (issuedAncestorId != null) 'issued_ancestor_id': issuedAncestorId,
   };
 }
 

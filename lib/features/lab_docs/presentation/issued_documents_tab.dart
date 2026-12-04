@@ -6,6 +6,7 @@ import '../../../core/utils/date_range.dart';
 import '../../../core/widgets/async_value_widget.dart';
 import '../../../core/widgets/koz_widgets.dart';
 import '../data/lab_documents_repository.dart';
+import '../docx/lab_blank_docx_save.dart';
 import '../domain/lab_blank_snapshot.dart' show labDateTimeLabel;
 import '../domain/lab_issue_record.dart';
 import 'lab_blank_print.dart';
@@ -25,6 +26,11 @@ final labIssuesByNumberProvider = FutureProvider.autoDispose
 /// бланка (во ВСЁМ реестре) и по ФИО / номеру исследования (среди
 /// прочитанных за период — это сказано), и «Печать дубликата»: тот же
 /// номер, из сохранённого снимка.
+///
+/// Фаза 4: выдача взамен показывает «Взамен № …», бланк, чей результат
+/// исправлен редакцией, — «Заменён: выдан № …» (его дубликат печатается с
+/// пометкой «Заменён»); «Word-копия» — редактируемая копия из того же
+/// снимка, что PDF.
 class IssuedDocumentsTab extends ConsumerStatefulWidget {
   const IssuedDocumentsTab({super.key});
 
@@ -178,6 +184,7 @@ class _IssuedDocumentsTabState extends ConsumerState<IssuedDocumentsTab> {
     String? note,
   }) {
     final originals = labIssueOriginals(items);
+    final replacements = labIssueReplacements(items);
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
@@ -205,7 +212,11 @@ class _IssuedDocumentsTabState extends ConsumerState<IssuedDocumentsTab> {
             ),
           ),
         for (final r in items) ...[
-          _IssueTile(record: r, original: originals[r.refIssueId ?? '']),
+          _IssueTile(
+            record: r,
+            original: originals[r.refIssueId ?? ''],
+            replacedBy: replacements[r.isReprint ? r.refIssueId ?? '' : r.id],
+          ),
           const SizedBox(height: 10),
         ],
       ],
@@ -214,13 +225,16 @@ class _IssuedDocumentsTabState extends ConsumerState<IssuedDocumentsTab> {
 }
 
 class _IssueTile extends ConsumerWidget {
-  const _IssueTile({required this.record, this.original});
+  const _IssueTile({required this.record, this.original, this.replacedBy});
 
   final LabIssueRecord record;
 
   /// Исходная выдача дубликата, если она среди прочитанных: ФИО и
   /// исследование у дубликата — её (своего снимка у него нет).
   final LabIssueRecord? original;
+
+  /// Выдача взамен этого бланка, если она среди прочитанных (фаза 4).
+  final LabIssueRecord? replacedBy;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -233,15 +247,66 @@ class _IssueTile extends ConsumerWidget {
     final checked = !r.isLegacy && aid != null
         ? ref.watch(labIssueAnalysisProvider(aid))
         : null;
-    final validity = checked?.whenOrNull(data: (a) => labIssueValidity(r, a));
-    final invalid =
-        validity != null &&
-        validity.kind != LabIssueValidityKind.valid &&
-        validity.kind != LabIssueValidityKind.missing;
+    final analysis = checked?.valueOrNull;
+    // Результат исправлен редакцией (фаза 4): какой бланк заменил этот.
+    // Сначала среди прочитанных за период, иначе — запросом во всём
+    // реестре (только у плиток заменённых бланков).
+    final sourceIssueId = r.isReprint ? r.refIssueId : r.id;
+    LabBlankReplacement? replacement;
+    var replacementLoading = false;
+    if (analysis != null && analysis.isSuperseded && sourceIssueId != null) {
+      final rev = analysis.replacedByRevisionNo;
+      // Бланк «взамен» среди прочитанных за период называется заменой
+      // сразу — только если его результат ДЕЙСТВУЕТ (ревью фазы 4а). Раньше
+      // он назывался всегда: редакцию бланка «взамен» гасили, его плитка
+      // говорила «Недействителен», а плитка старого — «Заменён: выдан №
+      // …», и дубликат старого с той же плитки печатал другое. Его
+      // результат читается тем же провайдером, что и у его плитки (кэш
+      // Riverpod); не прочитан, погашен или заменён — общий путь ниже.
+      final inPeriod = replacedBy;
+      final inPeriodAid = inPeriod?.analysisId;
+      final inPeriodResult = inPeriodAid == null
+          ? null
+          : ref.watch(labIssueAnalysisProvider(inPeriodAid)).valueOrNull;
+      if (inPeriod != null &&
+          inPeriodResult != null &&
+          !inPeriodResult.outOfUse) {
+        replacement = LabBlankReplacement(
+          byNumber: inPeriod.number,
+          revision: rev,
+        );
+      } else {
+        // Действующей выдачи взамен нет среди прочитанных: запросом во
+        // всём реестре и по всем результатам назначения (бланк более
+        // поздней редакции, результат заново, погашенная редакция — ревью
+        // фазы 4а).
+        final found = ref.watch(
+          labBlankReplacementProvider((
+            issueId: sourceIssueId,
+            revision: rev,
+            supersededById: analysis.supersededById,
+            orderId: analysis.orderId,
+          )),
+        );
+        replacementLoading = found.isLoading;
+        replacement = found.whenOrNull(
+          data: (x) => x,
+          error: (_, _) =>
+              LabBlankReplacement(revision: rev, lookupFailed: true),
+        );
+      }
+    }
+    final validity = checked?.whenOrNull(
+      data: (a) => labIssueValidity(r, a, replacement: replacement),
+    );
+    final invalid = validity?.invalid ?? false;
+    final replaced = validity?.kind == LabIssueValidityKind.replaced;
     final source = invalid ? null : r.duplicateSourceId;
     final (badge, kind) = invalid
         ? ('Недействителен', BadgeKind.danger)
-        : r.isIssue
+        : replaced
+        ? ('Заменён', BadgeKind.warning)
+        : r.isNumberedIssue
         ? ('Выдан', BadgeKind.success)
         : r.isReprint
         ? ('Дубликат', BadgeKind.info)
@@ -253,6 +318,8 @@ class _IssueTile extends ConsumerWidget {
         : checked.hasError
         ? 'Действительность не проверена (результат не прочитан) — '
               'проверьте связь и обновите список.'
+        : replaced && replacementLoading
+        ? 'Заменён: результат исправлен; номер нового бланка уточняется…'
         : validity?.text;
     final when = labDateTimeLabel(r.issuedAt) ?? 'время ещё не подтверждено';
     return AppCard(
@@ -304,6 +371,27 @@ class _IssueTile extends ConsumerWidget {
                   '$when · выдал: ${r.issuedByName ?? 'не указано'}',
                   style: const TextStyle(fontSize: 12, color: AppColors.sub),
                 ),
+                if (r.isReplacement)
+                  Padding(
+                    key: ValueKey('issue_replaces_${r.id}'),
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Text(
+                      // Взамен выдаётся и результат, внесённый заново после
+                      // погашенного выданного (ревью фазы 4а): у него
+                      // редакция 1, и «исправлен (редакция 1)» было бы
+                      // неправдой.
+                      'Взамен № ${r.replacesNumber ?? 'не указан'} — '
+                      '${switch (r.revision) {
+                        null => 'результат исправлен',
+                        1 => 'результат внесён заново',
+                        final n => 'результат исправлен (редакция $n)',
+                      }}.',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
                 if (checkLine != null)
                   Padding(
                     key: ValueKey('issue_validity_${r.id}'),
@@ -317,6 +405,8 @@ class _IssueTile extends ConsumerWidget {
                             invalid ||
                                 validity?.kind == LabIssueValidityKind.missing
                             ? AppColors.red
+                            : replaced
+                            ? AppColors.amber
                             : AppColors.sub,
                       ),
                     ),
@@ -334,15 +424,32 @@ class _IssueTile extends ConsumerWidget {
             ),
           ),
           if (source != null)
-            TextButton.icon(
-              icon: const Icon(Icons.print_outlined, size: 18),
-              label: const Text('Печать дубликата'),
-              onPressed: () async {
-                await printLabBlankDuplicate(context, ref, source);
-                // Дубликат — новая запись реестра: список её покажет.
-                ref.invalidate(labIssuesForPeriodProvider);
-                ref.invalidate(labIssuesByNumberProvider);
-              },
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                TextButton.icon(
+                  icon: const Icon(Icons.print_outlined, size: 18),
+                  label: const Text('Печать дубликата'),
+                  onPressed: () async {
+                    await printLabBlankDuplicate(context, ref, source);
+                    // Дубликат — новая запись реестра: список её покажет.
+                    ref.invalidate(labIssuesForPeriodProvider);
+                    ref.invalidate(labIssuesByNumberProvider);
+                  },
+                ),
+                // Редактируемая копия того же бланка — из того же снимка,
+                // что PDF; номер не выдаётся, в реестр не пишется (журнал
+                // доступа — «выгрузил»).
+                TextButton.icon(
+                  icon: const Icon(Icons.description_outlined, size: 18),
+                  label: const Text('Word-копия'),
+                  onPressed: () => saveLabBlankDocx(
+                    context,
+                    ref,
+                    r.isReprint ? r.id : source,
+                  ),
+                ),
+              ],
             ),
         ],
       ),

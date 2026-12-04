@@ -149,9 +149,11 @@ class FollowUpRepository {
     // терялся лишним пунктом той же фразы. Теперь записи без карты едут
     // отдельным списком: экран показывает их спокойной плашкой с кнопкой
     // «Привязать» — не прячет, но и не выдаёт за сбой.
+    // Погашенный и заменённый редакцией (фаза 4) из учёта выбыли —
+    // привязывать их к карте незачем.
     final unlinkedAnalyses = <AnalysisRecord>[
       for (final r in analyses)
-        if (!r.voided && (r.patientId ?? '').isEmpty) r,
+        if (!r.outOfUse && (r.patientId ?? '').isEmpty) r,
     ];
     final unlinkedFibroscans = <FibroscanRecord>[
       for (final r in fibroscans)

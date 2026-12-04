@@ -11,10 +11,12 @@ import '../../../core/utils/date_range.dart';
 import '../../../core/utils/error_reporter.dart';
 import '../../../core/utils/server_ack.dart';
 import '../../audit/data/audit_repository.dart';
+import '../../lab_docs/data/lab_documents_repository.dart';
 import '../../auth/domain/auth_user.dart';
 import '../../orders/domain/lab_order.dart' show isPermissionDenied;
 import '../domain/analysis_record.dart';
 import '../domain/analysis_value.dart';
+import '../domain/lab_revision.dart';
 import '../domain/result_status.dart';
 import '../domain/result_writes.dart';
 import '../../../core/constants/period_scan.dart';
@@ -221,8 +223,10 @@ class AnalysesRepository {
     final all = await listForPeriod(range);
     return AnalysisRecordList(
       [
+        // Погашенную и заменённую редакцией привязывать незачем: из учёта
+        // они выбыли (у результата лаборатории карта есть всегда).
         for (final r in all)
-          if (!r.voided && (r.patientId ?? '').isEmpty) r,
+          if (!r.outOfUse && (r.patientId ?? '').isEmpty) r,
       ],
       unreadable: all.unreadable,
       truncated: all.truncated,
@@ -540,7 +544,9 @@ class AnalysesRepository {
       operation: 'parse_lab_worklist',
       truncated: snap.docs.length > limit,
     );
-    final live = parsed.where((r) => !r.voided).toList()
+    // Заменённый редакцией утверждён и в эти статусы не попадает; фильтр
+    // назван явно, чтобы новый статус в списке не вернул его в работу.
+    final live = parsed.where((r) => !r.outOfUse).toList()
       ..sort(compareForApproval);
     return AnalysisRecordList(
       live,
@@ -596,6 +602,20 @@ class AnalysesRepository {
     final server = FieldValue.serverTimestamp();
     final ref = existing == null ? _col.doc() : _col.doc(existing.id);
 
+    // Новый результат по назначению — замок `result_id` (контракт Q2):
+    // назначение и его результаты перечитываются ПЕРЕД записью. Бланк мог
+    // быть открыт минуты, и за это время результат по тому же назначению
+    // внесли на другом рабочем месте; правила такой пакет отклонят, но
+    // сказать это нужно словами и до записи. Там же — выданный
+    // предшественник (ревью фазы 4а): результат, вносимый заново после
+    // погашенного, по которому выдан бланк, выйдет только «взамен» его.
+    String? issuedAncestorId;
+    if (existing == null && order != null) {
+      final fresh = await _freshOrderForCreate(order.orderId);
+      order = fresh.order;
+      issuedAncestorId = fresh.issuedAncestorId;
+    }
+
     // Шаг назначения решается ДО записи: отказ словами лучше, чем
     // «Недостаточно прав» от правил маршрута.
     OrderStepPlan? orderPlan;
@@ -607,6 +627,8 @@ class AnalysesRepository {
         clinicId: clinicId,
         uid: _uid,
         serverTime: server,
+        // Создание всегда переставляет замок назначения на себя (Q2).
+        create: existing == null,
       );
       final refusal = orderPlan.refusal;
       if (refusal != null) throw LabResultRefused(refusal);
@@ -630,13 +652,16 @@ class AnalysesRepository {
         trackTemplate: true,
         templateVersion: templateVersion,
         resultValue: resultValue,
-        extra: labResultCreateFields(
-          status: done ? kResultDone : kResultDraft,
-          signer: signer,
-          order: order,
-          labComment: labComment,
-          serverTime: server,
-        ),
+        extra: <String, dynamic>{
+          ...labResultCreateFields(
+            status: done ? kResultDone : kResultDraft,
+            signer: signer,
+            order: order,
+            labComment: labComment,
+            serverTime: server,
+          ),
+          'issued_ancestor_id': ?issuedAncestorId,
+        },
         serverTime: server,
       );
     } else {
@@ -722,9 +747,225 @@ class AnalysesRepository {
       // журнале действий (интеграция фазы 3).
       unawaited(commit.then((_) => journal()).catchError((Object _) {}));
       rethrow;
+    } catch (e) {
+      // Создание отклонено правилами — чаще всего замок назначения (Q2):
+      // результат успели внести на другом рабочем месте между перечитыванием
+      // и записью. «Недостаточно прав» не сказало бы, что делать.
+      if (existing == null && isPermissionDenied(e)) {
+        throw const LabResultRefused(kLabCreateDeniedText);
+      }
+      rethrow;
     }
     await journal();
     return ref.id;
+  }
+
+  /// Назначение [orderId] и его результаты, перечитанные перед СОЗДАНИЕМ
+  /// результата: отказ словами, если правила замка (Q2) его не примут.
+  ///
+  /// И выданный предшественник нового результата (ревью фазы 4а): замок
+  /// стоит на погашенном результате — он сам, если по нему выдан бланк
+  /// (маркер С СЕРВЕРА), иначе его предшественник ([issuedAncestorAfter]).
+  /// Правила сверяют ровно это (`orderLockOk`).
+  Future<({ResultOrderLink order, String? issuedAncestorId})>
+  _freshOrderForCreate(String orderId) async {
+    final fresh = await orderLink(orderId);
+    if (fresh == null) {
+      throw const LabResultRefused(
+        'Назначение не найдено — список устарел. Обновите его; результат не '
+        'сохранён.',
+      );
+    }
+    final forOrder = await listForOrder(orderId);
+    if (forOrder.unreadable > 0) {
+      throw LabResultRefused(
+        'По назначению есть результаты, которые не удалось прочитать '
+        '(${forOrder.unreadable}) — какой из них действующий, неизвестно. '
+        'Результат не сохранён; сообщите администратору.',
+      );
+    }
+    final plan = planLabEntry(
+      orderStatus: fresh.status,
+      forOrder: forOrder,
+      orderResultId: fresh.resultId,
+    );
+    final refusal = plan.refusal;
+    if (refusal != null) throw LabResultRefused(refusal);
+    if (!plan.isCreate) {
+      throw const LabResultRefused(
+        'Пока бланк был открыт, по назначению завели результат на другом '
+        'рабочем месте — второй не вносится. Обновите список и откройте '
+        'назначение заново: откроется его результат.',
+      );
+    }
+    // Замок свободен (planLabEntry): пуст или на погашенном из прочитанных.
+    final lock = fresh.resultId?.trim() ?? '';
+    AnalysisRecord? prev;
+    for (final r in forOrder) {
+      if (r.id == lock) prev = r;
+    }
+    return (
+      order: fresh,
+      issuedAncestorId: prev == null
+          ? null
+          : issuedAncestorAfter(prev, prevIssued: await _issued(prev.id)),
+    );
+  }
+
+  /// Выдан ли по результату [analysisId] номерной бланк: маркер выдачи С
+  /// СЕРВЕРА — тот же запрос, что у реестра (`LabDocumentsRepository.
+  /// markerFor`). По кэшу «не выдан» дало бы новому результату «без
+  /// предшественника», и правила отклонили бы пакет (или, будь это
+  /// единственной проверкой, второй номер вышел бы без «взамен»).
+  Future<bool> _issued(String analysisId) async =>
+      (await LabDocumentsRepository(_db).markerFor(analysisId)) != null;
+
+  /// Исправление утверждённого результата [old] НОВОЙ РЕДАКЦИЕЙ (фаза 4,
+  /// контракт Q1/Q2): одним пакетом — документ редакции (черновик или
+  /// «Готово»), пометка старого «заменён» и замок назначения на редакцию.
+  ///
+  /// Результат, назначение и все результаты назначения перечитываются перед
+  /// записью: пока лаборант вносил значения, редакцию могли завести на
+  /// другом месте или результат — погасить. Что и почему нельзя — словами
+  /// ([buildRevisionWrites]), до записи. Чтение обычное (при связи — с
+  /// сервера, без неё — из офлайн-кэша; прежняя версия этого комментария
+  /// обещала «с сервера», а код этого не делал — исправлено при интеграции
+  /// фазы 4а). Устаревшее прочитанное не пропускает лишнего: «не заменён»,
+  /// «не погашен» и замок назначения сверяют правила, а их отказ сказан
+  /// словами ([kRevisionDeniedText]).
+  ///
+  /// Ждёт подтверждения сервера, как и [saveLabResult]: «Редакция
+  /// записана» по записи из офлайн-очереди была бы неправдой. Отказ правил —
+  /// словами ([kRevisionDeniedText]).
+  ///
+  /// Возвращает id редакции.
+  Future<String> saveLabRevision({
+    required AnalysisRecord old,
+    required ResultSigner signer,
+    required bool done,
+    required String reason,
+    required RevisionValues values,
+    String? labComment,
+    Duration ackTimeout = kServerAckTimeout,
+  }) async {
+    final clinicId = ClinicScope.current;
+    if (clinicId == null || clinicId.isEmpty) {
+      throw const LabResultRefused(
+        'Клиника не выбрана — редакция не сохранена.',
+      );
+    }
+    if (ClinicScope.isForeign) {
+      throw const LabResultRefused(
+        'Это не ваша домашняя клиника: здесь только просмотр.',
+      );
+    }
+    final fresh = await byId(old.id);
+    if (fresh == null) {
+      throw const LabResultRefused(
+        'Исправляемый результат не найден — список устарел. Обновите его.',
+      );
+    }
+    final block = revisionBlock(fresh);
+    if (block != null) throw LabResultRefused(block);
+    final orderId = fresh.orderId!;
+    final link = await orderLink(orderId);
+    if (link == null) {
+      throw const LabResultRefused(
+        'Назначение исправляемого результата не найдено — редакция не '
+        'заводится. Сообщите администратору.',
+      );
+    }
+    final forOrder = await listForOrder(orderId);
+    if (forOrder.unreadable > 0) {
+      throw LabResultRefused(
+        'По назначению есть результаты, которые не удалось прочитать '
+        '(${forOrder.unreadable}) — редакция не заводится. Сообщите '
+        'администратору.',
+      );
+    }
+    // Выдан ли бланк по исправляемому — его маркер с сервера (ревью фазы
+    // 4а): тогда он — выданный предшественник редакции, и её бланк выйдет
+    // только «взамен» его (правила сверяют это на пометке «заменён»).
+    final oldIssued = await _issued(fresh.id);
+    final server = FieldValue.serverTimestamp();
+    final newRef = _col.doc();
+    final plan = buildRevisionWrites(
+      fresh,
+      values,
+      reason,
+      signer,
+      newId: newRef.id,
+      order: link,
+      forOrder: forOrder,
+      clinicId: clinicId,
+      done: done,
+      serverTime: server,
+      oldIssued: oldIssued,
+      labComment: labComment,
+    );
+    final refusal = plan.refusal;
+    if (refusal != null) throw LabResultRefused(refusal);
+
+    final batch = _db.batch()
+      ..set(newRef, plan.newResult!)
+      ..update(_col.doc(fresh.id), plan.oldUpdate!)
+      ..update(_db.collection('orders').doc(orderId), plan.orderUpdate!);
+
+    final revisionNo = fresh.revisionNo + 1;
+    Future<void> journal() async {
+      await logAudit(
+        module: 'analyses',
+        entity: 'analysis',
+        entityId: newRef.id,
+        action: 'create',
+        summary:
+            'Исправление результата «${fresh.analysisType}» — '
+            '${fresh.fullName}: редакция $revisionNo '
+            '(${done ? 'готово' : 'черновик'}). Причина: ${reason.trim()}',
+        changes: <String, dynamic>{
+          'supersedes_id': fresh.id,
+          'revision': revisionNo,
+          'correction_reason': reason.trim(),
+        },
+      );
+      await logAudit(
+        module: 'analyses',
+        entity: 'analysis',
+        entityId: fresh.id,
+        action: 'update',
+        summary:
+            'Результат «${fresh.analysisType}» — ${fresh.fullName} заменён '
+            'редакцией $revisionNo',
+        changes: <String, dynamic>{
+          'superseded_by_id': <String, dynamic>{
+            'было': null,
+            'стало': newRef.id,
+          },
+        },
+      );
+    }
+
+    final commit = batch.commit();
+    try {
+      await awaitWriteConfirmed(
+        commit,
+        'редакцию результата',
+        ackTimeout,
+        (e) => unawaited(
+          reportError(e, module: 'analyses', operation: 'lab_revision_late'),
+        ),
+      );
+    } on WriteNotConfirmed {
+      unawaited(commit.then((_) => journal()).catchError((Object _) {}));
+      rethrow;
+    } catch (e) {
+      if (isPermissionDenied(e)) {
+        throw const LabResultRefused(kRevisionDeniedText);
+      }
+      rethrow;
+    }
+    await journal();
+    return newRef.id;
   }
 
   static Map<String, dynamic>? _nonEmpty(Map<String, dynamic> m) =>
@@ -862,6 +1103,11 @@ class AnalysesRepository {
     if (data['voided'] == true) {
       throw StateError('Запись погашена — привязать её нельзя.');
     }
+    // Заменённая редакцией заморожена так же (у результата лаборатории
+    // пациент к тому же закреплён правилами).
+    if (data['superseded_by_id'] != null) {
+      throw StateError('Запись заменена редакцией — привязать её нельзя.');
+    }
     if (!_isUnlinked(data)) {
       throw StateError('Запись уже привязана к карте.');
     }
@@ -904,6 +1150,15 @@ class AnalysesRepository {
     final data = snap.data();
     if (data?['voided'] == true) {
       throw StateError('Запись уже погашена.');
+    }
+    // Заменённую редакцией не гасят (canVoid): из учёта она уже выбыла, а
+    // выданный по ней бланк в реестре должен остаться «заменён», а не
+    // «недействителен».
+    if (data?['superseded_by_id'] != null) {
+      throw StateError(
+        'Результат заменён редакцией — гасить его не нужно: в расчётах и '
+        'печати он уже не участвует.',
+      );
     }
     await _col.doc(id).update(<String, dynamic>{
       'voided': true,
@@ -996,6 +1251,13 @@ class AnalysesRepository {
     return (t == null || t.isEmpty) ? null : t;
   }
 }
+
+/// Отказ правил в записи редакции — словами (фаза 4).
+const String kRevisionDeniedText =
+    'Сервер не принял редакцию. Частые причины: результат уже исправили или '
+    'погасили на другом рабочем месте, пока открыт был бланк; у вас нет '
+    'права «Назначения: оформление» (редакция переставляет назначение на '
+    'себя). Ничего не записано — обновите список.';
 
 /// Отказ правил в проверке/утверждении — словами, с самой частой причиной.
 String resultStepDeniedText(ResultStep step) {

@@ -29,6 +29,7 @@ import '../../lab_docs/presentation/lab_blank_print.dart';
 import '../data/analyses_repository.dart';
 import '../domain/analysis_record.dart';
 import '../domain/analysis_result_view.dart';
+import '../domain/lab_revision.dart';
 import '../domain/result_status.dart';
 import '../domain/result_writes.dart';
 import 'lab_results_providers.dart';
@@ -352,6 +353,21 @@ class _ResultApprovalCardState extends ConsumerState<ResultApprovalCard> {
               ],
             ),
             const SizedBox(height: 4),
+            // Редакция (фаза 4): утверждающий видит, что это исправление уже
+            // выданного результата, и почему его исправили.
+            if (revisionLine(r) != null)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 2),
+                child: Text(
+                  revisionLine(r)!,
+                  key: ValueKey('approval_revision_${r.id}'),
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w700,
+                    color: AppColors.amber,
+                  ),
+                ),
+              ),
             Text(
               [
                 'Исследование: ${studyNoLabel(shortCode, year: r.studyYear, seq: r.studyNo)}',
@@ -555,6 +571,23 @@ class _PrintApprovedButton extends ConsumerWidget {
             messenger.showSnackBar(
               const SnackBar(
                 content: Text('Запись не найдена — бланк не напечатан.'),
+              ),
+            );
+            return;
+          }
+          // Пока плашка «утверждено» висела, результат могли исправить
+          // новой редакцией (фаза 4): новый бланк по заменённому значению
+          // выдал бы ошибку пациенту второй раз.
+          if (fresh.outOfUse) {
+            messenger.showSnackBar(
+              SnackBar(
+                content: Text(
+                  fresh.voided
+                      ? 'Результат погашен — бланк по нему не выдаётся.'
+                      : 'Результат заменён редакцией '
+                            '${fresh.replacedByRevisionNo} — бланк по нему '
+                            'не выдаётся; печатается действующая редакция.',
+                ),
               ),
             );
             return;

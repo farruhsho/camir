@@ -9736,10 +9736,14 @@ describe('Изоляция двух клиник: «Цадмир (основна
         study_year: ISO_YEAR, collected_at: ISO_COLLECTED, collected_by: 'x',
       }]],
       reader: 'Лаборант',
+      // Фаза 4 (Q2): новый результат тем же пакетом занимает замок
+      // назначения result_id.
       create: { by: 'Лаборант', writes: (c, u) => [set('analyses', `iso-an-new-${c}`, {
         clinic_id: c, patient_id: pid(c), analysis_type_name: 'АСТ', result: '30', date: T,
         status: 'draft', order_id: `iso-ord-col-${c}`, study_no: 7, study_year: ISO_YEAR,
         collected_at: ISO_COLLECTED, created_by: u, created_at: sv(),
+      }), upd('orders', `iso-ord-col-${c}`, {
+        status: 'in_progress', result_id: `iso-an-new-${c}`,
       })] },
       // Правка значений результата лаборатории — с собой в value_editors
       // (ревью фазы 3: «четыре глаза» против каждого, кто вносил).
@@ -10044,7 +10048,27 @@ describe('Изоляция двух клиник: «Цадмир (основна
           snapshot: { title: 'Коагулограмма' }, issued_by: u,
           issued_by_name: `Лаборант ${c}`, issued_at: sv(),
         }),
+        // Фаза 4 (Q3): маркер «по результату бланк выдан» — тем же пакетом.
+        set('lab_issue_markers', `iso-an-appr-${c}`, {
+          clinic_id: c, analysis_id: `iso-an-appr-${c}`,
+          issue_id: `${c}__docs-${ISO_YEAR}__1`, number: `${ISO_YEAR}-000001`,
+          created_at: sv(), created_by: u,
+        }),
       ] },
+      update: null,
+    },
+    // Маркеры «по результату бланк выдан» (фаза 4, Q3). Маркер рождается
+    // только тем же пакетом, что выдача: своё создание проверено строкой
+    // document_issues (маркер в её пакете) и блоком фазы 4а; здесь чужие
+    // пробуют создать маркер, прочитать, «увести» и стереть. Правки нет ни
+    // у кого.
+    lab_issue_markers: {
+      seed: (c) => ({
+        clinic_id: c, analysis_id: 'iso-lim-x', issue_id: `${c}__docs-${ISO_YEAR}__77`,
+        number: `${ISO_YEAR}-000077`, created_by: 'x', created_at: Timestamp.now(),
+      }),
+      reader: 'Лаборант',
+      create: null,
       update: null,
     },
     // Журнал доступа к медданным (фаза 3): пишет любой сотрудник о себе,
@@ -11537,6 +11561,18 @@ describe('Фаза 2 «Ибн Сина»: конструктор бланков 
     status: 'draft', order_id: 'p2-ord-col', study_no: 1, study_year: P2_YEAR,
     collected_at: P2_COLLECTED_AT, ...over,
   });
+  // С фазы 4 новый результат лаборатории ТЕМ ЖЕ пакетом занимает замок
+  // назначения result_id (Q2): один действующий результат на назначение.
+  // Поэтому у каждой успешной записи — своё назначение (p2-ord-c<k>), а
+  // отказы ниже приходят с правильной правкой назначения — по своей
+  // причине, а не по замку.
+  const labPut = (u, id, orderId, over = {}) => {
+    const db = ctx(u);
+    const b = writeBatch(db);
+    b.set(doc(db, 'analyses', id), labNew(u, { order_id: orderId, ...over }));
+    b.update(doc(db, 'orders', orderId), { status: 'in_progress', result_id: id });
+    return b.commit();
+  };
 
   before(async () => {
     await testEnv.withSecurityRulesDisabled(async (cx) => {
@@ -11544,12 +11580,14 @@ describe('Фаза 2 «Ибн Сина»: конструктор бланков 
       for (const [uid, data] of Object.entries(P2_STAFF)) {
         await setDoc(doc(db, 'staff', uid), data);
       }
-      await setDoc(doc(db, 'orders', 'p2-ord-col'), {
-        clinic_id: LAB, patient_id: `p2-pat-${LAB}`, patient_name: 'Асанова А.',
-        kind: 'analysis', analysis_type_name: 'Коагулограмма', status: 'collected',
-        day: T, study_no: 1, study_year: P2_YEAR, collected_at: P2_COLLECTED_AT,
-        collected_by: 'x',
-      });
+      for (const oid of ['p2-ord-col', 'p2-ord-c1', 'p2-ord-c2', 'p2-ord-c3', 'p2-ord-c4']) {
+        await setDoc(doc(db, 'orders', oid), {
+          clinic_id: LAB, patient_id: `p2-pat-${LAB}`, patient_name: 'Асанова А.',
+          kind: 'analysis', analysis_type_name: 'Коагулограмма', status: 'collected',
+          day: T, study_no: 1, study_year: P2_YEAR, collected_at: P2_COLLECTED_AT,
+          collected_by: 'x',
+        });
+      }
       const clinics = {
         [LAB]: WITH_LW,
         [OTHER]: WITH_LW,
@@ -12037,15 +12075,14 @@ describe('Фаза 2 «Ибн Сина»: конструктор бланков 
 
     it('лаборатория: без утверждённой версии (null) и по версии своей клиники — да', async () => {
       const u = 'p2_lab';
-      await assertSucceeds(setDoc(doc(ctx(u), 'analyses', 'p2-an-lab1'),
-        labNew(u, { analysis_type_id: 'p2-at-v1', template_version: null })));
-      await assertSucceeds(setDoc(doc(ctx(u), 'analyses', 'p2-an-lab2'),
-        labNew(u, { analysis_type_id: 'p2-at-res', template_version: 1 })));
+      await assertSucceeds(labPut(u, 'p2-an-lab1', 'p2-ord-c1',
+        { analysis_type_id: 'p2-at-v1', template_version: null }));
+      await assertSucceeds(labPut(u, 'p2-an-lab2', 'p2-ord-c2',
+        { analysis_type_id: 'p2-at-res', template_version: 1 }));
     });
 
     it('версия чужой клиники, несуществующая, без вида или не целым — отказ', async () => {
       const u = 'p2_lab';
-      const ref = doc(ctx(u), 'analyses', 'p2-an-lab3');
       for (const over of [
         { analysis_type_id: 'p2-at-other', template_version: 1 },
         { analysis_type_id: 'p2-at-res', template_version: 7 },
@@ -12054,9 +12091,10 @@ describe('Фаза 2 «Ибн Сина»: конструктор бланков 
         { analysis_type_id: 'p2-at-res', template_version: 1.5 },
         { analysis_type_id: 5, template_version: 1 },
       ]) {
-        await assertFails(setDoc(ref, labNew(u, over)));
+        await assertFails(labPut(u, 'p2-an-lab3', 'p2-ord-c3', over));
       }
-      await assertSucceeds(setDoc(ref, labNew(u, { analysis_type_id: 'p2-at-res', template_version: 1 })));
+      await assertSucceeds(labPut(u, 'p2-an-lab3', 'p2-ord-c3',
+        { analysis_type_id: 'p2-at-res', template_version: 1 }));
     });
 
     it('фаза 3: в лаборатории результат прежней формы (без статуса) больше не создаётся', async () => {
@@ -12065,8 +12103,8 @@ describe('Фаза 2 «Ибн Сина»: конструктор бланков 
       const u = 'p2_lab';
       await assertFails(setDoc(doc(ctx(u), 'analyses', 'p2-an-lab4'),
         result(LAB, u, { analysis_type_id: 'p2-at-res', template_version: 1 })));
-      await assertSucceeds(setDoc(doc(ctx(u), 'analyses', 'p2-an-lab4'),
-        labNew(u, { analysis_type_id: 'p2-at-res', template_version: 1 })));
+      await assertSucceeds(labPut(u, 'p2-an-lab4', 'p2-ord-c4',
+        { analysis_type_id: 'p2-at-res', template_version: 1 }));
     });
 
     it('связь результата с видом и версией после записи не меняется', async () => {
@@ -12384,7 +12422,16 @@ describe('Фаза 3 «Ибн Сина»: процесс исследовани�
       await setDoc(doc(db, 'orders', 'p3-o-col2'), collectedOrder(LAB, 102));
       await setDoc(doc(db, 'orders', 'p3-o-col3'), collectedOrder(LAB, 103));
       await setDoc(doc(db, 'orders', 'p3-o-colx'), collectedOrder(LAB, 104));
-      await setDoc(doc(db, 'orders', 'p3-o-ip1'), collectedOrder(LAB, 201, { status: 'in_progress' }));
+      // «В работе» с черновиком — замок result_id на нём (фаза 4, Q2): так
+      // назначение оставляет клиент, сохранивший черновик.
+      await setDoc(doc(db, 'orders', 'p3-o-ip1'), collectedOrder(LAB, 201, {
+        status: 'in_progress', result_id: 'p3-a-ipdraft',
+      }));
+      // Фаза 4 (Q2): один действующий результат на назначение — у каждого
+      // теста, создающего результат, своё назначение со взятым материалом.
+      for (let i = 2; i <= 6; i++) {
+        await setDoc(doc(db, 'orders', `p3-o-n${i}`), collectedOrder(LAB, 101));
+      }
       await setDoc(doc(db, 'orders', 'p3-o-ip2'), collectedOrder(LAB, 202, { status: 'in_progress' }));
       await setDoc(doc(db, 'orders', 'p3-o-ordered'), order(LAB));
       // Материал взят, назначение отменено — результата по нему нет.
@@ -12434,6 +12481,12 @@ describe('Фаза 3 «Ибн Сина»: процесс исследовани�
         'p3-a-appr2': seedRes(LAB, 'approved', APPROVED_TPL),
         'p3-a-appr3': seedRes(LAB, 'approved', APPROVED_TPL),
         'p3-a-appr-dup': seedRes(LAB, 'approved', APPROVED_TPL),
+        'p3-a-appr-dup2': seedRes(LAB, 'approved', APPROVED_TPL),
+        // Фаза 4 (Q3): один номер бланка на результат — каждой успешной
+        // выдаче в P4 свой утверждённый результат.
+        ...Object.fromEntries(Array.from({ length: 8 }, (_, i) => [
+          `p3-a-apprI${i + 1}`, seedRes(LAB, 'approved', APPROVED_TPL),
+        ])),
         'p3-a-appr-void': seedRes(LAB, 'approved', APPROVED_TPL),
         'p3-a-appr-nov': seedRes(LAB, 'approved', { analysis_type_id: 'p3-at', template_version: null }),
         'p3-a-appr-old': seedRes(LAB, 'approved'), // без ключа версии
@@ -12443,6 +12496,7 @@ describe('Фаза 3 «Ибн Сина»: процесс исследовани�
         'p3-a-d-tpl': seedRes(LAB, 'draft', APPROVED_TPL),
         'p3-a-4e': seedRes(LAB4, 'done', { performed_by: 'p3_head4', performed_by_name: NAME.p3_head4 }),
         'p3-a-4e-appr': seedRes(LAB4, 'approved', APPROVED_TPL),
+        'p3-a-4e-appr2': seedRes(LAB4, 'approved', APPROVED_TPL),
         'p3-a-nf': seedRes(LABNF, 'done', { performed_by: 'p3_headNF', performed_by_name: NAME.p3_headNF }),
         'p3-a-off': seedRes(LABOFF, 'done', { performed_by: 'p3_headOff', performed_by_name: NAME.p3_headOff }),
         'p3-a-other-done': seedRes(OTHER, 'done'),
@@ -12678,6 +12732,26 @@ describe('Фаза 3 «Ибн Сина»: процесс исследовани�
       await assertSucceeds(collect('p3_lab', 'p3-o-c5', n));
     });
 
+    it('взятие материала не ставит замок result_id (интеграция фазы 4а)', async () => {
+      // Раньше ветка «материал взят» result_id не проверяла: взятие ставило
+      // назначению ссылку на несуществующий результат, и по назначению
+      // больше не создавался ни один результат (замок не снять).
+      const n = (await seqOf(CTR)) + 1;
+      await assertFails(collect('p3_lab', 'p3-o-c12', n, { over: { result_id: 'p3-ghost' } }));
+      await assertFails(collect('p3_lab', 'p3-o-c12', n, { over: { result_id: 'p3-a-ipdraft' } }));
+      await assertSucceeds(collect('p3_lab', 'p3-o-c12', n));
+      const o = await readDoc('orders', 'p3-o-c12');
+      assert.equal(o.result_id, undefined);
+      // Назначение не заперто: черновик по нему — да.
+      await assertSucceeds(batch('p3_lab', [
+        ['set', 'analyses', 'p3-a-c12', res('p3_lab', {
+          order_id: 'p3-o-c12', study_no: n, study_year: Y, collected_at: o.collected_at,
+          value_editors: ['p3_lab'],
+        })],
+        ['update', 'orders', 'p3-o-c12', { status: 'in_progress', result_id: 'p3-a-c12' }],
+      ]));
+    });
+
     it('неоплаченный приём — материал не берут и с номером; лаборатория без кассы — берут', async () => {
       const n = (await seqOf(CTR)) + 1;
       await assertFails(collect('p3_lab', 'p3-o-wait', n));
@@ -12762,19 +12836,19 @@ describe('Фаза 3 «Ибн Сина»: процесс исследовани�
 
     it('«результат внесён» — только вместе с выполненным результатом этого назначения', async () => {
       const ref = doc(ctx('p3_lab'), 'orders', 'p3-o-ip1');
+      // Замок назначения — на его черновике (фаза 4): черновик ЭТОГО
+      // назначения — ещё не результат (прежде здесь стоял черновик другого
+      // назначения, и отказ шёл по order_id, а не по статусу — найдено
+      // проверкой интеграции фазы 3).
       await assertFails(updateDoc(ref, { status: 'resulted' }));
-      // Черновик ЭТОГО назначения — ещё не результат (прежде здесь стоял
-      // черновик другого назначения, и отказ шёл по order_id, а не по
-      // статусу — найдено проверкой интеграции фазы 3); чужое назначение —
-      // не его результат.
-      await assertFails(updateDoc(ref, { status: 'resulted', result_id: 'p3-a-ipdraft' }));
+      // Чужой результат (другого назначения, уже существующий) — не его,
+      // и замок на него не переставить.
       await assertFails(updateDoc(ref, { status: 'resulted', result_id: 'p3-a-done1' }));
-      // Выполненный результат этого назначения — тем же пакетом.
+      // Черновик стал «готово» — тем же пакетом назначение закрывается
+      // (замок прежний).
       await assertSucceeds(batch('p3_lab', [
-        ['set', 'analyses', 'p3-a-ip1', res('p3_lab', {
-          ...performed('p3_lab'), order_id: 'p3-o-ip1', study_no: 201,
-        })],
-        ['update', 'orders', 'p3-o-ip1', { status: 'resulted', result_id: 'p3-a-ip1' }],
+        ['update', 'analyses', 'p3-a-ipdraft', performed('p3_lab')],
+        ['update', 'orders', 'p3-o-ip1', { status: 'resulted' }],
       ]));
       // Из «материал взят» — сразу результатом, тоже одним пакетом.
       await assertSucceeds(batch('p3_lab', [
@@ -12855,11 +12929,23 @@ describe('Фаза 3 «Ибн Сина»: процесс исследовани�
   describe('P3: статусы результата, проверка, утверждение, «четыре глаза»', () => {
     const up = (uid, id, patch) => updateDoc(doc(ctx(uid), 'analyses', id), patch);
     const put = (uid, id, data) => setDoc(doc(ctx(uid), 'analyses', id), data);
+    // С фазы 4 (Q2) результат лаборатории рождается ТОЛЬКО вместе с
+    // замком назначения: тем же пакетом назначению ставится result_id = id
+    // результата — ровно пакет клиента (planOrderStep, create: true):
+    // черновик уводит «материал взят» в работу, «готово» закрывает.
+    // lock — правка назначения без смены статуса (только замок): отказы
+    // ниже приходят по своей причине, а не по маршруту назначения.
+    const create = (uid, id, data, { lock = false } = {}) => batch(uid, [
+      ['set', 'analyses', id, data],
+      ['update', 'orders', data.order_id, lock ? { result_id: id } : {
+        status: data.status === 'done' ? 'resulted' : 'in_progress', result_id: id,
+      }],
+    ]);
 
     it('лаборант вносит черновик (назначение — «в работе» тем же пакетом) и переводит в «выполнен»', async () => {
       await assertSucceeds(batch('p3_lab', [
         ['set', 'analyses', 'p3-a-new1', res('p3_lab', { order_id: 'p3-o-col3', study_no: 103 })],
-        ['update', 'orders', 'p3-o-col3', { status: 'in_progress' }],
+        ['update', 'orders', 'p3-o-col3', { status: 'in_progress', result_id: 'p3-a-new1' }],
       ]));
       await assertSucceeds(up('p3_lab', 'p3-a-new1', {
         ...performed('p3_lab'), results: [{ code: 'PT', value: 13 }],
@@ -12868,22 +12954,28 @@ describe('Фаза 3 «Ибн Сина»: процесс исследовани�
     });
 
     it('сразу «выполнен»: исполнитель — сам вошедший, время сервера, ФИО из профиля', async () => {
+      const r2 = (over) => res('p3_lab', { ...performed('p3_lab'), order_id: 'p3-o-n2', ...over });
       for (const over of [
         { performed_by: 'p3_lab2' }, { performed_at: Timestamp.now() },
         { performed_by_name: 'Другой' }, { performed_by_name: '' },
       ]) {
-        await assertFails(put('p3_lab', 'p3-a-new2', res('p3_lab', { ...performed('p3_lab'), ...over })));
+        await assertFails(create('p3_lab', 'p3-a-new2', r2(over)));
       }
-      const noName = res('p3_lab', performed('p3_lab'));
+      const noName = r2({});
       delete noName.performed_by_name;
-      await assertFails(put('p3_lab', 'p3-a-new2', noName));
-      await assertSucceeds(put('p3_lab', 'p3-a-new2', res('p3_lab', performed('p3_lab'))));
+      await assertFails(create('p3_lab', 'p3-a-new2', noName));
+      await assertSucceeds(create('p3_lab', 'p3-a-new2', r2({})));
     });
 
     it('без назначения, без взятого материала, чужой пациент, номер, приём, время или вид — отказ', async () => {
-      const noOrder = res('p3_lab');
+      const r3 = (over) => res('p3_lab', { order_id: 'p3-o-n3', ...over });
+      const noOrder = r3({});
       delete noOrder.order_id;
       await assertFails(put('p3_lab', 'p3-a-new3', noOrder));
+      // Назначения чужой клиники и несуществующего лаборант не правит —
+      // результат пишется без правки назначения (отказ и по замку).
+      await assertFails(put('p3_lab', 'p3-a-new3', r3({ order_id: 'p3-o-foreign', study_no: 106 })));
+      await assertFails(put('p3_lab', 'p3-a-new3', r3({ order_id: 'p3-o-ghost' })));
       for (const over of [
         // Материал не взят: поля номера и взятия скопированы из назначения
         // (их там нет) — отказ только по статусу назначения (прежде отказ шёл
@@ -12892,16 +12984,16 @@ describe('Фаза 3 «Ибн Сина»: процесс исследовани�
         // Материал взят, назначение отменено.
         { order_id: 'p3-o-cancelled', study_no: 108 },
         { order_id: 'p3-o-otherpat', study_no: 105 }, // другой пациент
-        { order_id: 'p3-o-foreign', study_no: 106 }, // назначение чужой клиники
-        { order_id: 'p3-o-ghost' }, // назначения нет
         { study_no: 999 }, { study_year: Y - 1 }, { visit_id: 'p3-v-wait' },
         { collected_at: Timestamp.fromDate(new Date(Date.now() - 86400e3)) },
         { analysis_type_id: 'p3-at-o' },
       ]) {
-        await assertFails(put('p3_lab', 'p3-a-new3', res('p3_lab', over)));
+        // Замок назначения ставится правильно (правка без смены статуса) —
+        // отказ только по проверяемому условию результата.
+        await assertFails(create('p3_lab', 'p3-a-new3', r3(over), { lock: true }));
       }
       // Время взятия — с допуском в секунду (миллисекунды на web).
-      await assertSucceeds(put('p3_lab', 'p3-a-new3', res('p3_lab', {
+      await assertSucceeds(create('p3_lab', 'p3-a-new3', r3({
         collected_at: Timestamp.fromMillis(COLLECTED.toMillis()),
       })));
     });
@@ -12913,27 +13005,30 @@ describe('Фаза 3 «Ибн Сина»: процесс исследовани�
         { conclusion: 'Норма', conclusion_by: 'p3_lab', conclusion_at: sv() },
         { voided: true, void_reason: 'x' },
       ]) {
-        await assertFails(put('p3_lab', 'p3-a-new4', res('p3_lab', over)));
+        await assertFails(create('p3_lab', 'p3-a-new4', res('p3_lab', { order_id: 'p3-o-n4', ...over }),
+          { lock: true }));
       }
-      await assertSucceeds(put('p3_lab', 'p3-a-new4', res('p3_lab', { voided: false })));
+      await assertSucceeds(create('p3_lab', 'p3-a-new4', res('p3_lab', { order_id: 'p3-o-n4', voided: false })));
     });
 
     it('автор записи — вошедший, время — сервер; комментарий лаборанта — с его подписью', async () => {
-      await assertFails(put('p3_lab', 'p3-a-new5', res('p3_lab', { created_by: 'p3_lab2' })));
-      await assertFails(put('p3_lab', 'p3-a-new5', res('p3_lab', { created_at: Timestamp.now() })));
-      await assertFails(put('p3_lab', 'p3-a-new5', res('p3_lab', {
+      const r5 = (over) => res('p3_lab', { order_id: 'p3-o-n5', ...over });
+      await assertFails(create('p3_lab', 'p3-a-new5', r5({ created_by: 'p3_lab2' })));
+      await assertFails(create('p3_lab', 'p3-a-new5', r5({ created_at: Timestamp.now() })));
+      await assertFails(create('p3_lab', 'p3-a-new5', r5({
         lab_comment: 'Гемолиз', lab_comment_by: 'p3_lab2', lab_comment_at: sv(),
       })));
-      await assertFails(put('p3_lab', 'p3-a-new5', res('p3_lab', { lab_comment: 'Гемолиз' })));
-      await assertSucceeds(put('p3_lab', 'p3-a-new5', res('p3_lab', {
+      await assertFails(create('p3_lab', 'p3-a-new5', r5({ lab_comment: 'Гемолиз' })));
+      await assertSucceeds(create('p3_lab', 'p3-a-new5', r5({
         lab_comment: 'Гемолиз', lab_comment_by: 'p3_lab', lab_comment_at: sv(),
       })));
     });
 
     it('регистратор и врач результат не вносят', async () => {
-      await assertFails(put('p3_reg', 'p3-a-new6', res('p3_reg')));
-      await assertFails(put('p3_doc', 'p3-a-new6', res('p3_doc')));
-      await assertSucceeds(put('p3_lab', 'p3-a-new6', res('p3_lab')));
+      const r6 = (uid) => res(uid, { order_id: 'p3-o-n6' });
+      await assertFails(create('p3_reg', 'p3-a-new6', r6('p3_reg')));
+      await assertFails(create('p3_doc', 'p3-a-new6', r6('p3_doc')));
+      await assertSucceeds(create('p3_lab', 'p3-a-new6', r6('p3_lab')));
     });
 
     it('из «выполнен» назад нельзя; правка в «выполнен» переподписывает исполнителя', async () => {
@@ -13093,7 +13188,7 @@ describe('Фаза 3 «Ибн Сина»: процесс исследовани�
     it('«четыре глаза»: вписавший значения в черновик не утверждает их (value_editors)', async () => {
       const both = (uid) => ({ ...verifyPatch(uid), ...approvePatch(uid) });
       const vals = (v) => ({ results: [{ code: 'PT', value: v }] });
-      await assertSucceeds(put('p3_lab', 'p3-a-ve1', res('p3_lab', {
+      await assertSucceeds(create('p3_lab', 'p3-a-ve1', res('p3_lab', {
         order_id: 'p3-o-ve1', study_no: 301, value_editors: ['p3_lab'],
       })));
       // Значения без себя в списке, с чужим uid, с вычеркнутым лаборантом — отказ.
@@ -13117,7 +13212,7 @@ describe('Фаза 3 «Ибн Сина»: процесс исследовани�
     it('«четыре глаза»: исполнителя не переподписать мимо значений; updated_by — вошедший', async () => {
       const both = (uid) => ({ ...verifyPatch(uid), ...approvePatch(uid) });
       // Заведующий завёл и внёс значения «готово» сам.
-      await assertSucceeds(put('p3_head', 'p3-a-ve2', res('p3_head', {
+      await assertSucceeds(create('p3_head', 'p3-a-ve2', res('p3_head', {
         ...performed('p3_head'), order_id: 'p3-o-ve2', study_no: 302, value_editors: ['p3_head'],
       })));
       // Лаборант переподписывает правкой даты или другого поля — отказ.
@@ -13141,10 +13236,10 @@ describe('Фаза 3 «Ибн Сина»: процесс исследовани�
 
     it('при создании в value_editors — только сам автор', async () => {
       const r3 = (ve) => res('p3_lab', { order_id: 'p3-o-ve3', study_no: 303, value_editors: ve });
-      await assertFails(put('p3_lab', 'p3-a-ve3', r3(['p3_lab', 'p3_head'])));
-      await assertFails(put('p3_lab', 'p3-a-ve3', r3(['p3_head'])));
-      await assertFails(put('p3_lab', 'p3-a-ve3', r3('p3_lab')));
-      await assertSucceeds(put('p3_lab', 'p3-a-ve3', r3(['p3_lab'])));
+      await assertFails(create('p3_lab', 'p3-a-ve3', r3(['p3_lab', 'p3_head'])));
+      await assertFails(create('p3_lab', 'p3-a-ve3', r3(['p3_head'])));
+      await assertFails(create('p3_lab', 'p3-a-ve3', r3('p3_lab')));
+      await assertSucceeds(create('p3_lab', 'p3-a-ve3', r3(['p3_lab'])));
     });
 
     it('заключение после утверждения подписано утверждающим', async () => {
@@ -13265,9 +13360,18 @@ describe('Фаза 3 «Ибн Сина»: процесс исследовани�
       },
       issued_by: uid, issued_by_name: NAME[uid], issued_at: sv(), ...over,
     });
+    // С фазы 4 (Q3) выдача создаёт тем же пакетом маркер результата
+    // lab_issue_markers/<результат> — один номер бланка на результат.
+    // Поэтому у каждой успешной выдачи ниже свой утверждённый результат
+    // (p3-a-apprI<k>), а отказы приходят с правильным маркером — по своей
+    // причине.
+    const marker = (uid, anId, iid, number, c = LAB) => ['set', 'lab_issue_markers', anId, {
+      clinic_id: c, analysis_id: anId, issue_id: iid, number, created_at: sv(), created_by: uid,
+    }];
     const issue = (uid, anId, { n, over = {}, ctr, id } = {}) => batch(uid, [
       ['set', 'counters', CTR, ctr ?? { seq: n }],
       ['set', 'document_issues', id ?? `${CTR}__${n}`, issueDoc(uid, n, anId, over)],
+      marker(uid, anId, id ?? `${CTR}__${n}`, over.number ?? num(n)),
     ]);
     const dup = (uid, ref, k, over = {}) => setDoc(doc(ctx(uid), 'document_issues', `${ref}__dup${k}`), {
       clinic_id: LAB, number: over.number ?? 'x', kind: 'reprint', ref_issue_id: ref,
@@ -13277,26 +13381,28 @@ describe('Фаза 3 «Ибн Сина»: процесс исследовани�
 
     it('утверждённый результат выдаётся: запись о выдаче и шаг счётчика одним пакетом', async () => {
       const n = (await seqOf(CTR)) + 1;
-      await assertSucceeds(issue('p3_lab', 'p3-a-appr1', { n }));
+      await assertSucceeds(issue('p3_lab', 'p3-a-apprI1', { n }));
       // Врач тоже печатает бланк (analyses.read).
-      await assertSucceeds(issue('p3_doc', 'p3-a-appr1', { n: n + 1 }));
+      await assertSucceeds(issue('p3_doc', 'p3-a-apprI2', { n: n + 1 }));
       const d = await readDoc('document_issues', `${CTR}__${n}`);
       assert.equal(d.number, num(n));
     });
 
     it('номер не по счётчику, повтор и пропуск номера — отказ', async () => {
       const n = (await seqOf(CTR)) + 1;
-      // Счётчик не шагнул.
-      await assertFails(setDoc(doc(ctx('p3_lab'), 'document_issues', `${CTR}__${n}`),
-        issueDoc('p3_lab', n, 'p3-a-appr1')));
+      // Счётчик не шагнул (маркер — тем же пакетом, как положено).
+      await assertFails(batch('p3_lab', [
+        ['set', 'document_issues', `${CTR}__${n}`, issueDoc('p3_lab', n, 'p3-a-apprI3')],
+        marker('p3_lab', 'p3-a-apprI3', `${CTR}__${n}`, num(n)),
+      ]));
       // Повтор: номер, уже выданный (запись есть — это правка, а правки нет).
-      await assertFails(issue('p3_lab', 'p3-a-appr1', { n: n - 1, ctr: { seq: n } }));
-      await assertFails(issue('p3_lab', 'p3-a-appr1', { n, id: `${CTR}__${n - 1}` }));
+      await assertFails(issue('p3_lab', 'p3-a-apprI3', { n: n - 1, ctr: { seq: n } }));
+      await assertFails(issue('p3_lab', 'p3-a-apprI3', { n, id: `${CTR}__${n - 1}` }));
       // Номер не тот, что дал счётчик (через один, и строкой не того номера).
-      await assertFails(issue('p3_lab', 'p3-a-appr1', { n: n + 1, ctr: { seq: n } }));
-      await assertFails(issue('p3_lab', 'p3-a-appr1', { n, over: { number: num(n + 1) } }));
-      await assertFails(issue('p3_lab', 'p3-a-appr1', { n, over: { number: `${Y}-${n}` } }));
-      await assertSucceeds(issue('p3_lab', 'p3-a-appr1', { n }));
+      await assertFails(issue('p3_lab', 'p3-a-apprI3', { n: n + 1, ctr: { seq: n } }));
+      await assertFails(issue('p3_lab', 'p3-a-apprI3', { n, over: { number: num(n + 1) } }));
+      await assertFails(issue('p3_lab', 'p3-a-apprI3', { n, over: { number: `${Y}-${n}` } }));
+      await assertSucceeds(issue('p3_lab', 'p3-a-apprI3', { n }));
     });
 
     it('прежний путь в лаборатории закрыт: шаг счётчика без выдачи и add() с любым номером', async () => {
@@ -13317,8 +13423,8 @@ describe('Фаза 3 «Ибн Сина»: процесс исследовани�
         await assertFails(issue('p3_lab', an, { n }));
       }
       // Пациент записи о выдаче — пациент результата.
-      await assertFails(issue('p3_lab', 'p3-a-appr1', { n, over: { patient_id: 'p3-pat-x' } }));
-      await assertSucceeds(issue('p3_lab', 'p3-a-appr1', { n }));
+      await assertFails(issue('p3_lab', 'p3-a-apprI4', { n, over: { patient_id: 'p3-pat-x' } }));
+      await assertSucceeds(issue('p3_lab', 'p3-a-apprI4', { n }));
     });
 
     it('результат чужой клиники не выдаётся (и чужая клиника не выдаёт наш)', async () => {
@@ -13332,11 +13438,12 @@ describe('Фаза 3 «Ибн Сина»: процесс исследовани�
         ['set', 'document_issues', `${octr}__${on}`, {
           ...issueDoc('p3_labOther', on, anId), clinic_id: OTHER,
         }],
+        marker('p3_labOther', anId, `${octr}__${on}`, num(on), OTHER),
       ]);
-      await assertFails(otherIssue('p3-a-appr1'));
+      await assertFails(otherIssue('p3-a-apprI5'));
       // Зеркала: каждая выдаёт свой.
       await assertSucceeds(otherIssue('p3-a-other-appr'));
-      await assertSucceeds(issue('p3_lab', 'p3-a-appr1', { n }));
+      await assertSucceeds(issue('p3_lab', 'p3-a-apprI5', { n }));
     });
 
     it('запись о выдаче: год, редакция, формат, снимок, ключи, кто и когда', async () => {
@@ -13346,21 +13453,23 @@ describe('Фаза 3 «Ибн Сина»: процесс исследовани�
         { snapshot: 'текст' }, { extra: 1 }, { issued_by: 'p3_doc' },
         { issued_at: Timestamp.now() }, { issued_by_name: 'Другой' }, { kind: 'replacement' },
       ]) {
-        await assertFails(issue('p3_lab', 'p3-a-appr1', { n, over }));
+        await assertFails(issue('p3_lab', 'p3-a-apprI6', { n, over }));
       }
-      const noSnap = issueDoc('p3_lab', n, 'p3-a-appr1');
+      const noSnap = issueDoc('p3_lab', n, 'p3-a-apprI6');
       delete noSnap.snapshot;
       await assertFails(batch('p3_lab', [
         ['set', 'counters', CTR, { seq: n }], ['set', 'document_issues', `${CTR}__${n}`, noSnap],
+        marker('p3_lab', 'p3-a-apprI6', `${CTR}__${n}`, num(n)),
       ]));
       // Год не текущий — даже со своим счётчиком того года.
       await assertFails(batch('p3_lab', [
         ['set', 'counters', `${LAB}__docs-2020`, { seq: 1 }],
         ['set', 'document_issues', `${LAB}__docs-2020__1`, {
-          ...issueDoc('p3_lab', 1, 'p3-a-appr1'), year: 2020, number: '2020-000001',
+          ...issueDoc('p3_lab', 1, 'p3-a-apprI6'), year: 2020, number: '2020-000001',
         }],
+        marker('p3_lab', 'p3-a-apprI6', `${LAB}__docs-2020__1`, '2020-000001'),
       ]));
-      await assertSucceeds(issue('p3_lab', 'p3-a-appr1', { n }));
+      await assertSucceeds(issue('p3_lab', 'p3-a-apprI6', { n }));
     });
 
     it('дубликат: тот же номер, без шага счётчика, по порядку', async () => {
@@ -13435,7 +13544,7 @@ describe('Фаза 3 «Ибн Сина»: процесс исследовани�
       // Зеркало: прежний add() «Цадмир» — случайный id и свой вид.
       await assertSucceeds(old('p3_labLive', LIVE, 'p3-di-live-ok'));
       // Выдача лаборатории с этим номером проходит — id никто не занял.
-      await assertSucceeds(issue('p3_lab', 'p3-a-appr1', { n }));
+      await assertSucceeds(issue('p3_lab', 'p3-a-apprI7', { n }));
     });
 
     // Ревью фазы 3: existsAfter принимал запись выдачи, лежавшую ДО пакета
@@ -13443,14 +13552,16 @@ describe('Фаза 3 «Ибн Сина»: процесс исследовани�
     it('счётчик бланков шагает только с выдачей, созданной этим же пакетом', async () => {
       const ctr4 = `${LAB4}__docs-${Y}`;
       const n = (await seqOf(ctr4)) + 1;
-      const issue4 = (m) => batch('p3_head4', [
+      // Каждой выдаче — свой результат (один номер бланка на результат, Q3).
+      const issue4 = (m, an) => batch('p3_head4', [
         ['set', 'counters', ctr4, { seq: m }],
         ['set', 'document_issues', `${ctr4}__${m}`, {
-          ...issueDoc('p3_head4', m, 'p3-a-4e-appr'), clinic_id: LAB4,
+          ...issueDoc('p3_head4', m, an), clinic_id: LAB4,
         }],
+        marker('p3_head4', an, `${ctr4}__${m}`, num(m), LAB4),
       ]);
       // Зеркало: выдача тем же пакетом — да.
-      await assertSucceeds(issue4(n));
+      await assertSucceeds(issue4(n, 'p3-a-4e-appr'));
       // Запись с id следующей выдачи уже лежит (до выкатки — прежней веткой).
       await testEnv.withSecurityRulesDisabled(async (cx) => {
         await setDoc(doc(cx.firestore(), 'document_issues', `${ctr4}__${n + 1}`), {
@@ -13458,14 +13569,14 @@ describe('Фаза 3 «Ибн Сина»: процесс исследовани�
         });
       });
       await assertFails(setDoc(doc(ctx('p3_head4'), 'counters', ctr4), { seq: n + 1 }));
-      await assertFails(issue4(n + 1));
+      await assertFails(issue4(n + 1, 'p3-a-4e-appr2'));
     });
 
     // Ревью фазы 3: реестр отдавал снимок (значения, нормы, заключение,
     // дату рождения) и тому, кому сам результат закрыт.
     it('выдачу лаборатории читает только держатель analyses.read; прежние записи — как раньше', async () => {
       const n = (await seqOf(CTR)) + 1;
-      await assertSucceeds(issue('p3_lab', 'p3-a-appr1', { n }));
+      await assertSucceeds(issue('p3_lab', 'p3-a-apprI8', { n }));
       const id = `${CTR}__${n}`;
       const q = (uid) => getDocs(query(collection(ctx(uid), 'document_issues'),
         where('clinic_id', '==', LAB)));
@@ -13482,7 +13593,8 @@ describe('Фаза 3 «Ибн Сина»: процесс исследовани�
       } catch (_) {
         got = [];
       }
-      assert.ok(!got.includes('issue') && !got.includes('reprint'),
+      assert.ok(!got.includes('issue') && !got.includes('reprint')
+        && !got.includes('replacement'),
         `запрос реестра отдал снимки выдачи: ${got.join(', ')}`);
       // Запись прежнего вида — по-прежнему.
       await assertSucceeds(getDoc(doc(ctx('p3_fib'), 'document_issues', 'p3-di-old')));
@@ -13503,7 +13615,7 @@ describe('Фаза 3 «Ибн Сина»: процесс исследовани�
 
     it('чужая клиника не печатает дубликат нашей выдачи', async () => {
       const n = (await seqOf(CTR)) + 1;
-      await assertSucceeds(issue('p3_lab', 'p3-a-appr-dup', { n }));
+      await assertSucceeds(issue('p3_lab', 'p3-a-appr-dup2', { n }));
       await assertFails(setDoc(doc(ctx('p3_labOther'), 'document_issues', `${CTR}__${n}__dup1`), {
         clinic_id: OTHER, number: num(n), kind: 'reprint', ref_issue_id: `${CTR}__${n}`,
         issued_by: 'p3_labOther', issued_by_name: NAME.p3_labOther, issued_at: sv(),
@@ -13635,6 +13747,1165 @@ describe('Фаза 3 «Ибн Сина»: процесс исследовани�
         await assertFails(updateDoc(doc(ctx(uid), 'access_log', 'p3-al-seed'), { action: 'print' }));
         await assertFails(deleteDoc(doc(ctx(uid), 'access_log', 'p3-al-seed')));
       }
+    });
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ФАЗА 4а «ИБН СИНА»: исправление утверждённого результата новой редакцией,
+// один действующий результат на назначение, один номер бланка на результат,
+// выдача взамен (docs/ibn_sina/PLAN.md: 2.5 «Исправление после утверждения —
+// только новой редакцией», 2.6, 3.5 «редакции», «Фаза 4»; контракты Q1–Q4).
+//
+// Три клиники: лаборатория (всё, включая lab_workflow), вторая лаборатория
+// (изоляция А→Б и Б→А) и клиника как «Цадмир (основная)» — без модуля: у неё
+// прежние пути не меняются, новых веток нет.
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Фаза 4а «Ибн Сина»: редакции, замок назначения, один бланк на результат, выдача взамен', () => {
+  const LAB = 'p4-lab';
+  const LIVE = 'p4-live';
+  const OTHER = 'p4-other';
+  const T = dayKey();
+  const Y = new Date().getUTCFullYear();
+  const sv = serverTimestamp;
+  const COLLECTED = Timestamp.fromDate(new Date(Date.now() - 2 * 3600e3));
+  const CTR = `${LAB}__docs-${Y}`;
+  const OCTR = `${OTHER}__docs-${Y}`;
+  const num = (n) => `${Y}-${String(n).padStart(6, '0')}`;
+  const TYPE = { [LAB]: 'p4-at', [OTHER]: 'p4-at-o' };
+
+  const head = (c, extra = {}) => ({
+    clinic_id: c, role: 'Заведующий лабораторией', full_name: `Заведующий ${c}`,
+    permissions: ROLE_LAB_HEAD, is_superuser: false, disabled: false, ...extra,
+  });
+  const P4_STAFF = {
+    p4_lab: catalogStaff(LAB, 'Лаборант', { full_name: 'Лаборант Первый' }),
+    p4_lab2: catalogStaff(LAB, 'Лаборант', { full_name: 'Лаборант Второй' }),
+    p4_head: head(LAB, { full_name: 'Заведующая Ибн Сина', position: 'Заведующая лабораторией' }),
+    p4_head2: head(LAB, { full_name: 'Заведующий Второй' }),
+    // Ревью фазы 4а: утверждающий, не вносивший значений ни в одну редакцию.
+    p4_head3: head(LAB, { full_name: 'Заведующий Третий' }),
+    p4_reg: catalogStaff(LAB, 'Регистратор'),
+    p4_doc: catalogStaff(LAB, 'Врач'),
+    // Врач с одним фибросканом: результат и снимки выдачи ему закрыты.
+    p4_fib: catalogStaff(LAB, 'Врач', {
+      full_name: 'Врач Фиброскан', permissions: ['fibroscan.read', 'patients.read'],
+    }),
+    p4_super: catalogStaff(LAB, 'Супер-админ'),
+    p4_platform: {
+      ...catalogStaff(LAB, 'Супер-админ'), role: 'Владелец платформы',
+      is_platform_admin: true, full_name: 'Владелец',
+    },
+    p4_labLive: catalogStaff(LIVE, 'Лаборант'),
+    p4_labOther: catalogStaff(OTHER, 'Лаборант'),
+    p4_headOther: head(OTHER, { full_name: 'Заведующий Другой' }),
+  };
+  const NAME = Object.fromEntries(Object.entries(P4_STAFF).map(([u, s]) => [u, s.full_name]));
+
+  const batch = (uid, writes) => {
+    const db = ctx(uid);
+    const b = writeBatch(db);
+    for (const [op, coll, id, data] of writes) {
+      const r = doc(db, coll, id);
+      if (op === 'set') b.set(r, data); else b.update(r, data);
+    }
+    return b.commit();
+  };
+  const seqOf = async (id) => {
+    let s = 0;
+    await testEnv.withSecurityRulesDisabled(async (cx) => {
+      s = (await getDoc(doc(cx.firestore(), 'counters', id))).data()?.seq ?? 0;
+    });
+    return s;
+  };
+  const readDoc = async (coll, id) => {
+    let d = null;
+    await testEnv.withSecurityRulesDisabled(async (cx) => {
+      d = (await getDoc(doc(cx.firestore(), coll, id))).data() ?? null;
+    });
+    return d;
+  };
+  const seed = async (coll, id, data) => {
+    await testEnv.withSecurityRulesDisabled(async (cx) => {
+      await setDoc(doc(cx.firestore(), coll, id), data);
+    });
+  };
+
+  // ── Фикстуры ────────────────────────────────────────────────────────────
+  const signed = (uid, k) => ({
+    [`${k}_by`]: uid, [`${k}_by_name`]: NAME[uid], [`${k}_at`]: Timestamp.now(),
+  });
+  const performed = (uid) => ({
+    status: 'done', performed_by: uid, performed_by_name: NAME[uid], performed_at: sv(),
+  });
+  const verifyPatch = (uid) => ({
+    status: 'verified', verified_by: uid, verified_by_name: NAME[uid], verified_at: sv(),
+  });
+  const approvePatch = (uid) => ({
+    status: 'approved', approved_by: uid, approved_by_name: NAME[uid],
+    approved_position: P4_STAFF[uid].position ?? null, approved_at: sv(),
+  });
+  const both = (uid) => ({ ...verifyPatch(uid), ...approvePatch(uid) });
+  /** Назначение k: материал взят, номер исследования 500 + k. */
+  const orderK = (k, c = LAB, over = {}) => ({
+    clinic_id: c, status: 'resulted', patient_id: 'p4-pat', patient_name: 'Асанова А.',
+    kind: 'analysis', analysis_type_id: TYPE[c], analysis_type_name: 'Коагулограмма',
+    day: T, visit_id: null, study_no: 500 + k, study_year: Y, collected_at: COLLECTED,
+    collected_by: 'p4_lab', collected_by_name: NAME.p4_lab, result_id: `p4-a-${k}`, ...over,
+  });
+  /** Результат k назначения k (засеивается в обход правил). */
+  const resultK = (k, status = 'approved', c = LAB, over = {}) => ({
+    clinic_id: c, patient_id: 'p4-pat', patient_name: 'Асанова А.',
+    analysis_type_name: 'Коагулограмма', analysis_type_id: TYPE[c], template_version: 1,
+    date: T, results: [{ code: 'PT', value: 12 }], status, voided: false,
+    order_id: `p4-o-${k}`, study_no: 500 + k, study_year: Y, collected_at: COLLECTED,
+    created_by: 'p4_lab', created_at: Timestamp.now(), value_editors: ['p4_lab'],
+    ...(status !== 'draft' ? signed('p4_lab', 'performed') : {}),
+    ...(['verified', 'approved'].includes(status) ? signed('p4_head2', 'verified') : {}),
+    ...(status === 'approved' ? {
+      ...signed('p4_head', 'approved'), approved_position: P4_STAFF.p4_head.position,
+    } : {}),
+    ...over,
+  });
+  /**
+   * Новая редакция результата k (то, что пишет клиент: buildRevisionWrites).
+   * value_editors — авторы значений заменяемого (у resultK — p4_lab:
+   * исполнитель, автор и редактор) плюс начавший (ревью фазы 4а).
+   */
+  const rev = (uid, k, over = {}, c = LAB) => ({
+    clinic_id: c, patient_id: 'p4-pat', patient_name: 'Асанова А.',
+    analysis_type_name: 'Коагулограмма', analysis_type_id: TYPE[c], template_version: 1,
+    date: T, results: [{ code: 'PT', value: 13 }], status: 'draft', voided: false,
+    value_editors: [...new Set(['p4_lab', uid])], order_id: `p4-o-${k}`, study_no: 500 + k, study_year: Y,
+    collected_at: COLLECTED, created_by: uid, created_at: sv(),
+    supersedes_id: `p4-a-${k}`, revision: 2,
+    correction_reason: 'Ошибка ввода: протромбиновое время 13, а не 12', ...over,
+  });
+  const supersede = (uid, newId) => ({
+    superseded_by_id: newId, superseded_at: sv(), superseded_by: uid,
+  });
+  /**
+   * Пакет редакции результата k: новая редакция + пометка старого + замок
+   * назначения. skip — какую запись НЕ писать ('new' | 'old' | 'order').
+   */
+  const revise = (uid, k, {
+    newId = `p4-r-${k}`, data, oldId = `p4-a-${k}`, oldPatch, orderId = `p4-o-${k}`,
+    orderPatch, skip = [], c = LAB,
+  } = {}) => batch(uid, [
+    ...(skip.includes('new') ? [] : [['set', 'analyses', newId, data ?? rev(uid, k, {}, c)]]),
+    ...(skip.includes('old') ? [] : [['update', 'analyses', oldId, oldPatch ?? supersede(uid, newId)]]),
+    ...(skip.includes('order') ? [] : [['update', 'orders', orderId, orderPatch ?? {
+      result_id: newId, updated_by: uid, updated_at: sv(),
+    }]]),
+  ]);
+  /** Назначение без результата: материал взят (k — номер исследования 500 + k). */
+  const freeOrder = (k, over = {}) => orderK(k, LAB, { status: 'collected', result_id: null, ...over });
+  /** Новый (не редакция) результат по назначению oid: тем же пакетом — замок. */
+  const fresh = (uid, oid, k, over = {}) => ({
+    ...rev(uid, k, { order_id: oid, value_editors: [uid], ...over }),
+    supersedes_id: undefined, revision: undefined, correction_reason: undefined,
+  });
+  const strip = (d) => Object.fromEntries(Object.entries(d).filter(([, v]) => v !== undefined));
+  const createOn = (uid, oid, id, data, orderPatch = { result_id: id }) => batch(uid, [
+    ['set', 'analyses', id, strip(data)],
+    ['update', 'orders', oid, orderPatch],
+  ]);
+  const issueDoc = (uid, n, anId, over = {}, c = LAB) => ({
+    clinic_id: c, number: num(n), seq: n, year: Y, kind: 'issue', analysis_id: anId,
+    patient_id: 'p4-pat', revision: 1, format: 'pdf', layout_version: 1,
+    snapshot: { patient: { name: 'Асанова А.' }, values: [{ code: 'PT', value: 12 }] },
+    issued_by: uid, issued_by_name: NAME[uid], issued_at: sv(), ...over,
+  });
+  const markerDoc = (uid, anId, iid, number, c = LAB, over = {}) => ({
+    clinic_id: c, analysis_id: anId, issue_id: iid, number, created_at: sv(),
+    created_by: uid, ...over,
+  });
+  /** Пакет выдачи: шаг счётчика + запись + маркер (Q3). */
+  const issue = (uid, anId, n, { over = {}, marker = {}, noMarker = false, c = LAB } = {}) => {
+    const ctr = `${c}__docs-${Y}`;
+    const iid = `${ctr}__${n}`;
+    return batch(uid, [
+      ['set', 'counters', ctr, { seq: n }],
+      ['set', 'document_issues', iid, issueDoc(uid, n, anId, over, c)],
+      ...(noMarker ? [] : [['set', 'lab_issue_markers', marker.id ?? anId,
+        markerDoc(uid, anId, iid, over.number ?? num(n), c, marker.over ?? {})]]),
+    ]);
+  };
+  const dup = (uid, ref, k, number, anId) => setDoc(doc(ctx(uid), 'document_issues', `${ref}__dup${k}`), {
+    clinic_id: LAB, number, kind: 'reprint', ref_issue_id: ref, analysis_id: anId,
+    patient_id: 'p4-pat', format: 'pdf', layout_version: 1, issued_by: uid,
+    issued_by_name: NAME[uid], issued_at: sv(),
+  });
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (cx) => {
+      const db = cx.firestore();
+      for (const [uid, data] of Object.entries(P4_STAFF)) {
+        await setDoc(doc(db, 'staff', uid), data);
+      }
+      for (const [c, modules] of Object.entries({
+        [LAB]: ALL_MODULE_KEYS, [OTHER]: ALL_MODULE_KEYS,
+        [LIVE]: NON_LAB_MODULE_KEYS.filter((m) => m !== 'lab_reception'),
+      })) {
+        await setDoc(doc(db, 'clinics', c), { name: `Клиника ${c}`, active: true, modules_v: 2, modules });
+      }
+      // Вид с утверждённой версией норм — у обеих лабораторий; третий вид —
+      // для «редакция другого вида».
+      for (const [c, t] of [[LAB, 'p4-at'], [OTHER, 'p4-at-o'], [LAB, 'p4-at-x']]) {
+        await setDoc(doc(db, 'analysis_types', t), {
+          clinic_id: c, name: 'Коагулограмма', result_type: 'panel', active: true,
+          code: 'COAG', components: [{ code: 'PT', name: 'Протромбиновое время' }],
+          current_version: 1, current_version_id: `${t}__v1`,
+        });
+        await setDoc(doc(db, 'analysis_type_versions', `${t}__v1`), {
+          clinic_id: c, analysis_type_id: t, version: 1,
+          snapshot: { name: 'Коагулограмма', result_type: 'panel' },
+          ref_source: 'Инструкция к набору реагентов, лот 0001',
+          ref_source_kind: 'reagent_insert', change_note: '', approved_by: 'x',
+          approved_by_name: 'Заведующий', approved_at: Timestamp.now(),
+        });
+      }
+      // Цепочки «назначение k → утверждённый результат k» (замок на нём).
+      const chains = {
+        // Q1: редакции.
+        1: {}, 2: {}, 3: {}, 4: {}, 10: {}, 15: {}, 17: {}, 18: {}, 19: {}, 20: {},
+        22: {}, 23: {}, 24: {}, 25: {}, 26: {}, 27: {},
+        5: { status: 'draft' }, 6: { status: 'done' }, 7: { status: 'verified' },
+        8: { res: { voided: true, void_reason: 'Ошибка', voided_by: 'p4_head', voided_at: Timestamp.now() } },
+        // Пометку ставил другой сотрудник: иначе пометка того же лаборанта
+        // не тронула бы superseded_by, и отказ шёл бы по набору ключей, а не
+        // по «уже заменён» (мутант I17 проверки интеграции).
+        9: { res: { superseded_by_id: 'p4-r-ghost', superseded_at: Timestamp.now(), superseded_by: 'p4_head' } },
+        11: {},
+        // Результат другого пациента — своего назначения.
+        12: { res: { patient_id: 'p4-pat-x' }, ord: { patient_id: 'p4-pat-x' } },
+        // Назначение без вида: вид заменяемого сверяется с редакцией прямо.
+        13: { res: { analysis_type_id: 'p4-at-x' }, ord: { analysis_type_id: null } },
+        // Утверждённая редакция 2 — исправляется редакцией 3.
+        16: { res: { revision: 2, supersedes_id: 'p4-a-16-0', correction_reason: 'Первая правка' } },
+        // Вторая лаборатория.
+        21: { c: OTHER },
+        // Q3/Q4.
+        30: {}, 31: {}, 32: {}, 33: {}, 34: {}, 35: {}, 50: {}, 36: { c: OTHER },
+        // Интеграция фазы 4а.
+        70: {}, 71: {}, 72: {}, 73: {}, 74: {}, 75: {}, 77: {}, 78: {}, 79: {},
+        // Ревью фазы 4а. 80: завёл p4_lab2, значения вписал p4_head2,
+        // «готово» — p4_head (у каждого автора своя роль, чтобы тест видел
+        // каждого по отдельности).
+        80: { res: { created_by: 'p4_lab2', value_editors: ['p4_head2'], ...signed('p4_head', 'performed') } },
+        81: {}, 82: {}, 83: {}, 84: {}, 86: {}, 87: {}, 88: {}, 89: {}, 91: {},
+        90: { c: OTHER },
+      };
+      for (const [k, { status = 'approved', res = {}, ord = {}, c = LAB }] of Object.entries(chains)) {
+        await setDoc(doc(db, 'orders', `p4-o-${k}`), orderK(Number(k), c, ord));
+        await setDoc(doc(db, 'analyses', `p4-a-${k}`), resultK(Number(k), status, c, res));
+      }
+      // Назначение без результата (то же для «редакция другого назначения»).
+      await setDoc(doc(db, 'orders', 'p4-o-free11'), freeOrder(11));
+      // Q2: назначения со взятым материалом, без результата.
+      for (const k of [61, 62, 63, 64, 65, 66, 67, 68, 69, 76, 85]) {
+        await setDoc(doc(db, 'orders', `p4-o-${k}`), freeOrder(k));
+      }
+      // Интеграция фазы 4а: второй утверждённый результат того же
+      // назначения 79 (данные фазы 3, когда «один действующий» держал
+      // клиент) — для «пометить заменённым чужую редакцию нельзя».
+      await setDoc(doc(db, 'analyses', 'p4-a-79b'), resultK(79, 'approved'));
+      // Q4: прежняя редакция (заменена утверждённой редакцией 2); у одних
+      // бланк выдан (маркер и запись реестра), у других — нет.
+      const replaced = (k, { marker = true, revStatus = 'approved' } = {}) => [
+        ['orders', `p4-o-${k}`, orderK(k, LAB, { result_id: `p4-r-${k}` })],
+        ['analyses', `p4-a-${k}`, resultK(k, 'approved', LAB, {
+          superseded_by_id: `p4-r-${k}`, superseded_at: Timestamp.now(), superseded_by: 'p4_lab',
+        })],
+        ['analyses', `p4-r-${k}`, resultK(k, revStatus, LAB, {
+          supersedes_id: `p4-a-${k}`, revision: 2, correction_reason: 'Ошибка ввода',
+          results: [{ code: 'PT', value: 13 }],
+          // Выданный предшественник (ревью фазы 4а): у заменённого бланк
+          // выдан — его бланк редакция и заменяет.
+          ...(marker ? { issued_ancestor_id: `p4-a-${k}` } : {}),
+        })],
+        ...(marker ? [
+          ['lab_issue_markers', `p4-a-${k}`, {
+            clinic_id: LAB, analysis_id: `p4-a-${k}`, issue_id: `${CTR}__${9000 + k}`,
+            number: num(9000 + k), created_at: Timestamp.now(), created_by: 'p4_lab',
+          }],
+          ['document_issues', `${CTR}__${9000 + k}`, {
+            clinic_id: LAB, number: num(9000 + k), seq: 9000 + k, year: Y, kind: 'issue',
+            analysis_id: `p4-a-${k}`, patient_id: 'p4-pat', revision: 1, format: 'pdf',
+            layout_version: 1, snapshot: { values: [{ code: 'PT', value: 12 }] },
+            issued_by: 'p4_lab', issued_by_name: NAME.p4_lab, issued_at: Timestamp.now(),
+          }],
+        ] : []),
+      ];
+      for (const [coll, id, data] of [
+        ...replaced(40), ...replaced(41), ...replaced(44), ...replaced(42, { marker: false }),
+        ...replaced(43, { revStatus: 'done' }),
+      ]) {
+        await setDoc(doc(db, coll, id), data);
+      }
+      // «Цадмир»: результат прежней формы и назначение прежнего маршрута.
+      await setDoc(doc(db, 'analyses', 'p4-a-live'), {
+        clinic_id: LIVE, patient_id: 'p4-pat', full_name: 'Асанова А.', birth_year: 1984,
+        analysis_type: 'АЛТ', result: '40', date: T, created_by: 'x',
+      });
+      await setDoc(doc(db, 'orders', 'p4-o-live'), {
+        clinic_id: LIVE, status: 'in_progress', patient_id: 'p4-pat', patient_name: 'Асанова А.',
+        kind: 'analysis', analysis_type_name: 'АЛТ', day: T,
+      });
+    });
+  });
+
+  // ── Q1: редакция утверждённого результата ───────────────────────────────
+  describe('Q1: исправление утверждённого — только новой редакцией с причиной', () => {
+    it('лаборант исправляет утверждённый результат: редакция, пометка «заменён» и замок — одним пакетом', async () => {
+      await assertSucceeds(revise('p4_lab', 1));
+      const old = await readDoc('analyses', 'p4-a-1');
+      assert.equal(old.superseded_by_id, 'p4-r-1');
+      assert.equal(old.superseded_by, 'p4_lab');
+      assert.equal(old.status, 'approved'); // заменённый остаётся утверждённым и видимым
+      assert.equal((await readDoc('orders', 'p4-o-1')).result_id, 'p4-r-1');
+      assert.equal((await readDoc('analyses', 'p4-r-1')).revision, 2);
+      // Сразу «готово» (исполнитель — вошедший) и заведующим — тоже.
+      await assertSucceeds(revise('p4_lab2', 2, { data: rev('p4_lab2', 2, performed('p4_lab2')) }));
+      await assertSucceeds(revise('p4_head', 3, { data: rev('p4_head', 3) }));
+    });
+
+    it('причина обязательна: нет, короче 5 знаков без пробелов по краям, длиннее 500, не строкой — отказ', async () => {
+      for (const correction_reason of [undefined, null, '', 'abcd', '   abcd   ', 'x'.repeat(501), 12345]) {
+        const data = rev('p4_lab', 4, { correction_reason });
+        if (correction_reason === undefined) delete data.correction_reason;
+        await assertFails(revise('p4_lab', 4, { data }));
+      }
+      // Зеркало: ровно 5 знаков без краёв и ровно 500 знаков — да; предел
+      // — в знаках, а не в байтах (500 кириллических — тоже да).
+      await assertSucceeds(revise('p4_lab', 4, { data: rev('p4_lab', 4, { correction_reason: ' Опечт ' }) }));
+      await assertSucceeds(revise('p4_lab', 10, { data: rev('p4_lab', 10, { correction_reason: 'я'.repeat(500) }) }));
+      await assertSucceeds(revise('p4_lab', 27, {
+        data: rev('p4_lab', 27, { correction_reason: 'x'.repeat(500) }),
+      }));
+    });
+
+    it('редакция — только утверждённого, не погашенного и ещё не заменённого', async () => {
+      // Черновик, «готово», «проверено» исправляют правкой, погашенный —
+      // уже недействителен, заменённый — исправляют его редакцию.
+      for (const k of [5, 6, 7, 8, 9]) {
+        await assertFails(revise('p4_lab', k));
+      }
+      // Зеркало — test «лаборант исправляет…» (тот же пакет по утверждённому).
+    });
+
+    it('редакция — того же назначения, пациента, вида и номера исследования', async () => {
+      // Другое назначение (свободное, тот же пациент и номер) — нет.
+      await assertFails(revise('p4_lab', 11, {
+        data: rev('p4_lab', 11, { order_id: 'p4-o-free11' }), orderId: 'p4-o-free11',
+        orderPatch: { status: 'in_progress', result_id: 'p4-r-11' },
+      }));
+      // Результат другого пациента (его назначения) редакцией на нашем
+      // назначении не заменить. Пациент, номер исследования и год правила
+      // сверяют через назначение: у заменяемого и у редакции они — его
+      // (firestore.rules, labRevisionOk), поэтому отказ — по назначению.
+      await assertFails(revise('p4_lab', 12, {
+        data: rev('p4_lab', 12, { order_id: 'p4-o-free11', study_no: 511 }),
+        orderId: 'p4-o-free11', orderPatch: { status: 'in_progress', result_id: 'p4-r-12' },
+      }));
+      // Заменяемый — другого вида (назначение без вида его не держит).
+      await assertFails(revise('p4_lab', 13));
+      // Зеркала: своё назначение — да (и у другого пациента — его редакция).
+      await assertSucceeds(revise('p4_lab', 11));
+      await assertSucceeds(revise('p4_lab', 12, { data: rev('p4_lab', 12, { patient_id: 'p4-pat-x' }) }));
+      await assertSucceeds(revise('p4_lab', 13, { data: rev('p4_lab', 13, { analysis_type_id: 'p4-at-x' }) }));
+    });
+
+    it('номер редакции — следующий за заменяемым (у первой записи ключа нет — она 1)', async () => {
+      for (const revision of [undefined, null, 1, 3, '2', 2.5]) {
+        const data = rev('p4_lab', 15, { revision });
+        if (revision === undefined) delete data.revision;
+        await assertFails(revise('p4_lab', 15, { data }));
+      }
+      await assertSucceeds(revise('p4_lab', 15));
+      // Редакция 2 исправляется редакцией 3.
+      await assertFails(revise('p4_lab', 16));
+      await assertSucceeds(revise('p4_lab', 16, { data: rev('p4_lab', 16, { revision: 3 }) }));
+    });
+
+    it('пометка «заменён»: ровно три ключа, вошедший, время сервера, ссылка на эту редакцию', async () => {
+      const ok = supersede('p4_lab', 'p4-r-17');
+      const noAt = { ...ok };
+      delete noAt.superseded_at;
+      for (const oldPatch of [
+        { ...ok, results: [{ code: 'PT', value: 99 }] }, { ...ok, status: 'verified' },
+        { ...ok, updated_by: 'p4_lab' }, { ...ok, conclusion: 'x' }, noAt,
+        { ...ok, superseded_by: 'p4_lab2' }, { ...ok, superseded_at: Timestamp.now() },
+        { ...ok, superseded_by_id: 'p4-r-other' },
+      ]) {
+        await assertFails(revise('p4_lab', 17, { oldPatch }));
+      }
+      await assertSucceeds(revise('p4_lab', 17, { oldPatch: ok }));
+    });
+
+    it('без редакции нет пометки; без пометки или без замка нет редакции', async () => {
+      await assertFails(revise('p4_lab', 18, { skip: ['new', 'order'] }));
+      await assertFails(revise('p4_lab', 18, { skip: ['new'] }));
+      await assertFails(revise('p4_lab', 18, { skip: ['old'] }));
+      await assertFails(revise('p4_lab', 18, { skip: ['order'] }));
+      // Замок — на другой id.
+      await assertFails(revise('p4_lab', 18, { orderPatch: { result_id: 'p4-r-x' } }));
+      await assertSucceeds(revise('p4_lab', 18));
+    });
+
+    it('редакцию начинает держатель analyses.write; регистратор и врач — нет', async () => {
+      await assertFails(revise('p4_reg', 19, { data: rev('p4_reg', 19) }));
+      await assertFails(revise('p4_doc', 19, { data: rev('p4_doc', 19) }));
+      await assertSucceeds(revise('p4_lab', 19));
+    });
+
+    it('чужая клиника не исправляет (А→Б и Б→А); своя — да', async () => {
+      // Б → А: лаборант второй лаборатории — результат первой.
+      await assertFails(revise('p4_labOther', 20, { data: rev('p4_labOther', 20) }));
+      // А → Б.
+      await assertFails(revise('p4_lab', 21, { data: rev('p4_lab', 21, {}, OTHER), c: OTHER }));
+      // Зеркала.
+      await assertSucceeds(revise('p4_labOther', 21, { data: rev('p4_labOther', 21, {}, OTHER) }));
+      await assertSucceeds(revise('p4_lab', 20));
+    });
+
+    it('«Цадмир»: редакций нет, ключи редакций прежняя форма не пишет; прежняя работа — как раньше', async () => {
+      const live = (over = {}) => ({
+        clinic_id: LIVE, patient_id: 'p4-pat', full_name: 'Асанова А.', birth_year: 1984,
+        analysis_type: 'АЛТ', result: '30', date: T, created_by: 'p4_labLive', ...over,
+      });
+      const put = (id, data) => setDoc(doc(ctx('p4_labLive'), 'analyses', id), data);
+      const up = (patch) => updateDoc(doc(ctx('p4_labLive'), 'analyses', 'p4-a-live'), patch);
+      for (const over of [
+        { supersedes_id: 'p4-a-live', revision: 2, correction_reason: 'Ошибка ввода' },
+        { supersedes_id: 'p4-a-live' }, { revision: 2 }, { correction_reason: 'Ошибка ввода' },
+        { superseded_by_id: 'x' },
+        // Ревью фазы 4а: выданный предшественник решает «взамен» — тоже.
+        { issued_ancestor_id: 'p4-a-1' },
+      ]) {
+        await assertFails(put('p4-a-live-bad', live(over)));
+      }
+      // Пометить живой результат «заменённым» правкой (он выпал бы из FIB-4,
+      // графиков и печати без причины) — нет.
+      await assertFails(up({ superseded_by_id: 'p4-a-live-x', superseded_at: sv(), superseded_by: 'p4_labLive' }));
+      await assertFails(up({ superseded_by_id: 'p4-a-live-x' }));
+      await assertFails(up({ revision: 2 }));
+      await assertFails(up({ issued_ancestor_id: 'p4-a-1' }));
+      // Зеркало: прежние создание, правка и гашение «Цадмир».
+      await assertSucceeds(put('p4-a-live-ok', live()));
+      await assertSucceeds(up({ result: '41', updated_by: 'p4_labLive', updated_at: sv() }));
+      await assertSucceeds(updateDoc(doc(ctx('p4_labLive'), 'analyses', 'p4-a-live-ok'), {
+        voided: true, void_reason: 'Ошибочная запись', voided_by: 'p4_labLive', voided_at: sv(),
+      }));
+    });
+
+    it('редакция снова проходит «готово → проверено → утверждено» с «четырьмя глазами»', async () => {
+      await assertSucceeds(revise('p4_lab', 22));
+      const up = (uid, patch) => updateDoc(doc(ctx(uid), 'analyses', 'p4-r-22'), patch);
+      // Заведующий вписывает цифры — вместе с собой в value_editors.
+      await assertSucceeds(up('p4_head', {
+        results: [{ code: 'PT', value: 14 }], value_editors: arrayUnion('p4_head'),
+      }));
+      await assertSucceeds(up('p4_lab', performed('p4_lab')));
+      // Лаборант не проверяет и не утверждает; вписавший цифры — не утверждает.
+      await assertFails(up('p4_lab', verifyPatch('p4_lab')));
+      await assertFails(up('p4_head', both('p4_head')));
+      // Утверждённое не правится; утверждает тот, кто не вносил.
+      await assertSucceeds(up('p4_head2', verifyPatch('p4_head2')));
+      await assertFails(up('p4_head', approvePatch('p4_head')));
+      await assertSucceeds(up('p4_head2', approvePatch('p4_head2')));
+      await assertFails(up('p4_head2', { results: [{ code: 'PT', value: 15 }] }));
+      // Заменённый остаётся утверждённым и неизменным.
+      await assertFails(updateDoc(doc(ctx('p4_head'), 'analyses', 'p4-a-22'), {
+        results: [{ code: 'PT', value: 1 }],
+      }));
+      // Утверждённая редакция 2 исправляется редакцией 3 (замок — на ней).
+      // Авторы значений редакции 2 (лаборант и вписавший цифры заведующий)
+      // переходят в редакцию 3.
+      await assertSucceeds(batch('p4_lab', [
+        ['set', 'analyses', 'p4-r-22-3', rev('p4_lab', 22, {
+          supersedes_id: 'p4-r-22', revision: 3, correction_reason: 'Вторая правка значения',
+          value_editors: ['p4_lab', 'p4_head'],
+        })],
+        ['update', 'analyses', 'p4-r-22', supersede('p4_lab', 'p4-r-22-3')],
+        ['update', 'orders', 'p4-o-22', { result_id: 'p4-r-22-3' }],
+      ]));
+      // Заведующий, начавший редакцию, — её автор: сам не утверждает.
+      await assertSucceeds(revise('p4_head', 26, { data: rev('p4_head', 26, performed('p4_head')) }));
+      await assertFails(updateDoc(doc(ctx('p4_head'), 'analyses', 'p4-r-26'), both('p4_head')));
+      await assertSucceeds(updateDoc(doc(ctx('p4_head2'), 'analyses', 'p4-r-26'), both('p4_head2')));
+    });
+
+    it('одна редакция на результат: вторая поверх первой и две одновременные — проходит одна', async () => {
+      await assertSucceeds(revise('p4_lab', 23));
+      await assertFails(revise('p4_lab2', 23, { newId: 'p4-r-23b', data: rev('p4_lab2', 23) }));
+      const results = await Promise.allSettled([
+        revise('p4_lab', 24, { newId: 'p4-r-24a' }),
+        revise('p4_lab2', 24, { newId: 'p4-r-24b', data: rev('p4_lab2', 24) }),
+      ]);
+      assert.equal(results.filter((r) => r.status === 'fulfilled').length, 1,
+        `одновременные редакции: ${results.map((r) => r.status).join(', ')}`);
+      const old = await readDoc('analyses', 'p4-a-24');
+      assert.equal((await readDoc('orders', 'p4-o-24')).result_id, old.superseded_by_id);
+    });
+  });
+
+  // ── Q2: один действующий результат на назначение ────────────────────────
+  describe('Q2: замок назначения result_id', () => {
+    it('второй действующий результат по назначению — отказ; после гашения первого — можно', async () => {
+      const oid = 'p4-o-61';
+      await assertSucceeds(createOn('p4_lab', oid, 'p4-q-61a', fresh('p4_lab', oid, 61),
+        { status: 'in_progress', result_id: 'p4-q-61a' }));
+      // Второй результат при действующем первом — с замком, без замка, со
+      // сменой статуса.
+      await assertFails(createOn('p4_lab2', oid, 'p4-q-61b', fresh('p4_lab2', oid, 61)));
+      await assertFails(setDoc(doc(ctx('p4_lab2'), 'analyses', 'p4-q-61b'), strip(fresh('p4_lab2', oid, 61))));
+      await assertFails(createOn('p4_lab2', oid, 'p4-q-61b', fresh('p4_lab2', oid, 61, performed('p4_lab2')),
+        { status: 'resulted', result_id: 'p4-q-61b' }));
+      // Снять или переставить замок отдельной правкой — нет.
+      const ref = doc(ctx('p4_lab'), 'orders', oid);
+      await assertFails(updateDoc(ref, { result_id: null }));
+      await assertFails(updateDoc(ref, { result_id: deleteField() }));
+      await assertFails(updateDoc(ref, { result_id: 'p4-a-1' }));
+      await assertFails(updateDoc(ref, { result_id: 'p4-ghost' }));
+      // Погасить и создать одним пакетом — нет (гашение — отдельное действие).
+      await assertFails(batch('p4_lab', [
+        ['update', 'analyses', 'p4-q-61a', {
+          voided: true, void_reason: 'Внесено по ошибке', voided_by: 'p4_lab', voided_at: sv(),
+        }],
+        ['set', 'analyses', 'p4-q-61b', strip(fresh('p4_lab', oid, 61))],
+        ['update', 'orders', oid, { result_id: 'p4-q-61b' }],
+      ]));
+      // Гашение первого замок не снимает (история)…
+      await assertSucceeds(updateDoc(doc(ctx('p4_lab'), 'analyses', 'p4-q-61a'), {
+        voided: true, void_reason: 'Внесено по ошибке', voided_by: 'p4_lab', voided_at: sv(),
+      }));
+      assert.equal((await readDoc('orders', oid)).result_id, 'p4-q-61a');
+      // …а новый результат его занимает.
+      await assertSucceeds(createOn('p4_lab2', oid, 'p4-q-61b', fresh('p4_lab2', oid, 61)));
+      assert.equal((await readDoc('orders', oid)).result_id, 'p4-q-61b');
+    });
+
+    it('гонка: два результата одного назначения одновременно — проходит ровно один; одним пакетом — ни одного', async () => {
+      const oid = 'p4-o-62';
+      const results = await Promise.allSettled([
+        createOn('p4_lab', oid, 'p4-q-62a', fresh('p4_lab', oid, 62), { status: 'in_progress', result_id: 'p4-q-62a' }),
+        createOn('p4_lab2', oid, 'p4-q-62b', fresh('p4_lab2', oid, 62), { status: 'in_progress', result_id: 'p4-q-62b' }),
+      ]);
+      assert.equal(results.filter((r) => r.status === 'fulfilled').length, 1,
+        `одновременные результаты: ${results.map((r) => r.status).join(', ')}`);
+      const won = (await readDoc('orders', oid)).result_id;
+      const lost = won === 'p4-q-62a' ? 'p4-q-62b' : 'p4-q-62a';
+      assert.equal(await readDoc('analyses', lost), null);
+      // Опоздавший повторяет — отказ: замок занят.
+      await assertFails(createOn('p4_lab2', oid, lost, fresh('p4_lab2', oid, 62)));
+      // Два результата одним пакетом.
+      await assertFails(batch('p4_lab', [
+        ['set', 'analyses', 'p4-q-63a', strip(fresh('p4_lab', 'p4-o-63', 63))],
+        ['set', 'analyses', 'p4-q-63b', strip(fresh('p4_lab', 'p4-o-63', 63))],
+        ['update', 'orders', 'p4-o-63', { status: 'in_progress', result_id: 'p4-q-63a' }],
+      ]));
+      // Зеркало: один.
+      await assertSucceeds(createOn('p4_lab', 'p4-o-63', 'p4-q-63a', fresh('p4_lab', 'p4-o-63', 63),
+        { status: 'in_progress', result_id: 'p4-q-63a' }));
+    });
+
+    it('утверждённый исправляют редакцией, а не вторым результатом; погашенный — новым результатом', async () => {
+      // Новый (не редакция) результат при утверждённом — отказ.
+      await assertFails(createOn('p4_lab', 'p4-o-25', 'p4-q-25', fresh('p4_lab', 'p4-o-25', 25)));
+      // Редакция — да (Q1).
+      await assertSucceeds(revise('p4_lab', 25));
+      // Утверждённый погашен (путь фазы 3) — новый результат занимает замок.
+      await assertSucceeds(updateDoc(doc(ctx('p4_head'), 'analyses', 'p4-a-30'), {
+        voided: true, void_reason: 'Ошибка ввода', voided_by: 'p4_head', voided_at: sv(),
+      }));
+      await assertSucceeds(createOn('p4_lab', 'p4-o-30', 'p4-q-30', fresh('p4_lab', 'p4-o-30', 30)));
+    });
+
+    it('«результат внесён» фазы 3 работает: «готово» тем же пакетом; чужой результат замок не занимает', async () => {
+      const oid = 'p4-o-64';
+      // Уже существующий результат (другого назначения) — не замок.
+      await assertFails(updateDoc(doc(ctx('p4_lab'), 'orders', oid), {
+        status: 'resulted', result_id: 'p4-a-2',
+      }));
+      await assertSucceeds(createOn('p4_lab', oid, 'p4-q-64', fresh('p4_lab', oid, 64, performed('p4_lab')),
+        { status: 'resulted', result_id: 'p4-q-64' }));
+    });
+
+    it('правка назначения без смены статуса — только замок с новым результатом', async () => {
+      const oid = 'p4-o-65';
+      const ref = doc(ctx('p4_lab'), 'orders', oid);
+      // Без нового результата — ничего.
+      await assertFails(updateDoc(ref, { updated_by: 'p4_lab', updated_at: sv() }));
+      await assertFails(updateDoc(ref, { day: T, note: 'x' }));
+      // С новым результатом — только замок и подпись правки.
+      await assertFails(createOn('p4_lab', oid, 'p4-q-65', fresh('p4_lab', oid, 65),
+        { result_id: 'p4-q-65', note: 'x' }));
+      await assertSucceeds(createOn('p4_lab', oid, 'p4-q-65', fresh('p4_lab', oid, 65),
+        { result_id: 'p4-q-65', updated_by: 'p4_lab', updated_at: sv() }));
+    });
+
+    it('«Цадмир»: замка нет — прежний клиент пишет результаты и закрывает назначение как раньше', async () => {
+      const live = (id) => setDoc(doc(ctx('p4_labLive'), 'analyses', id), {
+        clinic_id: LIVE, patient_id: 'p4-pat', full_name: 'Асанова А.', birth_year: 1984,
+        analysis_type: 'АЛТ', result: '40', order_id: 'p4-o-live', date: T,
+        created_by: 'p4_labLive', created_at: sv(),
+      });
+      // Два результата прежней формы по одному назначению — как до фазы 4.
+      await assertSucceeds(live('p4-a-live-1'));
+      await assertSucceeds(live('p4-a-live-2'));
+      await assertSucceeds(updateDoc(doc(ctx('p4_labLive'), 'orders', 'p4-o-live'), {
+        status: 'resulted', result_id: 'p4-a-live-2',
+      }));
+    });
+  });
+
+  // ── Q3: один номер бланка на результат ──────────────────────────────────
+  describe('Q3: маркер lab_issue_markers', () => {
+    it('выдача с маркером — один раз; второй номер тому же результату — отказ', async () => {
+      const n = (await seqOf(CTR)) + 1;
+      await assertSucceeds(issue('p4_lab', 'p4-a-31', n));
+      const m = await readDoc('lab_issue_markers', 'p4-a-31');
+      assert.equal(m.issue_id, `${CTR}__${n}`);
+      assert.equal(m.number, num(n));
+      // Второй номер — и с маркером (он уже есть), и без него.
+      await assertFails(issue('p4_head', 'p4-a-31', n + 1));
+      await assertFails(issue('p4_head', 'p4-a-31', n + 1, { noMarker: true }));
+      // Зеркало: другой результат следующим номером — да.
+      await assertSucceeds(issue('p4_head', 'p4-a-32', n + 1));
+    });
+
+    it('выдача без маркера, с чужим маркером или с заранее заведённым — отказ', async () => {
+      const n = (await seqOf(CTR)) + 1;
+      await assertFails(issue('p4_lab', 'p4-a-33', n, { noMarker: true }));
+      // Маркер называет другую выдачу или другой номер.
+      await assertFails(issue('p4_lab', 'p4-a-33', n, { marker: { over: { issue_id: `${CTR}__${n + 7}` } } }));
+      await assertFails(issue('p4_lab', 'p4-a-33', n, { marker: { over: { number: num(n + 7) } } }));
+      // Маркер другого результата.
+      await assertFails(issue('p4_lab', 'p4-a-33', n, { marker: { id: 'p4-a-34', over: { analysis_id: 'p4-a-34' } } }));
+      // Подпись маркера: вошедший, время сервера; лишний ключ.
+      await assertFails(issue('p4_lab', 'p4-a-33', n, { marker: { over: { created_by: 'p4_lab2' } } }));
+      await assertFails(issue('p4_lab', 'p4-a-33', n, { marker: { over: { created_at: Timestamp.now() } } }));
+      await assertFails(issue('p4_lab', 'p4-a-33', n, { marker: { over: { extra: 1 } } }));
+      await assertSucceeds(issue('p4_lab', 'p4-a-33', n));
+      // Маркер, заведённый заранее (в обход правил) и называющий ровно эту
+      // выдачу, — выдача отказывает: маркер обязан родиться её пакетом.
+      await seed('lab_issue_markers', 'p4-a-34', {
+        clinic_id: LAB, analysis_id: 'p4-a-34', issue_id: `${CTR}__${n + 1}`, number: num(n + 1),
+        created_by: 'x', created_at: Timestamp.now(),
+      });
+      await assertFails(issue('p4_lab', 'p4-a-34', n + 1, { noMarker: true }));
+    });
+
+    it('маркер без выдачи или к выдаче, лежащей до пакета, — отказ', async () => {
+      const n = await seqOf(CTR);
+      const put = (id, data) => setDoc(doc(ctx('p4_lab'), 'lab_issue_markers', id), data);
+      // Без выдачи вовсе.
+      await assertFails(put('p4-a-35', markerDoc('p4_lab', 'p4-a-35', `${CTR}__${n + 50}`, num(n + 50))));
+      // К выдаче, записанной ДО пакета (последняя выдача счётчика —
+      // p4-a-33 из теста выше): отказ по «выдача создана этим пакетом»
+      // (!exists выдачи), а НЕ по результату выдачи — прежний комментарий
+      // здесь обещал «по результату», и сверку analysis_id выдачи с id
+      // маркера не держал ни один тест (ревью фазы 4а; мутант Y02 выживал).
+      // Маркер чужого результата в пакете СВОЕЙ выдачи — тест «маркер
+      // чужого результата…» блока «Ревью фазы 4а».
+      await assertFails(put('p4-a-35', markerDoc('p4_lab', 'p4-a-35', `${CTR}__${n}`, num(n))));
+    });
+
+    it('маркер не правится и не стирается — никем', async () => {
+      for (const uid of ['p4_lab', 'p4_head', 'p4_super', 'p4_platform']) {
+        await assertFails(updateDoc(doc(ctx(uid), 'lab_issue_markers', 'p4-a-31'), { number: 'x' }));
+        await assertFails(updateDoc(doc(ctx(uid), 'lab_issue_markers', 'p4-a-31'), { issue_id: 'x' }));
+        await assertFails(deleteDoc(doc(ctx(uid), 'lab_issue_markers', 'p4-a-31')));
+      }
+    });
+
+    it('маркер чужой клиники — отказ (А→Б и Б→А); каждая выдаёт своё', async () => {
+      const on = (await seqOf(OCTR)) + 1;
+      // Б → А: вторая лаборатория выдаёт наш результат своим счётчиком.
+      await assertFails(issue('p4_labOther', 'p4-a-35', on, { c: OTHER }));
+      // А → Б: наш лаборант пишет маркер с клиникой второй.
+      const n = (await seqOf(CTR)) + 1;
+      await assertFails(issue('p4_lab', 'p4-a-35', n, { marker: { over: { clinic_id: OTHER } } }));
+      // Зеркала.
+      await assertSucceeds(issue('p4_labOther', 'p4-a-36', on, { c: OTHER }));
+      await assertSucceeds(issue('p4_lab', 'p4-a-35', n));
+    });
+
+    it('маркер читают держатели analyses.read своей клиники; отсутствующий — «бланка нет», не отказ', async () => {
+      const get = (uid, id) => getDoc(doc(ctx(uid), 'lab_issue_markers', id));
+      const list = (uid, c) => getDocs(query(collection(ctx(uid), 'lab_issue_markers'),
+        where('clinic_id', '==', c)));
+      await assertSucceeds(get('p4_lab', 'p4-a-31'));
+      await assertSucceeds(get('p4_doc', 'p4-a-31'));
+      await assertSucceeds(list('p4_head', LAB));
+      await assertSucceeds(get('p4_platform', 'p4-a-31'));
+      // Отсутствующий — и в транзакции, как читает клиент перед выдачей
+      // (результат своей клиники, бланка по нему нет).
+      const s = await get('p4_lab', 'p4-a-78');
+      assert.equal(s.exists(), false);
+      const db = ctx('p4_lab');
+      await assertSucceeds(runTransaction(db, async (tx) => {
+        assert.equal((await tx.get(doc(db, 'lab_issue_markers', 'p4-a-78'))).exists(), false);
+      }));
+      // Без analyses.read, чужая клиника, кассир — нет.
+      await assertFails(get('p4_fib', 'p4-a-31'));
+      await assertFails(get('p4_labOther', 'p4-a-31'));
+      await assertFails(list('p4_labOther', LAB));
+      await assertFails(get('p4_reg', 'p4-a-31'));
+    });
+
+    it('дубликат — как в фазе 3: без маркера и без шага счётчика', async () => {
+      const m = await readDoc('lab_issue_markers', 'p4-a-31');
+      await assertSucceeds(dup('p4_lab', m.issue_id, 1, m.number, 'p4-a-31'));
+      await assertSucceeds(dup('p4_doc', m.issue_id, 2, m.number, 'p4-a-31'));
+      // Маркер дубликатом не переписать.
+      await assertFails(batch('p4_lab', [
+        ['set', 'document_issues', `${m.issue_id}__dup3`, {
+          clinic_id: LAB, number: m.number, kind: 'reprint', ref_issue_id: m.issue_id,
+          analysis_id: 'p4-a-31', patient_id: 'p4-pat', issued_by: 'p4_lab',
+          issued_by_name: NAME.p4_lab, issued_at: sv(),
+        }],
+        ['set', 'lab_issue_markers', 'p4-a-31', markerDoc('p4_lab', 'p4-a-31', `${m.issue_id}__dup3`, m.number)],
+      ]));
+    });
+  });
+
+  // ── Q4: выдача взамен ───────────────────────────────────────────────────
+  describe('Q4: выдача взамен — новый номер утверждённой редакции «взамен № …»', () => {
+    const replacement = (uid, k, n, over = {}, opts = {}) => issue(uid, `p4-r-${k}`, n, {
+      over: {
+        kind: 'replacement', revision: 2, replaces_issue_id: `${CTR}__${9000 + k}`,
+        replaces_number: num(9000 + k), ...over,
+      },
+      ...opts,
+    });
+
+    it('утверждённая редакция выдаётся взамен бланка заменённого: номер и выдача — из его маркера', async () => {
+      const n = (await seqOf(CTR)) + 1;
+      await assertSucceeds(replacement('p4_lab', 40, n));
+      const d = await readDoc('document_issues', `${CTR}__${n}`);
+      assert.equal(d.kind, 'replacement');
+      assert.equal(d.replaces_number, num(9040));
+      assert.equal((await readDoc('lab_issue_markers', 'p4-r-40')).issue_id, `${CTR}__${n}`);
+      // Второй номер той же редакции — отказ (маркер).
+      await assertFails(replacement('p4_lab', 40, n + 1));
+    });
+
+    it('ссылка на заменённый бланк — ровно его маркер; ключи, редакция, вид — отказ при расхождении', async () => {
+      const n = (await seqOf(CTR)) + 1;
+      const base = {
+        kind: 'replacement', revision: 2, replaces_issue_id: `${CTR}__9041`,
+        replaces_number: num(9041),
+      };
+      for (const over of [
+        // Выдача и номер ДРУГОГО заменённого бланка (настоящие, из реестра).
+        { replaces_issue_id: `${CTR}__9044` }, { replaces_number: num(9044) },
+        { replaces_issue_id: undefined }, { replaces_number: undefined },
+        { revision: 1 }, { revision: 3 }, { extra: 1 },
+      ]) {
+        await assertFails(issue('p4_lab', 'p4-r-41', n, { over: strip({ ...base, ...over }) }));
+      }
+      // Обычная выдача редакции, у заменённого которой бланк выдан, — нет:
+      // у пациента было бы два бланка, и ни один не сказал бы, что другой
+      // недействителен.
+      await assertFails(issue('p4_lab', 'p4-r-41', n, { over: { revision: 2 } }));
+      // Без маркера редакции — нет.
+      await assertFails(replacement('p4_lab', 41, n, {}, { noMarker: true }));
+      await assertSucceeds(replacement('p4_lab', 41, n));
+    });
+
+    it('взамен — только утверждённой редакции, чей заменённый получил бланк; иначе обычная выдача', async () => {
+      const n = (await seqOf(CTR)) + 1;
+      // Заменённый бланка не получал — «взамен» не на что; обычная выдача — да.
+      await assertFails(replacement('p4_lab', 42, n));
+      // Редакция не утверждена.
+      await assertFails(replacement('p4_lab', 43, n));
+      // Не редакция вовсе.
+      await assertFails(issue('p4_lab', 'p4-a-50', n, {
+        over: { kind: 'replacement', replaces_issue_id: `${CTR}__9040`, replaces_number: num(9040) },
+      }));
+      // Заменённый результат новым номером не выдаётся.
+      await assertFails(issue('p4_lab', 'p4-a-42', n));
+      await assertSucceeds(issue('p4_lab', 'p4-r-42', n, { over: { revision: 2 } }));
+    });
+
+    it('дубликат прежнего (заменённого) бланка и бланка взамен — печатаются', async () => {
+      await assertSucceeds(dup('p4_lab', `${CTR}__9040`, 1, num(9040), 'p4-a-40'));
+      const m = await readDoc('lab_issue_markers', 'p4-r-40');
+      await assertSucceeds(dup('p4_doc', m.issue_id, 1, m.number, 'p4-r-40'));
+    });
+
+    it('выдачу взамен читает только держатель analyses.read; прежняя ветка вид replacement не пишет', async () => {
+      const m = await readDoc('lab_issue_markers', 'p4-r-40');
+      await assertFails(getDoc(doc(ctx('p4_fib'), 'document_issues', m.issue_id)));
+      await assertSucceeds(getDoc(doc(ctx('p4_lab'), 'document_issues', m.issue_id)));
+      const old = (kind) => setDoc(doc(ctx('p4_labLive'), 'document_issues', `p4-di-live-${kind}`), {
+        clinic_id: LIVE, number: num(1), kind, entity: 'analysis', entity_id: 'p4-a-live',
+        issued_by: 'p4_labLive', issued_at: sv(),
+      });
+      await assertFails(old('replacement'));
+      await assertSucceeds(old('analysis_result'));
+    });
+
+    it('чужая клиника не выдаёт взамен', async () => {
+      const on = (await seqOf(OCTR)) + 1;
+      await assertFails(issue('p4_labOther', 'p4-r-44', on, {
+        c: OTHER,
+        over: {
+          kind: 'replacement', revision: 2, replaces_issue_id: `${CTR}__9044`, replaces_number: num(9044),
+        },
+      }));
+    });
+
+    // Весь путь: бланк выдан → ошибка → редакция → снова «готово →
+    // проверено → утверждено» → новый номер «взамен № …»; старый бланк
+    // воспроизводится дубликатом, новым номером не выходит.
+    it('весь путь: выдан → редакция → утверждена → выдана взамен; старый — дубликатом', async () => {
+      const n = (await seqOf(CTR)) + 1;
+      await assertSucceeds(issue('p4_lab', 'p4-a-50', n));
+      // Бланк заменяемого выдан — редакция несёт его как предшественника.
+      await assertSucceeds(revise('p4_lab', 50, {
+        data: rev('p4_lab', 50, { issued_ancestor_id: 'p4-a-50' }),
+      }));
+      await assertSucceeds(updateDoc(doc(ctx('p4_lab'), 'analyses', 'p4-r-50'), performed('p4_lab')));
+      // Не утверждена — взамен не выдаётся.
+      const over = {
+        kind: 'replacement', revision: 2, replaces_issue_id: `${CTR}__${n}`, replaces_number: num(n),
+      };
+      await assertFails(issue('p4_lab', 'p4-r-50', n + 1, { over }));
+      await assertSucceeds(updateDoc(doc(ctx('p4_head'), 'analyses', 'p4-r-50'), both('p4_head')));
+      await assertSucceeds(issue('p4_lab', 'p4-r-50', n + 1, { over }));
+      // Старый бланк — дубликатом с его снимка; новым номером — нет.
+      await assertSucceeds(dup('p4_lab', `${CTR}__${n}`, 1, num(n), 'p4-a-50'));
+      await assertFails(issue('p4_lab', 'p4-a-50', n + 2, { noMarker: true }));
+    });
+  });
+
+  // ── Интеграция фазы 4а: что нашли проверяющие ───────────────────────────
+  // Каждый тест — дефект или непроверенное условие, найденное проверкой
+  // правил и клиентских пакетов после сборки фазы; каждый проверен
+  // поломкой (мутант на копии правил краснит именно его).
+  describe('Интеграция фазы 4а: найденное проверкой', () => {
+    it('редакция «Готово» с комментарием лаборатории проходит (лаборант и заведующий); чужая подпись комментария — нет', async () => {
+      // Клиент переносит в редакцию комментарий исправляемого («гемолиз»).
+      // Первая версия правил отказывала такому пакету по пределу 1000
+      // выражений: проверки пары «заменяемый — редакция» стояли на
+      // документе редакции.
+      const note = (uid, over = {}) => ({
+        lab_comment: 'Гемолиз, повторный забор не нужен', lab_comment_by: uid,
+        lab_comment_at: sv(), ...over,
+      });
+      await assertSucceeds(revise('p4_lab', 70, {
+        data: rev('p4_lab', 70, { ...performed('p4_lab'), ...note('p4_lab') }),
+      }));
+      await assertSucceeds(revise('p4_head', 71, {
+        data: rev('p4_head', 71, { ...performed('p4_head'), ...note('p4_head') }),
+      }));
+      // Комментарий, подписанный другим, и без времени сервера — отказ.
+      await assertFails(revise('p4_lab', 72, {
+        data: rev('p4_lab', 72, { ...performed('p4_lab'), ...note('p4_lab', { lab_comment_by: 'p4_lab2' }) }),
+      }));
+      await assertFails(revise('p4_lab', 72, {
+        data: rev('p4_lab', 72, { ...performed('p4_lab'), ...note('p4_lab', { lab_comment_at: Timestamp.now() }) }),
+      }));
+      await assertSucceeds(revise('p4_lab', 72, {
+        data: rev('p4_lab', 72, { ...performed('p4_lab'), ...note('p4_lab') }),
+      }));
+    });
+
+    it('редакцию гасит только держатель analyses.approve; обычный черновик лаборант гасит, как в фазе 3', async () => {
+      const voidOf = (uid, id) => updateDoc(doc(ctx(uid), 'analyses', id), {
+        voided: true, void_reason: 'Редакция начата по ошибке', voided_by: uid, voided_at: sv(),
+      });
+      // Черновик редакции выданного результата: лаборант погасить не может —
+      // иначе утверждённый результат, который ему гасить нельзя, ушёл бы
+      // из учёта навсегда (заменённый второй раз не исправить).
+      await assertSucceeds(revise('p4_lab', 73));
+      await assertFails(voidOf('p4_lab', 'p4-r-73'));
+      // «Готово» редакции — тоже.
+      await assertSucceeds(revise('p4_lab', 74, { data: rev('p4_lab', 74, performed('p4_lab')) }));
+      await assertFails(voidOf('p4_lab', 'p4-r-74'));
+      // Заведующий (analyses.approve) — гасит; заменённый остаётся
+      // заменённым и не погашенным.
+      await assertSucceeds(voidOf('p4_head', 'p4-r-73'));
+      const a = await readDoc('analyses', 'p4-a-73');
+      assert.equal(a.superseded_by_id, 'p4-r-73');
+      assert.equal(a.voided, false);
+      // Заменённый второй редакцией не исправить и после гашения первой
+      // (замок на погашенной уже не держит — держит пометка «заменён»):
+      // история «кем заменён» не переписывается.
+      await assertFails(revise('p4_lab2', 73, { newId: 'p4-r-73b', data: rev('p4_lab2', 73) }));
+      // По назначению вносится новый результат (замок на погашенной).
+      await assertSucceeds(createOn('p4_lab', 'p4-o-73', 'p4-q-73', fresh('p4_lab', 'p4-o-73', 73),
+        { result_id: 'p4-q-73', updated_by: 'p4_lab', updated_at: sv() }));
+      // Зеркало: обычный черновик (не редакция) лаборант гасит.
+      await assertSucceeds(createOn('p4_lab', 'p4-o-66', 'p4-q-66', fresh('p4_lab', 'p4-o-66', 66),
+        { status: 'in_progress', result_id: 'p4-q-66' }));
+      await assertSucceeds(voidOf('p4_lab', 'p4-q-66'));
+    });
+
+    it('замок нельзя вернуть на прежний погашенный результат того же назначения', async () => {
+      const oid = 'p4-o-67';
+      await assertSucceeds(createOn('p4_lab', oid, 'p4-q-67a', fresh('p4_lab', oid, 67),
+        { status: 'in_progress', result_id: 'p4-q-67a' }));
+      await assertSucceeds(updateDoc(doc(ctx('p4_lab'), 'analyses', 'p4-q-67a'), {
+        voided: true, void_reason: 'Внесено по ошибке', voided_by: 'p4_lab', voided_at: sv(),
+      }));
+      await assertSucceeds(createOn('p4_lab', oid, 'p4-q-67b', fresh('p4_lab', oid, 67)));
+      // Вернуть замок на погашенный A без нового результата — отказ: иначе
+      // следом проходил бы третий результат при действующем B.
+      await assertFails(updateDoc(doc(ctx('p4_lab'), 'orders', oid), { result_id: 'p4-q-67a' }));
+      await assertFails(createOn('p4_lab', oid, 'p4-q-67c', fresh('p4_lab', oid, 67)));
+      assert.equal((await readDoc('orders', oid)).result_id, 'p4-q-67b');
+    });
+
+    it('результат не рождается «заменённым», с номером редакции или причиной без supersedes_id', async () => {
+      for (const [k, over] of [
+        [68, { superseded_by_id: 'p4-x', superseded_at: sv(), superseded_by: 'p4_lab' }],
+        [69, { revision: 5 }],
+        [76, { correction_reason: 'Ошибка ввода значения' }],
+      ]) {
+        const oid = `p4-o-${k}`;
+        await assertFails(createOn('p4_lab', oid, `p4-born-${k}`, { ...strip(fresh('p4_lab', oid, k)), ...over },
+          { status: 'in_progress', result_id: `p4-born-${k}` }));
+        await assertSucceeds(createOn('p4_lab', oid, `p4-born-${k}`, strip(fresh('p4_lab', oid, k)),
+          { status: 'in_progress', result_id: `p4-born-${k}` }));
+      }
+      // На этом держится и редакция: «заменяемый», рождённый тем же пакетом
+      // уже помеченным, не подменяет настоящий (у документа редакции
+      // правила проверяют только пометку заменяемого после пакета).
+      await assertFails(batch('p4_lab', [
+        ['set', 'analyses', 'p4-fake-77', {
+          ...strip(fresh('p4_lab', 'p4-o-77', 77)),
+          superseded_by_id: 'p4-r-77', superseded_at: sv(), superseded_by: 'p4_lab',
+        }],
+        ['set', 'analyses', 'p4-r-77', rev('p4_lab', 77, { supersedes_id: 'p4-fake-77' })],
+        ['update', 'orders', 'p4-o-77', { result_id: 'p4-r-77' }],
+      ]));
+    });
+
+    it('пометить заменённым можно только тот результат, который редакция заменяет', async () => {
+      // У назначения 79 два утверждённых результата (данные фазы 3).
+      // Редакция заменяет p4-a-79; пометить ею и p4-a-79b — отказ: второй
+      // ушёл бы из учёта без своей редакции и причины.
+      await assertFails(batch('p4_lab', [
+        ['set', 'analyses', 'p4-r-79', rev('p4_lab', 79)],
+        ['update', 'analyses', 'p4-a-79', supersede('p4_lab', 'p4-r-79')],
+        ['update', 'analyses', 'p4-a-79b', supersede('p4_lab', 'p4-r-79')],
+        ['update', 'orders', 'p4-o-79', { result_id: 'p4-r-79' }],
+      ]));
+      await assertSucceeds(revise('p4_lab', 79));
+    });
+
+    it('маркер к выдаче, лежащей до пакета (выдача фазы 3 без маркера), и к дубликату — отказ', async () => {
+      // Выдача фазы 3 по p4-a-75 — без маркера (правила фазы 3 его не
+      // требовали). Завести маркер «задним числом» на неё — нет: маркер
+      // рождается только пакетом своей выдачи.
+      const legacy = `${CTR}__${8075}`;
+      await seed('document_issues', legacy, {
+        clinic_id: LAB, number: num(8075), seq: 8075, year: Y, kind: 'issue',
+        analysis_id: 'p4-a-75', patient_id: 'p4-pat', revision: 1, format: 'pdf',
+        layout_version: 1, snapshot: { values: [{ code: 'PT', value: 12 }] },
+        issued_by: 'p4_lab', issued_by_name: NAME.p4_lab, issued_at: Timestamp.now(),
+      });
+      const put = (data) => setDoc(doc(ctx('p4_lab'), 'lab_issue_markers', 'p4-a-75'), data);
+      await assertFails(put(markerDoc('p4_lab', 'p4-a-75', legacy, num(8075))));
+      // Дубликат той выдачи и маркер на него одним пакетом — отказ (маркер
+      // называет только выдачу или выдачу взамен); сам дубликат — да.
+      const dupDoc = {
+        clinic_id: LAB, number: num(8075), kind: 'reprint', ref_issue_id: legacy,
+        analysis_id: 'p4-a-75', patient_id: 'p4-pat', format: 'pdf', layout_version: 1,
+        issued_by: 'p4_lab', issued_by_name: NAME.p4_lab, issued_at: sv(),
+      };
+      await assertFails(batch('p4_lab', [
+        ['set', 'document_issues', `${legacy}__dup1`, dupDoc],
+        ['set', 'lab_issue_markers', 'p4-a-75', markerDoc('p4_lab', 'p4-a-75', `${legacy}__dup1`, num(8075))],
+      ]));
+      await assertSucceeds(batch('p4_lab', [['set', 'document_issues', `${legacy}__dup1`, dupDoc]]));
+      // Зеркало: маркер, рождённый пакетом своей выдачи, — да.
+      const n = (await seqOf(CTR)) + 1;
+      await assertSucceeds(issue('p4_lab', 'p4-a-77', n));
+    });
+
+    it('чтение отсутствующего маркера — только по результату своей клиники', async () => {
+      const get = (uid, id) => getDoc(doc(ctx(uid), 'lab_issue_markers', id));
+      // Чужая клиника: ответ один — отказ, есть маркер или нет (раньше
+      // «нет» отдавалось, а «есть» отклонялось, и по разнице узнавали,
+      // выдан ли бланк по чужому результату).
+      await assertFails(get('p4_labOther', 'p4-a-78'));
+      await assertFails(get('p4_labOther', 'p4-a-31'));
+      // Результата с таким id нет вовсе — тоже отказ.
+      await assertFails(get('p4_lab', 'p4-none-xyz'));
+      // Зеркала: своя клиника — «маркера нет», у второй лаборатории — своё.
+      assert.equal((await assertSucceeds(get('p4_lab', 'p4-a-78'))).exists(), false);
+      assert.equal((await assertSucceeds(get('p4_labOther', 'p4-a-21'))).exists(), false);
+      // Владелец платформы — как раньше: существующий маркер любой клиники.
+      await assertSucceeds(get('p4_platform', 'p4-a-31'));
+    });
+  });
+
+  // ── Ревью фазы 4а: что нашли проверяющие после интеграции ───────────────
+  // Каждый тест — дефект или непроверенное условие ревью; каждый проверен
+  // поломкой (мутант на копии правил краснит именно его).
+  describe('Ревью фазы 4а: найденное проверкой', () => {
+    const voidPatch = (uid) => ({
+      voided: true, void_reason: 'Чужая пробирка', voided_by: uid, voided_at: sv(),
+    });
+    const keepLock = (id) => ({ result_id: id, updated_by: 'p4_lab', updated_at: sv() });
+    const replacementOver = (issueN, revision) => ({
+      kind: 'replacement', revision, replaces_issue_id: `${CTR}__${issueN}`,
+      replaces_number: num(issueN),
+    });
+
+    it('редакция несёт всех, кто вносил значения заменяемого: «четыре глаза» правкой комментария не обходятся', async () => {
+      // Заменяемый 80: завёл p4_lab2, значения вписал p4_head2 (value_editors),
+      // «готово» — p4_head (исполнитель). Лаборант исправляет один комментарий.
+      const data = (value_editors) => rev('p4_lab', 80, {
+        ...performed('p4_lab'), value_editors,
+        lab_comment: 'Гемолиз, повторный забор не нужен', lab_comment_by: 'p4_lab',
+        lab_comment_at: sv(),
+      });
+      const all = ['p4_head2', 'p4_head', 'p4_lab2', 'p4_lab'];
+      for (const editors of [
+        ['p4_lab'], // только начавший — как было до ревью
+        all.filter((u) => u !== 'p4_head2'), // без редактора значений
+        all.filter((u) => u !== 'p4_head'), // без исполнителя
+        all.filter((u) => u !== 'p4_lab2'), // без автора записи
+        all.filter((u) => u !== 'p4_lab'), // без начавшего
+        [...all, 'p4_head3'], // лишний
+      ]) {
+        await assertFails(revise('p4_lab', 80, { data: data(editors) }));
+      }
+      await assertSucceeds(revise('p4_lab', 80, { data: data(all) }));
+      const up = (uid, patch) => updateDoc(doc(ctx(uid), 'analyses', 'p4-r-80'), patch);
+      // Вносившие значения заменяемого свою копию не утверждают.
+      await assertFails(up('p4_head', both('p4_head')));
+      await assertFails(up('p4_head2', both('p4_head2')));
+      // Зеркало: не вносивший — утверждает.
+      await assertSucceeds(up('p4_head3', both('p4_head3')));
+    });
+
+    it('заменённый редакцией не гасится (бланк «Заменён» не становится «Недействителен»); незаменённый утверждённый — гасится', async () => {
+      await assertSucceeds(revise('p4_lab', 81));
+      await assertFails(updateDoc(doc(ctx('p4_head'), 'analyses', 'p4-a-81'), voidPatch('p4_head')));
+      // Заменённая редакция (редакция 2 → 3) — тоже.
+      await assertFails(updateDoc(doc(ctx('p4_head'), 'analyses', 'p4-a-40'), voidPatch('p4_head')));
+      // Зеркало: тот же пакет на утверждённом без пометки «заменён».
+      await assertSucceeds(updateDoc(doc(ctx('p4_head'), 'analyses', 'p4-a-82'), voidPatch('p4_head')));
+    });
+
+    it('погашенный выданный и результат заново: новый бланк выходит только «взамен» погашенного', async () => {
+      const n = (await seqOf(CTR)) + 1;
+      await assertSucceeds(issue('p4_lab', 'p4-a-83', n));
+      await assertSucceeds(updateDoc(doc(ctx('p4_head'), 'analyses', 'p4-a-83'), voidPatch('p4_head')));
+      const oid = 'p4-o-83';
+      const q = (over) => ({ ...strip(fresh('p4_lab', oid, 83)), ...over });
+      // Без предшественника, null и чужой выданный — отказ.
+      for (const over of [{}, { issued_ancestor_id: null }, { issued_ancestor_id: 'p4-a-31' }]) {
+        await assertFails(createOn('p4_lab', oid, 'p4-q-83', q(over), keepLock('p4-q-83')));
+      }
+      await assertSucceeds(createOn('p4_lab', oid, 'p4-q-83', q({ issued_ancestor_id: 'p4-a-83' }),
+        keepLock('p4-q-83')));
+      await assertSucceeds(updateDoc(doc(ctx('p4_lab'), 'analyses', 'p4-q-83'), performed('p4_lab')));
+      await assertSucceeds(updateDoc(doc(ctx('p4_head'), 'analyses', 'p4-q-83'), both('p4_head')));
+      // Обычный второй номер того же исследования — отказ; взамен — только
+      // бланка погашенного (номер и выдача из его маркера).
+      await assertFails(issue('p4_lab', 'p4-q-83', n + 1));
+      await assertFails(issue('p4_lab', 'p4-q-83', n + 1, { over: replacementOver(n + 50, 1) }));
+      await assertSucceeds(issue('p4_lab', 'p4-q-83', n + 1, { over: replacementOver(n, 1) }));
+    });
+
+    it('погашенный НЕ выданный и результат заново — обычная выдача; «взамен» не выданного не бывает', async () => {
+      await assertSucceeds(updateDoc(doc(ctx('p4_head'), 'analyses', 'p4-a-84'), voidPatch('p4_head')));
+      const oid = 'p4-o-84';
+      const q = (over) => ({ ...strip(fresh('p4_lab', oid, 84)), ...over });
+      // Объявить предшественником результат без бланка — отказ (подложный
+      // «Выдан взамен № …»).
+      await assertFails(createOn('p4_lab', oid, 'p4-q-84', q({ issued_ancestor_id: 'p4-a-84' }),
+        keepLock('p4-q-84')));
+      await assertSucceeds(createOn('p4_lab', oid, 'p4-q-84', q({}), keepLock('p4-q-84')));
+      await assertSucceeds(updateDoc(doc(ctx('p4_lab'), 'analyses', 'p4-q-84'), performed('p4_lab')));
+      await assertSucceeds(updateDoc(doc(ctx('p4_head'), 'analyses', 'p4-q-84'), both('p4_head')));
+      const n = (await seqOf(CTR)) + 1;
+      await assertSucceeds(issue('p4_lab', 'p4-q-84', n));
+      // Первый результат назначения — без предшественника.
+      const free = 'p4-o-85';
+      await assertFails(createOn('p4_lab', free, 'p4-q-85',
+        { ...strip(fresh('p4_lab', free, 85)), issued_ancestor_id: 'p4-a-31' },
+        { status: 'in_progress', result_id: 'p4-q-85' }));
+      await assertSucceeds(createOn('p4_lab', free, 'p4-q-85', strip(fresh('p4_lab', free, 85)),
+        { status: 'in_progress', result_id: 'p4-q-85' }));
+    });
+
+    it('цепочка редакций: бланк редакции 3 поверх невыданной 2 — только «взамен» бланка редакции 1', async () => {
+      const n = (await seqOf(CTR)) + 1;
+      await assertSucceeds(issue('p4_lab', 'p4-a-86', n));
+      // Редакция выданного — с ним как предшественником.
+      await assertFails(revise('p4_lab', 86));
+      await assertSucceeds(revise('p4_lab', 86, {
+        data: rev('p4_lab', 86, { issued_ancestor_id: 'p4-a-86' }),
+      }));
+      const up = (uid, id, patch) => updateDoc(doc(ctx(uid), 'analyses', id), patch);
+      await assertSucceeds(up('p4_lab', 'p4-r-86', performed('p4_lab')));
+      await assertSucceeds(up('p4_head', 'p4-r-86', both('p4_head')));
+      // Редакция 3 поверх невыданной 2: предшественник переходит от 2.
+      const rev3 = (over) => batch('p4_lab', [
+        ['set', 'analyses', 'p4-r-86-3', strip(rev('p4_lab', 86, {
+          supersedes_id: 'p4-r-86', revision: 3, correction_reason: 'Вторая правка значения',
+          ...over,
+        }))],
+        ['update', 'analyses', 'p4-r-86', supersede('p4_lab', 'p4-r-86-3')],
+        ['update', 'orders', 'p4-o-86', { result_id: 'p4-r-86-3' }],
+      ]);
+      for (const issued_ancestor_id of [undefined, null, 'p4-r-86']) {
+        await assertFails(rev3({ issued_ancestor_id }));
+      }
+      await assertSucceeds(rev3({ issued_ancestor_id: 'p4-a-86' }));
+      await assertSucceeds(up('p4_lab', 'p4-r-86-3', performed('p4_lab')));
+      await assertSucceeds(up('p4_head', 'p4-r-86-3', both('p4_head')));
+      const m = (await seqOf(CTR)) + 1;
+      await assertFails(issue('p4_lab', 'p4-r-86-3', m, { over: { revision: 3 } }));
+      await assertSucceeds(issue('p4_lab', 'p4-r-86-3', m, { over: replacementOver(n, 3) }));
+    });
+
+    it('выдача заменяемого и его редакция одним пакетом — редакция всё равно несёт его как предшественника', async () => {
+      const n = (await seqOf(CTR)) + 1;
+      const iid = `${CTR}__${n}`;
+      const both87 = (over) => batch('p4_lab', [
+        ['set', 'counters', CTR, { seq: n }],
+        ['set', 'document_issues', iid, issueDoc('p4_lab', n, 'p4-a-87')],
+        ['set', 'lab_issue_markers', 'p4-a-87', markerDoc('p4_lab', 'p4-a-87', iid, num(n))],
+        ['set', 'analyses', 'p4-r-87', strip(rev('p4_lab', 87, over))],
+        ['update', 'analyses', 'p4-a-87', supersede('p4_lab', 'p4-r-87')],
+        ['update', 'orders', 'p4-o-87', { result_id: 'p4-r-87' }],
+      ]);
+      await assertFails(both87({}));
+      await assertSucceeds(both87({ issued_ancestor_id: 'p4-a-87' }));
+    });
+
+    it('маркер чужого результата (своей клиники и другой) в пакете своей выдачи — отказ; тот результат выдаётся потом', async () => {
+      const n = (await seqOf(CTR)) + 1;
+      const iid = `${CTR}__${n}`;
+      const squat = (victim) => batch('p4_lab', [
+        ['set', 'counters', CTR, { seq: n }],
+        ['set', 'document_issues', iid, issueDoc('p4_lab', n, 'p4-a-89')],
+        ['set', 'lab_issue_markers', 'p4-a-89', markerDoc('p4_lab', 'p4-a-89', iid, num(n))],
+        ['set', 'lab_issue_markers', victim, markerDoc('p4_lab', victim, iid, num(n))],
+      ]);
+      await assertFails(squat('p4-a-88'));
+      await assertFails(squat('p4-a-90'));
+      // Зеркало: тот же пакет без чужого маркера; оба «занимаемых» результата
+      // потом выдаются своими клиниками.
+      await assertSucceeds(issue('p4_lab', 'p4-a-89', n));
+      await assertSucceeds(issue('p4_lab', 'p4-a-88', n + 1));
+      await assertSucceeds(issue('p4_labOther', 'p4-a-90', (await seqOf(OCTR)) + 1, { c: OTHER }));
+    });
+
+    it('поле analysis_id маркера — его id: маркер своей выдачи с чужим analysis_id — отказ', async () => {
+      const n = (await seqOf(CTR)) + 1;
+      await assertFails(issue('p4_lab', 'p4-a-91', n, { marker: { over: { analysis_id: 'p4-a-82' } } }));
+      await assertSucceeds(issue('p4_lab', 'p4-a-91', n));
     });
   });
 });

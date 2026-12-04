@@ -274,15 +274,15 @@ void main() {
     expect(find.byType(PanelResultField), findsOneWidget);
   });
 
-  testWidgets('по назначению уже утверждённый — отказ: исправление '
-      'гашением', (tester) async {
+  testWidgets('по назначению уже утверждённый — отказ: исправление новой '
+      'редакцией (фаза 4)', (tester) async {
     final repo = _FakeRepo(
       link: _link('resulted'),
       forOrder: [_existing('approved')],
     );
     await _open(tester, repo, _tech);
     expect(find.byKey(const ValueKey('lab_entry_refusal')), findsOneWidget);
-    expect(find.textContaining('погасить с причиной'), findsOneWidget);
+    expect(find.textContaining('Исправить (новая редакция)'), findsOneWidget);
     expect(find.byType(PanelResultField), findsNothing);
   });
 

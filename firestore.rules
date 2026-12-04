@@ -1056,16 +1056,44 @@ service cloud.firestore {
     // Маршрут назначения лаборатории: тот же, что orderStepOk, плюс номер
     // исследования при взятии и закрытие только результатом. Номер, год и
     // взятие вне перехода «материал взят» не трогаются.
+    //
+    // ЗАМОК result_id (фаза 4 «Ибн Сина», контракт Q2). До фазы 4 «один
+    // действующий результат на назначение» держал только клиент: два
+    // лаборанта, открывшие одно назначение до сохранения (или устаревшая
+    // вкладка), заводили два результата с одним номером исследования, и
+    // пациент получал два разных ответа на одну пробирку (PHASE3.md §6).
+    // Теперь result_id назначения — замок: он меняется ТОЛЬКО вместе с
+    // созданием результата этого назначения тем же пакетом
+    // (labResultTakes), а создание результата сверяет, что замок был
+    // свободен — пуст, на погашенном или это редакция, заменяющая именно
+    // его (orderLockOk у analyses). Снять замок отдельной правкой
+    // («result_id: null», потом второй результат) нельзя. Без смены статуса
+    // назначение правится только этим — черновик после погашенного в «в
+    // работе», новый результат или редакция в «результат внесён» (маршрут
+    // выхода из него не знает).
     function labOrderStepOk(oid, was, now) {
       return was == 'ordered' && now == 'collected'
         ? (labCollectOk(oid) && orderPaidUp())
         : (!touched().hasAny(labOrderKeys())
-           && ((was == 'ordered' && now == 'cancelled')
+           && (!touched().hasAny(['result_id']) || labResultTakes(oid))
+           && ((was == now && touched().hasAny(['result_id'])
+                && touched().hasOnly(['result_id', 'updated_by', 'updated_at']))
+               || (was == 'ordered' && now == 'cancelled')
                || (was == 'collected' && now in ['in_progress', 'cancelled'])
                || (was == 'paid' && now in ['in_progress', 'cancelled'])
                || (was == 'in_progress' && now == 'cancelled')
                || (was in ['collected', 'in_progress'] && now == 'resulted'
                    && labResultedOk(oid))));
+    }
+    // Новый result_id — результат ЭТОГО назначения, созданный этим же
+    // пакетом (до пакета его нет). Остальное — свободен ли был замок, тот
+    // же ли пациент и номер — проверяет правило создания результата.
+    function labResultTakes(oid) {
+      let rid = request.resource.data.get('result_id', '');
+      return rid is string && rid != ''
+        && !exists(/databases/$(database)/documents/analyses/$(rid))
+        && getAfter(/databases/$(database)/documents/analyses/$(rid)).data
+             .get('order_id', '') == oid;
     }
     // Взятие материала: номер исследования = значение счётчика ПОСЛЕ пакета,
     // а до пакета счётчик стоял на единицу ниже (нет документа — 0). Номер
@@ -1079,9 +1107,18 @@ service cloud.firestore {
     // с одним номером» проходил: оба назначения видели «после — n, до —
     // n − 1», и номер исследования стоял на пробирках двух пациентов
     // (найдено проверкой интеграции фазы 3).
+    //
+    // Замок result_id взятие не трогает (интеграция фазы 4а). Ветка «материал
+    // взят» отделена от прочих переходов тернарным условием и labResultTakes
+    // не проходит; без этой строки взятие ставило назначению любой result_id
+    // — например, на несуществующий результат, — и назначение запиралось
+    // навсегда: создание результата читает прежний замок (get отсутствующего
+    // документа — ошибка, отказ), а сменить замок можно только вместе с
+    // созданием результата.
     function labCollectOk(oid) {
       let d = request.resource.data;
-      return d.get('study_no', null) is int && d.get('study_year', null) is int
+      return !touched().hasAny(['result_id'])
+        && d.get('study_no', null) is int && d.get('study_year', null) is int
         && localYearOk(d.study_year)
         && d.get('collected_by', '') == request.auth.uid
         && d.get('collected_at', null) == request.time
@@ -1269,10 +1306,14 @@ service cloud.firestore {
     //    не получает, владелец платформы не освобождён). «Проверить и
     //    утвердить» одним шагом — оба кода. «Четыре глаза» — утверждающий
     //    не исполнитель (clinic_settings.four_eyes, нет — включено).
-    //    Утверждённое неизменно, кроме гашения держателем analyses.approve:
-    //    ошибку в фазе 3 исправляют гашением и новой записью. Ничего не
+    //    Утверждённое неизменно, кроме гашения держателем analyses.approve
+    //    и пометки «заменён редакцией» (фаза 4): ошибку утверждённого
+    //    исправляют НОВОЙ РЕДАКЦИЕЙ с причиной (supersedes_id, revision
+    //    N + 1), которая снова проходит проверку и утверждение. Ничего не
     //    утверждается само: каждый переход — отдельная запись с подписью
     //    вошедшего, временем сервера и ФИО из его профиля.
+    //    Один действующий результат на назначение держит замок result_id
+    //    назначения (фаза 4, orderLockOk).
     //    Прежняя ветка создания в такой клинике закрыта: новый результат
     //    без статуса обходил бы утверждение, а «статус не вёлся» у
     //    свежей записи был бы неправдой. Записи без статуса, внесённые до
@@ -1284,18 +1325,26 @@ service cloud.firestore {
     match /analyses/{id} {
       allow read: if hasPerm('analyses.read') && moduleOn('analyses')
         && (sameClinic() || isPlatform());
-      allow create: if !request.resource.data.keys().hasAny(labResultKeys())
+      // Первым — дешёвый различитель: у результата лаборатории статус есть
+      // всегда, и он отказывает здесь одним сравнением, не перебирая
+      // литерал labResultKeys() (с фазы 4а — 28 ключей; замер: документ
+      // редакции терял на этой ветке запас, которого у него мало). Смысл
+      // тот же: status и так в labResultKeys().
+      allow create: if !('status' in request.resource.data)
+        && !request.resource.data.keys().hasAny(labResultKeys())
         && !labWorkflowListed(myClinic())
         && hasPerm('analyses.write') && moduleOn('analyses')
         && createSameClinic()
         && analysisTemplateOk(request.resource.data);
       // Результат лаборатории рождается черновиком или выполненным — по
-      // назначению со взятым материалом (labResultBornOk).
+      // назначению со взятым материалом (labResultBornOk), занимая замок
+      // назначения result_id тем же пакетом (фаза 4, orderLockOk). Редакция
+      // утверждённого (supersedes_id) — тоже здесь (labRevisionOk).
       allow create: if hasPerm('analyses.write') && moduleOn('analyses')
         && clinicHasModule(myClinic(), 'lab_workflow')
         && createSameClinic()
         && analysisTemplateOk(request.resource.data)
-        && labResultBornOk(request.resource.data);
+        && labResultBornOk(id, request.resource.data);
       // Обычная правка — только живой записи прежней формы и не трогая поля
       // гашения: проставить `voided` мимо обязательной причины нельзя.
       allow update: if !('status' in resource.data)
@@ -1312,14 +1361,34 @@ service cloud.firestore {
       // Утверждённый результат лаборатории — ветка ниже (analyses.approve):
       // гасить выданный пациенту бланк — решение ответственного, а не любого,
       // кто вносит значения.
+      //
+      // Редакция (supersedes_id, фаза 4) — тоже ветка ниже, в любом статусе.
+      // Её заменённый утверждённый результат заморожен навсегда (второй
+      // пометки не бывает), и гашение черновика редакции выводило бы его из
+      // учёта бесповоротно: лаборант без analyses.approve начинал редакцию
+      // выданного результата и гасил её — утверждённый результат пропадал
+      // из FIB-4, графиков и печати, а гасить его напрямую ему нельзя
+      // (найдено проверкой правил интеграции фазы 4а). Ошибку в редакции
+      // исправляют правкой её значений; гасит её — как утверждённый —
+      // держатель analyses.approve. У «Цадмир» supersedes_id нет никогда.
       allow update: if request.resource.data.get('voided', false) == true
         && resource.data.get('status', '') != 'approved'
+        && resource.data.get('supersedes_id', null) == null
         && hasPerm('analyses.write') && moduleOn('analyses')
         && sameClinic() && createSameClinic()
         && isVoiding();
       // Лаборатория: значения (draft → draft, draft/done → done).
+      //
+      // `voided == false` — дешёвый различитель гашения (интеграция фазы 4а):
+      // гашение черновика или «готово» статус не меняет и без него проходило
+      // эту ветку целиком (права, модуль, весь labWorkOk), чтобы отказать в
+      // конце. Гашение редакции идёт ниже (analyses.approve) и с этой
+      // веткой на пути имело запас 1 из предела в 1000 выражений — замер
+      // test/rules/measure_budget.mjs, «Гашение черновика редакции».
+      // Значения этой веткой и раньше не гасились (labWorkKeys закрыт).
       allow update: if resource.data.get('status', '') in ['draft', 'done']
         && request.resource.data.get('status', '') in ['draft', 'done']
+        && request.resource.data.get('voided', false) == false
         && hasPerm('analyses.write') && moduleOn('analyses')
         && clinicHasModule(myClinic(), 'lab_workflow')
         && sameClinic() && createSameClinic()
@@ -1346,26 +1415,61 @@ service cloud.firestore {
         && clinicHasModule(myClinic(), 'lab_workflow')
         && sameClinic() && createSameClinic()
         && labConclusionOk();
-      // Лаборатория: гашение утверждённого (с причиной, isVoiding).
-      allow update: if resource.data.get('status', '') == 'approved'
+      // Лаборатория: гашение утверждённого и редакции в любом статусе (с
+      // причиной, isVoiding) — явным analyses.approve (см. ветку выше).
+      //
+      // ЗАМЕНЁННЫЙ редакцией не гасится (ревью фазы 4а). Его выданный бланк
+      // в реестре — «Заменён» и воспроизводится дубликатом из снимка;
+      // гашение делало его «Недействителен», дубликат — невозможным, а
+      // история исправления терялась. Клиент кнопку прятал (canVoid), но
+      // прямой запрос держателя analyses.approve правила пропускали. Ошибку
+      // исправляют в действующей редакции.
+      allow update: if (resource.data.get('status', '') == 'approved'
+          || resource.data.get('supersedes_id', null) != null)
         && request.resource.data.get('voided', false) == true
+        && resource.data.get('superseded_by_id', null) == null
         && hasExplicitPerm('analyses.approve') && moduleOn('analyses')
         && clinicHasModule(myClinic(), 'lab_workflow')
         && sameClinic() && createSameClinic()
         && isVoiding();
+      // Лаборатория: «заменён редакцией» (фаза 4, PLAN 2.5, контракт Q1) —
+      // утверждённый получает ссылку на новую редакцию ТЕМ ЖЕ пакетом, что
+      // её создание (labSupersedeOk). Последним оператором: прочие правки
+      // результата за эту ветку не платят, а сама она проходит их дешёвые
+      // различители статуса.
+      allow update: if request.resource.data.get('superseded_by_id', null) != null
+        && resource.data.get('status', '') == 'approved'
+        && hasPerm('analyses.write') && moduleOn('analyses')
+        && clinicHasModule(myClinic(), 'lab_workflow')
+        && sameClinic() && createSameClinic()
+        && labSupersedeOk(id);
       allow delete: if false;
     }
 
     // Ключи процесса исследования (фаза 3): пишет ТОЛЬКО ветка лаборатории.
     // order_id здесь нет: прежний клиент «Цадмир» пишет его, закрывая
     // назначение результатом.
+    //
+    // Ключи редакций (фаза 4: supersedes_id, superseded_*, revision,
+    // correction_reason) — тоже только ветка лаборатории. Клиент считает
+    // запись с superseded_by_id «заменённой редакцией» и убирает её из
+    // FIB-4, графиков, выгрузки и печати, как погашенную. Прежняя правка
+    // этот ключ пропускала бы: любой с analyses.write одной правкой молча
+    // выводил бы результат «Цадмир» из расчётов — без редакции и без
+    // причины, мимо гашения, которое причину требует.
+    //
+    // issued_ancestor_id (ревью фазы 4а) — тоже: он решает, выходит ли бланк
+    // результата «взамен» другого бланка (labIssuedResultOk).
     function labResultKeys() {
       return ['status', 'visit_id', 'study_no', 'study_year', 'collected_at',
               'performed_by', 'performed_by_name', 'performed_at',
               'verified_by', 'verified_by_name', 'verified_at',
               'approved_by', 'approved_by_name', 'approved_position',
               'approved_at', 'lab_comment', 'lab_comment_by', 'lab_comment_at',
-              'conclusion', 'conclusion_by', 'conclusion_at', 'value_editors'];
+              'conclusion', 'conclusion_by', 'conclusion_at', 'value_editors',
+              'supersedes_id', 'superseded_by_id', 'superseded_at',
+              'superseded_by', 'revision', 'correction_reason',
+              'issued_ancestor_id'];
     }
     // Не меняются после записи результата лаборатории: личность записи
     // (автор, пациент, вид, назначение, номер исследования, взятие) и
@@ -1409,24 +1513,34 @@ service cloud.firestore {
     }
     // Рождение результата лаборатории: черновик (без исполнителя) или
     // выполнен (исполнитель — вошедший); без проверки, утверждения,
-    // заключения и гашения; автор и время — вошедший и сервер; по
-    // назначению (labOrderLinkOk).
-    function labResultBornOk(d) {
+    // заключения, гашения и пометки «заменён»; автор и время — вошедший и
+    // сервер; по назначению (labOrderLinkOk). Первая запись — без редакции
+    // (revision нет или 1, причины исправления нет) и с одним автором в
+    // value_editors; редакция утверждённого — с supersedes_id
+    // (labRevisionOk), а её value_editors сверяет правка заменяемого
+    // (revisionOf): в них — все, кто вносил значения заменяемого.
+    function labResultBornOk(rid, d) {
       return d.get('status', '') in ['draft', 'done']
         && !d.keys().hasAny(['verified_by', 'verified_by_name', 'verified_at',
              'approved_by', 'approved_by_name', 'approved_position',
              'approved_at', 'conclusion', 'conclusion_by', 'conclusion_at',
-             'void_reason', 'voided_by', 'voided_at'])
+             'void_reason', 'voided_by', 'voided_at', 'superseded_by_id',
+             'superseded_at', 'superseded_by'])
         && d.get('voided', false) == false
         && d.get('created_by', '') == request.auth.uid
         && d.get('created_at', null) == request.time
-        && d.get('value_editors', [request.auth.uid]) == [request.auth.uid]
         && (d.status == 'done'
             ? performedNow(d)
             : !d.keys().hasAny(['performed_by', 'performed_by_name',
                                 'performed_at']))
         && labNoteOk(d, d.keys(), 'lab_comment', 2000)
-        && labOrderLinkOk(d);
+        && (d.get('supersedes_id', null) == null
+            ? (d.get('revision', null) in [null, 1]
+               && d.get('correction_reason', null) == null
+               && d.get('value_editors', [request.auth.uid])
+                    == [request.auth.uid])
+            : labRevisionOk(rid, d))
+        && labOrderLinkOk(rid, d);
     }
     // Результат лаборатории — ТОЛЬКО по назначению своей клиники и того же
     // пациента, у которого материал уже взят. Без этого в клинике с кассой
@@ -1434,13 +1548,14 @@ service cloud.firestore {
     // проверяют на взятии материала, orderPaidUp), а номер исследования на
     // бланке был бы любым числом. Номер, год, приём и время взятия —
     // копия назначения; вид — тот же, если у назначения он указан.
-    function labOrderLinkOk(d) {
+    function labOrderLinkOk(rid, d) {
       return d.get('order_id', null) is string && d.order_id != ''
         && d.get('patient_id', null) is string && d.patient_id != ''
         && orderGivesResult(
-             get(/databases/$(database)/documents/orders/$(d.order_id)).data, d);
+             get(/databases/$(database)/documents/orders/$(d.order_id)).data,
+             rid, d);
     }
-    function orderGivesResult(o, d) {
+    function orderGivesResult(o, rid, d) {
       return o.get('clinic_id', '') == d.clinic_id
         && o.get('patient_id', '') == d.patient_id
         && o.get('status', '') in ['collected', 'in_progress', 'resulted']
@@ -1451,7 +1566,165 @@ service cloud.firestore {
             ? o.get('collected_at', null) == null
             : sameMoment(d.collected_at, o.get('collected_at', null)))
         && (o.get('analysis_type_id', null) == null
-            || o.analysis_type_id == d.get('analysis_type_id', null));
+            || o.analysis_type_id == d.get('analysis_type_id', null))
+        && orderLockOk(o.get('result_id', null), rid, d);
+    }
+    // ОДИН ДЕЙСТВУЮЩИЙ РЕЗУЛЬТАТ НА НАЗНАЧЕНИЕ (фаза 4, контракт Q2).
+    // Новый результат занимает замок назначения — result_id = его id ПОСЛЕ
+    // пакета (тем же пакетом; правка назначения проверяет, что это результат
+    // этого пакета, labResultTakes). Занять можно только свободный замок: до
+    // пакета он пуст, указывает на погашенный результат («погасить и внести
+    // заново») или это редакция, заменяющая именно его. Второй результат
+    // при действующем первом — отказ; из двух пакетов, отправленных
+    // одновременно, второй видит замок, занятый первым. Гашение замок не
+    // снимает (история), его занимает следующий результат.
+    //
+    // Погашен ли прежний — по состоянию ДО пакета: «погасить и создать»
+    // одним пакетом не проходит, гашение — отдельное действие с причиной.
+    // Замок на несуществующий результат — ошибка вычисления, отказ: такой
+    // ссылки правила не дают поставить (labResultTakes).
+    //
+    // ВЫДАННЫЙ ПРЕДШЕСТВЕННИК (issued_ancestor_id, ревью фазы 4а). Новый
+    // результат несёт ближайший прежний результат ЭТОГО исследования, по
+    // которому выдан номерной бланк (labIssuedResultOk: тогда его бланк
+    // выходит только «взамен» того). Раньше «взамен» решала одна ссылка
+    // редакции supersedes_id, и обходилось это двумя путями: погасить
+    // выданный утверждённый и внести результат заново по назначению — или
+    // исправить редакцией 2 без бланка, а выдать редакцию 3. Пациент уносил
+    // второй номерной бланк того же исследования, и ни один не говорил, что
+    // другой недействителен. Указатель ставится там, где сменяется замок:
+    // первый результат назначения — без предшественника; после погашенного
+    // — погашенный, если по нему выдан бланк, иначе его предшественник;
+    // редакция — то же по заменяемому (revisionOf). Менять его потом нельзя
+    // (labWorkKeys его не содержит, прежней форме он запрещён).
+    function orderLockOk(prev, rid, d) {
+      return getAfter(/databases/$(database)/documents/orders/$(d.order_id)).data
+               .get('result_id', '') == rid
+        && (prev == null
+            ? d.get('issued_ancestor_id', null) == null
+            : (prev == d.get('supersedes_id', null)
+               || reenteredAfter(prev,
+                    get(/databases/$(database)/documents/analyses/$(prev)).data,
+                    d)));
+    }
+    // Новый результат после погашенного p (id prev): замок свободен, и
+    // предшественник — p, если по нему выдан бланк (маркер есть), иначе
+    // предшественник p. Маркер — до пакета: погашенный p выдать этим же
+    // пакетом нельзя (issuable читает его до пакета — уже погашен).
+    function reenteredAfter(prev, p, d) {
+      return p.get('voided', false) == true
+        && d.get('issued_ancestor_id', null)
+             == (exists(/databases/$(database)/documents/lab_issue_markers/$(prev))
+                 ? prev : p.get('issued_ancestor_id', null));
+    }
+    // РЕДАКЦИЯ УТВЕРЖДЁННОГО (фаза 4, PLAN 2.5 «исправление после
+    // утверждения — только новой редакцией», контракт Q1). Новый документ
+    // заменяет утверждённый, не погашенный и ещё не заменённый результат
+    // того же назначения, пациента, вида и номера исследования; номер
+    // редакции — следующий (у первой записи ключа нет — она 1); причина
+    // исправления обязательна (5–500 знаков без пробелов по краям). Тем же
+    // пакетом старый получает superseded_by_id = эта редакция
+    // (labSupersedeOk), а назначение — result_id = она (orderLockOk).
+    // Редакция рождается черновиком или «готово» и снова проходит проверку
+    // и утверждение с «четырьмя глазами» — ничего не утверждается само.
+    // Начинает её держатель analyses.write (лаборант вносит заново).
+    //
+    // ГДЕ ЧТО СВЕРЯЕТСЯ (интеграция фазы 4а). Документ редакции — самый
+    // тяжёлый документ лаборатории: он проходит и прежнюю ветку создания, и
+    // ветку лаборатории со всем, что у черновика (назначение, замок, версия
+    // норм), а «готово» с комментарием добавляет подпись исполнителя и
+    // подпись комментария. Первая версия сверяла с заменяемым ЗДЕСЬ — и
+    // редакция «Готово» с комментарием лаборатории упиралась в предел 1000
+    // выражений: лаборант, исправивший результат с пометкой «гемолиз»,
+    // получал «Недостаточно прав» (найдено проверкой клиентских пакетов на
+    // эмуляторе). Поэтому здесь — только то, что связывает редакцию с
+    // заменяемым: ссылка и пометка заменяемого ПОСЛЕ пакета на эту
+    // редакцию. Всё остальное о паре «заменяемый — редакция» (заменяемый
+    // утверждён, не погашен, не заменён; то же назначение и вид; номер
+    // редакции; причина; авторы значений; выданный предшественник —
+    // ревью фазы 4а) сверяет правка заменяемого (labSupersedeOk →
+    // revisionOf) — у того документа запас велик, а без неё пакет не
+    // проходит: пометка после пакета обязана указывать на эту редакцию, а
+    // ни родиться «заменённым» (labResultBornOk, прежняя ветка — ключи
+    // запрещены), ни получить пометку иначе, чем через labSupersedeOk,
+    // результат не может (ветки правки, кроме неё, ключей superseded_* не
+    // пускают). Поля редакции, которые там сверены, потом не меняются:
+    // в labWorkKeys их нет.
+    //
+    // ПАЦИЕНТ, НОМЕР ИССЛЕДОВАНИЯ, ГОД И КЛИНИКА сверяются через назначение,
+    // а не сравнением с заменяемым (замер фазы 4а: прямое сравнение всех
+    // полей оставляло документу редакции запас 10 из предела в 1000
+    // выражений). Заменяемый — того же назначения (order_id), а результат
+    // лаборатории рождается только с пациентом, номером и годом своего
+    // назначения (orderGivesResult) и потом их не меняет (labWorkKeys их
+    // не содержит); у назначения они закреплены обеими ветками правки
+    // (patient_id, study_no, study_year в списках touched). Значит, у
+    // заменяемого и у редакции они одни и те же — те, что у назначения,
+    // которое здесь сверяется с редакцией. Клиника — та же через пометку
+    // заменяемого: её правка обязательна в пакете и требует sameClinic().
+    // Вид сверяется прямо: назначение без вида его не держит, а прежняя
+    // ветка правки назначения analysis_type_id не закрепляет.
+    function labRevisionOk(rid, d) {
+      return d.supersedes_id is string
+        && getAfter(/databases/$(database)/documents/analyses/$(d.supersedes_id)).data
+             .get('superseded_by_id', '') == rid;
+    }
+    // Пара «заменяемый a (до пакета) — редакция n (после пакета)», со
+    // стороны заменяемого: n ссылается на него, то же назначение и вид,
+    // номер редакции — следующий, причина — строка 5..500 знаков без
+    // пробелов по краям. Утверждён, не погашен и ещё не заменён ли a —
+    // сверяет вызывающий (оператор allow и labSupersedeOk).
+    //
+    // АВТОРЫ ЗНАЧЕНИЙ ПЕРЕХОДЯТ В РЕДАКЦИЮ (ревью фазы 4а). Редакция
+    // копирует значения заменяемого, а «четыре глаза» (fourEyesOk) читают
+    // только её собственные performed_by, created_by и value_editors.
+    // Раньше редакция рождалась с одним начавшим в value_editors: заведующий
+    // вносил все цифры, заместитель утверждал, лаборант поправлял в
+    // редакции один комментарий — и заведующий утверждал редакцию со
+    // СВОИМИ цифрами. В фазе 3 та же правка на месте оставляла его в
+    // value_editors. Теперь value_editors редакции = value_editors
+    // заменяемого ∪ его исполнитель и автор ∪ начавший (нет ключа у
+    // старой записи — без добавки: умолчание — сам вошедший).
+    //
+    // Выданный предшественник (orderLockOk): заменяемый, если по нему
+    // выдан бланк, иначе его предшественник. Маркер — ПОСЛЕ пакета:
+    // выдача заменяемого и его редакция одним пакетом иначе дали бы
+    // редакции «нет предшественника», и её бланк вышел бы без «взамен».
+    function revisionOf(a, n, aid) {
+      return n.get('supersedes_id', '') == aid
+        && n.get('order_id', '') == a.get('order_id', '')
+        && n.get('analysis_type_id', null) == a.get('analysis_type_id', null)
+        && n.get('revision', null)
+             == (a.get('revision', null) is int ? a.revision : 1) + 1
+        && n.get('correction_reason', null) is string
+        && n.correction_reason.size() <= 500
+        && n.correction_reason.trim().size() >= 5
+        && n.get('value_editors', null) is list
+        && n.value_editors.toSet() == a.get('value_editors', []).toSet()
+             .union([a.get('performed_by', request.auth.uid),
+                     a.get('created_by', request.auth.uid),
+                     request.auth.uid].toSet())
+        && n.get('issued_ancestor_id', null)
+             == (existsAfter(/databases/$(database)/documents/lab_issue_markers/$(aid))
+                 ? aid : a.get('issued_ancestor_id', null));
+    }
+    // Пометка «заменён редакцией» на утверждённом: ровно три ключа —
+    // ссылка на редакцию, кто (вошедший) и когда (сервер); редакция ПОСЛЕ
+    // пакета ссылается на этот результат и годится ему в редакции
+    // (revisionOf). Погашенный и уже заменённый не помечаются: второй
+    // редакции поверх первой не бывает, исправляют действующую.
+    function labSupersedeOk(aid) {
+      let d = request.resource.data;
+      return notVoided()
+        && resource.data.get('superseded_by_id', null) == null
+        && touched().hasOnly(['superseded_by_id', 'superseded_at', 'superseded_by'])
+        && touched().hasAll(['superseded_by_id', 'superseded_at', 'superseded_by'])
+        && d.superseded_by == request.auth.uid
+        && d.superseded_at == request.time
+        && d.superseded_by_id is string
+        && revisionOf(resource.data,
+             getAfter(/databases/$(database)/documents/analyses/$(d.superseded_by_id)).data,
+             aid);
     }
     // Время взятия, скопированное клиентом: на web DateTime держит
     // миллисекунды, а сервер — микросекунды, поэтому допуск в секунду.
@@ -3629,6 +3902,18 @@ service cloud.firestore {
     //  * kind 'reprint' — id '<выдача>__dup<k>' (k по порядку, без
     //    пропусков), тот же номер, что у выдачи своей клиники, счётчик не
     //    шагает. Дубликат погашенного результата не печатается.
+    //  * kind 'replacement' (фаза 4, PLAN 2.6, контракт Q4) — выдача
+    //    ВЗАМЕН: новый номер по тому же счётчику и с той же формой id для
+    //    утверждённой РЕДАКЦИИ, у заменённого результата которой бланк уже
+    //    выдан. replaces_issue_id и replaces_number — ровно выдача и номер
+    //    из маркера заменённого: бланк печатает «Выдан взамен № …», реестр
+    //    показывает прежний бланк «Заменён». Дубликат прежнего бланка — с
+    //    его снимка, как раньше.
+    // ОДИН БЛАНК НА РЕЗУЛЬТАТ (фаза 4, контракт Q3): выдача и выдача взамен
+    // создают тем же пакетом маркер lab_issue_markers/<результат>; маркера
+    // до пакета нет, после — есть и называет эту выдачу. До фазы 4 это
+    // держал клиент: два рабочих места, напечатавшие один результат в одну
+    // секунду, получали два номера на один анализ (PHASE3.md §6).
     // Набор ключей закрыт: лишнее поле читалось бы реестром как часть
     // выдачи. Кто выдал — вошедший (ФИО из профиля), когда — сервер.
     // «Цадмир» и клиники без модуля — прежняя ветка, без изменений.
@@ -3636,9 +3921,10 @@ service cloud.firestore {
       // Запись прежнего вида (номер и ссылка, без содержания) — как раньше:
       // любой, кто печатает бланки (анализы, фиброскан, приёмы).
       //
-      // Выдача и дубликат лаборатории (kind 'issue'/'reprint') несут СНИМОК
-      // бланка — значения, нормы, флаги, заключение, дату рождения. Их
-      // читает только держатель analyses.read при модуле «Анализы» (ревью
+      // Выдача, выдача взамен и дубликат лаборатории (kind 'issue',
+      // 'replacement', 'reprint') несут СНИМОК бланка — значения, нормы,
+      // флаги, заключение, дату рождения. Их читает только держатель
+      // analyses.read при модуле «Анализы» (ревью
       // фазы 3): прежняя ветка отдавала снимок и тому, кому сам результат
       // (analyses/<id>) закрыт, — с одним fibroscan.read или encounters.read
       // по галочке. «Цадмир» реестр не читает вовсе (только add()).
@@ -3650,7 +3936,7 @@ service cloud.firestore {
       // (найдено тестом при ревью фазы 3). Без умолчания такой запрос
       // отклоняется; записи прежнего вида kind несут всегда (issueDocument-
       // Number пишет его обязательным параметром).
-      allow read: if !(resource.data.kind in ['issue', 'reprint'])
+      allow read: if !(resource.data.kind in ['issue', 'reprint', 'replacement'])
         && (hasPerm('analyses.read')
             || hasPerm('fibroscan.read')
             || hasPerm('encounters.read'))
@@ -3658,7 +3944,7 @@ service cloud.firestore {
       allow read: if hasPerm('analyses.read') && moduleOn('analyses')
         && (sameClinic() || isPlatform());
       // Прежняя ветка (add() клиента «Цадмир»). Вид записи лаборатории
-      // (issue/reprint) и id её формы ('<клиника>__docs-<год>__…') ей
+      // (issue/reprint/replacement) и id её формы ('<клиника>__docs-<год>__…') ей
       // ЗАКРЫТЫ (ревью фазы 3). Раньше она принимала любой id и любое
       // содержание: сотрудник любой клиники без модуля заранее «занимал»
       // id следующей выдачи лаборатории (её транзакция получала отказ на
@@ -3667,7 +3953,7 @@ service cloud.firestore {
       // «Дубликатом» с номером реестра. Прежний клиент пишет add() со
       // случайным id и своими видами (analysis_result, …) — для него не
       // меняется ничего.
-      allow create: if !(request.resource.data.get('kind', '') in ['issue', 'reprint'])
+      allow create: if !(request.resource.data.get('kind', '') in ['issue', 'reprint', 'replacement'])
         && !id.matches('.*__docs-[0-9]{4}__.*')
         && !labWorkflowListed(myClinic())
         && (hasPermOpen('analyses.read')
@@ -3681,18 +3967,34 @@ service cloud.firestore {
         && hasPermOpen('analyses.read') && moduleOn('analyses')
         && clinicHasModule(myClinic(), 'lab_workflow')
         && createSameClinic()
+        && request.resource.data.keys().hasOnly(issueKeys())
         && labIssueOk(id, request.resource.data);
       allow create: if request.resource.data.get('kind', '') == 'reprint'
         && hasPermOpen('analyses.read') && moduleOn('analyses')
         && clinicHasModule(myClinic(), 'lab_workflow')
         && createSameClinic()
         && labReprintOk(id, request.resource.data);
+      // Выдача взамен (фаза 4) — после дубликата: прежние выдача и
+      // дубликат за неё не платят.
+      allow create: if request.resource.data.get('kind', '') == 'replacement'
+        && hasPermOpen('analyses.read') && moduleOn('analyses')
+        && clinicHasModule(myClinic(), 'lab_workflow')
+        && createSameClinic()
+        && request.resource.data.keys().hasOnly(replacementKeys())
+        && labIssueOk(id, request.resource.data);
       allow update, delete: if false;
     }
     function issueKeys() {
       return ['clinic_id', 'number', 'seq', 'year', 'kind', 'analysis_id',
               'patient_id', 'revision', 'format', 'layout_version', 'snapshot',
               'issued_by', 'issued_by_name', 'issued_at'];
+    }
+    // Ключи выдачи взамен: ключи выдачи и ссылка на заменённый бланк.
+    function replacementKeys() {
+      return ['clinic_id', 'number', 'seq', 'year', 'kind', 'analysis_id',
+              'patient_id', 'revision', 'format', 'layout_version', 'snapshot',
+              'issued_by', 'issued_by_name', 'issued_at', 'replaces_issue_id',
+              'replaces_number'];
     }
     function reprintKeys() {
       return ['clinic_id', 'number', 'kind', 'ref_issue_id', 'analysis_id',
@@ -3713,23 +4015,62 @@ service cloud.firestore {
             ? string(n)
             : '000000'[0:6 - string(n).size()] + string(n));
     }
+    // Выдача и выдача взамен (набор ключей — в allow): номер по счётчику
+    // этого пакета, маркер результата создан этим же пакетом и называет
+    // эту выдачу (Q3), результат выдаваем (labIssuedResultOk).
     function labIssueOk(iid, d) {
-      return d.keys().hasOnly(issueKeys())
-        && d.get('seq', null) is int && d.seq >= 1
+      return d.get('seq', null) is int && d.seq >= 1
         && d.get('year', null) is int && localYearOk(d.year)
         && iid == d.clinic_id + '__docs-' + string(d.year) + '__'
                     + string(d.seq)
         && d.get('number', null) == docNumber(d.year, d.seq)
-        && d.get('revision', null) == 1
         && d.get('format', null) == 'pdf'
         && d.get('layout_version', null) is int && d.layout_version >= 1
         && d.get('snapshot', null) is map
         && issuedNow(d)
         && d.get('analysis_id', null) is string && d.analysis_id != ''
         && counterStepTo(d.clinic_id + '__docs-' + string(d.year), d.seq)
-        && issuable(
+        && !exists(/databases/$(database)/documents/lab_issue_markers/$(d.analysis_id))
+        && getAfter(/databases/$(database)/documents/lab_issue_markers/$(d.analysis_id)).data
+             .get('issue_id', '') == iid
+        && labIssuedResultOk(
              get(/databases/$(database)/documents/analyses/$(d.analysis_id)).data,
              d);
+    }
+    // Результат выдачи: выдаваем (issuable), не заменён редакцией (у
+    // заменённого номерной бланк больше не выходит — только дубликат уже
+    // выданного), редакция выдачи — редакция результата (первая запись без
+    // ключа — 1).
+    //
+    // Вид выдачи решает выданный предшественник результата (Q4,
+    // issued_ancestor_id — orderLockOk, revisionOf). У результата, у
+    // которого прежний результат того же исследования бланк уже получил, —
+    // только 'replacement' с ровно той выдачей и номером, что в маркере
+    // предшественника: иначе у пациента два бланка одного исследования, и
+    // ни один не говорит, что другой недействителен. Предшественника нет —
+    // обычная выдача.
+    //
+    // Раньше вид решал маркер только БЛИЖАЙШЕГО заменённого
+    // (supersedes_id), и «взамен» обходили (ревью фазы 4а): погашенный
+    // выданный и результат, внесённый заново, или редакция 2 без бланка и
+    // выдача редакции 3 — обычный второй номер. Указатель ставится при
+    // смене замка назначения и не меняется; у предшественника маркер есть
+    // всегда (указатель ставится только по маркеру), маркеры не удаляются.
+    function labIssuedResultOk(a, d) {
+      return issuable(a, d)
+        && a.get('superseded_by_id', null) == null
+        && d.get('revision', null)
+             == (a.get('revision', null) is int ? a.revision : 1)
+        && (d.kind == 'issue'
+            ? a.get('issued_ancestor_id', null) == null
+            : (a.get('issued_ancestor_id', null) is string
+               && replacesMarked(
+                    get(/databases/$(database)/documents/lab_issue_markers/$(a.issued_ancestor_id)).data,
+                    d)));
+    }
+    function replacesMarked(m, d) {
+      return d.get('replaces_issue_id', null) == m.get('issue_id', '')
+        && d.get('replaces_number', null) == m.get('number', '');
     }
     function issuable(a, d) {
       return a.get('clinic_id', '') == d.clinic_id
@@ -3766,9 +4107,14 @@ service cloud.firestore {
     // запись, заведённая прежней веткой с любым id и выдуманным снимком
     // (пока у клиники не было модуля), печаталась «Дубликатом» с номером
     // реестра — по результату, который никто не утверждал.
+    //
+    // Выдача взамен (фаза 4) — такая же выдача: её дубликат печатается с её
+    // снимка. Дубликат ЗАМЕНЁННОГО бланка тоже печатается (issuable не
+    // смотрит на замену): старый бланк воспроизводится из своего снимка, а
+    // пометку «Заменён» ставит реестр.
     function reprintOf(r, d) {
       return r.get('clinic_id', '') == d.clinic_id
-        && r.get('kind', '') == 'issue'
+        && r.get('kind', '') in ['issue', 'replacement']
         && d.ref_issue_id == r.clinic_id + '__docs-' + string(r.get('year', 0))
                                + '__' + string(r.get('seq', 0))
         && r.get('number', '') == docNumber(r.get('year', 0), r.get('seq', 0))
@@ -3778,6 +4124,73 @@ service cloud.firestore {
         && issuable(
              get(/databases/$(database)/documents/analyses/$(r.get('analysis_id', ''))).data,
              r);
+    }
+
+    // ---- маркеры «по результату бланк выдан» (фаза 4 «Ибн Сина», Q3) ----
+    // lab_issue_markers/<id результата>: один результат — один маркер —
+    // один номер бланка. Создаётся ТОЛЬКО тем же пакетом, что выдача или
+    // выдача взамен этого результата (запись выдачи до пакета нет, после —
+    // есть, она этого результата, с этим номером); выдача в свою очередь
+    // требует, чтобы маркера до пакета не было (labIssueOk). Второй номер
+    // тому же результату — отказ, в том числе из двух вкладок в одну
+    // секунду: второй пакет видит маркер первого. Маркер не правится и не
+    // удаляется: удалённый маркер вернул бы «второй номер». Дубликаты
+    // (__dup<k>) маркера не трогают.
+    //
+    // Читается как записи о выдаче лаборатории (analyses.read при модуле
+    // «Анализы»). Отсутствующий маркер — «бланка ещё нет», а не отказ
+    // (resource == null): транзакция выдачи читает его до записи, и отказ
+    // на чтении остановил бы любую первую выдачу. Но только для результата
+    // СВОЕЙ клиники (id маркера — id результата): первая версия отдавала
+    // «маркера нет» на любой id, а существующий маркер чужой клиники —
+    // отказом, и по разнице ответов сотрудник любой клиники узнавал, выдан
+    // ли бланк по чужому результату (найдено проверкой интеграции фазы 4а).
+    // Теперь у чужого результата ответ один — отказ, есть маркер или нет.
+    match /lab_issue_markers/{aid} {
+      allow get: if hasPerm('analyses.read') && moduleOn('analyses')
+        && ((resource == null
+               ? get(/databases/$(database)/documents/analyses/$(aid)).data
+                   .get('clinic_id', '') == myClinic()
+               : sameClinic())
+            || isPlatform());
+      allow list: if hasPerm('analyses.read') && moduleOn('analyses')
+        && (sameClinic() || isPlatform());
+      allow create: if hasPermOpen('analyses.read') && moduleOn('analyses')
+        && clinicHasModule(myClinic(), 'lab_workflow')
+        && createSameClinic()
+        && labMarkerOk(aid, request.resource.data);
+      allow update, delete: if false;
+    }
+    function labMarkerKeys() {
+      return ['clinic_id', 'analysis_id', 'issue_id', 'number', 'created_at',
+              'created_by'];
+    }
+    function labMarkerOk(aid, d) {
+      return d.keys().hasOnly(labMarkerKeys())
+        && d.get('analysis_id', null) == aid
+        && d.get('created_by', null) == request.auth.uid
+        && d.get('created_at', null) == request.time
+        && d.get('issue_id', null) is string && d.issue_id != ''
+        && d.get('number', null) is string
+        && !exists(/databases/$(database)/documents/document_issues/$(d.issue_id))
+        && markedIssue(
+             getAfter(/databases/$(database)/documents/document_issues/$(d.issue_id)).data,
+             aid, d);
+    }
+    // analysis_id выдачи == id маркера — ЕДИНСТВЕННОЕ, что связывает путь
+    // маркера с выдачей того же пакета (ревью фазы 4а: ни один тест его не
+    // держал). Без него любой держатель analyses.read в клинике с
+    // лабораторией выдавал свой результат и тем же пакетом заводил маркер
+    // ЧУЖОГО результата (и чужой клиники): маркер не правится и не
+    // удаляется, а выдача требует, чтобы маркера не было, — тот результат
+    // навсегда оставался без номерного бланка. То же держит сверка поля
+    // analysis_id маркера с его id (labMarkerOk). Тесты — блок «Ревью фазы
+    // 4а» rules.test.js.
+    function markedIssue(r, aid, d) {
+      return r.get('kind', '') in ['issue', 'replacement']
+        && r.get('analysis_id', '') == aid
+        && r.get('number', '') == d.number
+        && r.get('clinic_id', '') == d.clinic_id;
     }
 
     // ---- журнал доступа к медданным (фаза 3 «Ибн Сина», PLAN 2.8, 3.1) ----
