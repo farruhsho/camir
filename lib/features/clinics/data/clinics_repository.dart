@@ -396,6 +396,56 @@ class ClinicsRepository {
     );
   }
 
+  /// «Оплата без подтверждений» как она ЗАПИСАНА: `null` — поля нет (или в
+  /// нём не логическое значение), действует умолчание «выключено».
+  /// Отдельно от [Clinic] по той же причине, что [readCashFlags]: диалог
+  /// владельца обязан сказать «выключено (по умолчанию)», а не просто
+  /// «выключено».
+  Future<bool?> readReceptionAutoPay(String clinicId) async {
+    final raw = (await _clinics.doc(clinicId).get())
+        .data()?[kReceptionAutoPayField];
+    return raw is bool ? raw : null;
+  }
+
+  /// «Оплата без подтверждений» (`reception_auto_pay`): [on] — после
+  /// «Зарегистрировать и оплатить» окно «Чек» не открывается, а закрытая
+  /// смена кассы с известным остатком последнего пересчёта открывается сама
+  /// (см. `Clinic.receptionAutoPay`).
+  ///
+  /// Ведёт ТОЛЬКО владелец платформы (правила `clinics`: `isPlatform()`):
+  /// это решение о том, как клиника работает с деньгами, а не настройка
+  /// рабочего места. Сравнение — по ДЕЙСТВУЮЩЕМУ значению (нет поля =
+  /// выключено): запись «выключено» в документ без поля ничего не меняет в
+  /// работе клиники, и журнал не засоряется строкой «выключено (было:
+  /// выключено)».
+  ///
+  /// Возвращает `false`, если ничего не записано.
+  Future<bool> setReceptionAutoPay(String clinicId, bool on) async {
+    final snap = await _clinics.doc(clinicId).get();
+    final current = snap.data();
+    final was = current?[kReceptionAutoPayField] == true;
+    if (was == on) return false;
+    await _clinics.doc(clinicId).update(<String, dynamic>{
+      kReceptionAutoPayField: on,
+      'updated_by': _auth.currentUser?.uid,
+      'updated_at': FieldValue.serverTimestamp(),
+    });
+    await logAudit(
+      module: 'clinics',
+      entity: 'clinic',
+      entityId: clinicId,
+      action: 'update',
+      summary: receptionAutoPayAuditSummary(
+        current?['name']?.toString(),
+        on: on,
+        was: was,
+      ),
+      changes: <String, dynamic>{kReceptionAutoPayField: on},
+      clinicId: clinicId,
+    );
+    return true;
+  }
+
   /// Флаги кассы клиники как они ЗАПИСАНЫ: `null` — поля нет (действует
   /// умолчание: исключение без смены разрешено, платная запись при закрытой
   /// кассе запрещена). Отдельно от [Clinic]: модель сводит «нет поля» к
@@ -690,6 +740,25 @@ const String kRegisterPricedField = 'register_priced_when_cash_closed';
 
 /// «разрешено» / «запрещено».
 String cashOverrideWord(bool allowed) => allowed ? 'разрешено' : 'запрещено';
+
+/// Строка журнала «Оплата без подтверждений «Цадмир»: включено (было:
+/// выключено)» — отдельной функцией, чтобы слова проверял тест.
+String receptionAutoPayAuditSummary(
+  String? clinicName, {
+  required bool on,
+  required bool was,
+}) {
+  final n = clinicName?.trim() ?? '';
+  final who = n.isEmpty ? '' : ' «$n»';
+  return 'Оплата без подтверждений$who: ${receptionAutoPayWord(on)} '
+      '(было: ${receptionAutoPayWord(was)})';
+}
+
+/// Подпись записанного значения «Оплаты без подтверждений» для диалога
+/// владельца: `null` — поля нет, действует умолчание, и это сказано.
+String receptionAutoPayLabel(bool? written) => written == null
+    ? 'выключено (по умолчанию)'
+    : receptionAutoPayWord(written);
 
 /// Флаги кассы клиники как записаны в документе: `null` — поля нет.
 ///
