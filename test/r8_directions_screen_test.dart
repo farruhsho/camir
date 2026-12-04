@@ -128,10 +128,12 @@ class _FakeServices implements ServicesRepository {
     String? category,
     String? referral,
     String? kind,
+    List<String>? analysisTypeIds,
   }) async {
     if (_adds++ == failAddAt) throw Exception('Нет связи с сервером.');
     calls.add(
-      'add:$name:$price:$category:$referral${kind == null ? '' : ':$kind'}',
+      'add:$name:$price:$category:$referral${kind == null ? '' : ':$kind'}'
+      '${analysisTypeIds == null ? '' : ':types=${analysisTypeIds.join(',')}'}',
     );
   }
 
@@ -143,9 +145,11 @@ class _FakeServices implements ServicesRepository {
     String? category,
     String? referral,
     String? kind,
+    List<String>? analysisTypeIds,
   }) async => calls.add(
     'update:$id:$name:$price:$category:$referral'
-    '${kind == null ? '' : ':$kind'}',
+    '${kind == null ? '' : ':$kind'}'
+    '${analysisTypeIds == null ? '' : ':types=${analysisTypeIds.join(',')}'}',
   );
 
   @override
@@ -186,7 +190,10 @@ Clinic _clinic(Set<String> modules) => Clinic(
   modules: modules,
 );
 
-final _allModules = kAllModules.toSet();
+// «Цадмир» — без «Лабораторного процесса» (как в проде): с ним экран
+// читает справочник анализов и показывает связь услуг с видами анализов —
+// это проверяет test/lab3_orders_test.dart.
+final _allModules = kAllModules.toSet()..remove(kModLabWorkflow);
 
 ReferralKindsLoad _fallback() => ReferralKindsLoad(
   kinds: sortReferralKinds(kStandardReferralKinds),

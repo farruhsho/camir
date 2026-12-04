@@ -56,3 +56,53 @@ String? parseSpecimenCode(String raw) {
 
 /// Похоже ли введённое на код пробы (для подсказки в поле поиска).
 bool looksLikeSpecimenCode(String raw) => parseSpecimenCode(raw) != null;
+
+// ── Префикс клиники (фаза 3 «Ибн Сина», PLAN §2.6) ─────────────────────────
+//
+// `CDM-` — это «Цадмир». Клиника-лаборатория печатает на пробирках СВОЙ
+// префикс — короткий код из настроек клиники: пробирка «Ибн Сина» с «CDM-»
+// выдавала бы её за пробу другой клиники. У «Цадмир (основная)» модуля
+// «Лабораторный процесс» нет, и её префикс остаётся `CDM-` навсегда —
+// напечатанные раньше этикетки читаются как прежде.
+
+/// Префикс лаборатории, у которой нет короткого кода в настройках.
+///
+/// Латиница, а не «ЛАБ»: штрихкод Code128 кириллицу не кодирует, а префикс
+/// уходит в штрихкод. Id клиники в префикс не берём — это служебный ключ
+/// базы, а не то, что печатают на пробирке.
+const String kLabSpecimenFallbackPrefix = 'LAB-';
+
+final RegExp _shortCode = RegExp(r'^[A-Z0-9]{2,6}$');
+
+/// Префикс кода пробы клиники: без «Лабораторного процесса» — [kSpecimenPrefix]
+/// (`CDM-`, как всегда); с ним — `<короткий код>-` из настроек клиники, а
+/// без кода — [kLabSpecimenFallbackPrefix].
+String specimenPrefixFor({required bool labWorkflow, String? shortCode}) {
+  if (!labWorkflow) return kSpecimenPrefix;
+  final c = shortCode?.trim();
+  if (c == null || !_shortCode.hasMatch(c)) return kLabSpecimenFallbackPrefix;
+  // Префикс «Цадмир» другой клинике не отдаётся: пробирка лаборатории с
+  // кодом CDM сканировалась бы в «Цадмир» как её собственная (интеграция
+  // фазы 3).
+  if ('$c-' == kSpecimenPrefix) return kLabSpecimenFallbackPrefix;
+  return '$c-';
+}
+
+/// Код пробы с префиксом клиники [prefix] (см. [specimenPrefixFor]).
+String specimenCodeWith(String prefix, String orderId) => '$prefix$orderId';
+
+/// Разбор отсканированного по префиксу клиники [prefix] — те же правила, что
+/// у [parseSpecimenCode]: регистр префикса не важен, id не трогаем.
+///
+/// `null` — это не код пробы ЭТОЙ клиники. Пробирка с прежним префиксом
+/// (короткий код сменили после печати) сюда тоже не пройдёт — экран говорит
+/// об этом словами, а не «не найдено».
+String? parseSpecimenCodeWith(String raw, String prefix) {
+  final v = raw.trim();
+  if (v.isEmpty || prefix.isEmpty) return null;
+  if (v.length <= prefix.length) return null;
+  final head = v.substring(0, prefix.length);
+  if (head.toUpperCase() != prefix.toUpperCase()) return null;
+  final id = v.substring(prefix.length).trim();
+  return id.isEmpty ? null : id;
+}

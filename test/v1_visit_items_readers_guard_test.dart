@@ -72,6 +72,10 @@ const Map<String, String> _exempt = <String, String>{
       'статусы.',
   'lib/features/reports/presentation/reports_screen.dart':
       'serviceName — у норм расхода материалов (маржа услуг), не у приёма.',
+  'lib/features/orders/domain/visit_lab_orders.dart':
+      'serviceName/serviceId — у LabOrderSource (строка посещения VisitItem '
+      'или услуга прайса), а не у приёма: назначения строятся по строкам '
+      'посещения, у одиночного приёма — по выбранной услуге (фаза 3).',
 };
 
 /// Строки импортов файла.

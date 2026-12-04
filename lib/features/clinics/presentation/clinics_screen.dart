@@ -780,9 +780,17 @@ String _modulesLabel(Set<String> modules) {
 
 /// Модули, которые владелец включил, но которые не работают из-за
 /// выключенной зависимости: «Долги (нет «Касса»)». Пусто — строка скрыта.
+///
+/// И включённые, которым для работы не хватает модуля из
+/// [kClientOnlyWorksWith] («Лабораторный процесс» без «Назначений»).
 String _notWorking(Clinic c) {
   return kModuleCatalog
-      .where((m) => c.storedModules.contains(m.key) && !c.has(m.key))
+      .where(
+        (m) =>
+            c.storedModules.contains(m.key) &&
+            (!c.has(m.key) ||
+                moduleWorksWithMissing(m.key, c.modules).isNotEmpty),
+      )
       .map((m) => '${m.label} (${_missingDeps(m, c.modules)})')
       .join(', ');
 }
@@ -798,6 +806,8 @@ String _missingDeps(ModuleInfo m, Set<String> working) {
   if (m.requiresAny.isNotEmpty && !m.requiresAny.any(working.contains)) {
     return 'нужен один из: ${m.requiresAny.map(q).join(', ')}';
   }
+  final worksWith = moduleWorksWithMissing(m.key, working);
+  if (worksWith.isNotEmpty) return 'нет ${worksWith.map(q).join(', ')}';
   return 'выключена зависимость';
 }
 
@@ -1296,7 +1306,13 @@ class _ModulesDialogState extends ConsumerState<_ModulesDialog> {
     // Зависимость не работает → модуль не заработает, даже если включён.
     // Включённому — красная пометка (обещание не выполняется), выключенному
     // — серая (что понадобится, если его включить).
-    final blocked = !m.isCore && !working.contains(m.key) && on;
+    // «Лабораторный процесс» без «Назначений» в рабочих остаётся (правила
+    // его видят), но не работает — пометка та же, красная.
+    final blocked =
+        !m.isCore &&
+        on &&
+        (!working.contains(m.key) ||
+            moduleWorksWithMissing(m.key, working).isNotEmpty);
     final needs = _needs(m, working);
     return SwitchListTile(
       dense: true,
@@ -1339,6 +1355,10 @@ class _ModulesDialogState extends ConsumerState<_ModulesDialog> {
     }
     if (m.requiresAny.isNotEmpty && !m.requiresAny.any(working.contains)) {
       return (names: m.requiresAny.map(_q).join(', '), any: true);
+    }
+    final worksWith = moduleWorksWithMissing(m.key, working);
+    if (worksWith.isNotEmpty) {
+      return (names: worksWith.map(_q).join(', '), any: false);
     }
     return null;
   }

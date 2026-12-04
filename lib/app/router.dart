@@ -8,6 +8,7 @@ import '../core/auth/clinic_session.dart';
 import '../core/auth/role_catalog.dart';
 import '../core/navigation/leave_guard.dart';
 import '../core/widgets/app_shell.dart';
+import '../features/access_log/presentation/access_log_screen.dart';
 import '../features/analyses/presentation/analyses_screen.dart';
 import '../features/analysis_types/presentation/analysis_types_screen.dart';
 import '../features/audit/presentation/audit_log_screen.dart';
@@ -29,6 +30,7 @@ import '../features/lab_refs/presentation/lab_refs_screen.dart';
 import '../features/followup/presentation/followup_screen.dart';
 import '../features/icd/presentation/icd_screen.dart';
 import '../features/orders/presentation/orders_screen.dart';
+import '../features/lab_work/presentation/lab_work_screen.dart';
 import '../features/patients/presentation/patients_screen.dart';
 import '../features/cabinets/presentation/board_screen.dart';
 import '../features/devices/presentation/devices_screen.dart';
@@ -171,6 +173,15 @@ final routerProvider = Provider<GoRouter>((ref) {
             path: '/orders',
             builder: (_, _) => const OrdersScreen(),
           ),
+          // Лаборатория (модуль «Лабораторный процесс», фаза 3): взятие
+          // материала с номером исследования, результаты, утверждение,
+          // выданные бланки. Гард — kAppDestinations и kRouteModule; экран
+          // сверяет ворота сам.
+          GoRoute(
+            onExit: confirmLeave,
+            path: '/lab',
+            builder: (_, _) => const LabWorkScreen(),
+          ),
           GoRoute(
             onExit: confirmLeave,
             path: '/followup',
@@ -244,6 +255,13 @@ final routerProvider = Provider<GoRouter>((ref) {
             onExit: confirmLeave,
             path: '/lab-refs',
             builder: (_, _) => const LabRefsScreen(),
+          ),
+          // Журнал доступа к медданным (модуль «Лабораторный процесс»,
+          // audit.read): кто открывал карту, печатал бланк, выгружал.
+          GoRoute(
+            onExit: confirmLeave,
+            path: '/access-log',
+            builder: (_, _) => const AccessLogScreen(),
           ),
           GoRoute(
             onExit: confirmLeave,

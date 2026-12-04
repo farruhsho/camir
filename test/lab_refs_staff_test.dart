@@ -33,9 +33,13 @@ void main() {
   );
 
   group('hiddenStaffPermissions — модуль «Лабораторный процесс»', () {
-    test('модуль выключен (или клиника неизвестна) — галочки нет', () {
+    test('модуль выключен (или клиника неизвестна) — галочек нет', () {
+      // Фаза 3: и проверки/утверждения результатов — у «Цадмир» статусов
+      // нет, экран «Права» выглядит как раньше.
       expect(hiddenStaffPermissions(head, kkmOn: true, labWorkflowOn: false), {
         'lab.refs.approve',
+        'analyses.verify',
+        'analyses.approve',
       });
     });
 
@@ -60,16 +64,19 @@ void main() {
   });
 
   group('оговорка у супер-админа', () {
-    test('право скрыто (модуля нет) — прежняя фраза', () {
+    test('права скрыты (модуля нет) — прежняя фраза', () {
       expect(
-        superuserPermissionsNote(hidden: const {'lab.refs.approve'}),
+        superuserPermissionsNote(hidden: kLabWorkflowPermissions),
         'Супер-админ имеет полный доступ независимо от этих прав.',
       );
     });
 
-    test('право видно — «КРОМЕ» с названием права и как его получить', () {
+    test('права видны — «КРОМЕ» с названиями прав и как их получить', () {
       final note = superuserPermissionsNote();
       expect(note, contains('КРОМЕ «Утверждение референсных значений (норм)»'));
+      expect(note, contains('«Проверка результатов анализов»'));
+      expect(note, contains('«Утверждение результатов анализов»'));
+      expect(note, contains('они не даются флагом'));
       expect(note, contains('Заведующий лабораторией'));
     });
 
@@ -106,14 +113,15 @@ void main() {
       expect(
         find.textContaining(
           'Полный доступ (супер-админ); кроме: Утверждение референсных '
-          'значений (норм) — только явным правом',
+          'значений (норм), Проверка результатов анализов, Утверждение '
+          'результатов анализов — только явным правом',
         ),
         findsOneWidget,
       );
     });
 
     testWidgets('карточка без модуля — как раньше', (tester) async {
-      await open(tester, superAdmin, const {'lab.refs.approve'});
+      await open(tester, superAdmin, kLabWorkflowPermissions);
       expect(find.text('Полный доступ (супер-админ)'), findsOneWidget);
     });
 
@@ -125,7 +133,11 @@ void main() {
         role: roleSuperadmin,
         clinicId: 'c1',
         isSuperuser: true,
-        permissions: <String>['lab.refs.approve'],
+        permissions: <String>[
+          'lab.refs.approve',
+          'analyses.verify',
+          'analyses.approve',
+        ],
       );
       await open(tester, withCode, const <String>{});
       expect(

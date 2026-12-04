@@ -23,6 +23,10 @@ import '../../../core/widgets/pay_method_selector.dart';
 import '../../auth/application/auth_controller.dart';
 import '../../auth/domain/auth_user.dart';
 import '../../clinics/data/clinics_repository.dart';
+import '../../lab_refs/domain/lab_workflow_gate.dart'
+    show labWorkflowOnProvider;
+import '../../orders/domain/visit_lab_orders.dart';
+import '../../orders/presentation/reception_lab_orders.dart';
 import '../../patients/data/patients_repository.dart';
 import '../../patients/domain/patient.dart';
 import '../../patients/domain/patient_duplicates.dart';
@@ -214,6 +218,13 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
   bool _saving = false;
   String? _error;
 
+  /// Что ушло (и что НЕ ушло) в лабораторию последней регистрацией — только
+  /// клиника с «Лабораторным процессом» (фаза 3 «Ибн Сина»). Держится до
+  /// следующей регистрации: снэк пропадает за секунды, а «услуга не связана
+  /// с анализами — назначения нет» регистратор должен успеть прочитать.
+  String? _labNote;
+  bool _labNoteWarn = false;
+
   /// Общий слот: id приёма, по которому сейчас открыто окно (оплата, выбор
   /// кабинета, причина отмены) или идёт платёж. Пока он занят, [_save] не
   /// открывает поверх своё окно оплаты.
@@ -379,6 +390,23 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
     }
     _tabs.dispose();
     super.dispose();
+  }
+
+  /// Слова о назначениях последней регистрации (см. [_labNote]).
+  Widget? _labNoteView() {
+    final note = _labNote;
+    if (note == null) return null;
+    return Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: Text(
+        note,
+        key: const Key('reception-lab-note'),
+        style: TextStyle(
+          fontSize: 12.5,
+          color: _labNoteWarn ? AppColors.amber : AppColors.tealDark,
+        ),
+      ),
+    );
   }
 
   /// Право провести оплату приёма прямо в регистратуре.
@@ -627,13 +655,34 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
     // направления потом не переписывает этот приём.
     final referralName = referralNameFor(visitReferral, allKinds);
 
+    // Строки, из которых могут родиться назначения в лабораторию (P1).
+    final labSources = multi
+        ? <LabOrderSource>[
+            for (final it in items ?? const <VisitItem>[])
+              LabOrderSource.fromItem(it, catalog),
+          ]
+        : <LabOrderSource>[
+            if (_selectedService(catalog) case final s?)
+              LabOrderSource.fromService(s),
+          ];
+
     setState(() {
       _saving = true;
       _error = null;
+      _labNote = null;
     });
     Visit? created;
     var wasExisting = false;
     try {
+      // Решение о назначениях — ДО карты и посещения: отказ (справочник
+      // анализов не прочитан, модуль ещё неизвестен) не должен оставить
+      // новую карту без посещения. У клиники без «Лабораторного процесса»
+      // здесь ни одного чтения и `labOrders` не передаётся.
+      final lab = await receptionLabOrdersFor(ref, labSources);
+      if (lab.blocked != null) {
+        if (mounted) setState(() => _error = lab.blocked);
+        return;
+      }
       final Patient patient;
       if (existing != null) {
         // Приём для уже зарегистрированного пациента: создание карты и дедуп по
@@ -702,11 +751,18 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
             note: _note.text.trim(),
             overrideReason: overrideReason,
             items: items,
+            labOrders: lab.drafts,
           );
 
       ref.invalidate(todayVisitsProvider);
       wasExisting = existing != null;
       if (mounted) _resetForm();
+      if (mounted && lab.note != null) {
+        setState(() {
+          _labNote = '${patient.fullName}: ${lab.note}';
+          _labNoteWarn = lab.warn;
+        });
+      }
     } on VisitException catch (e) {
       // Отказ правил по кассе приходит сюда, когда экран о кассе не знал (у
       // регистратора нет права её видеть) или кассу закрыли, пока шла
@@ -2098,6 +2154,7 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
                 const SizedBox(height: 6),
                 Text(_error!, style: const TextStyle(color: AppColors.red)),
               ],
+              ?_labNoteView(),
               const SizedBox(height: 8),
               _submitButton(st),
             ],
@@ -2502,6 +2559,7 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
                 const SizedBox(height: 12),
                 Text(_error!, style: const TextStyle(color: AppColors.red)),
               ],
+              ?_labNoteView(),
               const SizedBox(height: 16),
               _submitButton(submit),
             ],
@@ -3040,6 +3098,18 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
     final referralKinds =
         ref.watch(allReferralKindsProvider).valueOrNull?.kinds ??
         const <ReferralKind>[];
+    // Назначения дня по посещениям — строка на плитке, только у клиники с
+    // «Лабораторным процессом» (фаза 3). У «Цадмир» назначения не читаются.
+    final labOrders =
+        receptionShowsLabOrders(
+          labOn: ref.watch(labWorkflowOnProvider),
+          ordersModuleOn: ref.watch(moduleOnProvider(kModOrders)),
+          canReadOrders:
+              ref.watch(authControllerProvider).user?.can('orders.read') ??
+              false,
+        )
+        ? ref.watch(todayLabOrdersByVisitProvider)
+        : null;
     return AppCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -3155,6 +3225,7 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
                       VisitTile(
                         visit: v,
                         referralKinds: referralKinds,
+                        labOrdersLine: receptionLabOrdersLine(labOrders, v.id),
                         busy: _busyId == v.id || _writing.contains(v.id),
                         paymentsOn: paymentsOn,
                         onPay:

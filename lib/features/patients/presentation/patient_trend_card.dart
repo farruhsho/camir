@@ -5,6 +5,7 @@ import '../../../core/theme/app_colors.dart';
 import '../../../core/widgets/koz_widgets.dart';
 import '../../analyses/domain/trend.dart';
 import '../../analysis_types/domain/ref_rule.dart';
+import '../../payments/presentation/cash_ui_logic.dart' show ruPlural;
 
 /// Карточка «Динамика показателей» в карте пациента.
 ///
@@ -17,9 +18,19 @@ import '../../analysis_types/domain/ref_rule.dart';
 /// динамика, и рисовать её графиком значит создавать видимость наблюдения там,
 /// где его ещё нет.
 class PatientTrendCard extends StatefulWidget {
-  const PatientTrendCard({super.key, required this.series});
+  const PatientTrendCard({
+    super.key,
+    required this.series,
+    this.unapprovedLeftOut = 0,
+  });
 
   final List<TrendSeries> series;
+
+  /// Сколько НЕ утверждённых результатов лаборатории в график не вошло
+  /// (ревью фазы 3: до утверждения значение не считается). Не ноль —
+  /// сказано строкой под графиком: молча пропавшая свежая точка читалась
+  /// бы как «новых анализов не было».
+  final int unapprovedLeftOut;
 
   @override
   State<PatientTrendCard> createState() => _PatientTrendCardState();
@@ -94,6 +105,14 @@ class _PatientTrendCardState extends State<PatientTrendCard> {
             '${_dmy(current.points.last.dateIso)}',
             style: const TextStyle(fontSize: 11, color: AppColors.sub),
           ),
+          if (widget.unapprovedLeftOut > 0) ...[
+            const SizedBox(height: 6),
+            Text(
+              trendUnapprovedLeftOutText(widget.unapprovedLeftOut),
+              key: const ValueKey('trend_unapproved_left_out'),
+              style: const TextStyle(fontSize: 11.5, color: AppColors.amber),
+            ),
+          ],
         ],
       ),
     );
@@ -256,3 +275,10 @@ class _PatientTrendCardState extends State<PatientTrendCard> {
     return m == null ? iso : '${m.group(2)}.${m.group(1)!.substring(2)}';
   }
 }
+
+/// Подпись под графиком: столько не утверждённых результатов лаборатории
+/// в него не вошло.
+String trendUnapprovedLeftOutText(int n) =>
+    'Не утверждены и в график не вошли: $n '
+    '${ruPlural(n, 'результат', 'результата', 'результатов')} лаборатории — '
+    'они появятся после утверждения.';

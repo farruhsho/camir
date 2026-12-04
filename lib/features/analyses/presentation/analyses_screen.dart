@@ -3,7 +3,9 @@ import 'dart:async';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 
+import '../../../core/auth/clinic_scope.dart';
 import '../../../core/auth/clinic_types.dart';
 import '../../../core/auth/module_access.dart';
 import '../../../core/pdf/document_number.dart';
@@ -21,8 +23,11 @@ import '../../../core/widgets/detail_sheet.dart';
 import '../../../core/widgets/koz_widgets.dart';
 import '../../analysis_types/data/analysis_types_repository.dart';
 import '../../analysis_types/domain/analysis_type.dart';
+import '../../access_log/data/access_log_repository.dart';
 import '../../auth/application/auth_controller.dart';
+import '../../auth/domain/auth_user.dart';
 import '../../clinics/data/clinics_repository.dart';
+import '../../lab_docs/presentation/lab_blank_print.dart';
 import '../../lab_refs/domain/lab_workflow_gate.dart';
 import '../../orders/data/orders_repository.dart';
 import '../../orders/domain/lab_order.dart';
@@ -35,9 +40,12 @@ import '../../service_costing/domain/auto_writeoff.dart';
 import '../domain/analysis_value.dart';
 import '../domain/fibrosis_index.dart';
 import '../domain/lab_values.dart';
+import '../domain/result_status.dart';
 import 'analyses_journal_pdf.dart';
 import 'analysis_pdf.dart';
 import 'lab_norms_watch.dart';
+import 'lab_result_entry.dart';
+import 'lab_results_providers.dart';
 import 'panel_result_field.dart';
 import '../../../core/utils/date_range.dart';
 import '../../../core/utils/error_reporter.dart';
@@ -534,6 +542,10 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
     // Фильтр «Только без карты» — тот же журнал другой выборкой: привязанная
     // или погашенная запись должна из него уйти сразу.
     ref.invalidate(_unlinkedAnalysesProvider);
+    // Рабочие списки лаборатории (autoDispose: у «Цадмир» их никто не
+    // слушает, и сброс ничего не читает).
+    ref.invalidate(labResultsWorklistProvider);
+    ref.invalidate(approvalWorklistProvider);
   }
 
   void _snack(
@@ -578,12 +590,17 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
     // пороги FIB-4/APRI заданы для вирусных гепатитов, и клинике другого
     // профиля такая строка в карточке анализа только мешала бы.
     final fibOn = ref.read(moduleOnProvider(kModFibrosisIndices));
+    // Не утверждённый результат лаборатории индексов не получает вовсе
+    // (ревью фазы 3): FIB-4 по цифрам, которые никто не проверял, читался
+    // бы как результат. Сказано строкой вместо индекса; история пациента
+    // ради него не читается.
+    final fibHeld = fibOn && r.unapprovedLabResult;
     // Клиника с «Лабораторным процессом»: нормы и флаги — только снимок
     // утверждённой версии в записи; черновые нормы справочника не читаются.
     final labOn = ref.read(labWorkflowOnProvider);
     var fib = FibrosisInputs(values: r.results, sources: const {});
     final pid = r.patientId;
-    if (fibOn && pid != null && pid.isNotEmpty) {
+    if (fibOn && !fibHeld && pid != null && pid.isNotEmpty) {
       try {
         final history = await ref
             .read(analysesRepositoryProvider)
@@ -603,14 +620,16 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
     // по себе, меняя трактовку уже выданного результата.
     final asOf = DateTime.tryParse(r.date) ?? DateTime.now();
     final age = approximateAge(birthYear: r.birthYear, now: asOf);
-    final indexes = fibOn
+    final indexes = fibOn && !fibHeld
         ? calcFibrosisIndexes(
             values: fib.values,
             age: age,
             approvedBoundsOnly: labOn,
           )
         : const <FibrosisIndex>[];
-    final gaps = fibOn
+    final gaps = fibHeld
+        ? const <String>[kFibrosisHeldUnapprovedText]
+        : fibOn
         ? fibrosisIndexGaps(
             values: fib.values,
             age: age,
@@ -627,6 +646,15 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
     // — говорим это одной строкой над результатом, а не пустотой в колонке
     // нормы: пустота читалась бы как «отклонений нет».
     final normsMissing = analysisPrintsAsDraft(r, labWorkflow: labOn);
+    // Права — те же, что у правил (см. result_status.dart): кнопки, которую
+    // правила отклонят, нет. У «Цадмир» статуса нет — кнопки как до фазы 3,
+    // решают правила (actionsByRole: права клиента — из роли, а правила
+    // читают сохранённые staff.permissions).
+    final user = ref.read(authControllerProvider).user;
+    final writable = !ClinicScope.isForeign;
+    final editable = writable && canEdit(r, user, labWorkflow: labOn);
+    final voidable = writable && canVoid(r, user, labWorkflow: labOn);
+    final shortCode = labOn ? ref.read(studyNoShortCodeProvider) : null;
     await showDetailSheet(
       context,
       title: r.analysisType,
@@ -653,6 +681,48 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
         const DetailRow.section('Анализ'),
         DetailRow('Вид анализа', r.analysisType),
         DetailRow('Дата', _dmyFromIso(r.date)),
+        // Процесс исследования (фаза 3) — у клиники с «Лабораторным
+        // процессом» и у записей, внесённых там. У «Цадмир» статусов нет, и
+        // строки «статус не вёлся» у каждой её записи были бы шумом.
+        if (labOn || r.statusTracked) ...[
+          DetailRow('Статус', resultStatusLabel(r), strong: !r.isApproved),
+          if (r.orderId != null || r.studyNo != null)
+            DetailRow(
+              'Исследование',
+              studyNoLabel(shortCode, year: r.studyYear, seq: r.studyNo),
+            ),
+          if (r.collectedAt != null)
+            DetailRow('Материал взят', labMomentLabel(r.collectedAt)),
+          if (r.performedByName != null)
+            DetailRow(
+              'Выполнил(а)',
+              '${r.performedByName} · ${labMomentLabel(r.performedAt)}',
+            ),
+          if (r.verifiedByName != null)
+            DetailRow(
+              'Проверил(а)',
+              '${r.verifiedByName} · ${labMomentLabel(r.verifiedAt)}',
+            ),
+          if (r.approvedByName != null)
+            DetailRow(
+              'Утвердил(а)',
+              [
+                r.approvedByName!,
+                r.approvedByPosition ?? 'должность не указана',
+                labMomentLabel(r.approvedAt),
+              ].join(' · '),
+            ),
+          if (r.labComment != null)
+            DetailRow('Комментарий лаборанта', r.labComment!),
+          if (r.conclusion != null)
+            DetailRow('Заключение', r.conclusion!, strong: true),
+          if (!r.isApproved && !r.voided)
+            const DetailRow(
+              'Бланк пациенту',
+              'не выдаётся, пока результат не утверждён — печатается только '
+                  'предварительный, без номера',
+            ),
+        ],
         if (normsMissing && r.hasResult)
           const DetailRow(
             'Нормы',
@@ -734,6 +804,11 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
         // оставалась и выдавала бланк с номером и подписью без единой
         // пометки о гашении — погашенный результат уходил к пациенту как
         // действующий. Править и гасить повторно не дадут правила.
+        //
+        // Кнопки — по правам (фаза 3): «Изменить», «Привязать к карте» и
+        // «Погасить» видит только тот, кого пустят правила; у
+        // проверенного и утверждённого правки нет — только гашение с
+        // причиной (исправление).
         if (!r.voided)
           Builder(
             builder: (sheetCtx) => Column(
@@ -748,7 +823,9 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
                   },
                 ),
                 const SizedBox(height: 10),
-                if (!_isLinked(r)) ...[
+                if (!_isLinked(r) &&
+                    writable &&
+                    canLinkToCard(r, user, labWorkflow: labOn)) ...[
                   OutlinedButton.icon(
                     icon: const Icon(Icons.link, size: 18),
                     label: const Text('Привязать к карте'),
@@ -759,35 +836,58 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
                   ),
                   const SizedBox(height: 10),
                 ],
-                Row(
-                  children: [
-                    Expanded(
-                      child: OutlinedButton.icon(
-                        icon: const Icon(Icons.edit_outlined, size: 18),
-                        label: const Text('Изменить'),
-                        onPressed: () {
-                          Navigator.of(sheetCtx).pop();
-                          _openEdit(r);
-                        },
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: OutlinedButton.icon(
-                        style: OutlinedButton.styleFrom(
-                          foregroundColor: AppColors.red,
+                if (editable || voidable)
+                  Row(
+                    children: [
+                      if (editable)
+                        Expanded(
+                          child: OutlinedButton.icon(
+                            key: const ValueKey('detail_edit'),
+                            icon: const Icon(Icons.edit_outlined, size: 18),
+                            label: const Text('Изменить'),
+                            onPressed: () {
+                              Navigator.of(sheetCtx).pop();
+                              _openEdit(r);
+                            },
+                          ),
                         ),
-                        icon: const Icon(Icons.block_outlined, size: 18),
-                        label: const Text('Погасить'),
-                        onPressed: () {
-                          Navigator.of(sheetCtx).pop();
-                          _confirmVoid(r);
-                        },
-                      ),
-                    ),
-                  ],
-                ),
+                      if (editable && voidable) const SizedBox(width: 10),
+                      if (voidable)
+                        Expanded(
+                          child: OutlinedButton.icon(
+                            key: const ValueKey('detail_void'),
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: AppColors.red,
+                            ),
+                            icon: const Icon(Icons.block_outlined, size: 18),
+                            label: Text(
+                              r.isApproved
+                                  ? 'Погасить (исправить)'
+                                  : 'Погасить',
+                            ),
+                            onPressed: () {
+                              Navigator.of(sheetCtx).pop();
+                              _confirmVoid(r);
+                            },
+                          ),
+                        ),
+                    ],
+                  ),
               ],
+            ),
+          )
+        // Исправление в фазе 3: погашенный результат по назначению вносится
+        // заново тем же назначением (номер исследования — прежний).
+        else if (r.orderId != null && _canReenter(r, user))
+          Builder(
+            builder: (sheetCtx) => OutlinedButton.icon(
+              key: const ValueKey('detail_reenter'),
+              icon: const Icon(Icons.restart_alt, size: 18),
+              label: const Text('Внести заново по назначению'),
+              onPressed: () {
+                Navigator.of(sheetCtx).pop();
+                _reenterForOrder(r);
+              },
             ),
           ),
       ],
@@ -815,6 +915,19 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
     final labState = ref.read(labWorkflowStateProvider);
     final messenger = ScaffoldMessenger.of(context);
     final errorColor = Theme.of(context).colorScheme.error;
+    // Бланк лаборатории (фаза 3, P4): номер — только утверждённому
+    // результату по утверждённой версии норм, тем же пакетом, что шаг
+    // счётчика и запись о выдаче со снимком; иначе предварительный
+    // «ПРЕДВАРИТЕЛЬНЫЙ, НЕ УТВЕРЖДЁН» без номера. Прежний путь ниже
+    // (issueDocumentNumber) выдал бы номер черновику «готово» или
+    // «проверено» — у лаборатории его нет. У «Цадмир» (модуль выключен)
+    // ничего не собирается вовсе: печать ровно прежняя.
+    // Пока ворота неизвестны, принтер не собирается заранее: запись без
+    // ключа версии ниже получит отказ словами, а запись лаборатории
+    // соберёт его в момент печати (экран ещё жив — печать из журнала).
+    final labPrinter = labState == LabWorkflowState.on
+        ? labBlankPrinter(context, ref)
+        : null;
     return (r, type) async {
       // Последний рубеж: кнопок печати у погашенной записи нет, но бланк с
       // номером и подписью без единой пометки о гашении выглядел бы как
@@ -832,16 +945,44 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
         );
         return;
       }
-      // Неизвестно, лаборатория ли это, а запись сама не решает (ключа
-      // версии нет) — не печатаем и не берём номер, говорим почему.
-      final labOn = labWorkflowForRecords([r], labState);
-      if (labOn == null) {
+      // Путь печати (analysisPrintRoute). Неизвестно, лаборатория ли это, а
+      // запись сама не решает (ключа версии нет) — не печатаем и не берём
+      // номер, говорим почему. Запись процесса исследования (со статусом)
+      // прежним путём не печатается НИКОГДА (ревью фазы 3): при выключенном
+      // модуле она уходила бланком с номером, подписанным тем, кто нажал
+      // «Печать», хотя её никто не утверждал.
+      final route = analysisPrintRoute(r, labState);
+      if (route == AnalysisPrintRoute.unknown ||
+          route == AnalysisPrintRoute.labModuleOff) {
         messenger.showSnackBar(
           SnackBar(
-            content: const Text(kLabWorkflowUnknownPrintText),
+            content: Text(
+              route == AnalysisPrintRoute.unknown
+                  ? kLabWorkflowUnknownPrintText
+                  : kLabResultModuleOffPrintText,
+            ),
             backgroundColor: errorColor,
           ),
         );
+        return;
+      }
+      final labOn = route == AnalysisPrintRoute.lab;
+      // Клиника с «Лабораторным процессом» (или запись из неё, пока ворота
+      // неизвестны) — бланк лаборатории; он сам решает, номерной или
+      // предварительный, и пишет журнал доступа (P5).
+      if (labOn) {
+        var printer = labPrinter;
+        if (printer == null && mounted) printer = labBlankPrinter(context, ref);
+        if (printer == null) {
+          messenger.showSnackBar(
+            SnackBar(
+              content: const Text(kLabWorkflowUnknownPrintText),
+              backgroundColor: errorColor,
+            ),
+          );
+          return;
+        }
+        await printer.print(r);
         return;
       }
       // Результат без утверждённых норм (клиника с «Лабораторным
@@ -1119,13 +1260,34 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
           rows: rows,
         );
       }
+      // Журнал доступа к медданным (P5): выгрузка уходит из системы — по
+      // записи на каждого пациента журнала. Только у клиники с
+      // «Лабораторным процессом»: у «Цадмир» ни записи, ни чтения.
+      if (labOn) {
+        await ref
+            .read(accessLogRepositoryProvider)
+            .logExport(
+              patientIds: filtered.map((r) => r.patientId),
+              objectId: 'analyses_journal:$fromIso..$toIso',
+            );
+      }
     } catch (e) {
       if (mounted) _snack(friendlyError(e), error: true);
     }
   }
 
   /// Открывает диалог правки записи (дозаполнить результат / исправить данные).
+  ///
+  /// Запись со статусом (клиника с «Лабораторным процессом», фаза 3) —
+  /// бланком лаборатории: правка черновика/«готово» с переходом «Готово»,
+  /// исполнителем и шагом назначения одним пакетом (`openLabResultEdit`).
+  /// Прежний диалог статуса не знает и переход не сделал бы.
   Future<void> _openEdit(AnalysisRecord r) async {
+    if (r.statusTracked) {
+      final saved = await openLabResultEdit(context, ref, record: r);
+      if (saved && mounted) _invalidateAfterMutation();
+      return;
+    }
     final saved = await showDialog<bool>(
       context: context,
       builder: (_) => _EditAnalysisDialog(r),
@@ -1142,13 +1304,21 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
   /// опереться при назначении лечения. Он остаётся видимым и перечёркнутым, а
   /// из расчётов (FIB-4, динамика) выбывает.
   Future<void> _confirmVoid(AnalysisRecord r) async {
+    // Исправление утверждённого результата в фазе 3 — гашение с причиной и
+    // новая запись по тому же назначению (редакции — фаза 4). Сказать это
+    // до гашения: иначе заведующий искал бы «Изменить», которого у
+    // утверждённого нет.
+    final correction = r.statusTracked && r.orderId != null
+        ? ' Чтобы исправить результат, после гашения внесите его заново по '
+              'тому же назначению — номер исследования сохранится.'
+        : '';
     final reason = await askReason(
       context,
       title: 'Погасить запись?',
       message:
           'Анализ «${r.analysisType}» — ${r.fullName}. Запись останется в '
           'карте перечёркнутой, но перестанет учитываться в расчётах и '
-          'графиках. Причина попадёт в журнал.',
+          'графиках. Причина попадёт в журнал.$correction',
       confirmText: 'Погасить',
     );
     if (reason == null || !mounted) return;
@@ -1157,7 +1327,52 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
           .read(analysesRepositoryProvider)
           .voidRecord(r.id, reason: reason);
       _invalidateAfterMutation();
-      if (mounted) _snack('Запись погашена');
+      if (!mounted) return;
+      final user = ref.read(authControllerProvider).user;
+      final voided = r.copyWith(voided: true);
+      if (r.orderId != null && _canReenter(voided, user)) {
+        _snack(
+          'Запись погашена',
+          action: SnackBarAction(
+            label: 'Внести заново',
+            onPressed: () => _reenterForOrder(voided),
+          ),
+          duration: const Duration(seconds: 8),
+        );
+      } else {
+        _snack('Запись погашена');
+      }
+    } catch (e) {
+      if (mounted) _snack(friendlyError(e), error: true);
+    }
+  }
+
+  /// Внести заново по назначению погашенный результат [r] — только у
+  /// клиники с «Лабораторным процессом»: у «Цадмир» назначение закрывается
+  /// прежним путём экрана, и этой кнопки там нет.
+  bool _canReenter(AnalysisRecord r, AuthUser? user) =>
+      r.voided &&
+      r.orderId != null &&
+      ref.read(labWorkflowStateProvider) == LabWorkflowState.on &&
+      !ClinicScope.isForeign &&
+      user != null &&
+      user.can('analyses.write') &&
+      user.can('orders.read');
+
+  Future<void> _reenterForOrder(AnalysisRecord r) async {
+    try {
+      final order = await ref.read(ordersRepositoryProvider).byId(r.orderId!);
+      if (!mounted) return;
+      if (order == null) {
+        _snack(
+          'Назначение этой записи не найдено — внесите результат в форме '
+          '«Новая запись».',
+          error: true,
+        );
+        return;
+      }
+      final saved = await openLabResultEntry(context, ref, order: order);
+      if (saved && mounted) _invalidateAfterMutation();
     } catch (e) {
       if (mounted) _snack(friendlyError(e), error: true);
     }
@@ -1238,7 +1453,30 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
         const <AnalysisType>[];
     final allTypes =
         ref.watch(analysisTypesProvider).valueOrNull ?? const <AnalysisType>[];
-    final form = _formCard(activeTypes);
+    // В клинике с «Лабораторным процессом» формы нет вовсе (фаза 3):
+    // результат там рождается только по назначению со взятым материалом —
+    // номер исследования, пациент и вид из назначения (правила закрыли
+    // прежнее создание без назначения). Пустая форма с отказом на
+    // «Сохранить» была бы кнопкой без действия.
+    final labOnForForm =
+        ref.watch(labWorkflowStateProvider) == LabWorkflowState.on;
+    // Подсказка о вводе по назначению — тому, кого правила пустят
+    // (`analyses.write` ПО РОЛИ, домашняя клиника); остальным — «просмотр и
+    // печать». Только в лаборатории: у «Цадмир» форма — как до фазы 3,
+    // каждому, кто открыл экран (решают правила). Права клиента — из роли,
+    // а правила читают сохранённые staff.permissions: врач «Цадмир» с
+    // «Анализы: ввод результатов», выданным галочкой, иначе потерял бы
+    // форму, которую правила ему оставили (ревью фазы 3).
+    final user = ref.watch(authControllerProvider).user;
+    final writable =
+        user != null &&
+        !ClinicScope.isForeign &&
+        (!labOnForForm || user.can('analyses.write'));
+    final Widget form = !writable
+        ? const _ReadOnlyNotice(key: ValueKey('analyses_read_only'))
+        : labOnForForm
+        ? const _LabEntryHint(key: ValueKey('analyses_lab_entry_hint'))
+        : _formCard(activeTypes);
     final list = _listCard(records, allTypes);
 
     return Scaffold(
@@ -1941,6 +2179,40 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
                   ].join('  ·  '),
                   style: const TextStyle(fontSize: 12.5, color: AppColors.sub),
                 ),
+                // Статус результата и номер исследования (фаза 3) — у
+                // клиники с «Лабораторным процессом» и её записей. Запись
+                // без статуса там — «статус не вёлся», НЕ «утверждено».
+                if ((labOn || r.statusTracked) && !r.voided)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        StatusBadge(
+                          resultStatusLabel(r),
+                          kind: r.isApproved
+                              ? BadgeKind.success
+                              : r.statusTracked
+                              ? BadgeKind.info
+                              : BadgeKind.neutral,
+                        ),
+                        if (r.studyNo != null)
+                          Text(
+                            studyNoLabel(
+                              ref.watch(studyNoShortCodeProvider),
+                              year: r.studyYear,
+                              seq: r.studyNo,
+                            ),
+                            style: const TextStyle(
+                              fontSize: 12,
+                              color: AppColors.sub,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
                 const SizedBox(height: 6),
                 if (pending)
                   const StatusBadge(
@@ -2021,7 +2293,19 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
     // оставался пункт «Печать», и бланк уходил к пациенту как действующий.
     // Место под кнопку сохраняем, чтобы даты в журнале стояли ровно.
     if (r.voided) return const SizedBox(width: 40);
+    // Пункты — по правам, как у правил (result_status.dart): в лаборатории
+    // лаборант без ввода, врач и директор видят только «Печать»; у
+    // проверенного и утверждённого результата правки и привязки нет —
+    // только гашение с причиной. У записи «Цадмир» — как до фазы 3
+    // (actionsByRole): решают правила, которые знают и права, выданные
+    // галочкой сверх роли.
+    final user = ref.watch(authControllerProvider).user;
+    final labOn = ref.watch(labWorkflowStateProvider) == LabWorkflowState.on;
+    final writable = !ClinicScope.isForeign;
+    final editable = writable && canEdit(r, user, labWorkflow: labOn);
+    final voidable = writable && canVoid(r, user, labWorkflow: labOn);
     return PopupMenuButton<String>(
+      key: ValueKey('tile_menu_${r.id}'),
       tooltip: 'Действия',
       icon: const Icon(Icons.more_vert, size: 18, color: AppColors.sub),
       padding: EdgeInsets.zero,
@@ -2032,7 +2316,9 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
         if (v == 'void') _confirmVoid(r);
       },
       itemBuilder: (_) => [
-        if (!_isLinked(r))
+        if (!_isLinked(r) &&
+            writable &&
+            canLinkToCard(r, user, labWorkflow: labOn))
           const PopupMenuItem(
             value: 'link',
             child: ListTile(
@@ -2042,15 +2328,16 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
               title: Text('Привязать к карте'),
             ),
           ),
-        const PopupMenuItem(
-          value: 'edit',
-          child: ListTile(
-            dense: true,
-            contentPadding: EdgeInsets.zero,
-            leading: Icon(Icons.edit_outlined),
-            title: Text('Изменить'),
+        if (editable)
+          const PopupMenuItem(
+            value: 'edit',
+            child: ListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              leading: Icon(Icons.edit_outlined),
+              title: Text('Изменить'),
+            ),
           ),
-        ),
         const PopupMenuItem(
           value: 'print',
           child: ListTile(
@@ -2060,16 +2347,78 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
             title: Text('Печать'),
           ),
         ),
-        const PopupMenuItem(
-          value: 'void',
-          child: ListTile(
-            dense: true,
-            contentPadding: EdgeInsets.zero,
-            leading: Icon(Icons.block_outlined, color: AppColors.red),
-            title: Text('Погасить', style: TextStyle(color: AppColors.red)),
+        if (voidable)
+          const PopupMenuItem(
+            value: 'void',
+            child: ListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              leading: Icon(Icons.block_outlined, color: AppColors.red),
+              title: Text('Погасить', style: TextStyle(color: AppColors.red)),
+            ),
           ),
-        ),
       ],
+    );
+  }
+}
+
+/// Строка «Индексы фиброза» у не утверждённого результата лаборатории.
+const String kFibrosisHeldUnapprovedText =
+    'не считаются: результат не утверждён — индексы появятся после '
+    'утверждения';
+
+/// Вместо формы новой записи — у того, кому правила ввод не дадут.
+///
+/// «По вашей роли», а не «у вас нет права»: клиент знает права РОЛИ, а
+/// правила — сохранённые в профиле (галочки сверх роли). Утверждать за
+/// человека, что права у него нет, клиент не может (ревью фазы 3).
+const String kAnalysesReadOnlyText =
+    'Внесение и правка результатов — у сотрудников, чьей роли дано право '
+    '«Анализы: ввод результатов», в своей клинике. По вашей роли здесь — '
+    'просмотр и печать.';
+
+/// Клиника с «Лабораторным процессом»: где вносится результат.
+const String kAnalysesLabEntryText =
+    'Результат вносится по назначению: «Лаборатория» → «Взятие материала» '
+    '(номер исследования присваивается при взятии) → ввод результата → '
+    'проверка и утверждение. Здесь — журнал результатов: просмотр, печать, '
+    'правка черновиков и гашение с причиной.';
+
+class _LabEntryHint extends StatelessWidget {
+  const _LabEntryHint({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return AppCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            kAnalysesLabEntryText,
+            style: TextStyle(fontSize: 12.5, color: AppColors.ink),
+          ),
+          const SizedBox(height: 8),
+          OutlinedButton.icon(
+            icon: const Icon(Icons.vaccines_outlined, size: 18),
+            label: const Text('Открыть «Лабораторию»'),
+            onPressed: () => GoRouter.of(context).go('/lab'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ReadOnlyNotice extends StatelessWidget {
+  const _ReadOnlyNotice({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return const AppCard(
+      child: Text(
+        kAnalysesReadOnlyText,
+        style: TextStyle(fontSize: 12.5, color: AppColors.sub),
+      ),
     );
   }
 }

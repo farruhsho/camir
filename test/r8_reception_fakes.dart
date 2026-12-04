@@ -22,6 +22,7 @@ import 'package:cadmir/features/cabinets/data/cabinets_repository.dart';
 import 'package:cadmir/features/cabinets/domain/cabinet.dart';
 import 'package:cadmir/features/clinics/data/clinics_repository.dart';
 import 'package:cadmir/features/clinics/domain/clinic.dart';
+import 'package:cadmir/features/orders/domain/visit_lab_orders.dart';
 import 'package:cadmir/features/patients/domain/patient.dart';
 import 'package:cadmir/features/payments/application/cash_providers.dart';
 import 'package:cadmir/features/payments/data/payments_repository.dart';
@@ -90,8 +91,9 @@ const kClinicId = 'c1';
 final kToday = DateRange.iso(DateTime.now());
 
 /// Клиника теста. По умолчанию — как «Цадмир (основная)» в проде: все
-/// модули, КРОМЕ «Несколько услуг в посещении» ([kModLabReception]) — у неё
-/// он выключен, и Регистратура обязана остаться прежней.
+/// модули, КРОМЕ «Несколько услуг в посещении» ([kModLabReception]) и
+/// «Лабораторного процесса» ([kModLabWorkflow]) — у неё они выключены, и
+/// Регистратура обязана остаться прежней (без назначений в лабораторию).
 Clinic testClinic({
   String receptionPayment = kReceptionPayCashier,
   Set<String>? modules,
@@ -102,7 +104,11 @@ Clinic testClinic({
   name: 'Цадмир',
   type: 'hepatology',
   subtitle: 'Гепатология',
-  modules: modules ?? (kAllModules.toSet()..remove(kModLabReception)),
+  modules:
+      modules ??
+      (kAllModules.toSet()
+        ..remove(kModLabReception)
+        ..remove(kModLabWorkflow)),
   receptionPayment: receptionPayment,
   cashOverrideAllowed: cashOverrideAllowed,
   registerPricedWhenCashClosed: registerPricedWhenCashClosed,
@@ -169,6 +175,7 @@ class FakeVisits implements VisitRepository {
     String? note,
     String? overrideReason,
     List<VisitItem>? items,
+    List<LabOrderDraft>? labOrders,
   }) async {
     // Как настоящий репозиторий: у посещения со строками цену и сводку
     // считает create(), вызывающий их не передаёт.
@@ -188,6 +195,9 @@ class FakeVisits implements VisitRepository {
       'service_price': servicePrice,
       'override_reason': overrideReason,
       'items': items,
+      // Назначения в лабораторию (фаза 3): `null` — их не передали вовсе,
+      // как у клиники без «Лабораторного процесса».
+      'lab_orders': labOrders,
     });
     return last = Visit(
       id: 'v-new',

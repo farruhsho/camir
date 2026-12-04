@@ -156,7 +156,12 @@ void main() {
       findsOneWidget,
     );
     expect(find.text(kFourEyesLabel), findsOneWidget);
-    expect(find.textContaining('фаза 3'), findsOneWidget);
+    // Модуля «Лабораторный процесс» у клиники нет — сказано, что настройка
+    // на работу не влияет (фаза 3: действует только с ним).
+    expect(
+      find.textContaining('Действует только с модулем «Лабораторный процесс»'),
+      findsOneWidget,
+    );
     // Не задано — не пишется, пока не тронуто (решение 2 — только для
     // «Ибн Сина»: первое сохранение реквизитов «Цадмир» его не ставит).
     expect(

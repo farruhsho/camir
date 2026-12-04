@@ -4,8 +4,11 @@ import 'package:flutter/services.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
 import '../../../core/utils/formatters.dart';
+import '../../analysis_types/domain/analysis_type.dart';
 import '../../payments/domain/service_item.dart';
 import '../domain/referral_kind.dart';
+import '../domain/service_lab_link.dart';
+import 'analysis_types_picker.dart';
 import 'directions_logic.dart';
 
 /// Что ввели в диалоге направления.
@@ -26,6 +29,7 @@ class ServiceDraft {
     this.category,
     this.referral,
     this.kind,
+    this.analysisTypeIds,
   });
 
   final String name;
@@ -41,6 +45,11 @@ class ServiceDraft {
   /// Вид услуги ([kServiceKinds]); `null` — не выбран (поле не пишется и
   /// у существующей услуги не трогается).
   final String? kind;
+
+  /// Виды анализов услуги (фаза 3 «Ибн Сина»): `null` — связь НЕ трогается
+  /// (клиника без «Лабораторного процесса», справочник не загрузился,
+  /// связь не меняли); список — записать как есть, пустой — снять связь.
+  final List<String>? analysisTypeIds;
 }
 
 /// Диалог «Новое направление» / «Направление». Сохраняет через [onSave] и
@@ -239,12 +248,17 @@ String? validateServicePrice(String? v) {
 /// [presetReferral] — направление новой услуги (кнопка «Добавить услугу» в
 /// карточке направления). [requireDirection] — режим «Перенести в
 /// направление» для услуги без направления: пункта «Без направления» нет.
+///
+/// [labLink] — связь с видами анализов (только клиника с «Лабораторным
+/// процессом», фаза 3 «Ибн Сина»); `null` — поля нет вовсе, и связь услуги
+/// не трогается: у «Цадмир» диалог ровно прежний.
 Future<bool?> showServiceDialog(
   BuildContext context, {
   ServiceItem? existing,
   String? presetReferral,
   bool requireDirection = false,
   required List<ReferralKind> kinds,
+  ServiceLabLinkSource? labLink,
   required Future<void> Function(ServiceDraft draft) onSave,
 }) => showDialog<bool>(
   context: context,
@@ -253,9 +267,22 @@ Future<bool?> showServiceDialog(
     presetReferral: presetReferral,
     requireDirection: requireDirection,
     kinds: kinds,
+    labLink: labLink,
     onSave: onSave,
   ),
 );
+
+/// Справочник видов анализов для связи услуги: загруженный список ИЛИ
+/// причина, по которой его нет («не загрузился»). Без списка связь не
+/// меняется — и диалог говорит почему, а не прячет поле.
+class ServiceLabLinkSource {
+  const ServiceLabLinkSource.loaded(List<AnalysisType> this.types)
+    : problem = null;
+  const ServiceLabLinkSource.unavailable(String this.problem) : types = null;
+
+  final List<AnalysisType>? types;
+  final String? problem;
+}
 
 class _ServiceDialog extends StatefulWidget {
   const _ServiceDialog({
@@ -263,6 +290,7 @@ class _ServiceDialog extends StatefulWidget {
     required this.presetReferral,
     required this.requireDirection,
     required this.kinds,
+    required this.labLink,
     required this.onSave,
   });
 
@@ -270,6 +298,7 @@ class _ServiceDialog extends StatefulWidget {
   final String? presetReferral;
   final bool requireDirection;
   final List<ReferralKind> kinds;
+  final ServiceLabLinkSource? labLink;
   final Future<void> Function(ServiceDraft draft) onSave;
 
   @override
@@ -294,6 +323,32 @@ class _ServiceDialogState extends State<_ServiceDialog> {
   late String? _kind = widget.existing?.kind;
   bool _saving = false;
   String? _error;
+
+  /// Виды анализов услуги в диалоге и были ли они изменены.
+  late List<String> _types = [...?widget.existing?.analysisTypeIds];
+  bool _typesTouched = false;
+
+  /// Что уйдёт в [ServiceDraft.analysisTypeIds] (см. там же).
+  ///
+  /// Связь бывает только у услуги вида «Анализ»: услугу, переведённую в
+  /// другой вид, связь бы не отпускала — регистрация консультации создавала
+  /// бы назначения в лабораторию. Поэтому смена вида снимает связь (диалог
+  /// говорит об этом заранее).
+  ///
+  /// Снятие связи при смене вида справочника видов не требует: раньше при
+  /// непрочитанном справочнике связь оставалась, и «консультация» после
+  /// смены вида создавала назначения в лабораторию (интеграция фазы 3).
+  List<String>? _draftTypes() {
+    final link = widget.labLink;
+    if (link == null) return null;
+    final saved = widget.existing?.analysisTypeIds ?? const <String>[];
+    if (_kind != kServiceKindAnalysis) {
+      return saved.isEmpty ? null : const <String>[];
+    }
+    if (link.types == null) return null;
+    if (!_typesTouched) return null;
+    return List<String>.of(_types);
+  }
 
   static String _trimZeros(num v) {
     final s = v.toString();
@@ -338,6 +393,96 @@ class _ServiceDialogState extends State<_ServiceDialog> {
     );
   }
 
+  /// Связь с видами анализов (только клиника с «Лабораторным процессом»).
+  Widget _labLinkField(ServiceLabLinkSource link) {
+    const style = TextStyle(fontSize: 12, color: AppColors.sub);
+    final types = link.types;
+    final saved = widget.existing?.analysisTypeIds ?? const <String>[];
+    // Смена вида снимает связь и без справочника — см. [_draftTypes],
+    // поэтому пометка о виде — раньше пометки о справочнике.
+    if (_kind != kServiceKindAnalysis) {
+      return Text(
+        saved.isEmpty
+            ? 'Назначения в лабораторию создаёт только услуга вида «Анализ».'
+            : 'Связь с видами анализов (${saved.length}) будет снята: она '
+                  'бывает только у услуги вида «Анализ».',
+        key: const Key('service-lab-link-kind-note'),
+        style: saved.isEmpty
+            ? style
+            : const TextStyle(fontSize: 12, color: AppColors.amber),
+      );
+    }
+    if (types == null) {
+      return Text(
+        'Виды анализов: ${link.problem} Связь услуги с видами анализов '
+        'сейчас не меняется${saved.isEmpty ? '' : ' (связано видов: ${saved.length})'}.',
+        key: const Key('service-lab-link-unavailable'),
+        style: const TextStyle(fontSize: 12, color: AppColors.amber),
+      );
+    }
+    final byId = {for (final t in types) t.id: t};
+    return Column(
+      key: const Key('service-lab-link'),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const Text(
+          'Виды анализов (назначения в лабораторию)',
+          style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+        ),
+        const SizedBox(height: 4),
+        if (_types.isEmpty)
+          const Text(
+            'Не выбраны: $kServiceNoLabLinkNote.',
+            style: TextStyle(fontSize: 12, color: AppColors.amber),
+          )
+        else
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
+            children: [
+              for (final id in _types)
+                InputChip(
+                  label: Text(linkedTypeLabel(id, byId)),
+                  onDeleted: _saving
+                      ? null
+                      : () => setState(() {
+                          _types = [..._types]..remove(id);
+                          _typesTouched = true;
+                        }),
+                ),
+            ],
+          ),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: TextButton.icon(
+            key: const Key('service-lab-link-pick'),
+            onPressed: _saving
+                ? null
+                : () async {
+                    final picked = await pickServiceAnalysisTypes(
+                      context,
+                      all: types,
+                      selected: _types,
+                    );
+                    if (picked == null || !mounted) return;
+                    setState(() {
+                      _types = picked;
+                      _typesTouched = true;
+                    });
+                  },
+            icon: const Icon(Icons.science_outlined, size: 18),
+            label: const Text('Выбрать виды анализов'),
+          ),
+        ),
+        Text(
+          'По одному назначению на вид и на единицу количества — при '
+          'регистрации посещения.',
+          style: style,
+        ),
+      ],
+    );
+  }
+
   bool _known(String? key) => widget.kinds.any((k) => k.key == key);
 
   /// Перенос услуги, чей ключ в справочнике не найден, начинается с пустого
@@ -379,6 +524,7 @@ class _ServiceDialogState extends State<_ServiceDialog> {
           category: cat.isEmpty ? null : cat,
           referral: _referral,
           kind: _kind,
+          analysisTypeIds: _draftTypes(),
         ),
       );
       if (mounted) Navigator.pop(context, true);
@@ -486,6 +632,10 @@ class _ServiceDialogState extends State<_ServiceDialog> {
                 if (!widget.requireDirection) ...[
                   const SizedBox(height: 12),
                   _kindField(),
+                  if (widget.labLink != null) ...[
+                    const SizedBox(height: 12),
+                    _labLinkField(widget.labLink!),
+                  ],
                 ],
                 const SizedBox(height: 12),
                 TextFormField(

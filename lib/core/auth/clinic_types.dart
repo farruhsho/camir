@@ -318,7 +318,7 @@ const List<ModuleInfo> kModuleCatalog = <ModuleInfo>[
     hint:
         'Утверждённые нормы с источником и конструктор бланков; дальше — '
         'взятие материала и утверждение результатов. Работает только вместе '
-        'с «Лабораторией»',
+        'с «Лабораторией» и «Назначениями»',
     group: kGroupMedical,
   ),
   ModuleInfo(
@@ -466,6 +466,30 @@ ModuleInfo? moduleInfo(String key) {
 const Map<String, Set<String>> kClientOnlyRequires = <String, Set<String>>{
   kModLabWorkflow: <String>{kModAnalyses},
 };
+
+/// Модули, без которых модуль ВКЛЮЧЁН и в правилах действует, но работа
+/// его не идёт, — только для пометки владельцу в «Клиниках».
+///
+/// ЗАЧЕМ ОТДЕЛЬНО от [kClientOnlyRequires]. «Лабораторный процесс» без
+/// «Назначений» (фаза 3): правила закрывают в такой клинике прежнее создание
+/// результата без статуса, а результат процесса принимают только по
+/// назначению со взятым материалом — номер исследования шагает под
+/// `moduleOn('orders')`. Не вносился бы ни один результат, а редактор модулей
+/// показывал модуль работающим. Снимать модуль в [effectiveModules] здесь
+/// хуже: правила по-прежнему видят его в списке, и клиент ушёл бы на
+/// прежние пути, которые они в такой клинике закрыли, — «Недостаточно прав»
+/// вместо слов «Назначения выключены» на экране «Лаборатория».
+const Map<String, Set<String>> kClientOnlyWorksWith = <String, Set<String>>{
+  kModLabWorkflow: <String>{kModOrders},
+};
+
+/// Каких модулей из [kClientOnlyWorksWith] не хватает модулю [key] при
+/// работающих [working] (пусто — хватает всех).
+List<String> moduleWorksWithMissing(String key, Set<String> working) =>
+    <String>[
+      for (final k in kClientOnlyWorksWith[key] ?? const <String>{})
+        if (!working.contains(k)) k,
+    ];
 
 /// ВСЕ обязательные зависимости модуля [m] для интерфейса: `requires` плюс
 /// [kClientOnlyRequires]. Один источник для [effectiveModules] и редактора

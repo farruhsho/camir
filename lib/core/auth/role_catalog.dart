@@ -129,9 +129,13 @@ const String roleStorekeeper = 'Кладовщик';
 /// из версии, которую утвердил держатель `lab.refs.approve`, — с источником и
 /// своим именем в версии.
 ///
-/// Проверка и утверждение РЕЗУЛЬТАТОВ (`analyses.verify`,
-/// `analyses.approve`) появятся в фазе 3 вместе с правилами — заводить коды
-/// без правил значило бы держать мёртвые права.
+/// С фазы 3 — ещё и ПРОВЕРКА и УТВЕРЖДЕНИЕ РЕЗУЛЬТАТОВ (`analyses.verify`,
+/// `analyses.approve`, PLAN §2.5): требование владельца «утверждение
+/// результата ответственным сотрудником». Оба права — только явным кодом
+/// ([kExplicitOnlyPermissions]): супер-админ клиники — администратор, не
+/// врач — подписью «Утвердил» на бланке пациента флагом не становится.
+/// Лаборант их не получает: кто вносит, тот не утверждает (при «четырёх
+/// глазах» правила к тому же требуют `approved_by != performed_by`).
 ///
 /// Роль новая: существующие роли «Цадмир» она не меняет.
 const String roleLabHead = 'Заведующий лабораторией';
@@ -147,10 +151,28 @@ const String roleLabHead = 'Заведующий лабораторией';
 /// (PLAN §2.5, §2.7). Супер-админ может выдать право себе — но это смена
 /// прав, и его имя будет стоять в версии.
 ///
+/// С фазы 3 — то же для результатов: проверка (`analyses.verify`) и
+/// утверждение (`analyses.approve`). Имя утвердившего печатается на бланке
+/// пациента в строке «Утвердил»; через `can` его поставил бы любой
+/// супер-админ, в правилах — `hasExplicitPerm`.
+///
 /// Сторож — test/lab_refs_permission_guard_test.dart: падает, если код из
 /// этого списка проверяют через `.can(…)` или пункт меню с ним открывается
 /// по `can`.
-const Set<String> kExplicitOnlyPermissions = <String>{'lab.refs.approve'};
+const Set<String> kExplicitOnlyPermissions = <String>{
+  'lab.refs.approve',
+  kAnalysesVerifyPermission,
+  kAnalysesApprovePermission,
+};
+
+/// Проверка результата анализа (`done → verified`, фаза 3, контракт P3).
+/// Только явным кодом ([kExplicitOnlyPermissions]).
+const String kAnalysesVerifyPermission = 'analyses.verify';
+
+/// Утверждение результата анализа (`verified → approved`; вместе с
+/// [kAnalysesVerifyPermission] — «Проверить и утвердить» из `done`).
+/// Только явным кодом ([kExplicitOnlyPermissions]).
+const String kAnalysesApprovePermission = 'analyses.approve';
 
 /// Есть ли у [user] право [code], выданное ЯВНО — в списке прав сотрудника.
 ///
@@ -382,11 +404,14 @@ const Map<String, List<String>> kRolePermissions = <String, List<String>>{
     'attachments.write',
   ],
   // Заведующий лабораторией (фаза 2 «Ибн Сина»): работа лаборанта плюс
-  // справочник бланков и утверждение норм. Набор — ровно контракт фазы 2
-  // (L4); `analyses.verify`/`analyses.approve` добавит фаза 3 вместе с
-  // правилами. Пара `analyses.write` × `catalog.manage` здесь осознанная:
-  // заведующий ведёт бланки своей лаборатории, а норма всё равно действует
-  // только после версии с источником и его именем (`lab.refs.approve`).
+  // справочник бланков и утверждение норм (контракт L4 фазы 2), с фазы 3 —
+  // проверка и утверждение результатов (контракт P3). Пара `analyses.write`
+  // × `catalog.manage` здесь осознанная: заведующий ведёт бланки своей
+  // лаборатории, а норма всё равно действует только после версии с
+  // источником и его именем (`lab.refs.approve`). Пара `analyses.write` ×
+  // `analyses.approve` — тоже: заведующий и вносит, и утверждает, но при
+  // «четырёх глазах» (у лаборатории по умолчанию включены) СВОЙ результат
+  // не утвердит — это проверяют правила (`approved_by != performed_by`).
   roleLabHead: <String>[
     'analyses.read',
     'analyses.write',
@@ -394,8 +419,21 @@ const Map<String, List<String>> kRolePermissions = <String, List<String>>{
     'visits.read',
     'catalog.manage',
     'lab.refs.approve',
+    // Литералами, не константами: список разбирают по строкам в кавычках
+    // test/rules/rules.test.js (фикстуры ролей) и tool/migrate_finance_prod.js
+    // — константу они не увидели бы, и тесты правил проверяли бы заведующего
+    // без права утверждения.
+    'analyses.verify',
+    'analyses.approve',
     'inventory.read',
     'inventory.write_off',
+    // Назначения (фаза 3, PLAN 2.7 п. 9 «анализы, назначения»): без них
+    // заведующий не видел вкладку «Взятие материала», не брал материал
+    // (счётчик исследований — orders.write) и не мог «Внести заново» по
+    // назначению после гашения утверждённого результата — то есть
+    // исправлять ошибки лаборатории мог только лаборант.
+    'orders.read',
+    'orders.write',
   ],
   // Врач: ведёт пациента, делает эластометрию, читает лабораторию.
   // Правку референсных справочников намеренно НЕ даём: изменение порогов
@@ -473,9 +511,11 @@ const List<String> kAssignablePermissions = <String>[
   'services.manage',
   'audit.read',
   'catalog.manage',
-  // Утверждение норм — только явным правом (kExplicitOnlyPermissions):
-  // супер-админ его флагом не получает.
+  // Утверждение норм, проверка и утверждение результатов — только явным
+  // правом (kExplicitOnlyPermissions): супер-админ их флагом не получает.
   'lab.refs.approve',
+  'analyses.verify',
+  'analyses.approve',
   'attachments.read',
   'attachments.write',
   // Финансы и аналитика (kFinancePermissions).

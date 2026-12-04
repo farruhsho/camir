@@ -672,6 +672,171 @@ void main() {
     );
   });
 
+  test('фаза 3: прежние пути закрыты в клинике с «Лабораторным процессом»', () {
+    final problems = labOldPathProblems(rules);
+    expect(problems, isEmpty, reason: problems.join('\n'));
+  });
+
+  test('сторож прежних путей и ветки фазы 3 видят то, что охраняют', () {
+    // Целые правила — чистые: всё, что ниже краснеет, краснеет от порчи.
+    expect(labOldPathProblems(rules), isEmpty);
+    expect(labWorkflowGateProblems(rules), isEmpty);
+    String spoil(String from, String to) {
+      expect(rules, contains(from), reason: 'Фрагмент для порчи не найден.');
+      return rules.replaceFirst(from, to);
+    }
+
+    const closer = '        && !labWorkflowListed(myClinic())\n';
+    // Прежняя ветка, где закрытие стоит ПЕРВЫМ условием (дешёвый отказ в
+    // лаборатории до hasPerm/moduleOn — предел в 1000 выражений).
+    String firstCloser(String op, String next) =>
+        '      allow $op: if !labWorkflowListed(myClinic())\n'
+        '        && $next';
+    String withoutFirst(String op, String next) => '      allow $op: if $next';
+    // 1) Результат прежней формы снова создаётся в лаборатории — мимо
+    //    проверки и утверждения.
+    const analysesOld =
+        '      allow create: if !request.resource.data.keys().hasAny(labResultKeys())\n'
+        '$closer'
+        "        && hasPerm('analyses.write')";
+    expect(
+      labOldPathProblems(
+        spoil(analysesOld, analysesOld.replaceFirst(closer, '')),
+      ),
+      anyElement(contains('analyses')),
+    );
+    // 2) Правка прежней формы дотягивается до записи со статусом процесса.
+    expect(
+      labOldPathProblems(
+        spoil(
+          "      allow update: if !('status' in resource.data)\n"
+              "        && hasPerm('analyses.write')",
+          "      allow update: if hasPerm('analyses.write')",
+        ),
+      ),
+      anyElement(contains('analyses')),
+    );
+    // 3) «Материал взят» прежним маршрутом — без номера исследования.
+    const ordersNext =
+        "hasPerm('orders.write') && moduleOn('orders')\n"
+        '        && sameClinic()';
+    expect(
+      labOldPathProblems(
+        spoil(
+          firstCloser('update', ordersNext),
+          withoutFirst('update', ordersNext),
+        ),
+      ),
+      anyElement(contains('orders')),
+    );
+    // 4) Назначение прежней веткой — к уже оплаченному приёму.
+    const ordersCreateNext =
+        "hasPerm('orders.write') && moduleOn('orders')\n"
+        "        && request.resource.data.status == 'ordered'";
+    expect(
+      labOldPathProblems(
+        spoil(
+          firstCloser('create', ordersCreateNext),
+          withoutFirst('create', ordersCreateNext),
+        ),
+      ),
+      anyElement(contains('orders')),
+    );
+    // 5) Бланк с любым номером мимо реестра.
+    const issuesNext =
+        "(hasPermOpen('analyses.read')\n"
+        "            || hasPermOpen('fibroscan.read')\n"
+        "            || hasPermOpen('encounters.read'))\n"
+        '        && createSameClinic()';
+    // Прежняя ветка реестра начинается с запрета вида и id выдачи
+    // лаборатории (ревью фазы 3) — закрытие модулем идёт третьим условием.
+    const issuesHead =
+        "      allow create: if !(request.resource.data.get('kind', '') in "
+        "['issue', 'reprint'])\n"
+        "        && !id.matches('.*__docs-[0-9]{4}__.*')\n";
+    const issuesOld = '$issuesHead$closer        && $issuesNext';
+    expect(
+      labOldPathProblems(spoil(issuesOld, '$issuesHead        && $issuesNext')),
+      anyElement(contains('document_issues')),
+    );
+    // 6) Регистратура снова крутит номера бланков и исследований.
+    expect(
+      labOldPathProblems(
+        spoil(
+          "      allow create: if !doc.matches('.*__(docs|lab)-[0-9]{4}')\n"
+              "        && doc.split('__')[0] == myClinic()",
+          "      allow create: if doc.split('__')[0] == myClinic()",
+        ),
+      ),
+      anyElement(contains('counters')),
+    );
+    // 7) Шаг счётчика бланков прежней веткой в лаборатории (номер без выдачи).
+    const docsCounterOld =
+        "        && doc.split('__')[1].matches('docs-[0-9]{4}')\n"
+        '$closer'
+        "        && (hasPermOpen('analyses.read')";
+    expect(
+      labOldPathProblems(
+        spoil(docsCounterOld, docsCounterOld.replaceFirst(closer, '')),
+      ),
+      anyElement(contains('counters')),
+    );
+    // 8) Функция закрытия вызвана положительно — открыла бы прежний путь
+    //    только в лаборатории.
+    expect(
+      labWorkflowGateProblems(
+        spoil(
+          issuesOld,
+          '      allow create: if labWorkflowListed(myClinic())\n'
+          '        && $issuesNext',
+        ),
+      ),
+      isNotEmpty,
+    );
+    // 9) Закрытие спрятано в функцию — сторож не видит, где оно стоит.
+    expect(
+      labWorkflowGateProblems(
+        spoil(
+          issuesOld,
+          '      allow create: if oldPathOk()\n        && $issuesNext',
+        ).replaceFirst(
+          '    function issueKeys() {',
+          '    function oldPathOk() {\n'
+              '      return !labWorkflowListed(myClinic());\n'
+              '    }\n'
+              '    function issueKeys() {',
+        ),
+      ),
+      isNotEmpty,
+    );
+    // 10) Счётчик исследований без «Назначений» рядом с lab_workflow.
+    const labCounter =
+        "        && (hasPerm('orders.write') || hasPerm('analyses.write'))\n"
+        "        && moduleOn('orders')\n"
+        "        && clinicHasModule(myClinic(), 'lab_workflow')\n"
+        '        && counterStart()\n'
+        '        && labCounterOrderOk(doc);';
+    expect(
+      labWorkflowGateProblems(
+        spoil(
+          labCounter,
+          labCounter.replaceFirst("        && moduleOn('orders')\n", ''),
+        ),
+      ),
+      isNotEmpty,
+    );
+    // 11) Функция закрытия проверяет не тот ключ.
+    expect(
+      labWorkflowGateProblems(
+        spoil(
+          ".modules.hasAny(['lab_workflow']);",
+          ".modules.hasAny(['lab_reception']);",
+        ),
+      ),
+      isNotEmpty,
+    );
+  });
+
   test('списки лаборатории в правилах — ровно списки клиента', () {
     // Ключи шапки бланка и виды источника нормы правила перечисляют
     // литералом, а клиент — константой. Ключ, добавленный только в Dart,
@@ -756,6 +921,82 @@ String _lf(String s) => s.replaceAll('\r\n', '\n');
 /// тогда, когда модуль из каталога пропал, — и сказать об этом словами.
 const String _kLabWorkflow = 'lab_workflow';
 
+/// Условие, которым прежняя ветка закрыта в клинике с «Лабораторным
+/// процессом» (фаза 3 «Ибн Сина», `function labWorkflowListed` в правилах).
+const String _kLabClosesOld = '!labWorkflowListed(myClinic())';
+
+/// Нарушения «прежний путь закрыт в лаборатории» (пусто — всё в порядке).
+///
+/// ЗАЧЕМ. Фаза 3 добавила лаборатории новые ветки (номер исследования при
+/// взятии, статусы результата, выдача бланка тем же пакетом, что шаг
+/// счётчика) — но несколько операторов allow это ИЛИ: прежняя ветка, не
+/// закрытая в лаборатории, пропускала бы ровно то, что новая запрещает.
+/// «Материал взят» без номера, «утверждённый» результат без утверждения,
+/// бланк с любым номером мимо реестра — и ни один тест эмулятора не
+/// покраснел бы, если его не написали. Этот класс дефекта — «забыли
+/// дописать условие в прежний оператор»: сторож ищет его сам.
+///
+/// Для каждой пары (коллекция, операция) из списка: есть ветка с
+/// `clinicHasModule(myClinic(), 'lab_workflow')`, а КАЖДЫЙ прочий оператор
+/// этой операции несёт одно из «закрывающих» условий на верхнем уровне.
+List<String> labOldPathProblems(String rulesText) {
+  final text = _stripComments(_lf(rulesText));
+  final blocks = _matchBlocks(text);
+  const gate = "clinicHasModule(myClinic(), '$_kLabWorkflow')";
+  // Счётчики карт и талонов (прежняя ветка регистратуры) не принимают
+  // номера бланков и исследований вовсе.
+  const notDocsOrLab = "!doc.matches('.*__(docs|lab)-[0-9]{4}')";
+  final cases = <(String, String, List<String>)>[
+    ('analyses', 'create', [_kLabClosesOld]),
+    // Правка и гашение результата прежней формы: запись со статусом
+    // процесса — не их; утверждённую гасит только ветка лаборатории.
+    (
+      'analyses',
+      'update',
+      [
+        "!('status' in resource.data)",
+        "resource.data.get('status', '') != 'approved'",
+      ],
+    ),
+    ('orders', 'create', [_kLabClosesOld]),
+    ('orders', 'update', [_kLabClosesOld]),
+    ('document_issues', 'create', [_kLabClosesOld]),
+    ('counters', 'create', [_kLabClosesOld, notDocsOrLab]),
+    ('counters', 'update', [_kLabClosesOld, notDocsOrLab]),
+  ];
+  final problems = <String>[];
+  for (final (coll, op, closers) in cases) {
+    final body = blocks[coll];
+    if (body == null) {
+      problems.add('$coll: match-блок не найден');
+      continue;
+    }
+    var gated = 0;
+    for (final a in _allows(body)) {
+      if (a.condition.trim() == 'false') continue;
+      if (!a.ops.contains(op) && !a.ops.contains('write')) continue;
+      final top = _topLevelConjuncts(
+        a.condition,
+      ).map((c) => c.replaceAll(RegExp(r'\s+'), ' ')).toList();
+      if (top.contains(gate)) {
+        gated++;
+        continue;
+      }
+      if (!top.any(closers.contains)) {
+        problems.add(
+          '$coll: allow ${a.ops.join(', ')} — прежняя ветка без «'
+          '${closers.join('» или «')}» на верхнем уровне: в клинике с '
+          '«Лабораторным процессом» она обходила бы его правила',
+        );
+      }
+    }
+    if (gated == 0) {
+      problems.add('$coll: нет ветки лаборатории для «$op» — сторож устарел?');
+    }
+  }
+  return problems;
+}
+
 /// Модули, которые правила ПРОВЕРЯЮТ: `moduleOn('…')` и
 /// `clinicHasModule(myClinic(), '…')`.
 Set<String> checkedModules(String rulesText) {
@@ -792,10 +1033,37 @@ List<String> labWorkflowGateProblems(String rulesText) {
   final gate = RegExp(
     r"clinicHasModule\(myClinic\(\),\s*'" + _kLabWorkflow + r"'\)",
   );
+  // Единственное упоминание ключа ВНЕ allow — функция закрытия прежних
+  // путей (фаза 3): «модуль ЯВНО в списке клиники». Её разрешено звать
+  // только отрицанием на верхнем уровне allow (ниже) — она закрывает, а не
+  // открывает, поэтому «Анализы» рядом ей не нужны.
+  final helper = RegExp(
+    r'function labWorkflowListed\(c\)\s*\{(.*?)\n    \}',
+    dotAll: true,
+  ).allMatches(text).toList();
+  var helperMentions = 0;
+  if (helper.length > 1) {
+    problems.add('function labWorkflowListed определена ${helper.length} раз');
+  } else if (helper.length == 1) {
+    final body = helper.single.group(1)!;
+    helperMentions = RegExp('[\'"]$_kLabWorkflow[\'"]').allMatches(body).length;
+    if (helperMentions != 1 ||
+        !body
+            .replaceAll(RegExp(r'\s+'), '')
+            .contains(".modules.hasAny(['$_kLabWorkflow'])")) {
+      problems.add(
+        'labWorkflowListed(c) обязана проверять ровно «список modules '
+        "клиники содержит '$_kLabWorkflow'» — иначе прежние пути "
+        'закрываются не там (или не закрываются)',
+      );
+    }
+  }
   // Упоминания — в кавычках ЛЮБОГО вида: moduleOn("lab_workflow") в
   // другом allow (двойные кавычки, владелец платформы освобождён, без
   // «Анализов») первая версия сторожа не считала и оставалась зелёной.
-  final mentioned = RegExp('[\'"]$_kLabWorkflow[\'"]').allMatches(text).length;
+  final mentioned =
+      RegExp('[\'"]$_kLabWorkflow[\'"]').allMatches(text).length -
+      helperMentions;
   final gated = gate.allMatches(text).length;
   if (gated == 0) {
     problems.add('lab_workflow правила не проверяют нигде');
@@ -809,19 +1077,47 @@ List<String> labWorkflowGateProblems(String rulesText) {
   }
   final blocks = _matchBlocks(text);
   var inAllows = 0;
+  var closersInAllows = 0;
   for (final MapEntry(key: name, value: body) in blocks.entries) {
     for (final a in _allows(body)) {
+      final top = _topLevelConjuncts(
+        a.condition,
+      ).map((c) => c.replaceAll(RegExp(r'\s+'), ' ')).toList();
+      final closes = top.where((c) => c == _kLabClosesOld).length;
+      closersInAllows += closes;
       final n = gate.allMatches(a.condition).length;
       if (n == 0) continue;
       inAllows += n;
-      if (!_topLevelConjuncts(a.condition).contains("moduleOn('analyses')")) {
+      if (closes > 0) {
+        problems.add(
+          '$name: allow ${a.ops.join(', ')} одновременно открыт '
+          'lab_workflow и закрыт для него — ветка не работает нигде',
+        );
+      }
+      // «Назначения» (фаза 3) требуют «Анализов» сами (moduleDepsOk), так
+      // что проверка рядом с moduleOn('orders') тоже держит зависимость.
+      if (!top.contains("moduleOn('analyses')") &&
+          !top.contains("moduleOn('orders')")) {
         problems.add(
           '$name: allow ${a.ops.join(', ')} проверяет lab_workflow без '
-          "«&& moduleOn('analyses')» на верхнем уровне — модуль без "
-          '«Анализов» (вариант 2 PLAN 2.1)',
+          "«&& moduleOn('analyses')» (или moduleOn('orders')) на верхнем "
+          'уровне — модуль без «Анализов» (вариант 2 PLAN 2.1)',
         );
       }
     }
+  }
+  // Каждый вызов labWorkflowListed, кроме определения, — ровно
+  // «!labWorkflowListed(myClinic())» на верхнем уровне allow. Положительный
+  // вызов открыл бы ветку в лаборатории без «Анализов» и без проверки у
+  // клиники сотрудника; вызов в функции или во «ИЛИ» сторож не видит.
+  final calls =
+      RegExp(r'labWorkflowListed\(').allMatches(text).length - helper.length;
+  if (calls != closersInAllows) {
+    problems.add(
+      'labWorkflowListed вызывается $calls раз, а как «&& '
+      '$_kLabClosesOld» на верхнем уровне allow — $closersInAllows: '
+      'функция только закрывает прежние пути',
+    );
   }
   if (inAllows != gated) {
     problems.add(
@@ -1413,6 +1709,10 @@ const Set<String> _core = <String>{
   'counters',
   'specialists',
   'document_issues',
+  // Журнал доступа к медданным (фаза 3 «Ибн Сина»): пишется у клиник с
+  // «Лабораторным процессом» и не должен пропадать от выключения другого
+  // модуля — как client_errors.
+  'access_log',
   'client_errors',
   'staff',
   'clinics',

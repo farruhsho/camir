@@ -8,6 +8,7 @@ import '../../../core/pdf/pdf_header.dart';
 import '../../analysis_types/domain/analysis_type.dart';
 import '../domain/analysis_record.dart';
 import '../domain/analysis_result_view.dart';
+import '../domain/result_status.dart';
 
 /// Печать / экспорт ЖУРНАЛА анализов за период (в дополнение к бланку одного
 /// результата из [analysis_pdf.dart]).
@@ -179,7 +180,15 @@ String journalResultCell(
   } else {
     text = 'ожидается';
   }
-  return unapproved && r.hasResult ? '$text — $kNormsNotApprovedText' : text;
+  final withNorms = unapproved && r.hasResult
+      ? '$text — $kNormsNotApprovedText'
+      : text;
+  // Статус результата (фаза 3): журнал уходит из системы, и черновик или
+  // непроверенный результат в нём не должен выглядеть выданным. Только у
+  // записей со статусом — строки «Цадмир» и записей до модуля прежние.
+  return r.statusTracked && !r.isApproved
+      ? '$withNorms — НЕ УТВЕРЖДЁН (${resultStatusLabel(r)})'
+      : withNorms;
 }
 
 /// Шапка журнала: клиника, заголовок, период и итоговое количество.

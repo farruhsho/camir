@@ -10,13 +10,17 @@ import '../../../core/utils/formatters.dart';
 import '../../../core/widgets/async_value_widget.dart';
 import '../../../core/widgets/confirm_dialog.dart';
 import '../../../core/widgets/koz_widgets.dart';
+import '../../analysis_types/data/analysis_types_repository.dart';
+import '../../analysis_types/domain/analysis_type.dart';
 import '../../auth/application/auth_controller.dart';
+import '../../lab_refs/domain/lab_workflow_gate.dart';
 import '../../payments/data/services_repository.dart';
 import '../../payments/domain/service_item.dart';
 import '../../service_costing/presentation/service_materials_sheet.dart';
 import '../data/referral_kinds_repository.dart';
 import '../domain/lab_price_list.dart';
 import '../domain/referral_kind.dart';
+import '../domain/service_lab_link.dart';
 import 'direction_dialogs.dart';
 import 'directions_logic.dart';
 import 'lab_price_seed_dialog.dart';
@@ -130,6 +134,16 @@ class _DirectionsScreenState extends ConsumerState<DirectionsScreen> {
         if (k.targetModule != null)
           k.targetModule!: ref.watch(moduleOnProvider(k.targetModule!)),
     };
+    // Связь услуг с видами анализов — только у клиники с «Лабораторным
+    // процессом» (фаза 3, P1). У «Цадмир» справочник анализов здесь не
+    // читается вовсе, и строки услуг прежние.
+    final labOn = ref.watch(labWorkflowOnProvider);
+    final labTypes = labOn ? ref.watch(analysisTypesProvider) : null;
+    final typesById = labTypes?.valueOrNull == null
+        ? null
+        : <String, AnalysisType>{
+            for (final t in labTypes!.valueOrNull!) t.id: t,
+          };
 
     return Scaffold(
       backgroundColor: AppColors.bg,
@@ -186,6 +200,8 @@ class _DirectionsScreenState extends ConsumerState<DirectionsScreen> {
             targetsOn,
             readOnly: readOnly,
             paymentsModuleOn: paymentsOn,
+            labTypes: labTypes,
+            typesById: typesById,
           ),
         ),
       ),
@@ -200,6 +216,8 @@ class _DirectionsScreenState extends ConsumerState<DirectionsScreen> {
     Map<String, bool> targetsOn, {
     bool readOnly = false,
     bool paymentsModuleOn = true,
+    AsyncValue<List<AnalysisType>>? labTypes,
+    Map<String, AnalysisType>? typesById,
   }) {
     final list = services.valueOrNull;
     final layout = layoutDirections(load.kinds, list ?? const <ServiceItem>[]);
@@ -245,6 +263,19 @@ class _DirectionsScreenState extends ConsumerState<DirectionsScreen> {
                         'Услуги и цены не заводятся и не правятся: правила '
                         'доступа разрешают прайс только вместе с кассой. '
                         'Направления настраиваются как обычно.',
+                  ),
+                if (labTypes != null && labTypes.hasError && typesById == null)
+                  _Banner(
+                    kind: BadgeKind.warning,
+                    title: 'Справочник анализов не загрузился',
+                    text:
+                        '${friendlyError(labTypes.error)} Связь услуг с '
+                        'видами анализов сейчас не видна и не меняется — это '
+                        'не значит, что связей нет.',
+                    action: TextButton(
+                      onPressed: () => ref.invalidate(analysisTypesProvider),
+                      child: const Text('Повторить'),
+                    ),
                   ),
                 if (services.hasError && list == null)
                   _Banner(
@@ -294,9 +325,15 @@ class _DirectionsScreenState extends ConsumerState<DirectionsScreen> {
                           ),
                     onEdit: () => _editDirection(load, layout.sections[i].kind),
                     onToggle: () => _toggleDirection(layout.sections[i].kind),
-                    onAddService: () =>
-                        _editService(load, null, layout.sections[i].kind.key),
-                    onEditService: (s) => _editService(load, s, null),
+                    labLinks: typesById,
+                    onAddService: () => _editService(
+                      load,
+                      null,
+                      layout.sections[i].kind.key,
+                      labTypes: labTypes,
+                    ),
+                    onEditService: (s) =>
+                        _editService(load, s, null, labTypes: labTypes),
                     onToggleService: _toggleService,
                     onCosting: (s) => showServiceMaterialsSheet(context, s),
                   ),
@@ -307,8 +344,10 @@ class _DirectionsScreenState extends ConsumerState<DirectionsScreen> {
                     busy: _busy,
                     paymentsOn: paymentsOn,
                     costingOn: costingOn,
+                    labLinks: typesById,
                     onMove: (s) => _editService(load, s, null, move: true),
-                    onEditService: (s) => _editService(load, s, null),
+                    onEditService: (s) =>
+                        _editService(load, s, null, labTypes: labTypes),
                     onToggleService: _toggleService,
                     onCosting: (s) => showServiceMaterialsSheet(context, s),
                   ),
@@ -466,6 +505,7 @@ class _DirectionsScreenState extends ConsumerState<DirectionsScreen> {
     ServiceItem? existing,
     String? preset, {
     bool move = false,
+    AsyncValue<List<AnalysisType>>? labTypes,
   }) async {
     final kindsRepo = ref.read(referralKindsRepositoryProvider);
     final repo = ref.read(servicesRepositoryProvider);
@@ -475,8 +515,11 @@ class _DirectionsScreenState extends ConsumerState<DirectionsScreen> {
       presetReferral: preset,
       requireDirection: move,
       kinds: load.kinds,
+      labLink: serviceLabLinkSource(labTypes),
       onSave: (d) => _guarded(() async {
         await _seedIfFallback(kindsRepo);
+        // Связь с видами анализов передаётся, только если диалог её менял
+        // (`null` — не трогать): у «Цадмир» вызовы ровно прежние.
         if (existing == null) {
           await repo.add(
             name: d.name,
@@ -484,6 +527,7 @@ class _DirectionsScreenState extends ConsumerState<DirectionsScreen> {
             category: d.category,
             referral: d.referral,
             kind: d.kind,
+            analysisTypeIds: d.analysisTypeIds,
           );
         } else {
           await repo.update(
@@ -493,6 +537,7 @@ class _DirectionsScreenState extends ConsumerState<DirectionsScreen> {
             category: d.category,
             referral: d.referral,
             kind: d.kind,
+            analysisTypeIds: d.analysisTypeIds,
           );
         }
       }),
@@ -756,9 +801,14 @@ class _DirectionCard extends StatelessWidget {
     required this.onEditService,
     required this.onToggleService,
     required this.onCosting,
+    this.labLinks,
   });
 
   final DirectionSection section;
+
+  /// Справочник видов анализов по id — у клиники с «Лабораторным
+  /// процессом»; `null` — строки услуг без связи с анализами (как раньше).
+  final Map<String, AnalysisType>? labLinks;
 
   /// Подпись вместо списка услуг, когда прайс неизвестен; `null` — загружен.
   final String? servicesState;
@@ -905,6 +955,7 @@ class _DirectionCard extends StatelessWidget {
                   busy: busy,
                   paymentsOn: paymentsOn,
                   costingOn: costingOn,
+                  labLinks: labLinks,
                   onEdit: () => onEditService(s),
                   onToggle: () => onToggleService(s),
                   onCosting: () => onCosting(s),
@@ -941,9 +992,11 @@ class _UnassignedCard extends StatelessWidget {
     required this.onEditService,
     required this.onToggleService,
     required this.onCosting,
+    this.labLinks,
   });
 
   final List<ServiceItem> services;
+  final Map<String, AnalysisType>? labLinks;
   final List<ReferralKind> kinds;
   final bool busy;
   final bool paymentsOn;
@@ -985,6 +1038,7 @@ class _UnassignedCard extends StatelessWidget {
                 busy: busy,
                 paymentsOn: paymentsOn,
                 costingOn: costingOn,
+                labLinks: labLinks,
                 // Ключ, которого нет в справочнике, — сказать, какой был и
                 // что Регистратура такую услугу не покажет вовсе.
                 note: s.referral == null
@@ -1014,9 +1068,13 @@ class _ServiceRow extends StatelessWidget {
     required this.onCosting,
     this.onMove,
     this.note,
+    this.labLinks,
   });
 
   final ServiceItem service;
+
+  /// См. [_DirectionCard.labLinks].
+  final Map<String, AnalysisType>? labLinks;
   final bool busy;
   final bool paymentsOn;
   final bool costingOn;
@@ -1030,6 +1088,8 @@ class _ServiceRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final s = service;
     final sub = <String>[?s.category, if (!s.active) 'скрыта', ?note];
+    final links = labLinks;
+    final labLine = links == null ? null : serviceLabLinkLine(s, links);
     final canEdit = paymentsOn && !busy;
     final menu = <PopupMenuEntry<String>>[
       if (paymentsOn && onMove != null)
@@ -1073,6 +1133,17 @@ class _ServiceRow extends StatelessWidget {
                       style: const TextStyle(
                         fontSize: 12,
                         color: AppColors.sub,
+                      ),
+                    ),
+                  if (labLine != null)
+                    Text(
+                      labLine,
+                      key: Key('service-lab-line-${s.id}'),
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: serviceLabLinkNeedsAttention(s, labLinks!)
+                            ? AppColors.amber
+                            : AppColors.tealDark,
                       ),
                     ),
                 ],
@@ -1122,4 +1193,20 @@ class _ServiceRow extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Справочник видов анализов для диалога услуги: `null` — клиника без
+/// «Лабораторного процесса» (поля связи нет); иначе список или причина,
+/// почему его нет.
+ServiceLabLinkSource? serviceLabLinkSource(
+  AsyncValue<List<AnalysisType>>? labTypes,
+) {
+  if (labTypes == null) return null;
+  final list = labTypes.valueOrNull;
+  if (list != null) return ServiceLabLinkSource.loaded(list);
+  return ServiceLabLinkSource.unavailable(
+    labTypes.hasError
+        ? 'справочник анализов не загрузился.'
+        : 'справочник анализов ещё загружается.',
+  );
 }

@@ -11,8 +11,8 @@ import '../../auth/application/auth_controller.dart';
 import '../../clinics/data/clinics_repository.dart';
 import '../data/orders_repository.dart';
 import '../domain/lab_order.dart';
-import '../domain/specimen_code.dart';
 import 'specimen_label_pdf.dart';
+import 'specimen_style.dart';
 
 /// Экран «Назначения» — рабочий список исследований.
 ///
@@ -442,11 +442,23 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
     // потеря фокуса после первой означала бы, что вторая уедет «в никуда».
     _scanFocus.requestFocus();
 
-    final id = parseSpecimenCode(value);
+    // Префикс — клиники сессии: у «Цадмир» `CDM-`, как всегда; у
+    // лаборатории — её короткий код (фаза 3). Пока стиль неизвестен —
+    // прежний разбор, а взятие в работу само скажет, что ждёт настроек.
+    final style = ref.read(specimenStyleProvider);
+    final id = parseClinicSpecimen(
+      value,
+      specimenScanPrefixes(style ?? const SpecimenLabelStyle()),
+    );
     if (id == null) {
       _say(
-        'Это не код пробы «Цадмир». Отсканирован чужой штрихкод — '
-        'проверьте, та ли наклейка.',
+        style == null
+            ? kSpecimenStyleUnknownText
+            : style.studyNumbers
+            ? 'Это не код пробы этой клиники. Отсканирован чужой штрихкод — '
+                  'проверьте, та ли наклейка.'
+            : 'Это не код пробы «Цадмир». Отсканирован чужой штрихкод — '
+                  'проверьте, та ли наклейка.',
         error: true,
       );
       return;
@@ -506,8 +518,13 @@ class _OrdersScreenState extends ConsumerState<OrdersScreen> {
 
   /// Печать этикеток на пробирки для выбранных заказов.
   Future<void> _printLabels(List<LabOrder> orders) async {
+    final style = ref.read(specimenStyleProvider);
+    if (style == null) {
+      _say(kSpecimenStyleUnknownText, error: true);
+      return;
+    }
     try {
-      await printSpecimenLabels(orders);
+      await printSpecimenLabels(orders, style: style);
     } catch (e) {
       _say(friendlyError(e), error: true);
     }

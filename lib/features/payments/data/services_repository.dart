@@ -47,12 +47,17 @@ class ServicesRepository {
   /// `null` — «без направления», поле не пишется. [kind] — вид услуги
   /// ([kServiceKinds]); `null` — не указан, поле не пишется (как у всех
   /// услуг до «Ибн Сина»).
+  ///
+  /// [analysisTypeIds] — виды анализов, которые порождает услуга (фаза 3
+  /// «Ибн Сина»: по ним регистрация создаёт назначения в лабораторию).
+  /// `null` или пусто — поле не пишется.
   Future<void> add({
     required String name,
     required num price,
     String? category,
     String? referral,
     String? kind,
+    List<String>? analysisTypeIds,
   }) async {
     final ref = await _col.add(
       newServiceData(
@@ -63,6 +68,7 @@ class ServicesRepository {
         category: category,
         referral: referral,
         kind: kind,
+        analysisTypeIds: analysisTypeIds,
       ),
     );
     await logAudit(
@@ -82,6 +88,11 @@ class ServicesRepository {
   ///
   /// [kind] — так же: `null` — вид НЕ трогается. Экран, который о виде
   /// услуги не знает (наполнение стандартными), не снимет его молча.
+  ///
+  /// [analysisTypeIds] — так же: `null` — связь с видами анализов НЕ
+  /// трогается (экран без «Лабораторного процесса» о ней не знает и не
+  /// должен стирать); список, в том числе пустой, — записывается как есть
+  /// (пустой — «связь снята»).
   Future<void> update(
     String id, {
     required String name,
@@ -89,6 +100,7 @@ class ServicesRepository {
     String? category,
     String? referral,
     String? kind,
+    List<String>? analysisTypeIds,
   }) async {
     await _col.doc(id).update(<String, dynamic>{
       'name': name.trim(),
@@ -98,6 +110,8 @@ class ServicesRepository {
           : category.trim(),
       if (_blank(referral) != null) 'referral': _blank(referral),
       if (_blank(kind) != null) 'kind': _blank(kind),
+      if (analysisTypeIds != null)
+        'analysis_type_ids': cleanServiceAnalysisTypeIds(analysisTypeIds),
       'updated_by': FirebaseAuth.instance.currentUser?.uid,
       'updated_at': FieldValue.serverTimestamp(),
     });
@@ -113,6 +127,8 @@ class ServicesRepository {
         'price': price,
         if (_blank(referral) != null) 'referral': _blank(referral),
         if (_blank(kind) != null) 'kind': _blank(kind),
+        if (analysisTypeIds != null)
+          'analysis_type_ids': cleanServiceAnalysisTypeIds(analysisTypeIds),
       },
     );
   }
@@ -205,12 +221,14 @@ Map<String, dynamic> newServiceData({
   String? category,
   String? referral,
   String? kind,
+  List<String>? analysisTypeIds,
 }) {
   String? blank(String? v) {
     final s = v?.trim();
     return (s == null || s.isEmpty) ? null : s;
   }
 
+  final types = cleanServiceAnalysisTypeIds(analysisTypeIds ?? const []);
   return <String, dynamic>{
     'clinic_id': clinicId,
     'name': name.trim(),
@@ -218,8 +236,20 @@ Map<String, dynamic> newServiceData({
     if (blank(category) != null) 'category': blank(category),
     if (blank(referral) != null) 'referral': blank(referral),
     if (blank(kind) != null) 'kind': blank(kind),
+    if (types.isNotEmpty) 'analysis_type_ids': types,
     'active': true,
     'created_by': uid,
     'created_at': FieldValue.serverTimestamp(),
   };
+}
+
+/// Список видов анализов услуги для записи: без пустых строк и повторов, в
+/// порядке выбора. Повтор дал бы два назначения на один анализ.
+List<String> cleanServiceAnalysisTypeIds(List<String> ids) {
+  final out = <String>[];
+  for (final id in ids) {
+    final t = id.trim();
+    if (t.isNotEmpty && !out.contains(t)) out.add(t);
+  }
+  return out;
 }

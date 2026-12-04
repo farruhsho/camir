@@ -33,6 +33,8 @@ import {
   serverTimestamp,
   Timestamp,
   writeBatch,
+  arrayUnion,
+  runTransaction,
 } from 'firebase/firestore';
 
 setLogLevel('error');
@@ -5520,10 +5522,12 @@ const ROLE_ACCOUNTANT = [
 // «Заведующий лабораторией» (фаза 2 «Ибн Сина», контракт L4): работа
 // лаборанта, справочник бланков и ЯВНОЕ право утверждения норм. Ровно
 // roleLabHead из role_catalog.dart — сверяет тест «L4» фазы 2.
-// analyses.verify / analyses.approve добавит фаза 3 вместе с правилами.
+// Фаза 3 (контракт P3): проверка и утверждение результатов —
+// analyses.verify / analyses.approve, тоже только явным кодом.
 const ROLE_LAB_HEAD = [
   'analyses.read', 'analyses.write', 'patients.read', 'visits.read',
   'catalog.manage', 'lab.refs.approve', 'inventory.read', 'inventory.write_off',
+  'analyses.verify', 'analyses.approve', 'orders.read', 'orders.write',
 ];
 
 const GT_CLINICS = {
@@ -9135,6 +9139,14 @@ const ALL_MODULE_KEYS = [
   ...readFileSync('../../lib/core/auth/clinic_types.dart', 'utf8')
     .matchAll(/const String kMod\w+ = '([a-z_]+)';/g),
 ].map((m) => m[1]);
+/**
+ * Все модули, КРОМЕ «Лабораторного процесса» — клиника, как «Цадмир
+ * (основная)». С фазы 3 модуль меняет маршрут назначения (номер
+ * исследования), форму результата (статусы) и выдачу бланка: тесты прежних
+ * правил (фаза 0 и раньше) проверяют клинику без него — иначе «материал
+ * взят» без номера отказывал бы по причине, которой эти тесты не заявляют.
+ */
+const NON_LAB_MODULE_KEYS = ALL_MODULE_KEYS.filter((m) => m !== 'lab_workflow');
 
 /** Коллекции, которые описывает firestore.rules: `match /имя/{…} {`. */
 function ruleCollections(rulesText) {
@@ -9205,12 +9217,12 @@ describe('Фаза 0 «Ибн Сина»: дыры правил закрыты �
       }
       for (const cl of [A, B]) {
         await setDoc(doc(db, 'clinics', cl), {
-          name: `Клиника ${cl}`, active: true, modules_v: 2, modules: ALL_MODULE_KEYS,
+          name: `Клиника ${cl}`, active: true, modules_v: 2, modules: NON_LAB_MODULE_KEYS,
         });
       }
       await setDoc(doc(db, 'clinics', N), {
         name: 'Без кассы', active: true, modules_v: 2,
-        modules: ALL_MODULE_KEYS.filter(
+        modules: NON_LAB_MODULE_KEYS.filter(
           (m) => !['payments', 'debts', 'payroll', 'kkm', 'finance'].includes(m),
         ),
       });
@@ -9595,6 +9607,8 @@ describe('Изоляция двух клиник: «Цадмир (основна
   const inShift = (c) => ({ register_id: REG(c), shift_id: SH(c) });
   const pid = (c) => `iso-pat-${c}`;
   const sv = serverTimestamp;
+  const ISO_YEAR = new Date().getUTCFullYear();
+  const ISO_COLLECTED = Timestamp.fromDate(new Date(Date.now() - 3600e3));
   const set = (coll, id, data, merge = false) => ({ op: 'set', coll, id, data, merge });
   const upd = (coll, id, data) => ({ op: 'update', coll, id, data });
 
@@ -9685,6 +9699,12 @@ describe('Изоляция двух клиник: «Цадмир (основна
         deleted: true, deleted_reason: 'Загружено ошибочно', deleted_by: u, deleted_at: sv(),
       })] },
     },
+    // Обе клиники таблицы — «всё включено», то есть и «Лабораторный
+    // процесс» (фаза 3): материал берут с номером исследования из счётчика
+    // тем же пакетом, результат рождается по назначению со статусом, бланк
+    // выдаётся тем же пакетом, что шаг счётчика бланков. Прежние формы
+    // этих записей между клиникой без модуля и лабораторией проверяет блок
+    // «Фаза 3 «Ибн Сина»» (изоляция в обе стороны).
     orders: {
       seed: (c) => ({
         clinic_id: c, status: 'ordered', patient_id: pid(c), patient_name: 'Иванов',
@@ -9695,17 +9715,37 @@ describe('Изоляция двух клиник: «Цадмир (основна
         clinic_id: c, status: 'ordered', patient_id: pid(c), patient_name: 'Иванов',
         kind: 'analysis', analysis_type_name: 'АСТ', day: T,
       })] },
-      update: { by: 'Лаборант', writes: (c) => [upd('orders', docId('orders', c), {
-        status: 'collected',
-      })] },
+      update: { by: 'Лаборант', writes: (c, u) => [
+        set('counters', `${c}__lab-${ISO_YEAR}`, { seq: 1, last_order_id: docId('orders', c) }),
+        upd('orders', docId('orders', c), {
+          status: 'collected', study_no: 1, study_year: ISO_YEAR, collected_by: u,
+          collected_by_name: `Лаборант ${c}`, collected_at: sv(),
+        }),
+      ] },
     },
     analyses: {
-      seed: (c) => ({ clinic_id: c, patient_id: pid(c), analysis_type_name: 'АЛТ', result: '40', date: T }),
+      seed: (c) => ({
+        clinic_id: c, patient_id: pid(c), analysis_type_name: 'АЛТ', result: '40', date: T,
+        status: 'draft', order_id: `iso-ord-col-${c}`, study_no: 7, study_year: ISO_YEAR,
+        collected_at: ISO_COLLECTED, created_by: 'x', created_at: Timestamp.now(),
+      }),
+      // Назначение со взятым материалом — по нему вносится результат.
+      extra: (c) => [['orders', `iso-ord-col-${c}`, {
+        clinic_id: c, status: 'collected', patient_id: pid(c), patient_name: 'Иванов',
+        kind: 'analysis', analysis_type_name: 'АСТ', day: T, study_no: 7,
+        study_year: ISO_YEAR, collected_at: ISO_COLLECTED, collected_by: 'x',
+      }]],
       reader: 'Лаборант',
-      create: { by: 'Лаборант', writes: (c) => [set('analyses', `iso-an-new-${c}`, {
+      create: { by: 'Лаборант', writes: (c, u) => [set('analyses', `iso-an-new-${c}`, {
         clinic_id: c, patient_id: pid(c), analysis_type_name: 'АСТ', result: '30', date: T,
+        status: 'draft', order_id: `iso-ord-col-${c}`, study_no: 7, study_year: ISO_YEAR,
+        collected_at: ISO_COLLECTED, created_by: u, created_at: sv(),
       })] },
-      update: { by: 'Лаборант', writes: (c) => [upd('analyses', docId('analyses', c), { result: '41' })] },
+      // Правка значений результата лаборатории — с собой в value_editors
+      // (ревью фазы 3: «четыре глаза» против каждого, кто вносил).
+      update: { by: 'Лаборант', writes: (c, u) => [upd('analyses', docId('analyses', c), {
+        result: '41', value_editors: arrayUnion(u),
+      })] },
     },
     fibroscan: {
       seed: (c) => ({ clinic_id: c, patient_id: pid(c), lsm_kpa: 6.1 }),
@@ -9988,9 +10028,32 @@ describe('Изоляция двух клиник: «Цадмир (основна
     },
     document_issues: {
       seed: (c) => ({ clinic_id: c, number: '2026-000001', issued_by: 'x', kind: 'analysis' }),
+      // Утверждённый результат по версии норм — его бланк и выдаётся.
+      extra: (c) => [['analyses', `iso-an-appr-${c}`, {
+        clinic_id: c, patient_id: pid(c), analysis_type_name: 'Коагулограмма',
+        analysis_type_id: `iso-at-ver-${c}`, template_version: 1, status: 'approved',
+        result: '', date: T, created_by: 'x',
+      }]],
       reader: 'Лаборант',
-      create: { by: 'Лаборант', writes: (c, u) => [set('document_issues', `iso-di-new-${c}`, {
-        clinic_id: c, number: '2026-000002', issued_by: u, kind: 'analysis', issued_at: sv(),
+      create: { by: 'Лаборант', writes: (c, u) => [
+        set('counters', `${c}__docs-${ISO_YEAR}`, { seq: 1 }),
+        set('document_issues', `${c}__docs-${ISO_YEAR}__1`, {
+          clinic_id: c, number: `${ISO_YEAR}-000001`, seq: 1, year: ISO_YEAR,
+          kind: 'issue', analysis_id: `iso-an-appr-${c}`, patient_id: pid(c),
+          revision: 1, format: 'pdf', layout_version: 1,
+          snapshot: { title: 'Коагулограмма' }, issued_by: u,
+          issued_by_name: `Лаборант ${c}`, issued_at: sv(),
+        }),
+      ] },
+      update: null,
+    },
+    // Журнал доступа к медданным (фаза 3): пишет любой сотрудник о себе,
+    // читает держатель audit.read; правки нет ни у кого.
+    access_log: {
+      seed: (c) => ({ clinic_id: c, uid: 'x', patient_id: pid(c), action: 'view', at: Timestamp.now() }),
+      reader: 'Директор',
+      create: { by: 'Медсестра', writes: (c, u) => [set('access_log', `iso-al-new-${c}`, {
+        clinic_id: c, uid: u, patient_id: pid(c), action: 'view', at: sv(),
       })] },
       update: null,
     },
@@ -10359,8 +10422,22 @@ describe('Изоляция двух клиник: «Цадмир (основна
         });
       });
       const lab = uidOf('b', 'Лаборант');
-      await assertFails(updateDoc(doc(isoDb(lab), 'orders', 'iso-xref-o1'), { status: 'collected' }));
-      await assertSucceeds(updateDoc(doc(isoDb(lab), 'orders', 'iso-xref-o2'), { status: 'collected' }));
+      // Клиники таблицы — с «Лабораторным процессом»: материал берут с
+      // номером исследования из счётчика тем же пакетом (фаза 3).
+      const ctr = `${SIDES.b}__lab-${ISO_YEAR}`;
+      let seq = 0;
+      await testEnv.withSecurityRulesDisabled(async (cx) => {
+        seq = (await getDoc(doc(cx.firestore(), 'counters', ctr))).data()?.seq ?? 0;
+      });
+      const collect = (orderId) => commit(lab, [
+        set('counters', ctr, { seq: seq + 1, last_order_id: orderId }),
+        upd('orders', orderId, {
+          status: 'collected', study_no: seq + 1, study_year: ISO_YEAR,
+          collected_by: lab, collected_by_name: `Лаборант ${SIDES.b}`, collected_at: sv(),
+        }),
+      ]);
+      await assertFails(collect('iso-xref-o1'));
+      await assertSucceeds(collect('iso-xref-o2'));
     });
   });
 });
@@ -11450,6 +11527,16 @@ describe('Фаза 2 «Ибн Сина»: конструктор бланков 
   const voidPatch = (uid) => ({
     voided: true, void_reason: 'Внесено ошибочно', voided_by: uid, voided_at: sv(),
   });
+  // С фазы 3 результат в клинике с lab_workflow рождается со статусом
+  // процесса и только по назначению со взятым материалом (P3). Проверки
+  // связи с видом и версией (L5) от этого не меняются — меняется форма
+  // новой записи лаборатории.
+  const P2_COLLECTED_AT = Timestamp.fromDate(new Date(Date.now() - 3600e3));
+  const P2_YEAR = new Date().getUTCFullYear();
+  const labNew = (u, over = {}) => result(LAB, u, {
+    status: 'draft', order_id: 'p2-ord-col', study_no: 1, study_year: P2_YEAR,
+    collected_at: P2_COLLECTED_AT, ...over,
+  });
 
   before(async () => {
     await testEnv.withSecurityRulesDisabled(async (cx) => {
@@ -11457,6 +11544,12 @@ describe('Фаза 2 «Ибн Сина»: конструктор бланков 
       for (const [uid, data] of Object.entries(P2_STAFF)) {
         await setDoc(doc(db, 'staff', uid), data);
       }
+      await setDoc(doc(db, 'orders', 'p2-ord-col'), {
+        clinic_id: LAB, patient_id: `p2-pat-${LAB}`, patient_name: 'Асанова А.',
+        kind: 'analysis', analysis_type_name: 'Коагулограмма', status: 'collected',
+        day: T, study_no: 1, study_year: P2_YEAR, collected_at: P2_COLLECTED_AT,
+        collected_by: 'x',
+      });
       const clinics = {
         [LAB]: WITH_LW,
         [OTHER]: WITH_LW,
@@ -11514,12 +11607,20 @@ describe('Фаза 2 «Ибн Сина»: конструктор бланков 
       assert.ok(cat, 'в role_catalog.dart нет роли «Заведующий лабораторией» (контракт L4)');
       assert.deepEqual([...cat].sort(), [...ROLE_LAB_HEAD].sort(),
         'фикстура ROLE_LAB_HEAD и каталог разошлись: тесты проверяли бы несуществующего сотрудника');
-      assert.ok(!cat.includes('analyses.verify') && !cat.includes('analyses.approve'),
-        'analyses.verify / analyses.approve — фаза 3, вместе с правилами');
+      // Фаза 3 (P3): проверку и утверждение результатов правила требуют
+      // явным кодом — у заведующего они есть, у лаборанта нет.
+      assert.ok(cat.includes('analyses.verify') && cat.includes('analyses.approve'),
+        'analyses.verify / analyses.approve — у заведующего (фаза 3)');
       const holders = Object.entries(CATALOG_ROLES)
         .filter(([, perms]) => perms.includes('lab.refs.approve')).map(([r]) => r);
       assert.deepEqual(holders, ['Заведующий лабораторией'],
         'lab.refs.approve у роли, которая нормы утверждать не должна');
+      for (const code of ['analyses.verify', 'analyses.approve']) {
+        const who = Object.entries(CATALOG_ROLES)
+          .filter(([, perms]) => perms.includes(code)).map(([r]) => r);
+        assert.deepEqual(who, ['Заведующий лабораторией'],
+          `${code} у роли, которая результаты утверждать не должна (лаборант — нет)`);
+      }
     });
   });
 
@@ -11937,9 +12038,9 @@ describe('Фаза 2 «Ибн Сина»: конструктор бланков 
     it('лаборатория: без утверждённой версии (null) и по версии своей клиники — да', async () => {
       const u = 'p2_lab';
       await assertSucceeds(setDoc(doc(ctx(u), 'analyses', 'p2-an-lab1'),
-        result(LAB, u, { analysis_type_id: 'p2-at-v1', template_version: null })));
+        labNew(u, { analysis_type_id: 'p2-at-v1', template_version: null })));
       await assertSucceeds(setDoc(doc(ctx(u), 'analyses', 'p2-an-lab2'),
-        result(LAB, u, { analysis_type_id: 'p2-at-res', template_version: 1 })));
+        labNew(u, { analysis_type_id: 'p2-at-res', template_version: 1 })));
     });
 
     it('версия чужой клиники, несуществующая, без вида или не целым — отказ', async () => {
@@ -11953,9 +12054,19 @@ describe('Фаза 2 «Ибн Сина»: конструктор бланков 
         { analysis_type_id: 'p2-at-res', template_version: 1.5 },
         { analysis_type_id: 5, template_version: 1 },
       ]) {
-        await assertFails(setDoc(ref, result(LAB, u, over)));
+        await assertFails(setDoc(ref, labNew(u, over)));
       }
-      await assertSucceeds(setDoc(ref, result(LAB, u, { analysis_type_id: 'p2-at-res', template_version: 1 })));
+      await assertSucceeds(setDoc(ref, labNew(u, { analysis_type_id: 'p2-at-res', template_version: 1 })));
+    });
+
+    it('фаза 3: в лаборатории результат прежней формы (без статуса) больше не создаётся', async () => {
+      // Тот же документ, что прошёл бы до фазы 3, — теперь отказ: новый
+      // результат лаборатории идёт через процесс (draft → … → approved).
+      const u = 'p2_lab';
+      await assertFails(setDoc(doc(ctx(u), 'analyses', 'p2-an-lab4'),
+        result(LAB, u, { analysis_type_id: 'p2-at-res', template_version: 1 })));
+      await assertSucceeds(setDoc(doc(ctx(u), 'analyses', 'p2-an-lab4'),
+        labNew(u, { analysis_type_id: 'p2-at-res', template_version: 1 })));
     });
 
     it('связь результата с видом и версией после записи не меняется', async () => {
@@ -12015,6 +12126,1515 @@ describe('Фаза 2 «Ибн Сина»: конструктор бланков 
       await assertSucceeds(updateDoc(doc(ctx(u), 'analyses', 'p2-an-live-untyped'), {
         analysis_type: 'АЛТ', result: '35', updated_by: u, updated_at: sv(),
       }));
+    });
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ФАЗА 3 «ИБН СИНА»: процесс исследования, утверждение результатов, выдача
+// бланка, журнал доступа (docs/ibn_sina/PLAN.md: 2.5, 2.6, 2.8, 3.1–3.5,
+// «Фаза 3»; общие контракты P1–P5).
+//
+// Всё новое — за модулем «Лабораторный процесс» (lab_workflow). Главное
+// условие фазы: «Цадмир (основная)» (без модуля) пишет результаты, берёт
+// материал и печатает номерные бланки ровно как раньше. Поэтому рядом с
+// каждым новым отказом — зеркало «кому нужно — разрешено» тем же запросом с
+// одним изменённым условием, и рядом с каждой новой веткой — «у клиники без
+// модуля по-прежнему».
+//
+// Клиники и сотрудники — свои (префикс p3-). Роли — из role_catalog.dart
+// (catalogStaff); заведующий — фикстурой ROLE_LAB_HEAD (её сверяет тест
+// «L4»). Нормы в фикстурах не придумываются: значения без норм и флагов.
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Фаза 3 «Ибн Сина»: процесс исследования, утверждение, бланки, журнал доступа', () => {
+  const LAB = 'p3-lab'; // «Ибн Сина»: всё, включая lab_workflow; настроек клиники нет
+  const LAB4 = 'p3-lab-4e'; // clinic_settings.four_eyes: true
+  const LABNF = 'p3-lab-nf'; // clinic_settings есть, поля four_eyes нет
+  const LABOFF = 'p3-lab-off'; // clinic_settings.four_eyes: false
+  const LABNC = 'p3-lab-nocash'; // лаборатория без «Кассы»
+  const LIVE = 'p3-live'; // как «Цадмир (основная)»: без lab_workflow
+  const OTHER = 'p3-other'; // вторая лаборатория — изоляция
+  const NO_CASH = ['payments', 'debts', 'payroll', 'kkm', 'finance'];
+  const T = dayKey();
+  const Y = new Date().getUTCFullYear();
+  const sv = serverTimestamp;
+  const COLLECTED = Timestamp.fromDate(new Date(Date.now() - 2 * 3600e3));
+  const regOf = (c) => `${c}__main`;
+  const shiftOf = (c) => `${c}-sh`;
+
+  const head = (c, extra = {}) => ({
+    clinic_id: c, role: 'Заведующий лабораторией', full_name: `Заведующий ${c}`,
+    permissions: ROLE_LAB_HEAD, is_superuser: false, disabled: false, ...extra,
+  });
+  const platformIn = (home, extra = {}) => ({
+    ...catalogStaff(home, 'Супер-админ'), role: 'Владелец платформы',
+    is_platform_admin: true, ...extra,
+  });
+  const P3_STAFF = {
+    p3_reg: catalogStaff(LAB, 'Регистратор'),
+    p3_rec: catalogStaff(LAB, 'Ресепшен'),
+    p3_cash: catalogStaff(LAB, 'Кассир'),
+    p3_lab: catalogStaff(LAB, 'Лаборант'),
+    p3_lab2: catalogStaff(LAB, 'Лаборант', { full_name: 'Лаборант Второй' }),
+    p3_labDis: catalogStaff(LAB, 'Лаборант', { disabled: true }),
+    p3_doc: catalogStaff(LAB, 'Врач'),
+    p3_nurse: catalogStaff(LAB, 'Медсестра'),
+    p3_dir: catalogStaff(LAB, 'Директор'),
+    p3_head: head(LAB, {
+      full_name: 'Заведующая Ибн Сина', position: 'Заведующая лабораторией',
+    }),
+    p3_head2: head(LAB, { full_name: 'Заведующий Второй' }),
+    // Должность в профиле с пробелами по краям: клиент пишет trim().
+    p3_headSp: head(LAB, { full_name: '  Заведующий С Пробелами ', position: '  Врач-лаборант ' }),
+    // Только одно из двух явных прав — для «проверить и утвердить» нужны оба.
+    p3_headV: head(LAB, {
+      full_name: 'Проверяющий', permissions: ROLE_LAB_HEAD.filter((p) => p !== 'analyses.approve'),
+    }),
+    p3_headA: head(LAB, {
+      full_name: 'Утверждающий', permissions: ROLE_LAB_HEAD.filter((p) => p !== 'analyses.verify'),
+    }),
+    p3_super: catalogStaff(LAB, 'Супер-админ'),
+    // Супер-админ, выдавший себе явные коды: это смена прав (журнал), и
+    // тогда он утверждает, как любой держатель кода.
+    p3_superCode: catalogStaff(LAB, 'Супер-админ', {
+      full_name: 'Супер С Кодом', permissions: ['analyses.verify', 'analyses.approve'],
+    }),
+    p3_platform: platformIn(LAB, { full_name: 'Владелец' }),
+    p3_platformCode: platformIn(LAB, {
+      full_name: 'Владелец С Кодом', permissions: ['analyses.verify', 'analyses.approve'],
+    }),
+    p3_platformLive: platformIn(LIVE, { full_name: 'Владелец Цадмир' }),
+    p3_head4: head(LAB4),
+    p3_headNF: head(LABNF),
+    p3_headOff: head(LABOFF),
+    p3_labNC: catalogStaff(LABNC, 'Лаборант'),
+    p3_labLive: catalogStaff(LIVE, 'Лаборант'),
+    p3_regLive: catalogStaff(LIVE, 'Регистратор'),
+    p3_headLive: head(LIVE),
+    p3_labOther: catalogStaff(OTHER, 'Лаборант'),
+    p3_headOther: head(OTHER),
+    // Врач, которому галочкой оставили только фиброскан и картотеку: сам
+    // результат анализа ему закрыт — и снимок бланка тоже (ревью фазы 3).
+    p3_fib: catalogStaff(LAB, 'Врач', {
+      full_name: 'Врач Фиброскан', permissions: ['fibroscan.read', 'patients.read'],
+    }),
+  };
+  const NAME = Object.fromEntries(Object.entries(P3_STAFF).map(([u, s]) => [u, s.full_name]));
+
+  /** Записи одним пакетом: [op, коллекция, id, данные]. */
+  const batch = (uid, writes) => {
+    const db = ctx(uid);
+    const b = writeBatch(db);
+    for (const [op, coll, id, data] of writes) {
+      const r = doc(db, coll, id);
+      if (op === 'set') b.set(r, data); else b.update(r, data);
+    }
+    return b.commit();
+  };
+  /** Текущее значение счётчика — тесты не связаны друг с другом порядком. */
+  const seqOf = async (id) => {
+    let s = 0;
+    await testEnv.withSecurityRulesDisabled(async (cx) => {
+      s = (await getDoc(doc(cx.firestore(), 'counters', id))).data()?.seq ?? 0;
+    });
+    return s;
+  };
+  const readDoc = async (coll, id) => {
+    let d = null;
+    await testEnv.withSecurityRulesDisabled(async (cx) => {
+      d = (await getDoc(doc(cx.firestore(), coll, id))).data() ?? null;
+    });
+    return d;
+  };
+
+  // ── Фикстуры: посещения, назначения, результаты ──────────────────────────
+  const order = (c, over = {}) => ({
+    clinic_id: c, status: 'ordered', patient_id: 'p3-pat', patient_name: 'Асанова А.',
+    kind: 'analysis', analysis_type_id: 'p3-at', analysis_type_name: 'Коагулограмма',
+    day: T, visit_id: 'p3-v-paid', created_by: 'p3_reg', ...over,
+  });
+  const collectedOrder = (c, n, over = {}) => order(c, {
+    status: 'collected', study_no: n, study_year: Y, collected_at: COLLECTED,
+    collected_by: 'p3_lab', collected_by_name: NAME.p3_lab, ...over,
+  });
+  /** Результат лаборатории — по назначению p3-o-col (номер 101). */
+  const res = (uid, over = {}) => ({
+    clinic_id: LAB, patient_id: 'p3-pat', patient_name: 'Асанова А.',
+    analysis_type_name: 'Коагулограмма', analysis_type_id: 'p3-at', template_version: 1,
+    date: T, results: [{ code: 'PT', value: 12 }], status: 'draft',
+    order_id: 'p3-o-col', visit_id: 'p3-v-paid', study_no: 101, study_year: Y,
+    collected_at: COLLECTED, created_by: uid, created_at: sv(), ...over,
+  });
+  const performed = (uid) => ({
+    status: 'done', performed_by: uid, performed_by_name: NAME[uid], performed_at: sv(),
+  });
+  const verifyPatch = (uid, over = {}) => ({
+    status: 'verified', verified_by: uid, verified_by_name: NAME[uid], verified_at: sv(),
+    ...over,
+  });
+  const approvePatch = (uid, over = {}) => ({
+    status: 'approved', approved_by: uid, approved_by_name: NAME[uid],
+    ...(P3_STAFF[uid]?.position ? { approved_position: P3_STAFF[uid].position } : {}),
+    approved_at: sv(), ...over,
+  });
+  const voidPatch = (uid, reason = 'Внесено ошибочно, исправлено новой записью') => ({
+    voided: true, void_reason: reason, voided_by: uid, voided_at: sv(),
+  });
+  /** Засеянный результат в статусе status (в обход правил). */
+  const seedRes = (c, status, over = {}) => ({
+    clinic_id: c, patient_id: 'p3-pat', patient_name: 'Асанова А.',
+    analysis_type_name: 'Коагулограмма', date: T, results: [{ code: 'PT', value: 12 }],
+    status, order_id: 'p3-o-col', visit_id: 'p3-v-paid', study_no: 101, study_year: Y,
+    collected_at: COLLECTED, created_by: 'p3_lab', created_at: Timestamp.now(),
+    ...(status !== 'draft' ? {
+      performed_by: 'p3_lab', performed_by_name: NAME.p3_lab, performed_at: Timestamp.now(),
+    } : {}),
+    ...(['verified', 'approved'].includes(status) ? {
+      verified_by: 'p3_head2', verified_by_name: NAME.p3_head2, verified_at: Timestamp.now(),
+    } : {}),
+    ...(status === 'approved' ? {
+      approved_by: 'p3_head', approved_by_name: NAME.p3_head,
+      approved_position: P3_STAFF.p3_head.position, approved_at: Timestamp.now(),
+    } : {}),
+    ...over,
+  });
+  const APPROVED_TPL = { analysis_type_id: 'p3-at', template_version: 1 };
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (cx) => {
+      const db = cx.firestore();
+      for (const [uid, data] of Object.entries(P3_STAFF)) {
+        await setDoc(doc(db, 'staff', uid), data);
+      }
+      const clinics = {
+        [LAB]: ALL_MODULE_KEYS,
+        [LAB4]: ALL_MODULE_KEYS,
+        [LABNF]: ALL_MODULE_KEYS,
+        [LABOFF]: ALL_MODULE_KEYS,
+        [LABNC]: ALL_MODULE_KEYS.filter((m) => !NO_CASH.includes(m)),
+        [LIVE]: NON_LAB_MODULE_KEYS.filter((m) => m !== 'lab_reception'),
+        [OTHER]: ALL_MODULE_KEYS,
+      };
+      for (const [c, modules] of Object.entries(clinics)) {
+        await setDoc(doc(db, 'clinics', c), {
+          name: `Клиника ${c}`, active: true, modules_v: 2, modules,
+        });
+      }
+      const settings = (c, over) => ({
+        clinic_id: c, legal_name: `Клиника ${c}`, created_by: 'x',
+        created_at: Timestamp.now(), updated_by: 'x', updated_at: Timestamp.now(), ...over,
+      });
+      await setDoc(doc(db, 'clinic_settings', LAB4), settings(LAB4, { four_eyes: true }));
+      await setDoc(doc(db, 'clinic_settings', LABNF), settings(LABNF, {}));
+      await setDoc(doc(db, 'clinic_settings', LABOFF), settings(LABOFF, { four_eyes: false }));
+      // Открытая касса — у лаборатории и у «Цадмир».
+      for (const c of [LAB, LIVE, OTHER]) {
+        await setDoc(doc(db, 'cash_shifts', shiftOf(c)), {
+          clinic_id: c, register_id: regOf(c), day: T, opening_amount: 0,
+          status: 'open', opened_by: 'x',
+        });
+        await setDoc(doc(db, 'cash_registers', regOf(c)), {
+          clinic_id: c, name: 'Основная касса', open_shift_id: shiftOf(c),
+          last_counted: null, last_closed_shift_id: null,
+        });
+      }
+      // Вид с утверждённой версией норм (без единиц и норм в снимке).
+      for (const [c, t] of [[LAB, 'p3-at'], [OTHER, 'p3-at-o']]) {
+        await setDoc(doc(db, 'analysis_types', t), {
+          clinic_id: c, name: 'Коагулограмма', result_type: 'panel', active: true,
+          code: 'COAG', components: [{ code: 'PT', name: 'Протромбиновое время' }],
+          current_version: 1, current_version_id: `${t}__v1`,
+        });
+        await setDoc(doc(db, 'analysis_type_versions', `${t}__v1`), {
+          clinic_id: c, analysis_type_id: t, version: 1,
+          snapshot: { name: 'Коагулограмма', result_type: 'panel' },
+          ref_source: 'Инструкция к набору реагентов, лот 0001',
+          ref_source_kind: 'reagent_insert', change_note: '', approved_by: 'x',
+          approved_by_name: 'Заведующий', approved_at: Timestamp.now(),
+        });
+      }
+      // Приёмы и их платежи: оплаченный и неоплаченный.
+      const visit = (c, status, payId) => ({
+        clinic_id: c, mrn: 'P3-1', patient_id: 'p3-pat', patient_name: 'Асанова А.',
+        status, day: T, queue_number: 1, created_by: 'x',
+        ...(payId ? { payment_id: payId } : {}),
+      });
+      const pay = (c, vid) => ({
+        clinic_id: c, visit_id: vid, status: 'paid', total: 1000, refunded_amount: 0,
+      });
+      for (const [c, v, p] of [[LAB, 'p3-v-paid', 'p3-pay-paid'],
+        [LIVE, 'p3-v-live', 'p3-pay-live'], [OTHER, 'p3-v-other', 'p3-pay-other']]) {
+        await setDoc(doc(db, 'visits', v), visit(c, 'paid', p));
+        await setDoc(doc(db, 'payments', p), pay(c, v));
+      }
+      await setDoc(doc(db, 'visits', 'p3-v-wait'), visit(LAB, 'awaiting_payment'));
+      // Назначения: «назначено» — для взятия материала (по одному на тест).
+      for (let i = 1; i <= 16; i++) {
+        await setDoc(doc(db, 'orders', `p3-o-c${i}`), order(LAB));
+      }
+      await setDoc(doc(db, 'orders', 'p3-o-wait'), order(LAB, { visit_id: 'p3-v-wait' }));
+      const noVisit = { visit_id: null };
+      await setDoc(doc(db, 'orders', 'p3-o-nc'), order(LABNC, noVisit));
+      for (let i = 1; i <= 3; i++) {
+        await setDoc(doc(db, 'orders', `p3-o-live${i}`), order(LIVE, { visit_id: 'p3-v-live' }));
+      }
+      await setDoc(doc(db, 'orders', 'p3-o-other'), order(OTHER, { visit_id: 'p3-v-other' }));
+      // Материал взят: по ним вносят результаты.
+      await setDoc(doc(db, 'orders', 'p3-o-col'), collectedOrder(LAB, 101));
+      await setDoc(doc(db, 'orders', 'p3-o-col2'), collectedOrder(LAB, 102));
+      await setDoc(doc(db, 'orders', 'p3-o-col3'), collectedOrder(LAB, 103));
+      await setDoc(doc(db, 'orders', 'p3-o-colx'), collectedOrder(LAB, 104));
+      await setDoc(doc(db, 'orders', 'p3-o-ip1'), collectedOrder(LAB, 201, { status: 'in_progress' }));
+      await setDoc(doc(db, 'orders', 'p3-o-ip2'), collectedOrder(LAB, 202, { status: 'in_progress' }));
+      await setDoc(doc(db, 'orders', 'p3-o-ordered'), order(LAB));
+      // Материал взят, назначение отменено — результата по нему нет.
+      await setDoc(doc(db, 'orders', 'p3-o-cancelled'), collectedOrder(LAB, 108, { status: 'cancelled' }));
+      await setDoc(doc(db, 'orders', 'p3-o-otherpat'), collectedOrder(LAB, 105, { patient_id: 'p3-pat-x' }));
+      await setDoc(doc(db, 'orders', 'p3-o-foreign'), collectedOrder(OTHER, 106));
+      await setDoc(doc(db, 'orders', 'p3-o-livecol'), collectedOrder(LIVE, 107, { visit_id: 'p3-v-live' }));
+      // «Четыре глаза» против всех, кто вносил значения (ревью фазы 3).
+      for (const [id, n] of [['p3-o-ve1', 301], ['p3-o-ve2', 302], ['p3-o-ve3', 303]]) {
+        await setDoc(doc(db, 'orders', id), collectedOrder(LAB, n));
+      }
+      // Результаты в каждом статусе.
+      const results = {
+        'p3-a-d1': seedRes(LAB, 'draft'),
+        'p3-a-d2': seedRes(LAB, 'draft'),
+        'p3-a-d3': seedRes(LAB, 'draft'),
+        // Черновик ТОГО ЖЕ назначения p3-o-ip1 — «результат внесён» им не закрыть.
+        'p3-a-ipdraft': seedRes(LAB, 'draft', { order_id: 'p3-o-ip1', study_no: 201 }),
+        // Заведующий внёс цифры (исполнитель), лаборант — автор записи.
+        'p3-a-done-hc': seedRes(LAB, 'done', {
+          performed_by: 'p3_head', performed_by_name: NAME.p3_head,
+        }),
+        // Заведующий завёл запись, исполнитель — лаборант.
+        'p3-a-done-cr': seedRes(LAB, 'done', { created_by: 'p3_head' }),
+        // Заключение до утверждения написал другой держатель approve.
+        'p3-a-ver-concl': seedRes(LAB, 'verified', {
+          conclusion: 'Без особенностей', conclusion_by: 'p3_head2',
+          conclusion_at: Timestamp.now(),
+        }),
+        'p3-a-done1': seedRes(LAB, 'done'),
+        'p3-a-done2': seedRes(LAB, 'done'),
+        'p3-a-done3': seedRes(LAB, 'done'),
+        'p3-a-done4': seedRes(LAB, 'done'),
+        'p3-a-done5': seedRes(LAB, 'done'),
+        'p3-a-done6': seedRes(LAB, 'done'),
+        'p3-a-done-sp': seedRes(LAB, 'done'),
+        'p3-a-done-np': seedRes(LAB, 'done'),
+        'p3-a-done-h': seedRes(LAB, 'done', {
+          performed_by: 'p3_head', performed_by_name: NAME.p3_head,
+        }),
+        'p3-a-ver1': seedRes(LAB, 'verified'),
+        'p3-a-ver2': seedRes(LAB, 'verified'),
+        'p3-a-ver3': seedRes(LAB, 'verified'),
+        'p3-a-ver4': seedRes(LAB, 'verified'),
+        'p3-a-ver5': seedRes(LAB, 'verified'),
+        'p3-a-appr1': seedRes(LAB, 'approved', APPROVED_TPL),
+        'p3-a-appr2': seedRes(LAB, 'approved', APPROVED_TPL),
+        'p3-a-appr3': seedRes(LAB, 'approved', APPROVED_TPL),
+        'p3-a-appr-dup': seedRes(LAB, 'approved', APPROVED_TPL),
+        'p3-a-appr-void': seedRes(LAB, 'approved', APPROVED_TPL),
+        'p3-a-appr-nov': seedRes(LAB, 'approved', { analysis_type_id: 'p3-at', template_version: null }),
+        'p3-a-appr-old': seedRes(LAB, 'approved'), // без ключа версии
+        'p3-a-voided': seedRes(LAB, 'approved', { ...APPROVED_TPL, voided: true, void_reason: 'Ошибка' }),
+        'p3-a-done-tpl': seedRes(LAB, 'done', APPROVED_TPL),
+        'p3-a-ver-tpl': seedRes(LAB, 'verified', APPROVED_TPL),
+        'p3-a-d-tpl': seedRes(LAB, 'draft', APPROVED_TPL),
+        'p3-a-4e': seedRes(LAB4, 'done', { performed_by: 'p3_head4', performed_by_name: NAME.p3_head4 }),
+        'p3-a-4e-appr': seedRes(LAB4, 'approved', APPROVED_TPL),
+        'p3-a-nf': seedRes(LABNF, 'done', { performed_by: 'p3_headNF', performed_by_name: NAME.p3_headNF }),
+        'p3-a-off': seedRes(LABOFF, 'done', { performed_by: 'p3_headOff', performed_by_name: NAME.p3_headOff }),
+        'p3-a-other-done': seedRes(OTHER, 'done'),
+        'p3-a-other-appr': seedRes(OTHER, 'approved', { analysis_type_id: 'p3-at-o', template_version: 1 }),
+        // Результат лаборатории без статуса — внесён до модуля.
+        'p3-a-legacy': {
+          clinic_id: LAB, patient_id: 'p3-pat', analysis_type_name: 'АЛТ', result: '40',
+          date: T, created_by: 'x',
+        },
+        // «Цадмир»: прежняя форма.
+        'p3-a-live': {
+          clinic_id: LIVE, patient_id: 'p3-pat', full_name: 'Асанова А.', birth_year: 1984,
+          analysis_type: 'АЛТ', result: '40', date: T, created_by: 'x',
+        },
+      };
+      for (const [id, data] of Object.entries(results)) {
+        await setDoc(doc(db, 'analyses', id), data);
+      }
+      // Прежняя запись реестра со ссылкой на утверждённый результат: от
+      // выдачи лаборатории она отличается ТОЛЬКО видом записи — дубликат на
+      // неё не печатается именно из-за вида (и зеркало с kind 'issue').
+      for (const [id, kind] of [['p3-di-old2', 'analysis_result'], ['p3-di-old2i', 'issue']]) {
+        await setDoc(doc(db, 'document_issues', id), {
+          clinic_id: LAB, number: `${Y}-000098`, kind, analysis_id: 'p3-a-appr1',
+          patient_id: 'p3-pat', issued_by: 'x',
+        });
+      }
+      // Записи реестра ФОРМЫ выдачи лаборатории (id '<клиника>__docs-<год>__<seq>',
+      // номер — по seq): 90001 — прежнего вида, 90002 — выдача, 90003 —
+      // выдача с номером не по seq, 90005 — выдача по НЕутверждённому
+      // результату (ревью фазы 3: дубликат печатается только с настоящей
+      // выдачи — reprintOf).
+      const dnum = (n) => `${Y}-${String(n).padStart(6, '0')}`;
+      for (const [n, kind, number, an] of [
+        [90001, 'analysis_result', dnum(90001), 'p3-a-appr1'],
+        [90002, 'issue', dnum(90002), 'p3-a-appr1'],
+        [90003, 'issue', dnum(90004), 'p3-a-appr1'],
+        [90005, 'issue', dnum(90005), 'p3-a-done-tpl'],
+      ]) {
+        await setDoc(doc(db, 'document_issues', `${LAB}__docs-${Y}__${n}`), {
+          clinic_id: LAB, number, seq: n, year: Y, kind, analysis_id: an,
+          patient_id: 'p3-pat', issued_by: 'x', snapshot: {},
+        });
+      }
+      // Выдача с номером по seq, но id НЕ формы выдачи (заведена прежней
+      // веткой, пока у клиники не было модуля) — дубликат на неё отказ
+      // ровно по форме id (мутант F10 при ревью выживал: прежняя фикстура
+      // отказывала по номеру).
+      await setDoc(doc(db, 'document_issues', 'p3-di-old3i'), {
+        clinic_id: LAB, number: dnum(90006), seq: 90006, year: Y, kind: 'issue',
+        analysis_id: 'p3-a-appr1', patient_id: 'p3-pat', issued_by: 'x', snapshot: {},
+      });
+      // Прежняя запись реестра (дубликат на неё не печатается).
+      await setDoc(doc(db, 'document_issues', 'p3-di-old'), {
+        clinic_id: LAB, number: `${Y}-000099`, kind: 'analysis_result',
+        entity: 'analysis', entity_id: 'p3-a-appr1', issued_by: 'x',
+      });
+      // Журнал доступа — запись для чтения.
+      await setDoc(doc(db, 'access_log', 'p3-al-seed'), {
+        clinic_id: LAB, uid: 'p3_lab', patient_id: 'p3-pat', action: 'view', at: Timestamp.now(),
+      });
+    });
+  });
+
+  // ── P1 ───────────────────────────────────────────────────────────────────
+  describe('P1: регистрация создаёт назначения тем же пакетом', () => {
+    const items = (n) => Array.from({ length: n }, (_, i) => ({
+      service_id: `p3-svc-${i}`, name: `Анализ ${i + 1}`, price: 100, qty: 1,
+      analysis_type_ids: [`p3-at-${i}`],
+    }));
+    const newVisit = (uid, n = 2, over = {}) => ({
+      clinic_id: LAB, mrn: 'P3-2', patient_id: 'p3-pat2', patient_name: 'Бакиров Б.',
+      birth_year: 1970, items: items(n), service_name: `Анализ 1 +${n - 1}`,
+      service_price: 100 * n, status: 'awaiting_payment', queue_number: 5, day: T,
+      register_id: regOf(LAB), created_by: uid, created_at: sv(), ...over,
+    });
+    const newOrder = (uid, vid, i, over = {}) => ({
+      clinic_id: LAB, status: 'ordered', patient_id: 'p3-pat2', patient_name: 'Бакиров Б.',
+      visit_id: vid, analysis_type_id: `p3-at-${i}`, analysis_type_name: `Анализ ${i + 1}`,
+      service_id: `p3-svc-${i}`, kind: 'analysis', day: T, created_by: uid,
+      created_at: sv(), ...over,
+    });
+    // Ровно транзакция VisitRepository.create в лаборатории: талон из
+    // счётчика очереди дня, посещение и его назначения.
+    const register = async (uid, vid, n = 2, orderOver = {}, visitOver = {}) => {
+      const q = `${LAB}__queue-${T}`;
+      const s = (await seqOf(q)) + 1;
+      return batch(uid, [
+        ['set', 'counters', q, { seq: s }],
+        ['set', 'visits', vid, newVisit(uid, n, { queue_number: s, ...visitOver })],
+        ...Array.from({ length: n }, (_, i) =>
+          ['set', 'orders', `${vid}-o${i}`, newOrder(uid, vid, i, orderOver)]),
+      ]);
+    };
+
+    it('регистратор и Ресепшен записывают посещение и его назначения одним пакетом', async () => {
+      await assertSucceeds(register('p3_reg', 'p3-v-new1'));
+      await assertSucceeds(register('p3_rec', 'p3-v-new2'));
+    });
+
+    it('40 строк — 40 назначений одним пакетом с посещением', async () => {
+      // Предел обращений к документам на пакет (20) и предел выражений —
+      // на документ; назначения читают один и тот же приём.
+      await assertSucceeds(register('p3_reg', 'p3-v-new40', 40));
+    });
+
+    it('назначение к приёму, записанному раньше, — отказ; без приёма — как раньше', async () => {
+      // Раньше назначение на уже оплаченный приём «оплачивалось» им: к
+      // оплаченному ОАК дописывали биохимию, и материал брали без денег.
+      const db = ctx('p3_reg');
+      await assertFails(setDoc(doc(db, 'orders', 'p3-o-late'),
+        newOrder('p3_reg', 'p3-v-paid', 0, { patient_id: 'p3-pat' })));
+      // Врач назначает без приёма — можно; материал по такому назначению в
+      // клинике с кассой не взять (orderPaidUp).
+      await assertSucceeds(setDoc(doc(ctx('p3_doc'), 'orders', 'p3-o-free'),
+        newOrder('p3_doc', null, 0, { visit_id: null, patient_id: 'p3-pat' })));
+    });
+
+    it('назначение к приёму другого пациента или к приёму вне пакета — отказ', async () => {
+      await assertFails(register('p3_reg', 'p3-v-bad1', 1, { patient_id: 'p3-pat-x' }));
+      await assertFails(batch('p3_reg', [
+        ['set', 'orders', 'p3-v-ghost-o0', newOrder('p3_reg', 'p3-v-ghost', 0)],
+      ]));
+      await assertSucceeds(register('p3_reg', 'p3-v-ok1', 1));
+    });
+
+    it('назначение рождается без номера исследования, взятия и результата', async () => {
+      for (const over of [
+        { study_no: 1 }, { study_year: Y }, { collected_at: sv() },
+        { collected_by: 'p3_reg' }, { result_id: 'p3-a-d1' },
+      ]) {
+        await assertFails(register('p3_reg', 'p3-v-bad2', 1, over));
+      }
+      await assertSucceeds(register('p3_reg', 'p3-v-bad2', 1));
+    });
+
+    it('автор и время назначения — вошедший и сервер', async () => {
+      await assertFails(register('p3_reg', 'p3-v-bad3', 1, { created_by: 'p3_rec' }));
+      await assertFails(register('p3_reg', 'p3-v-bad3', 1, { created_at: Timestamp.now() }));
+      await assertSucceeds(register('p3_reg', 'p3-v-bad3', 1));
+    });
+
+    it('кассир назначения не создаёт (нет orders.write)', async () => {
+      const free = (uid) => setDoc(doc(ctx(uid), 'orders', `p3-o-free-${uid}`),
+        newOrder(uid, null, 0, { visit_id: null, patient_id: 'p3-pat' }));
+      await assertFails(free('p3_cash'));
+      await assertSucceeds(free('p3_lab'));
+    });
+
+    it('«Цадмир»: запись приёма и назначение к оплаченному приёму — как раньше', async () => {
+      // Ровно транзакция VisitRepository.create: талон из счётчика очереди
+      // дня (ветка регистратуры счётчиков, её фаза 3 сузила) + приём.
+      const q = `${LIVE}__queue-${T}`;
+      const n = (await seqOf(q)) + 1;
+      await assertSucceeds(batch('p3_regLive', [
+        ['set', 'counters', q, { seq: n }],
+        ['set', 'visits', 'p3-v-live-new', {
+          clinic_id: LIVE, mrn: '9', patient_id: 'p3-pat', patient_name: 'Асанова А.',
+          service_id: 'svc-x', service_name: 'Приём', service_price: 1500,
+          status: 'awaiting_payment', queue_number: n, day: T, register_id: regOf(LIVE),
+          created_by: 'p3_regLive', created_at: sv(),
+        }],
+      ]));
+      // Назначение к уже оплаченному приёму — прежний путь «Цадмир».
+      await assertSucceeds(setDoc(doc(ctx('p3_regLive'), 'orders', 'p3-o-live-new'),
+        order(LIVE, { visit_id: 'p3-v-live', created_by: 'p3_regLive' })));
+      // Ключи номера исследования прежняя ветка не принимает ни у кого.
+      await assertFails(setDoc(doc(ctx('p3_regLive'), 'orders', 'p3-o-live-new2'),
+        order(LIVE, { visit_id: 'p3-v-live', study_no: 5 })));
+    });
+  });
+
+  // ── P2 ───────────────────────────────────────────────────────────────────
+  describe('P2: взятие материала — номер исследования из счётчика', () => {
+    const CTR = `${LAB}__lab-${Y}`;
+    // Счётчик называет назначение, которому выдан номер (last_order_id) —
+    // ровно как пишет клиент (planOrderCollection).
+    const collect = (uid, orderId, n, {
+      over = {}, ctr = { seq: n, last_order_id: orderId }, ctrId = CTR,
+    } = {}) =>
+      batch(uid, [
+        ['set', 'counters', ctrId, ctr],
+        ['update', 'orders', orderId, {
+          status: 'collected', study_no: n, study_year: Y, collected_by: uid,
+          collected_by_name: NAME[uid], collected_at: sv(), ...over,
+        }],
+      ]);
+
+    it('лаборант берёт материал: счётчик +1 и номер в назначении одним пакетом', async () => {
+      const n = (await seqOf(CTR)) + 1;
+      await assertSucceeds(collect('p3_lab', 'p3-o-c1', n));
+      const o = await readDoc('orders', 'p3-o-c1');
+      assert.equal(o.study_no, n);
+      assert.equal(o.study_year, Y);
+      assert.equal(o.collected_by, 'p3_lab');
+      // Регистратор (orders.write) — тоже: материал берут и на стойке.
+      await assertSucceeds(collect('p3_reg', 'p3-o-c2', n + 1));
+    });
+
+    it('без шага счётчика, повтор или пропуск номера — отказ', async () => {
+      const n = (await seqOf(CTR)) + 1;
+      // Счётчик не тронут.
+      await assertFails(batch('p3_lab', [['update', 'orders', 'p3-o-c3', {
+        status: 'collected', study_no: n, study_year: Y, collected_by: 'p3_lab',
+        collected_by_name: NAME.p3_lab, collected_at: sv(),
+      }]]));
+      // Номер уже выданный (повтор) и номер через один (пропуск).
+      await assertFails(collect('p3_lab', 'p3-o-c3', n, { over: { study_no: n - 1 } }));
+      await assertFails(collect('p3_lab', 'p3-o-c3', n, { over: { study_no: n + 1 } }));
+      // Счётчик прыжком.
+      await assertFails(collect('p3_lab', 'p3-o-c3', n + 1));
+      // Номер не числом.
+      await assertFails(collect('p3_lab', 'p3-o-c3', n, { over: { study_no: String(n) } }));
+      await assertSucceeds(collect('p3_lab', 'p3-o-c3', n));
+    });
+
+    it('«материал взят» без номера — в лаборатории отказ; в клинике без модуля — как раньше', async () => {
+      await assertFails(updateDoc(doc(ctx('p3_lab'), 'orders', 'p3-o-c4'), { status: 'collected' }));
+      await assertSucceeds(updateDoc(doc(ctx('p3_labLive'), 'orders', 'p3-o-live1'),
+        { status: 'collected' }));
+    });
+
+    it('кто и когда взял — вошедший, сервер, ФИО из профиля; год — текущий', async () => {
+      const n = (await seqOf(CTR)) + 1;
+      await assertFails(collect('p3_lab', 'p3-o-c5', n, { over: { collected_by: 'p3_lab2' } }));
+      await assertFails(collect('p3_lab', 'p3-o-c5', n, { over: { collected_at: Timestamp.now() } }));
+      await assertFails(collect('p3_lab', 'p3-o-c5', n, { over: { collected_by_name: 'Другой' } }));
+      // Год не текущий — и счётчик того года.
+      const old = `${LAB}__lab-2020`;
+      await assertFails(collect('p3_lab', 'p3-o-c5', 1, {
+        over: { study_year: 2020 }, ctrId: old, ctr: { seq: 1, last_order_id: 'p3-o-c5' },
+      }));
+      await assertSucceeds(collect('p3_lab', 'p3-o-c5', n));
+    });
+
+    it('неоплаченный приём — материал не берут и с номером; лаборатория без кассы — берут', async () => {
+      const n = (await seqOf(CTR)) + 1;
+      await assertFails(collect('p3_lab', 'p3-o-wait', n));
+      const nc = `${LABNC}__lab-${Y}`;
+      await assertSucceeds(collect('p3_labNC', 'p3-o-nc', (await seqOf(nc)) + 1, { ctrId: nc }));
+    });
+
+    it('счётчик исследований: кассир, чужая клиника, клиника без модуля — отказ', async () => {
+      const n = (await seqOf(CTR)) + 1;
+      // Назначение с номером n уже лежит (в обход правил): шаг на него
+      // проходит проверку «кому выдан», и отказ ниже — именно по праву.
+      await testEnv.withSecurityRulesDisabled(async (cx) => {
+        await setDoc(doc(cx.firestore(), 'orders', 'p3-o-ctrprobe'), collectedOrder(LAB, n));
+      });
+      const step = { seq: n, last_order_id: 'p3-o-ctrprobe' };
+      // Кассир: ни orders.write, ни analyses.write.
+      await assertFails(setDoc(doc(ctx('p3_cash'), 'counters', CTR), step));
+      // Лаборант другой лаборатории.
+      await assertFails(setDoc(doc(ctx('p3_labOther'), 'counters', CTR), step));
+      // «Цадмир»: модуля нет — счётчика исследований нет ни у кого.
+      await assertFails(setDoc(doc(ctx('p3_labLive'), 'counters', `${LIVE}__lab-${Y}`), { seq: 1 }));
+      await assertFails(setDoc(doc(ctx('p3_regLive'), 'counters', `${LIVE}__lab-${Y}`), { seq: 1 }));
+      // Чужое назначение лаборант другой клиники не «берёт» и своим счётчиком.
+      const o = `${OTHER}__lab-${Y}`;
+      await assertFails(collect('p3_labOther', 'p3-o-c6', (await seqOf(o)) + 1, { ctrId: o }));
+      // Зеркало: свой лаборант, тот же шаг.
+      await assertSucceeds(setDoc(doc(ctx('p3_lab'), 'counters', CTR), step));
+    });
+
+    // Проверка интеграции фазы 3: один шаг счётчика и ДВА назначения с этим
+    // номером одним пакетом проходили — номер одного исследования вставал
+    // на пробирки двух пациентов.
+    it('один шаг счётчика — одно назначение: второе с тем же номером — отказ', async () => {
+      const n = (await seqOf(CTR)) + 1;
+      const collected = (uid) => ({
+        status: 'collected', study_no: n, study_year: Y, collected_by: uid,
+        collected_by_name: NAME[uid], collected_at: sv(),
+      });
+      await assertFails(batch('p3_lab', [
+        ['set', 'counters', CTR, { seq: n, last_order_id: 'p3-o-c9' }],
+        ['update', 'orders', 'p3-o-c9', collected('p3_lab')],
+        ['update', 'orders', 'p3-o-c10', collected('p3_lab')],
+      ]));
+      // Счётчик называет другое назначение пакета — тоже отказ.
+      await assertFails(batch('p3_lab', [
+        ['set', 'counters', CTR, { seq: n, last_order_id: 'p3-o-c10' }],
+        ['update', 'orders', 'p3-o-c9', collected('p3_lab')],
+      ]));
+      // Зеркало: тот же пакет с одним назначением.
+      await assertSucceeds(collect('p3_lab', 'p3-o-c9', n));
+      const c = await readDoc('counters', CTR);
+      assert.equal(c.seq, n);
+      assert.equal(c.last_order_id, 'p3-o-c9');
+    });
+
+    it('шаг счётчика исследований без назначения с этим номером — отказ', async () => {
+      const n = (await seqOf(CTR)) + 1;
+      // Ни на кого.
+      await assertFails(setDoc(doc(ctx('p3_lab'), 'counters', CTR), { seq: n }));
+      // На назначение, у которого номера нет (материал не взят).
+      await assertFails(setDoc(doc(ctx('p3_lab'), 'counters', CTR),
+        { seq: n, last_order_id: 'p3-o-c11' }));
+      // На несуществующее.
+      await assertFails(setDoc(doc(ctx('p3_lab'), 'counters', CTR),
+        { seq: n, last_order_id: 'p3-o-ghost' }));
+      // Зеркало: шаг вместе с назначением, которому номер выдан.
+      await assertSucceeds(collect('p3_lab', 'p3-o-c11', n));
+    });
+
+    it('номер, год и взятие после взятия неизменны', async () => {
+      const n = (await seqOf(CTR)) + 1;
+      await assertSucceeds(collect('p3_lab', 'p3-o-c7', n));
+      const ref = doc(ctx('p3_lab'), 'orders', 'p3-o-c7');
+      for (const over of [
+        { study_no: n + 100 }, { study_year: Y - 1 }, { collected_by: 'p3_lab2' },
+        { collected_at: Timestamp.now() }, { analysis_type_id: 'p3-at-x' },
+      ]) {
+        await assertFails(updateDoc(ref, { status: 'in_progress', ...over }));
+      }
+      await assertSucceeds(updateDoc(ref, { status: 'in_progress' }));
+    });
+
+    it('«результат внесён» — только вместе с выполненным результатом этого назначения', async () => {
+      const ref = doc(ctx('p3_lab'), 'orders', 'p3-o-ip1');
+      await assertFails(updateDoc(ref, { status: 'resulted' }));
+      // Черновик ЭТОГО назначения — ещё не результат (прежде здесь стоял
+      // черновик другого назначения, и отказ шёл по order_id, а не по
+      // статусу — найдено проверкой интеграции фазы 3); чужое назначение —
+      // не его результат.
+      await assertFails(updateDoc(ref, { status: 'resulted', result_id: 'p3-a-ipdraft' }));
+      await assertFails(updateDoc(ref, { status: 'resulted', result_id: 'p3-a-done1' }));
+      // Выполненный результат этого назначения — тем же пакетом.
+      await assertSucceeds(batch('p3_lab', [
+        ['set', 'analyses', 'p3-a-ip1', res('p3_lab', {
+          ...performed('p3_lab'), order_id: 'p3-o-ip1', study_no: 201,
+        })],
+        ['update', 'orders', 'p3-o-ip1', { status: 'resulted', result_id: 'p3-a-ip1' }],
+      ]));
+      // Из «материал взят» — сразу результатом, тоже одним пакетом.
+      await assertSucceeds(batch('p3_lab', [
+        ['set', 'analyses', 'p3-a-col2', res('p3_lab', {
+          ...performed('p3_lab'), order_id: 'p3-o-col2', study_no: 102,
+        })],
+        ['update', 'orders', 'p3-o-col2', { status: 'resulted', result_id: 'p3-a-col2' }],
+      ]));
+    });
+
+    it('чужая клиника не берёт материал у назначения лаборатории (А→Б и Б→А)', async () => {
+      const n = (await seqOf(CTR)) + 1;
+      await assertFails(collect('p3_labOther', 'p3-o-c8', n));
+      const o = `${OTHER}__lab-${Y}`;
+      await assertFails(collect('p3_lab', 'p3-o-other', (await seqOf(o)) + 1, { ctrId: o }));
+      await assertSucceeds(collect('p3_lab', 'p3-o-c8', n));
+    });
+
+    // Ревью фазы 3 (мутант MX2 выживал): шаг счётчика исследований,
+    // назвавший ЧУЖОЕ назначение с тем же номером и годом, проходил бы без
+    // сверки клиники — номер пропадал бы без взятия.
+    it('шаг счётчика исследований на назначение чужой клиники с тем же номером — отказ', async () => {
+      const n = (await seqOf(CTR)) + 1;
+      await testEnv.withSecurityRulesDisabled(async (cx) => {
+        await setDoc(doc(cx.firestore(), 'orders', 'p3-o-ctr-other'),
+          collectedOrder(OTHER, n, { visit_id: 'p3-v-other' }));
+        await setDoc(doc(cx.firestore(), 'orders', 'p3-o-ctr-own'), collectedOrder(LAB, n));
+      });
+      await assertFails(setDoc(doc(ctx('p3_lab'), 'counters', CTR),
+        { seq: n, last_order_id: 'p3-o-ctr-other' }));
+      // Зеркало: то же назначение своей клиники.
+      await assertSucceeds(setDoc(doc(ctx('p3_lab'), 'counters', CTR),
+        { seq: n, last_order_id: 'p3-o-ctr-own' }));
+    });
+
+    // Ревью фазы 3: правило чтения счётчика исследований не проверял ни один
+    // тест, а транзакция взятия (OrdersRepository) читает его первой —
+    // сломанное правило роняло бы каждое взятие материала у лаборатории.
+    it('счётчик исследований читают лаборант и заведующий своей клиники — и в транзакции', async () => {
+      if ((await seqOf(CTR)) === 0) {
+        await testEnv.withSecurityRulesDisabled(async (cx) => {
+          await setDoc(doc(cx.firestore(), 'counters', CTR), { seq: 1, last_order_id: 'x' });
+        });
+      }
+      await assertSucceeds(getDoc(doc(ctx('p3_lab'), 'counters', CTR)));
+      await assertSucceeds(getDoc(doc(ctx('p3_head'), 'counters', CTR)));
+      await assertSucceeds(getDoc(doc(ctx('p3_reg'), 'counters', CTR)));
+      const db = ctx('p3_lab');
+      await assertSucceeds(runTransaction(db, async (tx) => {
+        const snap = await tx.get(doc(db, 'counters', CTR));
+        assert.ok(snap.exists());
+      }));
+      // Кассир — да: у него orders.read (оплата приёма по назначениям).
+      await assertSucceeds(getDoc(doc(ctx('p3_cash'), 'counters', CTR)));
+      // Без orders.read и analyses.read (врач с одним фибросканом), другая
+      // лаборатория и «Цадмир» — нет.
+      await assertFails(getDoc(doc(ctx('p3_fib'), 'counters', CTR)));
+      await assertFails(getDoc(doc(ctx('p3_labOther'), 'counters', CTR)));
+      await assertFails(getDoc(doc(ctx('p3_labLive'), 'counters', CTR)));
+      const other = ctx('p3_labOther');
+      await assertFails(runTransaction(other, async (tx) => {
+        await tx.get(doc(other, 'counters', CTR));
+      }));
+    });
+
+    it('«Цадмир»: маршрут назначения прежний — взят, в работе, результат', async () => {
+      const ref = doc(ctx('p3_labLive'), 'orders', 'p3-o-live2');
+      await assertSucceeds(updateDoc(ref, { status: 'collected' }));
+      await assertSucceeds(updateDoc(ref, { status: 'in_progress' }));
+      await assertSucceeds(updateDoc(ref, { status: 'resulted', result_id: 'an-live-x' }));
+      // А ключ номера исследования в прежней ветке закреплён.
+      await assertFails(updateDoc(doc(ctx('p3_labLive'), 'orders', 'p3-o-live3'),
+        { status: 'collected', study_no: 1 }));
+    });
+  });
+
+  // ── P3 ───────────────────────────────────────────────────────────────────
+  describe('P3: статусы результата, проверка, утверждение, «четыре глаза»', () => {
+    const up = (uid, id, patch) => updateDoc(doc(ctx(uid), 'analyses', id), patch);
+    const put = (uid, id, data) => setDoc(doc(ctx(uid), 'analyses', id), data);
+
+    it('лаборант вносит черновик (назначение — «в работе» тем же пакетом) и переводит в «выполнен»', async () => {
+      await assertSucceeds(batch('p3_lab', [
+        ['set', 'analyses', 'p3-a-new1', res('p3_lab', { order_id: 'p3-o-col3', study_no: 103 })],
+        ['update', 'orders', 'p3-o-col3', { status: 'in_progress' }],
+      ]));
+      await assertSucceeds(up('p3_lab', 'p3-a-new1', {
+        ...performed('p3_lab'), results: [{ code: 'PT', value: 13 }],
+        value_editors: arrayUnion('p3_lab'),
+      }));
+    });
+
+    it('сразу «выполнен»: исполнитель — сам вошедший, время сервера, ФИО из профиля', async () => {
+      for (const over of [
+        { performed_by: 'p3_lab2' }, { performed_at: Timestamp.now() },
+        { performed_by_name: 'Другой' }, { performed_by_name: '' },
+      ]) {
+        await assertFails(put('p3_lab', 'p3-a-new2', res('p3_lab', { ...performed('p3_lab'), ...over })));
+      }
+      const noName = res('p3_lab', performed('p3_lab'));
+      delete noName.performed_by_name;
+      await assertFails(put('p3_lab', 'p3-a-new2', noName));
+      await assertSucceeds(put('p3_lab', 'p3-a-new2', res('p3_lab', performed('p3_lab'))));
+    });
+
+    it('без назначения, без взятого материала, чужой пациент, номер, приём, время или вид — отказ', async () => {
+      const noOrder = res('p3_lab');
+      delete noOrder.order_id;
+      await assertFails(put('p3_lab', 'p3-a-new3', noOrder));
+      for (const over of [
+        // Материал не взят: поля номера и взятия скопированы из назначения
+        // (их там нет) — отказ только по статусу назначения (прежде отказ шёл
+        // по несовпадению номера; проверка интеграции фазы 3).
+        { order_id: 'p3-o-ordered', study_no: null, study_year: null, collected_at: null },
+        // Материал взят, назначение отменено.
+        { order_id: 'p3-o-cancelled', study_no: 108 },
+        { order_id: 'p3-o-otherpat', study_no: 105 }, // другой пациент
+        { order_id: 'p3-o-foreign', study_no: 106 }, // назначение чужой клиники
+        { order_id: 'p3-o-ghost' }, // назначения нет
+        { study_no: 999 }, { study_year: Y - 1 }, { visit_id: 'p3-v-wait' },
+        { collected_at: Timestamp.fromDate(new Date(Date.now() - 86400e3)) },
+        { analysis_type_id: 'p3-at-o' },
+      ]) {
+        await assertFails(put('p3_lab', 'p3-a-new3', res('p3_lab', over)));
+      }
+      // Время взятия — с допуском в секунду (миллисекунды на web).
+      await assertSucceeds(put('p3_lab', 'p3-a-new3', res('p3_lab', {
+        collected_at: Timestamp.fromMillis(COLLECTED.toMillis()),
+      })));
+    });
+
+    it('результат не рождается проверенным, утверждённым, с заключением или погашенным', async () => {
+      for (const over of [
+        { status: 'verified' }, { status: 'approved' }, { status: 'cancelled' },
+        { approved_by: 'p3_lab' }, { verified_by: 'p3_lab' },
+        { conclusion: 'Норма', conclusion_by: 'p3_lab', conclusion_at: sv() },
+        { voided: true, void_reason: 'x' },
+      ]) {
+        await assertFails(put('p3_lab', 'p3-a-new4', res('p3_lab', over)));
+      }
+      await assertSucceeds(put('p3_lab', 'p3-a-new4', res('p3_lab', { voided: false })));
+    });
+
+    it('автор записи — вошедший, время — сервер; комментарий лаборанта — с его подписью', async () => {
+      await assertFails(put('p3_lab', 'p3-a-new5', res('p3_lab', { created_by: 'p3_lab2' })));
+      await assertFails(put('p3_lab', 'p3-a-new5', res('p3_lab', { created_at: Timestamp.now() })));
+      await assertFails(put('p3_lab', 'p3-a-new5', res('p3_lab', {
+        lab_comment: 'Гемолиз', lab_comment_by: 'p3_lab2', lab_comment_at: sv(),
+      })));
+      await assertFails(put('p3_lab', 'p3-a-new5', res('p3_lab', { lab_comment: 'Гемолиз' })));
+      await assertSucceeds(put('p3_lab', 'p3-a-new5', res('p3_lab', {
+        lab_comment: 'Гемолиз', lab_comment_by: 'p3_lab', lab_comment_at: sv(),
+      })));
+    });
+
+    it('регистратор и врач результат не вносят', async () => {
+      await assertFails(put('p3_reg', 'p3-a-new6', res('p3_reg')));
+      await assertFails(put('p3_doc', 'p3-a-new6', res('p3_doc')));
+      await assertSucceeds(put('p3_lab', 'p3-a-new6', res('p3_lab')));
+    });
+
+    it('из «выполнен» назад нельзя; правка в «выполнен» переподписывает исполнителя', async () => {
+      await assertFails(up('p3_lab', 'p3-a-done3', { status: 'draft' }));
+      // Значения поменял второй лаборант — исполнитель он, а не прежний.
+      await assertFails(up('p3_lab2', 'p3-a-done3', { results: [{ code: 'PT', value: 14 }] }));
+      await assertSucceeds(up('p3_lab2', 'p3-a-done3', {
+        ...performed('p3_lab2'), results: [{ code: 'PT', value: 14 }],
+        value_editors: arrayUnion('p3_lab2'),
+      }));
+      // Черновик правится черновиком без исполнителя.
+      await assertFails(up('p3_lab', 'p3-a-d3', {
+        results: [{ code: 'PT', value: 11 }], performed_by: 'p3_lab',
+      }));
+      await assertSucceeds(up('p3_lab', 'p3-a-d3', {
+        results: [{ code: 'PT', value: 11 }], value_editors: arrayUnion('p3_lab'),
+      }));
+    });
+
+    it('личность записи не меняется: пациент, назначение, номер, автор', async () => {
+      for (const patch of [
+        { patient_id: 'p3-pat-x' }, { order_id: 'p3-o-col2' }, { study_no: 1 },
+        { study_year: Y - 1 }, { visit_id: null }, { created_by: 'p3_lab2' },
+        { analysis_type_id: 'p3-at-o' }, { template_version: 2 },
+      ]) {
+        await assertFails(up('p3_lab', 'p3-a-d2', patch));
+      }
+      await assertSucceeds(up('p3_lab', 'p3-a-d2', {
+        results: [{ code: 'PT', value: 10 }], value_editors: arrayUnion('p3_lab'),
+      }));
+    });
+
+    it('лаборант не проверяет и не утверждает', async () => {
+      await assertFails(up('p3_lab', 'p3-a-done4', verifyPatch('p3_lab')));
+      await assertFails(up('p3_lab', 'p3-a-ver5', approvePatch('p3_lab')));
+      await assertFails(up('p3_lab', 'p3-a-done4', {
+        ...verifyPatch('p3_lab'), ...approvePatch('p3_lab'),
+      }));
+    });
+
+    it('заведующий проверяет (подпись его, значения не трогаются) и утверждает', async () => {
+      await assertFails(up('p3_head2', 'p3-a-done1', verifyPatch('p3_head2', { verified_by: 'p3_head' })));
+      await assertFails(up('p3_head2', 'p3-a-done1', verifyPatch('p3_head2', { verified_at: Timestamp.now() })));
+      await assertFails(up('p3_head2', 'p3-a-done1', verifyPatch('p3_head2', { verified_by_name: 'Другой' })));
+      await assertFails(up('p3_head2', 'p3-a-done1', verifyPatch('p3_head2', {
+        results: [{ code: 'PT', value: 99 }],
+      })));
+      await assertSucceeds(up('p3_head2', 'p3-a-done1', verifyPatch('p3_head2')));
+      // Утверждение: подпись, ФИО и должность — из профиля.
+      await assertFails(up('p3_head', 'p3-a-done1', approvePatch('p3_head', { approved_by: 'p3_head2' })));
+      await assertFails(up('p3_head', 'p3-a-done1', approvePatch('p3_head', { approved_at: Timestamp.now() })));
+      await assertFails(up('p3_head', 'p3-a-done1', approvePatch('p3_head', { approved_by_name: 'Главврач' })));
+      await assertFails(up('p3_head', 'p3-a-done1', approvePatch('p3_head', { approved_position: 'Главный врач' })));
+      await assertFails(up('p3_head', 'p3-a-done1', approvePatch('p3_head', {
+        results: [{ code: 'PT', value: 99 }],
+      })));
+      await assertSucceeds(up('p3_head', 'p3-a-done1', approvePatch('p3_head')));
+    });
+
+    it('«Проверить и утвердить» одним шагом — нужны оба явных права', async () => {
+      const both = (uid) => ({ ...verifyPatch(uid), ...approvePatch(uid) });
+      await assertFails(up('p3_headA', 'p3-a-done2', both('p3_headA')));
+      await assertFails(up('p3_headV', 'p3-a-done2', both('p3_headV')));
+      // Проверить, не подписав проверку, — нельзя.
+      await assertFails(up('p3_head', 'p3-a-done2', approvePatch('p3_head')));
+      await assertSucceeds(up('p3_head', 'p3-a-done2', both('p3_head')));
+      // Держатель одного approve утверждает уже проверенное.
+      await assertSucceeds(up('p3_headA', 'p3-a-ver5', approvePatch('p3_headA')));
+    });
+
+    it('ФИО и должность утверждающего — из профиля без крайних пробелов (как пишет клиент)', async () => {
+      const both = {
+        ...verifyPatch('p3_headSp'), ...approvePatch('p3_headSp'),
+        verified_by_name: 'Заведующий С Пробелами', approved_by_name: 'Заведующий С Пробелами',
+        approved_position: 'Врач-лаборант',
+      };
+      await assertFails(up('p3_headSp', 'p3-a-done-sp', { ...both, approved_position: '  Врач-лаборант ' }));
+      await assertFails(up('p3_headSp', 'p3-a-done-sp', { ...both, approved_position: null }));
+      await assertSucceeds(up('p3_headSp', 'p3-a-done-sp', both));
+      // Должности в профиле нет — клиент пишет null (или не пишет вовсе).
+      await assertSucceeds(up('p3_head2', 'p3-a-done-np', {
+        ...verifyPatch('p3_head2'), ...approvePatch('p3_head2'), approved_position: null,
+      }));
+    });
+
+    it('черновик по взятому материалу: назначение «в работе» с result_id тем же пакетом', async () => {
+      // Ровно пакет клиента (planOrderStep): у «материал взят» → «в работе»
+      // назначение получает ссылку на черновик.
+      await assertSucceeds(batch('p3_lab', [
+        ['set', 'analyses', 'p3-a-colx', res('p3_lab', { order_id: 'p3-o-colx', study_no: 104 })],
+        ['update', 'orders', 'p3-o-colx', {
+          status: 'in_progress', result_id: 'p3-a-colx', clinic_id: LAB,
+          updated_by: 'p3_lab', updated_at: sv(),
+        }],
+      ]));
+    });
+
+    it('заключение пишет только утверждающий — до утверждения или в нём', async () => {
+      const concl = (uid, over = {}) => ({
+        conclusion: 'Без особенностей', conclusion_by: uid, conclusion_at: sv(), ...over,
+      });
+      // Лаборант — ни в черновике, ни в проверенном.
+      await assertFails(up('p3_lab', 'p3-a-d1', concl('p3_lab')));
+      await assertFails(up('p3_lab', 'p3-a-ver2', concl('p3_lab')));
+      // Проверяющий без approve — тоже нет.
+      await assertFails(up('p3_headV', 'p3-a-ver2', concl('p3_headV')));
+      // Чужая подпись под заключением — нет.
+      await assertFails(up('p3_head', 'p3-a-ver2', concl('p3_head', { conclusion_by: 'p3_head2' })));
+      await assertSucceeds(up('p3_head', 'p3-a-ver2', concl('p3_head')));
+      // В записи утверждения — тоже можно.
+      await assertSucceeds(up('p3_head', 'p3-a-ver1', {
+        ...approvePatch('p3_head'), ...concl('p3_head', { conclusion: 'Показатели в норме' }),
+      }));
+    });
+
+    it('«четыре глаза»: исполнитель не утверждает свой результат', async () => {
+      const both = (uid) => ({ ...verifyPatch(uid), ...approvePatch(uid) });
+      // Настроек клиники нет — у лаборатории «четыре глаза» включены.
+      await assertFails(up('p3_head', 'p3-a-done-h', both('p3_head')));
+      // four_eyes: true и настройки без поля — тоже включены.
+      await assertFails(up('p3_head4', 'p3-a-4e', both('p3_head4')));
+      await assertFails(up('p3_headNF', 'p3-a-nf', both('p3_headNF')));
+      // Явное four_eyes: false — исполнитель утверждает сам.
+      await assertSucceeds(up('p3_headOff', 'p3-a-off', both('p3_headOff')));
+      // Зеркало: другой заведующий утверждает тот же результат.
+      await assertSucceeds(up('p3_head2', 'p3-a-done-h', both('p3_head2')));
+    });
+
+    // Проверка интеграции фазы 3: правка одного комментария переподписывала
+    // исполнителя, и заведующий, внёсший цифры, утверждал их сам после
+    // комментария лаборанта.
+    it('«четыре глаза»: комментарий лаборанта исполнителя не меняет, автор записи тоже не утверждает', async () => {
+      const note = (uid) => ({
+        lab_comment: 'Гемолиз +', lab_comment_by: uid, lab_comment_at: sv(),
+        updated_by: uid, updated_at: sv(),
+      });
+      // Переподписать исполнителя одним комментарием — нельзя.
+      await assertFails(up('p3_lab', 'p3-a-done-hc', { ...note('p3_lab'), ...performed('p3_lab') }));
+      // Только переподпись, без значений — тоже нельзя.
+      await assertFails(up('p3_lab', 'p3-a-done-hc', performed('p3_lab')));
+      // Комментарий без переподписи — можно; исполнитель прежний.
+      await assertSucceeds(up('p3_lab', 'p3-a-done-hc', note('p3_lab')));
+      assert.equal((await readDoc('analyses', 'p3-a-done-hc')).performed_by, 'p3_head');
+      const both = (uid) => ({ ...verifyPatch(uid), ...approvePatch(uid) });
+      await assertFails(up('p3_head', 'p3-a-done-hc', both('p3_head')));
+      // Автор записи — тоже «вносил»: исполнитель другой, а утвердить нельзя.
+      await assertFails(up('p3_head', 'p3-a-done-cr', both('p3_head')));
+      // Зеркало: другой заведующий утверждает обе.
+      await assertSucceeds(up('p3_head2', 'p3-a-done-hc', both('p3_head2')));
+      await assertSucceeds(up('p3_head2', 'p3-a-done-cr', both('p3_head2')));
+    });
+
+    // Ревью фазы 3: черновик правился без подписи — заведующий вписывал
+    // цифры в черновик лаборанта, лаборант без правки нажимал «Готово», и
+    // заведующий проходил «четыре глаза» и утверждал свои же цифры. Теперь
+    // каждый, кто вносил значения, — в value_editors.
+    it('«четыре глаза»: вписавший значения в черновик не утверждает их (value_editors)', async () => {
+      const both = (uid) => ({ ...verifyPatch(uid), ...approvePatch(uid) });
+      const vals = (v) => ({ results: [{ code: 'PT', value: v }] });
+      await assertSucceeds(put('p3_lab', 'p3-a-ve1', res('p3_lab', {
+        order_id: 'p3-o-ve1', study_no: 301, value_editors: ['p3_lab'],
+      })));
+      // Значения без себя в списке, с чужим uid, с вычеркнутым лаборантом — отказ.
+      await assertFails(up('p3_head', 'p3-a-ve1', vals(77)));
+      await assertFails(up('p3_head', 'p3-a-ve1', { ...vals(77), value_editors: arrayUnion('p3_head2') }));
+      await assertFails(up('p3_head', 'p3-a-ve1', { ...vals(77), value_editors: ['p3_head'] }));
+      await assertFails(up('p3_head', 'p3-a-ve1', {
+        ...vals(77), value_editors: arrayUnion('p3_head', 'p3_head2'),
+      }));
+      // Заведующий вписывает цифры — вместе с собой в списке.
+      await assertSucceeds(up('p3_head', 'p3-a-ve1', { ...vals(77), value_editors: arrayUnion('p3_head') }));
+      assert.deepEqual((await readDoc('analyses', 'p3-a-ve1')).value_editors, ['p3_lab', 'p3_head']);
+      // Лаборант без правки значений — «Готово» (исполнитель он).
+      await assertSucceeds(up('p3_lab', 'p3-a-ve1', performed('p3_lab')));
+      // Заведующий — не исполнитель и не автор, но вписывал: не утверждает.
+      await assertFails(up('p3_head', 'p3-a-ve1', both('p3_head')));
+      // Зеркало: другой заведующий утверждает.
+      await assertSucceeds(up('p3_head2', 'p3-a-ve1', both('p3_head2')));
+    });
+
+    it('«четыре глаза»: исполнителя не переподписать мимо значений; updated_by — вошедший', async () => {
+      const both = (uid) => ({ ...verifyPatch(uid), ...approvePatch(uid) });
+      // Заведующий завёл и внёс значения «готово» сам.
+      await assertSucceeds(put('p3_head', 'p3-a-ve2', res('p3_head', {
+        ...performed('p3_head'), order_id: 'p3-o-ve2', study_no: 302, value_editors: ['p3_head'],
+      })));
+      // Лаборант переподписывает правкой даты или другого поля — отказ.
+      await assertFails(up('p3_lab', 'p3-a-ve2', { ...performed('p3_lab'), date: '2026-01-01' }));
+      await assertFails(up('p3_lab', 'p3-a-ve2', { ...performed('p3_lab'), patient_name: 'Иная' }));
+      // Чужое имя в updated_by — отказ.
+      await assertFails(up('p3_lab', 'p3-a-ve2', {
+        lab_comment: 'Гемолиз', lab_comment_by: 'p3_lab', lab_comment_at: sv(),
+        updated_by: 'p3_head', updated_at: sv(),
+      }));
+      // Правка значений — переподпись, и лаборант в списке.
+      await assertSucceeds(up('p3_lab', 'p3-a-ve2', {
+        ...performed('p3_lab'), results: [{ code: 'PT', value: 15 }],
+        value_editors: arrayUnion('p3_lab'), updated_by: 'p3_lab', updated_at: sv(),
+      }));
+      assert.equal((await readDoc('analyses', 'p3-a-ve2')).performed_by, 'p3_lab');
+      // Исполнитель теперь лаборант, но заведующий вносил — не утверждает.
+      await assertFails(up('p3_head', 'p3-a-ve2', both('p3_head')));
+      await assertSucceeds(up('p3_head2', 'p3-a-ve2', both('p3_head2')));
+    });
+
+    it('при создании в value_editors — только сам автор', async () => {
+      const r3 = (ve) => res('p3_lab', { order_id: 'p3-o-ve3', study_no: 303, value_editors: ve });
+      await assertFails(put('p3_lab', 'p3-a-ve3', r3(['p3_lab', 'p3_head'])));
+      await assertFails(put('p3_lab', 'p3-a-ve3', r3(['p3_head'])));
+      await assertFails(put('p3_lab', 'p3-a-ve3', r3('p3_lab')));
+      await assertSucceeds(put('p3_lab', 'p3-a-ve3', r3(['p3_lab'])));
+    });
+
+    it('заключение после утверждения подписано утверждающим', async () => {
+      // Заключение другого держателя approve утверждающий переподписывает
+      // тем же шагом, иначе — отказ.
+      await assertFails(up('p3_head', 'p3-a-ver-concl', approvePatch('p3_head')));
+      await assertSucceeds(up('p3_head', 'p3-a-ver-concl', {
+        ...approvePatch('p3_head'), conclusion: 'Без особенностей',
+        conclusion_by: 'p3_head', conclusion_at: sv(),
+      }));
+    });
+
+    it('супер-админ и владелец платформы без явного кода — отказ; с кодом — да', async () => {
+      await assertFails(up('p3_super', 'p3-a-done5', verifyPatch('p3_super')));
+      await assertFails(up('p3_platform', 'p3-a-done5', verifyPatch('p3_platform')));
+      await assertFails(up('p3_super', 'p3-a-ver3', approvePatch('p3_super')));
+      await assertFails(up('p3_platform', 'p3-a-ver3', approvePatch('p3_platform')));
+      await assertSucceeds(up('p3_superCode', 'p3-a-done5', verifyPatch('p3_superCode')));
+      await assertSucceeds(up('p3_superCode', 'p3-a-ver3', approvePatch('p3_superCode')));
+      await assertSucceeds(up('p3_platformCode', 'p3-a-ver4', approvePatch('p3_platformCode')));
+    });
+
+    it('утверждённый результат неизменен — ни значения, ни статус, ни подписи', async () => {
+      for (const uid of ['p3_lab', 'p3_head', 'p3_super', 'p3_platformCode']) {
+        for (const patch of [
+          { results: [{ code: 'PT', value: 50 }] }, { status: 'verified' }, { status: 'done' },
+          { conclusion: 'Иное', conclusion_by: uid, conclusion_at: sv() },
+          { approved_by: uid }, { lab_comment: 'x', lab_comment_by: uid, lab_comment_at: sv() },
+        ]) {
+          await assertFails(up(uid, 'p3-a-appr2', patch));
+        }
+      }
+    });
+
+    it('утверждённый гасится только с причиной и держателем analyses.approve', async () => {
+      await assertFails(up('p3_lab', 'p3-a-appr3', voidPatch('p3_lab')));
+      await assertFails(up('p3_super', 'p3-a-appr3', voidPatch('p3_super')));
+      await assertFails(up('p3_head', 'p3-a-appr3', voidPatch('p3_head', '')));
+      await assertSucceeds(up('p3_head', 'p3-a-appr3', voidPatch('p3_head')));
+      // Погашенное заморожено целиком.
+      await assertFails(up('p3_head', 'p3-a-appr3', { void_reason: 'Другая причина' }));
+    });
+
+    it('черновик и выполненный гасит тот, кто вносит; после гашения — ничего', async () => {
+      await assertSucceeds(up('p3_lab', 'p3-a-done6', voidPatch('p3_lab')));
+      await assertFails(up('p3_head', 'p3-a-done6', verifyPatch('p3_head')));
+    });
+
+    it('запись лаборатории без статуса (до модуля) правится, но в процесс не переводится', async () => {
+      await assertFails(up('p3_lab', 'p3-a-legacy', { status: 'approved' }));
+      await assertFails(up('p3_lab', 'p3-a-legacy', { status: 'done', ...performed('p3_lab') }));
+      await assertFails(up('p3_head', 'p3-a-legacy', { approved_by: 'p3_head' }));
+      await assertSucceeds(up('p3_lab', 'p3-a-legacy', { result: '41' }));
+    });
+
+    it('«Цадмир»: результат прежней формы создаётся, правится и гасится как раньше', async () => {
+      const ref = doc(ctx('p3_labLive'), 'analyses', 'p3-a-live-new');
+      // Прежний клиент пишет и order_id — это не ключ процесса.
+      await assertSucceeds(setDoc(ref, {
+        clinic_id: LIVE, patient_id: 'p3-pat', full_name: 'Асанова А.', birth_year: 1984,
+        analysis_type: 'АСТ', result: '30', order_id: 'p3-o-live1', date: T,
+        created_by: 'p3_labLive', created_at: sv(),
+      }));
+      await assertSucceeds(updateDoc(ref, {
+        result: '31', updated_by: 'p3_labLive', updated_at: sv(),
+      }));
+      await assertSucceeds(updateDoc(ref, voidPatch('p3_labLive')));
+      await assertSucceeds(updateDoc(doc(ctx('p3_labLive'), 'analyses', 'p3-a-live'), { result: '42' }));
+    });
+
+    it('«Цадмир»: ключи процесса не пишет никто — ни создание, ни правка', async () => {
+      const live = (over) => ({
+        clinic_id: LIVE, patient_id: 'p3-pat', analysis_type: 'АСТ', result: '30', date: T,
+        created_by: 'p3_labLive', ...over,
+      });
+      for (const over of [
+        { status: 'approved' }, { status: 'draft' }, { approved_by: 'p3_labLive' },
+        { performed_by: 'p3_labLive' }, { study_no: 1 }, { conclusion: 'x' },
+      ]) {
+        await assertFails(setDoc(doc(ctx('p3_labLive'), 'analyses', 'p3-a-live-bad'), live(over)));
+        await assertFails(updateDoc(doc(ctx('p3_labLive'), 'analyses', 'p3-a-live'), over));
+      }
+      // Заведующий «Цадмир» с явными кодами: ветки лаборатории там нет.
+      await assertFails(setDoc(doc(ctx('p3_headLive'), 'analyses', 'p3-a-live-bad'),
+        { ...res('p3_headLive'), clinic_id: LIVE, order_id: 'p3-o-livecol', study_no: 107,
+          visit_id: 'p3-v-live', analysis_type_id: null, template_version: null }));
+      await assertSucceeds(setDoc(doc(ctx('p3_labLive'), 'analyses', 'p3-a-live-bad'), live({})));
+    });
+
+    it('чужая клиника: ни внести, ни проверить, ни утвердить, ни погасить (А→Б и Б→А)', async () => {
+      await assertFails(put('p3_labOther', 'p3-a-x1', res('p3_labOther')));
+      await assertFails(up('p3_headOther', 'p3-a-done-tpl', verifyPatch('p3_headOther')));
+      await assertFails(up('p3_headOther', 'p3-a-ver-tpl', approvePatch('p3_headOther')));
+      await assertFails(up('p3_headOther', 'p3-a-appr1', voidPatch('p3_headOther')));
+      await assertFails(up('p3_head', 'p3-a-other-done', verifyPatch('p3_head')));
+      await assertFails(up('p3_head', 'p3-a-other-appr', voidPatch('p3_head')));
+      // Зеркало: своя проверка того же.
+      await assertSucceeds(up('p3_head', 'p3-a-done-tpl', verifyPatch('p3_head')));
+    });
+
+    it('отключённый сотрудник не вносит и не правит', async () => {
+      await assertFails(put('p3_labDis', 'p3-a-x2', res('p3_labDis')));
+      await assertFails(up('p3_labDis', 'p3-a-d-tpl', { results: [] }));
+    });
+  });
+
+  // ── P4 ───────────────────────────────────────────────────────────────────
+  describe('P4: бланк пациенту — номер только из счётчика, тем же пакетом', () => {
+    const CTR = `${LAB}__docs-${Y}`;
+    const num = (n) => `${Y}-${String(n).padStart(6, '0')}`;
+    const issueDoc = (uid, n, anId, over = {}) => ({
+      clinic_id: LAB, number: num(n), seq: n, year: Y, kind: 'issue', analysis_id: anId,
+      patient_id: 'p3-pat', revision: 1, format: 'pdf', layout_version: 1,
+      snapshot: {
+        clinic: { name: 'Ибн Сина' }, patient: { name: 'Асанова А.', sex: 'F' },
+        study_no: 101, values: [{ code: 'PT', value: 12 }],
+        signers: [{ role: 'Утвердил', name: NAME.p3_head }], template: { code: 'COAG', version: 1 },
+      },
+      issued_by: uid, issued_by_name: NAME[uid], issued_at: sv(), ...over,
+    });
+    const issue = (uid, anId, { n, over = {}, ctr, id } = {}) => batch(uid, [
+      ['set', 'counters', CTR, ctr ?? { seq: n }],
+      ['set', 'document_issues', id ?? `${CTR}__${n}`, issueDoc(uid, n, anId, over)],
+    ]);
+    const dup = (uid, ref, k, over = {}) => setDoc(doc(ctx(uid), 'document_issues', `${ref}__dup${k}`), {
+      clinic_id: LAB, number: over.number ?? 'x', kind: 'reprint', ref_issue_id: ref,
+      analysis_id: 'p3-a-appr-dup', patient_id: 'p3-pat', format: 'pdf', layout_version: 1,
+      issued_by: uid, issued_by_name: NAME[uid], issued_at: sv(), ...over,
+    });
+
+    it('утверждённый результат выдаётся: запись о выдаче и шаг счётчика одним пакетом', async () => {
+      const n = (await seqOf(CTR)) + 1;
+      await assertSucceeds(issue('p3_lab', 'p3-a-appr1', { n }));
+      // Врач тоже печатает бланк (analyses.read).
+      await assertSucceeds(issue('p3_doc', 'p3-a-appr1', { n: n + 1 }));
+      const d = await readDoc('document_issues', `${CTR}__${n}`);
+      assert.equal(d.number, num(n));
+    });
+
+    it('номер не по счётчику, повтор и пропуск номера — отказ', async () => {
+      const n = (await seqOf(CTR)) + 1;
+      // Счётчик не шагнул.
+      await assertFails(setDoc(doc(ctx('p3_lab'), 'document_issues', `${CTR}__${n}`),
+        issueDoc('p3_lab', n, 'p3-a-appr1')));
+      // Повтор: номер, уже выданный (запись есть — это правка, а правки нет).
+      await assertFails(issue('p3_lab', 'p3-a-appr1', { n: n - 1, ctr: { seq: n } }));
+      await assertFails(issue('p3_lab', 'p3-a-appr1', { n, id: `${CTR}__${n - 1}` }));
+      // Номер не тот, что дал счётчик (через один, и строкой не того номера).
+      await assertFails(issue('p3_lab', 'p3-a-appr1', { n: n + 1, ctr: { seq: n } }));
+      await assertFails(issue('p3_lab', 'p3-a-appr1', { n, over: { number: num(n + 1) } }));
+      await assertFails(issue('p3_lab', 'p3-a-appr1', { n, over: { number: `${Y}-${n}` } }));
+      await assertSucceeds(issue('p3_lab', 'p3-a-appr1', { n }));
+    });
+
+    it('прежний путь в лаборатории закрыт: шаг счётчика без выдачи и add() с любым номером', async () => {
+      const n = (await seqOf(CTR)) + 1;
+      await assertFails(setDoc(doc(ctx('p3_lab'), 'counters', CTR), { seq: n }));
+      await assertFails(setDoc(doc(ctx('p3_lab'), 'document_issues', 'p3-di-any'), {
+        clinic_id: LAB, number: '2026-000042', kind: 'analysis_result', entity: 'analysis',
+        entity_id: 'p3-a-appr1', issued_by: 'p3_lab', issued_at: sv(),
+      }));
+      // Регистратор не крутит номер бланка и прежней веткой счётчиков.
+      await assertFails(setDoc(doc(ctx('p3_reg'), 'counters', CTR), { seq: n }));
+    });
+
+    it('выдаётся только утверждённое по утверждённой версии норм и не погашенное', async () => {
+      const n = (await seqOf(CTR)) + 1;
+      for (const an of ['p3-a-d-tpl', 'p3-a-done-tpl', 'p3-a-ver-tpl', 'p3-a-voided',
+        'p3-a-appr-nov', 'p3-a-appr-old', 'p3-a-ghost']) {
+        await assertFails(issue('p3_lab', an, { n }));
+      }
+      // Пациент записи о выдаче — пациент результата.
+      await assertFails(issue('p3_lab', 'p3-a-appr1', { n, over: { patient_id: 'p3-pat-x' } }));
+      await assertSucceeds(issue('p3_lab', 'p3-a-appr1', { n }));
+    });
+
+    it('результат чужой клиники не выдаётся (и чужая клиника не выдаёт наш)', async () => {
+      const n = (await seqOf(CTR)) + 1;
+      await assertFails(issue('p3_lab', 'p3-a-other-appr', { n }));
+      // Б→А: вторая лаборатория своим счётчиком выдаёт наш результат.
+      const octr = `${OTHER}__docs-${Y}`;
+      const on = (await seqOf(octr)) + 1;
+      const otherIssue = (anId) => batch('p3_labOther', [
+        ['set', 'counters', octr, { seq: on }],
+        ['set', 'document_issues', `${octr}__${on}`, {
+          ...issueDoc('p3_labOther', on, anId), clinic_id: OTHER,
+        }],
+      ]);
+      await assertFails(otherIssue('p3-a-appr1'));
+      // Зеркала: каждая выдаёт свой.
+      await assertSucceeds(otherIssue('p3-a-other-appr'));
+      await assertSucceeds(issue('p3_lab', 'p3-a-appr1', { n }));
+    });
+
+    it('запись о выдаче: год, редакция, формат, снимок, ключи, кто и когда', async () => {
+      const n = (await seqOf(CTR)) + 1;
+      for (const over of [
+        { revision: 2 }, { format: 'docx' }, { layout_version: 0 }, { layout_version: '1' },
+        { snapshot: 'текст' }, { extra: 1 }, { issued_by: 'p3_doc' },
+        { issued_at: Timestamp.now() }, { issued_by_name: 'Другой' }, { kind: 'replacement' },
+      ]) {
+        await assertFails(issue('p3_lab', 'p3-a-appr1', { n, over }));
+      }
+      const noSnap = issueDoc('p3_lab', n, 'p3-a-appr1');
+      delete noSnap.snapshot;
+      await assertFails(batch('p3_lab', [
+        ['set', 'counters', CTR, { seq: n }], ['set', 'document_issues', `${CTR}__${n}`, noSnap],
+      ]));
+      // Год не текущий — даже со своим счётчиком того года.
+      await assertFails(batch('p3_lab', [
+        ['set', 'counters', `${LAB}__docs-2020`, { seq: 1 }],
+        ['set', 'document_issues', `${LAB}__docs-2020__1`, {
+          ...issueDoc('p3_lab', 1, 'p3-a-appr1'), year: 2020, number: '2020-000001',
+        }],
+      ]));
+      await assertSucceeds(issue('p3_lab', 'p3-a-appr1', { n }));
+    });
+
+    it('дубликат: тот же номер, без шага счётчика, по порядку', async () => {
+      const n = (await seqOf(CTR)) + 1;
+      await assertSucceeds(issue('p3_lab', 'p3-a-appr-dup', { n }));
+      const ref = `${CTR}__${n}`;
+      await assertFails(dup('p3_lab', ref, 1, { number: num(n + 1) }));
+      await assertFails(dup('p3_lab', ref, 2, { number: num(n) })); // пропуск dup1
+      await assertFails(dup('p3_lab', ref, 1, { number: num(n), issued_by: 'p3_doc' }));
+      await assertFails(dup('p3_lab', ref, 1, { number: num(n), analysis_id: 'p3-a-appr1' }));
+      await assertFails(dup('p3_lab', ref, 1, { number: num(n), snapshot: {} }));
+      await assertSucceeds(dup('p3_lab', ref, 1, { number: num(n) }));
+      await assertSucceeds(dup('p3_doc', ref, 2, { number: num(n) }));
+      // Дубликат со шагом счётчика — отказ: счётчик шагает только с выдачей.
+      await assertFails(batch('p3_lab', [
+        ['set', 'counters', CTR, { seq: n + 1 }],
+        ['set', 'document_issues', `${ref}__dup3`, {
+          clinic_id: LAB, number: num(n), kind: 'reprint', ref_issue_id: ref,
+          issued_by: 'p3_lab', issued_by_name: NAME.p3_lab, issued_at: sv(),
+        }],
+      ]));
+      // Прежняя запись реестра (не выдача лаборатории) дубликатом не печатается.
+      await assertFails(dup('p3_lab', 'p3-di-old', 1, { number: `${Y}-000099`, analysis_id: 'p3-a-appr1' }));
+      // …и именно из-за вида записи: запись ФОРМЫ выдачи (id, номер по seq,
+      // результат, пациент) отказывает как analysis_result и проходит как issue.
+      const k = (n) => `${LAB}__docs-${Y}__${n}`;
+      await assertFails(dup('p3_lab', k(90001), 1, { number: num(90001), analysis_id: 'p3-a-appr1' }));
+      // Пациент дубликата — пациент выдачи (мутант MX3 выживал).
+      await assertFails(dup('p3_lab', k(90002), 1, {
+        number: num(90002), analysis_id: 'p3-a-appr1', patient_id: 'p3-pat-x',
+      }));
+      await assertSucceeds(dup('p3_lab', k(90002), 1, { number: num(90002), analysis_id: 'p3-a-appr1' }));
+    });
+
+    // Ревью фазы 3: reprintOf верил одному kind 'issue'. Запись, заведённая
+    // прежней веткой реестра (любой id, выдуманный снимок), пока у клиники
+    // не было модуля, печаталась «Дубликатом» с номером реестра.
+    it('дубликат — только с настоящей выдачи: id и номер по seq, результат утверждён сейчас', async () => {
+      const k = (n) => `${LAB}__docs-${Y}__${n}`;
+      // kind 'issue', но id не формы выдачи (прежде проходило) — и без seq,
+      // и с номером по seq.
+      await assertFails(dup('p3_lab', 'p3-di-old2i', 1, { number: `${Y}-000098`, analysis_id: 'p3-a-appr1' }));
+      await assertFails(dup('p3_lab', 'p3-di-old3i', 1, { number: num(90006), analysis_id: 'p3-a-appr1' }));
+      // Зеркало прежнего вида: тот же документ как analysis_result — тоже нет.
+      await assertFails(dup('p3_lab', 'p3-di-old2', 1, { number: `${Y}-000098`, analysis_id: 'p3-a-appr1' }));
+      // Номер выдачи не по её seq.
+      await assertFails(dup('p3_lab', k(90003), 1, { number: num(90004), analysis_id: 'p3-a-appr1' }));
+      // Результат выдачи не утверждён (выдача прошла бы только мимо правил).
+      await assertFails(dup('p3_lab', k(90005), 1, { number: num(90005), analysis_id: 'p3-a-done-tpl' }));
+      // Зеркало: настоящая выдача (тот же документ формы, утверждённый результат).
+      await assertSucceeds(dup('p3_doc', k(90002), 2, { number: num(90002), analysis_id: 'p3-a-appr1' }));
+    });
+
+    // Ревью фазы 3: прежняя ветка реестра принимала любой id и любой вид.
+    it('прежняя ветка реестра: id и вид выдачи лаборатории закрыты всем, в том числе «Цадмир»', async () => {
+      const n = (await seqOf(CTR)) + 1;
+      const old = (uid, c, id, over = {}) => setDoc(doc(ctx(uid), 'document_issues', id), {
+        clinic_id: c, number: num(n), kind: 'analysis_result', entity: 'analysis',
+        entity_id: 'x', issued_by: uid, issued_at: sv(), ...over,
+      });
+      // Сотрудник «Цадмир» «занимает» id следующей выдачи лаборатории и её дубликата.
+      await assertFails(old('p3_labLive', LIVE, `${CTR}__${n}`));
+      await assertFails(old('p3_doc', LAB, `${CTR}__${n}`));
+      await assertFails(old('p3_labLive', LIVE, `${CTR}__${n - 1}__dup7`));
+      // И свой id той же формы — тоже нет.
+      await assertFails(old('p3_labLive', LIVE, `${LIVE}__docs-${Y}__1`));
+      // Вид выдачи лаборатории прежней веткой — нет (ни issue, ни reprint).
+      await assertFails(old('p3_labLive', LIVE, 'p3-di-live-forged', {
+        kind: 'issue', analysis_id: 'p3-a-live', patient_id: 'p3-pat', snapshot: {},
+      }));
+      await assertFails(old('p3_labLive', LIVE, 'p3-di-live-forged', { kind: 'reprint' }));
+      // Зеркало: прежний add() «Цадмир» — случайный id и свой вид.
+      await assertSucceeds(old('p3_labLive', LIVE, 'p3-di-live-ok'));
+      // Выдача лаборатории с этим номером проходит — id никто не занял.
+      await assertSucceeds(issue('p3_lab', 'p3-a-appr1', { n }));
+    });
+
+    // Ревью фазы 3: existsAfter принимал запись выдачи, лежавшую ДО пакета
+    // (заведённую прежней веткой с любым id) — счётчик шагал без выдачи.
+    it('счётчик бланков шагает только с выдачей, созданной этим же пакетом', async () => {
+      const ctr4 = `${LAB4}__docs-${Y}`;
+      const n = (await seqOf(ctr4)) + 1;
+      const issue4 = (m) => batch('p3_head4', [
+        ['set', 'counters', ctr4, { seq: m }],
+        ['set', 'document_issues', `${ctr4}__${m}`, {
+          ...issueDoc('p3_head4', m, 'p3-a-4e-appr'), clinic_id: LAB4,
+        }],
+      ]);
+      // Зеркало: выдача тем же пакетом — да.
+      await assertSucceeds(issue4(n));
+      // Запись с id следующей выдачи уже лежит (до выкатки — прежней веткой).
+      await testEnv.withSecurityRulesDisabled(async (cx) => {
+        await setDoc(doc(cx.firestore(), 'document_issues', `${ctr4}__${n + 1}`), {
+          clinic_id: LIVE, number: num(n + 1), kind: 'analysis_result', issued_by: 'x',
+        });
+      });
+      await assertFails(setDoc(doc(ctx('p3_head4'), 'counters', ctr4), { seq: n + 1 }));
+      await assertFails(issue4(n + 1));
+    });
+
+    // Ревью фазы 3: реестр отдавал снимок (значения, нормы, заключение,
+    // дату рождения) и тому, кому сам результат закрыт.
+    it('выдачу лаборатории читает только держатель analyses.read; прежние записи — как раньше', async () => {
+      const n = (await seqOf(CTR)) + 1;
+      await assertSucceeds(issue('p3_lab', 'p3-a-appr1', { n }));
+      const id = `${CTR}__${n}`;
+      const q = (uid) => getDocs(query(collection(ctx(uid), 'document_issues'),
+        where('clinic_id', '==', LAB)));
+      await assertFails(getDoc(doc(ctx('p3_fib'), 'analyses', 'p3-a-appr1')));
+      await assertFails(getDoc(doc(ctx('p3_fib'), 'document_issues', id)));
+      await assertFails(getDoc(doc(ctx('p3_fib'), 'document_issues', `${LAB}__docs-${Y}__90002`)));
+      // Запрос реестра целиком: на проде он отклоняется (правила не фильтр —
+      // вид записи запросом не ограничен); эмулятор бывает мягче. Инвариант
+      // для обоих: снимка выдачи лаборатории врач с одним фибросканом не
+      // получает никогда.
+      let got = [];
+      try {
+        got = (await q('p3_fib')).docs.map((d) => d.data().kind);
+      } catch (_) {
+        got = [];
+      }
+      assert.ok(!got.includes('issue') && !got.includes('reprint'),
+        `запрос реестра отдал снимки выдачи: ${got.join(', ')}`);
+      // Запись прежнего вида — по-прежнему.
+      await assertSucceeds(getDoc(doc(ctx('p3_fib'), 'document_issues', 'p3-di-old')));
+      // Зеркало: лаборант и врач (analyses.read) читают выдачу и реестр.
+      await assertSucceeds(getDoc(doc(ctx('p3_lab'), 'document_issues', id)));
+      await assertSucceeds(q('p3_doc'));
+      await assertSucceeds(q('p3_platform'));
+    });
+
+    it('дубликат погашенного результата не печатается', async () => {
+      const n = (await seqOf(CTR)) + 1;
+      await assertSucceeds(issue('p3_lab', 'p3-a-appr-void', { n }));
+      const ref = `${CTR}__${n}`;
+      await assertSucceeds(updateDoc(doc(ctx('p3_head'), 'analyses', 'p3-a-appr-void'),
+        voidPatch('p3_head')));
+      await assertFails(dup('p3_lab', ref, 1, { number: num(n), analysis_id: 'p3-a-appr-void' }));
+    });
+
+    it('чужая клиника не печатает дубликат нашей выдачи', async () => {
+      const n = (await seqOf(CTR)) + 1;
+      await assertSucceeds(issue('p3_lab', 'p3-a-appr-dup', { n }));
+      await assertFails(setDoc(doc(ctx('p3_labOther'), 'document_issues', `${CTR}__${n}__dup1`), {
+        clinic_id: OTHER, number: num(n), kind: 'reprint', ref_issue_id: `${CTR}__${n}`,
+        issued_by: 'p3_labOther', issued_by_name: NAME.p3_labOther, issued_at: sv(),
+      }));
+    });
+
+    it('реестр не правится и не стирается — никем', async () => {
+      const n = await seqOf(CTR);
+      for (const uid of ['p3_lab', 'p3_head', 'p3_super', 'p3_platform']) {
+        await assertFails(updateDoc(doc(ctx(uid), 'document_issues', `${CTR}__${n}`), { number: 'x' }));
+        await assertFails(deleteDoc(doc(ctx(uid), 'document_issues', `${CTR}__${n}`)));
+      }
+    });
+
+    it('«Цадмир»: прежний путь — транзакция счётчика и add() с любым непустым номером', async () => {
+      const ctr = `${LIVE}__docs-${Y}`;
+      const n = (await seqOf(ctr)) + 1;
+      await assertSucceeds(setDoc(doc(ctx('p3_labLive'), 'counters', ctr), { seq: n }));
+      await assertSucceeds(setDoc(doc(ctx('p3_labLive'), 'document_issues', 'p3-di-live'), {
+        clinic_id: LIVE, number: `${Y}-${String(n).padStart(6, '0')}`, kind: 'analysis_result',
+        entity: 'analysis', entity_id: 'p3-a-live', patient_name: 'Асанова А.',
+        issued_by: 'p3_labLive', issued_at: sv(),
+      }));
+      // Ветки лаборатории у «Цадмир» нет: запись выдачи формы фазы 3 там —
+      // это прежняя ветка (любой номер), и счётчик она не требует.
+      await assertFails(setDoc(doc(ctx('p3_labLive'), 'document_issues', 'p3-di-live2'), {
+        clinic_id: LIVE, number: '', issued_by: 'p3_labLive',
+      }));
+    });
+  });
+
+  // ── Изоляция прежних форм: «Цадмир» ↔ лаборатория ────────────────────────
+  // Таблица ISO гоняет обе клиники с модулем; здесь — прежние формы записей
+  // между клиникой без модуля и лабораторией, в обе стороны (А→Б и Б→А).
+  describe('Изоляция: «Цадмир» и лаборатория не пишут друг другу и прежней формой', () => {
+    it('результат прежней формы, назначение и запись выдачи — только в своей клинике', async () => {
+      const oldResult = (c, uid) => ({
+        clinic_id: c, patient_id: 'p3-pat', analysis_type: 'АЛТ', result: '40', date: T,
+        created_by: uid,
+      });
+      const oldIssue = (c, uid) => ({
+        clinic_id: c, number: `${Y}-000777`, kind: 'analysis_result', entity: 'analysis',
+        entity_id: 'x', issued_by: uid, issued_at: sv(),
+      });
+      // «Цадмир» → лаборатория.
+      await assertFails(setDoc(doc(ctx('p3_labLive'), 'analyses', 'p3-x-1'), oldResult(LAB, 'p3_labLive')));
+      await assertFails(setDoc(doc(ctx('p3_labLive'), 'document_issues', 'p3-x-2'), oldIssue(LAB, 'p3_labLive')));
+      await assertFails(setDoc(doc(ctx('p3_regLive'), 'orders', 'p3-x-3'), order(LAB, { visit_id: null })));
+      await assertFails(updateDoc(doc(ctx('p3_labLive'), 'analyses', 'p3-a-legacy'), { result: '1' }));
+      await assertFails(getDoc(doc(ctx('p3_labLive'), 'analyses', 'p3-a-appr1')));
+      // Лаборатория → «Цадмир».
+      await assertFails(setDoc(doc(ctx('p3_lab'), 'analyses', 'p3-x-4'), oldResult(LIVE, 'p3_lab')));
+      await assertFails(setDoc(doc(ctx('p3_lab'), 'document_issues', 'p3-x-5'), oldIssue(LIVE, 'p3_lab')));
+      await assertFails(setDoc(doc(ctx('p3_reg'), 'orders', 'p3-x-6'), order(LIVE, { visit_id: null })));
+      await assertFails(updateDoc(doc(ctx('p3_lab'), 'analyses', 'p3-a-live'), { result: '1' }));
+      await assertFails(getDoc(doc(ctx('p3_lab'), 'analyses', 'p3-a-live')));
+      // Зеркало: каждый у себя — тем же запросом.
+      await assertSucceeds(setDoc(doc(ctx('p3_labLive'), 'analyses', 'p3-x-7'), oldResult(LIVE, 'p3_labLive')));
+      await assertSucceeds(setDoc(doc(ctx('p3_labLive'), 'document_issues', 'p3-x-8'), oldIssue(LIVE, 'p3_labLive')));
+      await assertSucceeds(getDoc(doc(ctx('p3_lab'), 'analyses', 'p3-a-appr1')));
+    });
+  });
+
+  // ── P5 ───────────────────────────────────────────────────────────────────
+  describe('P5: журнал доступа к медданным (access_log)', () => {
+    const entry = (uid, over = {}) => ({
+      clinic_id: LAB, uid, patient_id: 'p3-pat', action: 'view', at: sv(), ...over,
+    });
+    const log = (uid, id, data) => setDoc(doc(ctx(uid), 'access_log', id), data);
+
+    it('любой сотрудник пишет свой след: открыл карту, напечатал, выгрузил', async () => {
+      await assertSucceeds(log('p3_lab', 'p3-al-1', entry('p3_lab')));
+      await assertSucceeds(log('p3_reg', 'p3-al-2', entry('p3_reg', { action: 'print', object_id: `${Y}-000001` })));
+      await assertSucceeds(log('p3_cash', 'p3-al-3', entry('p3_cash')));
+      await assertSucceeds(log('p3_nurse', 'p3-al-4', entry('p3_nurse', { action: 'export' })));
+      // Выгрузка журнала — без одного пациента.
+      await assertSucceeds(log('p3_dir', 'p3-al-5', entry('p3_dir', { action: 'export', patient_id: '' })));
+    });
+
+    it('чужое имя, время клиента, действие не из списка, лишний ключ, без пациента — отказ', async () => {
+      for (const over of [
+        { uid: 'p3_reg' }, { at: Timestamp.now() }, { action: 'delete' }, { session_id: 's1' },
+        { patient_id: '' }, { patient_id: 5 }, { object_id: 5 }, { object_id: 'x'.repeat(201) },
+      ]) {
+        await assertFails(log('p3_lab', 'p3-al-bad', entry('p3_lab', over)));
+      }
+      const noAt = entry('p3_lab');
+      delete noAt.at;
+      await assertFails(log('p3_lab', 'p3-al-bad', noAt));
+      await assertSucceeds(log('p3_lab', 'p3-al-bad', entry('p3_lab')));
+    });
+
+    it('выгрузка журнала: 400 записей одним пакетом (по записи на пациента)', async () => {
+      // Ровно пакет клиента (AccessLogRepository.logExport): предел пакета
+      // 500, клиент режет по 400. Правило читает одни и те же профиль и
+      // клинику — предел обращений к документам не перейдён.
+      const db = ctx('p3_dir');
+      const b = writeBatch(db);
+      for (let i = 0; i < 400; i++) {
+        b.set(doc(db, 'access_log', `p3-al-exp-${i}`), entry('p3_dir', {
+          action: 'export', patient_id: `p3-pat-${i}`, object_id: 'Журнал анализов (PDF)',
+        }));
+      }
+      await assertSucceeds(b.commit());
+    });
+
+    it('в чужую клинику — отказ; владелец платформы пишет и в чужую', async () => {
+      await assertFails(log('p3_labLive', 'p3-al-x1', entry('p3_labLive')));
+      await assertFails(log('p3_labOther', 'p3-al-x2', entry('p3_labOther')));
+      await assertSucceeds(log('p3_platformLive', 'p3-al-x3', entry('p3_platformLive')));
+      // Отключённый сотрудник не пишет.
+      await assertFails(log('p3_labDis', 'p3-al-x4', entry('p3_labDis')));
+    });
+
+    it('читают супер-админ, держатель audit.read и владелец платформы; лаборант — нет', async () => {
+      const q = (uid) => getDocs(query(collection(ctx(uid), 'access_log'),
+        where('clinic_id', '==', LAB)));
+      await assertSucceeds(getDoc(doc(ctx('p3_super'), 'access_log', 'p3-al-seed')));
+      await assertSucceeds(q('p3_dir'));
+      await assertSucceeds(q('p3_rec')); // Ресепшен держит audit.read
+      await assertSucceeds(q('p3_platformLive'));
+      await assertFails(q('p3_lab'));
+      await assertFails(getDoc(doc(ctx('p3_lab'), 'access_log', 'p3-al-seed')));
+      await assertFails(getDoc(doc(ctx('p3_labOther'), 'access_log', 'p3-al-seed')));
+    });
+
+    it('правки и удаления нет ни у кого', async () => {
+      for (const uid of ['p3_lab', 'p3_super', 'p3_platform', 'p3_platformLive']) {
+        await assertFails(updateDoc(doc(ctx(uid), 'access_log', 'p3-al-seed'), { action: 'print' }));
+        await assertFails(deleteDoc(doc(ctx(uid), 'access_log', 'p3-al-seed')));
+      }
     });
   });
 });

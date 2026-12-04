@@ -142,6 +142,11 @@ class LabOrder {
     this.orderedAt,
     this.cancelReason,
     this.note,
+    this.studyNo,
+    this.studyYear,
+    this.collectedAt,
+    this.collectedBy,
+    this.collectedByName,
   });
 
   final String id;
@@ -185,6 +190,23 @@ class LabOrder {
 
   final String? cancelReason;
   final String? note;
+
+  /// Номер исследования (фаза 3 «Ибн Сина», контракт P2): порядковый номер
+  /// [studyNo] за год [studyYear] из счётчика `counters/<клиника>__lab-<ГГГГ>`.
+  /// Присваивается ОДИН раз — транзакцией взятия материала — и не меняется.
+  /// `null` — номера нет: материал не взят, взят до фазы 3 или клиника без
+  /// «Лабораторного процесса». Отсутствие номера не подменяется ничем.
+  final int? studyNo;
+  final int? studyYear;
+
+  /// Когда и кем взят материал (время — серверное, имя — из профиля в той
+  /// же транзакции). `null` — не взят или взят без отметки (до фазы 3).
+  final DateTime? collectedAt;
+  final String? collectedBy;
+  final String? collectedByName;
+
+  /// Номер исследования есть (оба числа).
+  bool get hasStudyNo => studyNo != null && studyYear != null;
 
   String get statusLabel => kOrderStatusLabels[status] ?? status;
   BadgeKind get statusKind => kOrderStatusKind[status] ?? BadgeKind.neutral;
@@ -238,7 +260,21 @@ class LabOrder {
       orderedAt: ts(m['ordered_at']),
       cancelReason: str(m['cancel_reason']),
       note: str(m['note']),
+      // Только целые: номер, записанный строкой или дробью (ручная правка
+      // в консоли), — не номер исследования, и показывать его как номер
+      // нельзя.
+      studyNo: _intOrNull(m['study_no']),
+      studyYear: _intOrNull(m['study_year']),
+      collectedAt: ts(m['collected_at']),
+      collectedBy: str(m['collected_by']),
+      collectedByName: str(m['collected_by_name']),
     );
+  }
+
+  static int? _intOrNull(dynamic v) {
+    if (v is int) return v;
+    if (v is num && v == v.roundToDouble() && v.isFinite) return v.toInt();
+    return null;
   }
 
   Map<String, dynamic> toMap() => <String, dynamic>{
@@ -256,6 +292,10 @@ class LabOrder {
     if (paymentId != null) 'payment_id': paymentId,
     if (resultId != null) 'result_id': resultId,
     if (note != null) 'note': note,
+    if (studyNo != null) 'study_no': studyNo,
+    if (studyYear != null) 'study_year': studyYear,
+    if (collectedBy != null) 'collected_by': collectedBy,
+    if (collectedByName != null) 'collected_by_name': collectedByName,
   };
 }
 

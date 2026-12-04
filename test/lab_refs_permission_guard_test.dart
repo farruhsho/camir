@@ -22,7 +22,13 @@ import 'package:flutter_test/flutter_test.dart';
 void main() {
   group('каталог', () {
     test('право явное, назначаемое и подписано контрактом', () {
-      expect(kExplicitOnlyPermissions, <String>{'lab.refs.approve'});
+      // Фаза 3 (P3): к утверждению норм добавлены проверка и утверждение
+      // результатов — тоже только явным кодом.
+      expect(kExplicitOnlyPermissions, <String>{
+        'lab.refs.approve',
+        'analyses.verify',
+        'analyses.approve',
+      });
       for (final c in kExplicitOnlyPermissions) {
         expect(kAssignablePermissions, contains(c));
       }
@@ -30,9 +36,17 @@ void main() {
         kPermissionLabels['lab.refs.approve'],
         'Утверждение референсных значений (норм)',
       );
+      expect(
+        kPermissionLabels['analyses.verify'],
+        'Проверка результатов анализов',
+      );
+      expect(
+        kPermissionLabels['analyses.approve'],
+        'Утверждение результатов анализов',
+      );
     });
 
-    test('«Заведующий лабораторией» — ровно набор фазы 2 (L4)', () {
+    test('«Заведующий лабораторией» — набор фаз 2 и 3 (L4 + P3)', () {
       expect(roleLabHead, 'Заведующий лабораторией');
       expect(kCadmirRoles, contains(roleLabHead));
       expect(kRoleChoices[roleLabHead], roleLabHead);
@@ -43,19 +57,55 @@ void main() {
         'visits.read',
         'catalog.manage',
         'lab.refs.approve',
+        'analyses.verify',
+        'analyses.approve',
         'inventory.read',
         'inventory.write_off',
+        // Фаза 3 (PLAN 2.7 п. 9): назначения — взятие материала и ввод
+        // заново после гашения.
+        'orders.read',
+        'orders.write',
       });
-      // Проверка и утверждение результатов — фаза 3, вместе с правилами.
+      expect(isSuperRole(roleLabHead), isFalse);
+    });
+
+    test('проверяет и утверждает результаты ТОЛЬКО заведующий (P3)', () {
+      for (final code in <String>['analyses.verify', 'analyses.approve']) {
+        final holders = <String>{
+          for (final e in kRolePermissions.entries)
+            if (e.value.contains(code)) e.key,
+        };
+        expect(holders, <String>{roleLabHead}, reason: code);
+      }
+      // Лаборант вносит, но не проверяет и не утверждает.
       expect(
-        permissionsForRole(roleLabHead),
+        permissionsForRole(roleLabTech),
         isNot(contains('analyses.verify')),
       );
       expect(
-        permissionsForRole(roleLabHead),
+        permissionsForRole(roleLabTech),
         isNot(contains('analyses.approve')),
       );
-      expect(isSuperRole(roleLabHead), isFalse);
+    });
+
+    test('коды в списках ролей — литералами: их разбирают тесты правил и '
+        'миграция по строкам в кавычках', () {
+      final src = File('lib/core/auth/role_catalog.dart').readAsStringSync();
+      final start = src.indexOf('kRolePermissions = <String, List<String>>{');
+      final body = src.substring(start, src.indexOf('\n};', start));
+      for (final code in <String>['analyses.verify', 'analyses.approve']) {
+        expect(body, contains("'$code'"), reason: code);
+      }
+      final assignable = src.substring(
+        src.indexOf('kAssignablePermissions = <String>['),
+      );
+      for (final code in <String>['analyses.verify', 'analyses.approve']) {
+        expect(
+          assignable.substring(0, assignable.indexOf('];')),
+          contains("'$code'"),
+          reason: code,
+        );
+      }
     });
 
     test('утверждает нормы ТОЛЬКО заведующий лабораторией', () {
@@ -85,8 +135,12 @@ void main() {
 
   group('hasExplicitPermission', () {
     test('супер-админ БЕЗ кода — нет (can сказал бы «да»)', () {
-      expect(_super.can('lab.refs.approve'), isTrue);
-      expect(hasExplicitPermission(_super, 'lab.refs.approve'), isFalse);
+      for (final code in kExplicitOnlyPermissions) {
+        expect(_super.can(code), isTrue, reason: code);
+        expect(hasExplicitPermission(_super, code), isFalse, reason: code);
+        // Владелец платформы явных кодов не получает тоже.
+        expect(hasExplicitPermission(_platform, code), isFalse, reason: code);
+      }
     });
 
     test(
@@ -189,7 +243,12 @@ void main() {
       );
       expect(
         names,
-        contains('kLabRefsApprovePermission'),
+        containsAll(<String>[
+          'kLabRefsApprovePermission',
+          // Фаза 3: константы явных прав результата (role_catalog.dart).
+          'kAnalysesVerifyPermission',
+          'kAnalysesApprovePermission',
+        ]),
         reason: 'сторож не видит константу права — разбор сломан',
       );
       for (final f in files) {
@@ -224,6 +283,16 @@ void main() {
         hasLength(1),
       );
       expect(explicitCanCalls("user.can('catalog.manage')"), isEmpty);
+      // Фаза 3: и коды результата.
+      expect(
+        explicitCanCalls("if (me.can('analyses.approve')) {"),
+        hasLength(1),
+      );
+      expect(
+        explicitCanCalls('u?.can("analyses.verify") ?? false'),
+        hasLength(1),
+      );
+      expect(explicitCanCalls("user.can('analyses.write')"), isEmpty);
       expect(
         explicitCanCalls("hasExplicitPermission(user, 'lab.refs.approve')"),
         isEmpty,

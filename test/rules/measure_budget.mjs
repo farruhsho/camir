@@ -43,6 +43,7 @@ import {
   Timestamp,
   writeBatch,
   setLogLevel,
+  arrayUnion,
 } from 'firebase/firestore';
 
 setLogLevel('silent');
@@ -80,11 +81,24 @@ const V1_MODULES = [
   'payments', 'audit', 'catalog',
 ];
 // «Заведующий лабораторией» (фаза 2 «Ибн Сина») — как ROLE_LAB_HEAD в
-// rules.test.js.
+// rules.test.js; фаза 3 добавила явные analyses.verify / analyses.approve.
 const ROLE_LAB_HEAD = [
   'analyses.read', 'analyses.write', 'patients.read', 'visits.read',
   'catalog.manage', 'lab.refs.approve', 'inventory.read', 'inventory.write_off',
+  'analyses.verify', 'analyses.approve', 'orders.read', 'orders.write',
 ];
+// Год и время взятия для путей фазы 3 (номер исследования, бланк).
+const YEAR = new Date().getUTCFullYear();
+// Лаборант — ровно roleLabTech из role_catalog.dart. Печать бланка
+// «Цадмир» меряется им: у Ресепшена есть patients.create, и в правилах до
+// фазы 3 его шаг счётчика бланков шёл веткой регистратуры — замер мерил бы
+// не тот оператор.
+const ROLE_LAB_TECH = [
+  'analyses.read', 'analyses.write', 'patients.read', 'visits.read',
+  'inventory.read', 'inventory.write_off', 'orders.read', 'orders.write',
+  'attachments.read', 'attachments.write',
+];
+const COLLECTED = Timestamp.fromDate(new Date(Date.now() - 3600e3));
 
 const REG = `${C}__main`;
 const SH = `${C}-sh`;
@@ -125,6 +139,8 @@ const VARIANTS = {
   // «Лабораторный процесс» (фаза 2) в том же старом списке — самый дорогой
   // документ клиники; у «Ибн Сина» список версии 2, он дешевле.
   lab: { modules: [...V1_MODULES, 'lab_workflow'] },
+  // Фаза 3: посещение из строк и назначения тем же пакетом — оба модуля.
+  labItems: { modules: [...V1_MODULES, 'lab_reception', 'lab_workflow'] },
 };
 
 // Шаблон бланка и его утверждённая версия (фаза 2) — без единиц и норм.
@@ -157,13 +173,53 @@ const labResult = (over = {}) => ({
   created_by: 'gt_rec_v1paid', created_at: serverTimestamp(), ...over,
 });
 
+// Результат лаборатории (фаза 3) по назначению ord-col-m — в статусе status.
+const labRes = (status, over = {}) => ({
+  clinic_id: C, patient_id: 'pat-m', patient_name: 'Петров',
+  analysis_type_name: 'Коагулограмма', analysis_type_id: 'at-m', template_version: 1,
+  date: dayKey(), results: [{ code: 'PT', value: 12 }], status,
+  order_id: 'ord-col-m', visit_id: 'vis-paid-m', study_no: 7, study_year: YEAR,
+  collected_at: COLLECTED, created_by: 'gt_rec_v1paid', created_at: Timestamp.now(),
+  ...over,
+});
+// Запись о выдаче бланка лаборатории №n (фаза 3) по утверждённому an-appr-m.
+const issueDoc = (n) => ({
+  clinic_id: C, number: `${YEAR}-${String(n).padStart(6, '0')}`, seq: n, year: YEAR,
+  kind: 'issue', analysis_id: 'an-appr-m', patient_id: 'pat-m', revision: 1,
+  format: 'pdf', layout_version: 1,
+  snapshot: { patient: { name: 'Петров' }, values: [{ code: 'PT', value: 12 }] },
+  issued_by: 'gt_rec_v1paid', issued_by_name: 'Ресепшен', issued_at: serverTimestamp(),
+});
+// Посещение из n строк и его назначения ОДНИМ пакетом (фаза 3, P1).
+const visitWithOrders = (n, vid) => (db) => {
+  const b = writeBatch(db);
+  b.set(doc(db, 'visits', vid), {
+    ...itemsVisit(n), patient_id: 'pat-o', queue_number: 21, register_id: REG,
+    created_at: serverTimestamp(),
+  });
+  for (let i = 0; i < n; i++) {
+    b.set(doc(db, 'orders', `${vid}-o${i}`), {
+      clinic_id: C, status: 'ordered', patient_id: 'pat-o', patient_name: 'Петров',
+      visit_id: vid, analysis_type_id: `at-${i}`, analysis_type_name: `Анализ ${i + 1}`,
+      service_id: `svc-${i}`, kind: 'analysis', day: dayKey(),
+      created_by: 'gt_rec_v1paid', created_at: serverTimestamp(),
+    });
+  }
+  return b.commit();
+};
+
 async function seed(db, variant = 'base') {
   await setDoc(doc(db, 'clinics', C), {
     name: 'Старый список, оплачена', active: true, modules: V1_MODULES,
     paid_until: tsIn(30), ...VARIANTS[variant],
   });
+  // full_name — пути фазы 3 сверяют подписи (исполнитель, взял материал,
+  // выдал бланк) с профилем.
   await setDoc(doc(db, 'staff', 'gt_rec_v1paid'), {
-    clinic_id: C, role: 'Ресепшен', permissions: ROLE_RECEPTION,
+    clinic_id: C, role: 'Ресепшен', permissions: ROLE_RECEPTION, full_name: 'Ресепшен',
+  });
+  await setDoc(doc(db, 'staff', 'gt_lab_v1paid'), {
+    clinic_id: C, role: 'Лаборант', permissions: ROLE_LAB_TECH, full_name: 'Лаборант',
   });
   await setDoc(doc(db, 'staff', 'gt_adm_v1paid'), {
     clinic_id: C, role: 'Администратор', permissions: ROLE_ADMINISTRATOR,
@@ -201,6 +257,46 @@ async function seed(db, variant = 'base') {
   await setDoc(doc(db, 'invoices', 'inv2-m'), {
     clinic_id: C, status: 'paid', total: 3000, items: [], day: dayKey(),
     created_by: 'x', paid_amount: 3000, settle_payment_id: 'pay-inv2-m',
+  });
+  // Фаза 3: оплаченный приём, назначения, результаты в статусах процесса,
+  // выдача бланка №1 (для дубликата) и настройки клиники («четыре глаза»
+  // выключены — путь утверждения своего результата читает их).
+  await setDoc(doc(db, 'visits', 'vis-paid-m'), visit({
+    status: 'paid', payment_id: 'pay-paid-m', patient_id: 'pat-m',
+  }));
+  await setDoc(doc(db, 'payments', 'pay-paid-m'), {
+    clinic_id: C, visit_id: 'vis-paid-m', status: 'paid', total: 1000,
+  });
+  const ord = (over = {}) => ({
+    clinic_id: C, status: 'ordered', patient_id: 'pat-m', patient_name: 'Петров',
+    kind: 'analysis', analysis_type_id: 'at-m', analysis_type_name: 'Коагулограмма',
+    day: dayKey(), visit_id: 'vis-paid-m', ...over,
+  });
+  await setDoc(doc(db, 'orders', 'ord-m'), ord());
+  await setDoc(doc(db, 'orders', 'ord-col-m'), ord({
+    status: 'collected', study_no: 7, study_year: YEAR, collected_at: COLLECTED,
+    collected_by: 'gt_rec_v1paid', collected_by_name: 'Ресепшен',
+  }));
+  const signed = (uid, name, k) => ({
+    [`${k}_by`]: uid, [`${k}_by_name`]: name, [`${k}_at`]: Timestamp.now(),
+  });
+  await setDoc(doc(db, 'analyses', 'an-draft-m'), labRes('draft'));
+  await setDoc(doc(db, 'analyses', 'an-done-m'), labRes('done',
+    signed('gt_rec_v1paid', 'Ресепшен', 'performed')));
+  await setDoc(doc(db, 'analyses', 'an-done-h-m'), labRes('done',
+    signed('gt_head_v1paid', 'Заведующий лабораторией', 'performed')));
+  await setDoc(doc(db, 'analyses', 'an-appr-m'), labRes('approved', {
+    ...signed('gt_rec_v1paid', 'Ресепшен', 'performed'),
+    ...signed('gt_head_v1paid', 'Заведующий лабораторией', 'verified'),
+    ...signed('gt_head_v1paid', 'Заведующий лабораторией', 'approved'),
+  }));
+  await setDoc(doc(db, 'analyses', 'an-old-m'), labResult({ result: '40' }));
+  await setDoc(doc(db, 'counters', `${C}__docs-${YEAR}`), { seq: 1 });
+  await setDoc(doc(db, 'document_issues', `${C}__docs-${YEAR}__1`), {
+    ...issueDoc(1), issued_at: Timestamp.now(),
+  });
+  await setDoc(doc(db, 'clinic_settings', C), {
+    clinic_id: C, four_eyes: false, updated_by: 'x', updated_at: Timestamp.now(),
   });
   await setDoc(doc(db, 'payments', 'pay-inv2-m'), {
     clinic_id: C, patient_name: 'Петров', total: 3000, invoice_id: 'inv2-m',
@@ -379,6 +475,94 @@ const PATHS = {
     });
     return b.commit();
   },
+  // ── Фаза 3 «Ибн Сина» ──
+  // Регистрация: посещение из строк + назначения тем же пакетом.
+  visitCreateOrders2: visitWithOrders(2, 'vis-ord2-m'),
+  visitCreateOrders40: visitWithOrders(40, 'vis-ord40-m'),
+  // Взятие материала: счётчик исследований + назначение с номером.
+  labCollect: (db) => {
+    const b = writeBatch(db);
+    b.set(doc(db, 'counters', `${C}__lab-${YEAR}`), { seq: 1, last_order_id: 'ord-m' });
+    b.update(doc(db, 'orders', 'ord-m'), {
+      status: 'collected', study_no: 1, study_year: YEAR, collected_by: 'gt_rec_v1paid',
+      collected_by_name: 'Ресепшен', collected_at: serverTimestamp(),
+    });
+    return b.commit();
+  },
+  // «Цадмир»: материал взят прежним маршрутом (без номера).
+  oldCollect: (db) => updateDoc(doc(db, 'orders', 'ord-m'), { status: 'collected' }),
+  // Результат лаборатории: черновик по назначению; черновик → выполнен.
+  analysisCreateLab: (db) => setDoc(doc(db, 'analyses', 'an-new-m'), {
+    ...labRes('draft'), created_at: serverTimestamp(),
+  }),
+  analysisDone: (db) => updateDoc(doc(db, 'analyses', 'an-draft-m'), {
+    status: 'done', performed_by: 'gt_rec_v1paid', performed_by_name: 'Ресепшен',
+    performed_at: serverTimestamp(), results: [{ code: 'PT', value: 13 }],
+    value_editors: arrayUnion('gt_rec_v1paid'), updated_by: 'gt_rec_v1paid',
+    updated_at: serverTimestamp(),
+  }),
+  // Правка значений черновика (ревью фазы 3: правящий попадает в
+  // value_editors — «четыре глаза» против каждого, кто вносил).
+  analysisDraftEdit: (db) => updateDoc(doc(db, 'analyses', 'an-draft-m'), {
+    results: [{ code: 'PT', value: 14 }], value_editors: arrayUnion('gt_rec_v1paid'),
+    updated_by: 'gt_rec_v1paid', updated_at: serverTimestamp(),
+  }),
+  // Проверка (done → verified) — замерил ревью фазы 3, в таблице не было.
+  analysisVerify: (db) => updateDoc(doc(db, 'analyses', 'an-done-m'), {
+    status: 'verified', verified_by: 'gt_head_v1paid',
+    verified_by_name: 'Заведующий лабораторией', verified_at: serverTimestamp(),
+  }),
+  // Гашение утверждённого результата (исправление в фазе 3).
+  voidApproved: (db) => updateDoc(doc(db, 'analyses', 'an-appr-m'), {
+    voided: true, void_reason: 'Ошибка ввода', voided_by: 'gt_head_v1paid',
+    voided_at: serverTimestamp(),
+  }),
+  // «Цадмир»: правка результата прежней формы.
+  analysisUpdateOld: (db) => updateDoc(doc(db, 'analyses', 'an-old-m'), {
+    result: '41', updated_by: 'gt_rec_v1paid', updated_at: serverTimestamp(),
+  }),
+  // «Проверить и утвердить» одним шагом (заведующий, чужой результат).
+  approveCombined: (db) => updateDoc(doc(db, 'analyses', 'an-done-m'), {
+    status: 'approved',
+    verified_by: 'gt_head_v1paid', verified_by_name: 'Заведующий лабораторией',
+    verified_at: serverTimestamp(),
+    approved_by: 'gt_head_v1paid', approved_by_name: 'Заведующий лабораторией',
+    approved_at: serverTimestamp(),
+  }),
+  // То же со СВОИМ результатом при four_eyes: false — читает настройки.
+  approveOwn: (db) => updateDoc(doc(db, 'analyses', 'an-done-h-m'), {
+    status: 'approved',
+    verified_by: 'gt_head_v1paid', verified_by_name: 'Заведующий лабораторией',
+    verified_at: serverTimestamp(),
+    approved_by: 'gt_head_v1paid', approved_by_name: 'Заведующий лабораторией',
+    approved_at: serverTimestamp(),
+  }),
+  // Выдача бланка №2: шаг счётчика бланков + запись о выдаче.
+  issueLab: (db) => {
+    const b = writeBatch(db);
+    b.set(doc(db, 'counters', `${C}__docs-${YEAR}`), { seq: 2 });
+    b.set(doc(db, 'document_issues', `${C}__docs-${YEAR}__2`), issueDoc(2));
+    return b.commit();
+  },
+  // Дубликат бланка №1.
+  reprintLab: (db) => setDoc(doc(db, 'document_issues', `${C}__docs-${YEAR}__1__dup1`), {
+    clinic_id: C, number: `${YEAR}-000001`, kind: 'reprint',
+    ref_issue_id: `${C}__docs-${YEAR}__1`, analysis_id: 'an-appr-m', patient_id: 'pat-m',
+    format: 'pdf', layout_version: 1, issued_by: 'gt_rec_v1paid',
+    issued_by_name: 'Ресепшен', issued_at: serverTimestamp(),
+  }),
+  // «Цадмир»: печать прежним путём — транзакция счётчика, затем add().
+  oldPrintCounter: (db) => setDoc(doc(db, 'counters', `${C}__docs-${YEAR}`), { seq: 2 }),
+  oldPrintIssue: (db) => setDoc(doc(db, 'document_issues', 'di-old-m'), {
+    clinic_id: C, number: `${YEAR}-000002`, kind: 'analysis_result',
+    entity: 'analysis', entity_id: 'an-old-m', patient_name: 'Петров',
+    issued_by: 'gt_lab_v1paid', issued_at: serverTimestamp(),
+  }),
+  // Журнал доступа: открыл карту.
+  accessLog: (db) => setDoc(doc(db, 'access_log', 'al-m'), {
+    clinic_id: C, uid: 'gt_rec_v1paid', patient_id: 'pat-m', action: 'view',
+    at: serverTimestamp(),
+  }),
   // Погашение счёта: новый платёж по счёту + закрытие счёта.
   invoicePaydown: (db) => {
     const b = writeBatch(db);
@@ -404,6 +588,12 @@ const PATH_UID = {
   refundByInvoiceOverride: 'gt_adm_v1paid',
   invoicePaydownOverride: 'gt_adm_v1paid',
   approveNorms: 'gt_head_v1paid',
+  approveCombined: 'gt_head_v1paid',
+  approveOwn: 'gt_head_v1paid',
+  analysisVerify: 'gt_head_v1paid',
+  voidApproved: 'gt_head_v1paid',
+  oldPrintCounter: 'gt_lab_v1paid',
+  oldPrintIssue: 'gt_lab_v1paid',
 };
 
 // Куда вставляется набивка: начало оператора allow, который пропускает
@@ -419,7 +609,12 @@ const ANCHORS = {
   invoicePaying: 'allow update: if invoicePaying()',
   // Фаза 2 «Ибн Сина». У правил до фазы 2 двух последних якорей нет —
   // замер пишет «пути нет», а не падает.
-  analysesCreate: "allow create: if hasPerm('analyses.write') && moduleOn('analyses')",
+  // Создание результата прежней формы: с фазы 3 оператор начинается с
+  // запрета ключей процесса (строка hasPerm… теперь — у ветки лаборатории).
+  analysesCreate: [
+    'allow create: if !request.resource.data.keys().hasAny(labResultKeys())',
+    "allow create: if hasPerm('analyses.write') && moduleOn('analyses')",
+  ],
   versionCreate: 'allow create: if request.resource.data.keys().hasOnly(versionKeys())',
   typeApprove: "allow update: if touched().hasOnly(['current_version',",
   catalogCreate: "allow create: if hasPerm('catalog.manage') && moduleOn('analyses')",
@@ -429,6 +624,46 @@ const ANCHORS = {
     'allow update: if !touched().hasAny(typeVersionKeys())',
     "allow update: if hasPerm('catalog.manage') && moduleOn('analyses')",
   ],
+  // Фаза 3 «Ибн Сина». Варианты — [после фазы 3, до неё]: берётся тот, что
+  // есть в файле; новых веток до фазы 3 нет — «пути нет».
+  orderCreateLab: "allow create: if hasPerm('orders.write') && moduleOn('orders')\n        && clinicHasModule(myClinic(), 'lab_workflow')",
+  orderCreateOld: [
+    "allow create: if !labWorkflowListed(myClinic())\n        && hasPerm('orders.write')",
+    "allow create: if hasPerm('orders.write') && moduleOn('orders')\n        && request.resource.data.status == 'ordered'",
+  ],
+  orderUpdateLab: "allow update: if hasPerm('orders.write') && moduleOn('orders')\n        && clinicHasModule(myClinic(), 'lab_workflow')",
+  orderUpdateOld: [
+    "allow update: if !labWorkflowListed(myClinic())\n        && hasPerm('orders.write')",
+    "allow update: if hasPerm('orders.write') && moduleOn('orders')\n        && sameClinic() && createSameClinic()",
+  ],
+  labCounterCreate: "allow create: if doc.split('__')[0] == myClinic()\n        && doc.split('__')[1].matches('lab-[0-9]{4}')",
+  // До фазы 3 номер исследования шёл общей веткой счётчиков.
+  genericCounterCreate: [
+    "allow create: if !doc.matches('.*__(docs|lab)-[0-9]{4}')",
+    "allow create: if (hasPerm('patients.create') || hasPerm('visits.create'))",
+  ],
+  analysesCreateLab: "allow create: if hasPerm('analyses.write') && moduleOn('analyses')\n        && clinicHasModule(myClinic(), 'lab_workflow')",
+  analysesUpdateOld: [
+    "allow update: if !('status' in resource.data)",
+    "allow update: if hasPerm('analyses.write') && moduleOn('analyses')\n        && sameClinic() && createSameClinic()\n        && notVoided()",
+  ],
+  analysesWork: "allow update: if resource.data.get('status', '') in ['draft', 'done']",
+  analysesApprove: "allow update: if request.resource.data.get('status', '') == 'approved'",
+  analysesVerify: "allow update: if resource.data.get('status', '') == 'done'\n        && request.resource.data.get('status', '') == 'verified'",
+  analysesVoidApproved: "allow update: if resource.data.get('status', '') == 'approved'\n        && request.resource.data.get('voided', false) == true",
+  issueCreateLab: "allow create: if request.resource.data.get('kind', '') == 'issue'",
+  reprintCreate: "allow create: if request.resource.data.get('kind', '') == 'reprint'",
+  docsCounterLabUpdate: "allow update: if doc.split('__')[0] == myClinic()\n        && doc.split('__')[1].matches('docs-[0-9]{4}')\n        && hasPermOpen('analyses.read') && moduleOn('analyses')",
+  docsCounterOldUpdate: [
+    "allow update: if doc.split('__')[0] == myClinic()\n        && doc.split('__')[1].matches('docs-[0-9]{4}')\n        && !labWorkflowListed(myClinic())",
+    "allow update: if doc.split('__')[0] == myClinic()\n        && doc.split('__')[1].matches('docs-[0-9]{4}')\n        && (hasPermOpen('analyses.read')",
+  ],
+  issueOldCreate: [
+    "allow create: if !(request.resource.data.get('kind', '') in ['issue', 'reprint'])\n        && !id.matches",
+    "allow create: if !labWorkflowListed(myClinic())\n        && (hasPermOpen('analyses.read')",
+    "allow create: if (hasPermOpen('analyses.read')\n            || hasPermOpen('fibroscan.read')\n            || hasPermOpen('encounters.read'))\n        && createSameClinic()",
+  ],
+  accessLogCreate: "allow create: if clinicOpen()\n        && request.resource.data.keys().hasOnly(['clinic_id', 'uid',",
 };
 
 // [путь, документ, пакет, якорь, вариант клиники]. Первые семь — ровно
@@ -468,6 +703,30 @@ const CASES = [
   ['Утверждение норм', 'вид', 'approveNorms', 'typeApprove', 'lab'],
   ['Шаблон бланка: создание', 'вид', 'templateCreate', 'catalogCreate', 'lab'],
   ['Шаблон бланка: правка', 'вид', 'templateSave', 'catalogUpdate', 'lab'],
+  // Фаза 3 «Ибн Сина»: процесс исследования (не денежные пути, кроме
+  // записи посещения — её цифра сравнивается с «Запись, 40 строк»).
+  ['Регистрация + 2 назначения', 'приём', 'visitCreateOrders2', 'visitCreate', 'labItems'],
+  ['Регистрация + 2 назначения', 'назначение', 'visitCreateOrders2', 'orderCreateLab', 'labItems'],
+  ['Регистрация + 40 назначений', 'приём', 'visitCreateOrders40', 'visitCreate', 'labItems'],
+  ['Регистрация + 40 назначений', 'назначение', 'visitCreateOrders40', 'orderCreateLab', 'labItems'],
+  ['Взятие материала с номером', 'назначение', 'labCollect', 'orderUpdateLab', 'lab'],
+  ['Взятие материала с номером', 'счётчик', 'labCollect', 'labCounterCreate', 'lab'],
+  ['Взятие: до фазы 3 (общий счётчик)', 'счётчик', 'labCollect', 'genericCounterCreate', 'lab'],
+  ['«Цадмир»: материал взят', 'назначение', 'oldCollect', 'orderUpdateOld', 'base'],
+  ['Результат лаборатории: черновик', 'результат', 'analysisCreateLab', 'analysesCreateLab', 'lab'],
+  ['Результат: черновик → выполнен', 'результат', 'analysisDone', 'analysesWork', 'lab'],
+  ['Результат: правка черновика', 'результат', 'analysisDraftEdit', 'analysesWork', 'lab'],
+  ['Проверка (готово → проверено)', 'результат', 'analysisVerify', 'analysesVerify', 'lab'],
+  ['Гашение утверждённого', 'результат', 'voidApproved', 'analysesVoidApproved', 'lab'],
+  ['«Цадмир»: правка результата', 'результат', 'analysisUpdateOld', 'analysesUpdateOld', 'base'],
+  ['Проверить и утвердить', 'результат', 'approveCombined', 'analysesApprove', 'lab'],
+  ['Утвердить свой (four_eyes: false)', 'результат', 'approveOwn', 'analysesApprove', 'lab'],
+  ['Выдача бланка', 'запись выдачи', 'issueLab', 'issueCreateLab', 'lab'],
+  ['Выдача бланка', 'счётчик', 'issueLab', 'docsCounterLabUpdate', 'lab'],
+  ['Дубликат бланка', 'запись выдачи', 'reprintLab', 'reprintCreate', 'lab'],
+  ['«Цадмир»: номер бланка', 'счётчик', 'oldPrintCounter', 'docsCounterOldUpdate', 'base'],
+  ['«Цадмир»: запись выдачи', 'запись выдачи', 'oldPrintIssue', 'issueOldCreate', 'base'],
+  ['Журнал доступа: открыл карту', 'запись', 'accessLog', 'accessLogCreate', 'lab'],
 ];
 
 function pad(n) {

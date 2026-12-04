@@ -35,7 +35,14 @@ class VisitTile extends StatelessWidget {
     this.onCall,
     this.onOpenCard,
     this.referralKinds = const <ReferralKind>[],
+    this.labOrdersLine,
   });
+
+  /// Назначения посещения в лабораторию словами («В лабораторию назначено
+  /// анализов: 5 · материал взят: 2») — только у клиники с «Лабораторным
+  /// процессом» (фаза 3 «Ибн Сина»). `null` — строки нет: у «Цадмир»
+  /// плитка прежняя.
+  final String? labOrdersLine;
 
   final Visit visit;
   final bool busy;
@@ -236,6 +243,15 @@ class VisitTile extends StatelessWidget {
                             _ServiceChip(
                               name: visit.serviceName!,
                               price: visit.servicePrice,
+                            ),
+                          ],
+                          if (labOrdersLine != null) ...[
+                            const SizedBox(height: 6),
+                            Pill(
+                              key: const Key('visit-tile-lab-orders'),
+                              label: labOrdersLine!,
+                              color: AppColors.tealDark,
+                              bg: AppColors.tealBg,
                             ),
                           ],
                         ],

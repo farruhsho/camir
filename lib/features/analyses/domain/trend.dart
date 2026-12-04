@@ -137,6 +137,9 @@ List<TrendSeries> buildTrendSeries({
     // кривой АЛТ, за которой стоит чужой или задвоенный результат, опаснее
     // отсутствия точки: по динамике решают, работает ли терапия.
     if (rec.voided) continue;
+    // Не утверждённый результат лаборатории — тоже (ревью фазы 3): по
+    // кривой решают, работает ли терапия, а черновик никто не проверял.
+    if (rec.unapprovedLabResult) continue;
     // Без утверждённых норм — без флагов (то же правило, что у журнала).
     final r = withoutUnapprovedNorms(rec, labWorkflow: labWorkflow);
     if (r.isPanel) {

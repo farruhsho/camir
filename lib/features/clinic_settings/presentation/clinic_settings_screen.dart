@@ -13,6 +13,7 @@ import '../../auth/application/auth_controller.dart';
 import '../../auth/domain/auth_user.dart';
 import '../../clinics/data/clinics_repository.dart';
 import '../../clinics/domain/clinic.dart';
+import '../../lab_refs/domain/lab_workflow_gate.dart';
 import '../data/clinic_settings_repository.dart';
 import '../domain/clinic_settings.dart';
 
@@ -27,11 +28,32 @@ bool clinicSettingsAllowed(AuthUser? user) =>
 const String kFourEyesLabel =
     'Двойная проверка результатов (утверждает не тот, кто вносил)';
 
-/// Пояснение к ней: сейчас настройка только хранится.
+/// Пояснение у клиники БЕЗ «Лабораторного процесса»: статусов результата у
+/// неё нет, утверждать нечего — настройка только хранится.
 const String kFourEyesNote =
-    'Сохраняется сейчас, действовать начнёт вместе с утверждением '
-    'результатов лаборатории (фаза 3 «Ибн Сина»). До этого на работу '
-    'ничего не влияет.';
+    'Действует только с модулем «Лабораторный процесс» (проверка и '
+    'утверждение результатов). У этой клиники его нет — на работу не '
+    'влияет.';
+
+/// Пояснение у клиники С «Лабораторным процессом» (фаза 3, контракт P3):
+/// настройка действует, и её держат правила базы, а не только экран.
+const String kFourEyesNoteLab =
+    'Действует: результат утверждает не тот, кто его вносил. Проверяют это '
+    'и правила базы — свой результат не утвердить и в обход экрана.';
+
+/// У лаборатории значение не сохранено — действует умолчание «включено»
+/// (решение владельца 2). Сказано словами: выключенный переключатель на
+/// месте включённой проверки был бы неправдой о том, как работает клиника.
+const String kFourEyesDefaultOnNote =
+    'Не задано — у клиники с «Лабораторным процессом» по умолчанию '
+    'ВКЛЮЧЕНО. Запишется, только если переключить.';
+
+/// Что показывает переключатель «четырёх глаз»: сохранённое или тронутое
+/// значение — как есть ([explicitValue]); не задано — умолчание: у клиники
+/// с «Лабораторным процессом» ([labWorkflow]) — включено (так и решают
+/// правила: `four_eyes ?? true`), у остальных — выключено (статусов нет).
+bool fourEyesShown({required bool labWorkflow, required bool? explicitValue}) =>
+    explicitValue ?? labWorkflow;
 
 /// Пока грузятся настройки именно этой клиники.
 const String kClinicSettingsLoadingText = 'Загружаются настройки этой клиники…';
@@ -432,23 +454,7 @@ class _SettingsFormState extends ConsumerState<_SettingsForm> {
                       upper: true,
                       validator: validateClinicShortCode,
                     ),
-                    SwitchListTile(
-                      value: _fourEyes,
-                      contentPadding: EdgeInsets.zero,
-                      title: const Text(kFourEyesLabel),
-                      subtitle: Text(
-                        saved?.fourEyes == null && !_fourEyesTouched
-                            ? '$kFourEyesNote Не задано — запишется, только '
-                                  'если переключить.'
-                            : kFourEyesNote,
-                      ),
-                      onChanged: _saving
-                          ? null
-                          : (v) => setState(() {
-                              _fourEyes = v;
-                              _fourEyesTouched = true;
-                            }),
-                    ),
+                    _fourEyesSwitch(),
                   ]),
                   _section('Чек', [
                     _field(
@@ -483,6 +489,44 @@ class _SettingsFormState extends ConsumerState<_SettingsForm> {
           ),
         ],
       ),
+    );
+  }
+
+  /// «Двойная проверка результатов».
+  ///
+  /// У клиники с «Лабораторным процессом» без сохранённого значения
+  /// переключатель стоит ВКЛЮЧЁННЫМ — так работают правила (`four_eyes ??
+  /// true`, решение владельца 2), и выключенный переключатель на месте
+  /// действующей проверки был бы неправдой. Записывается значение только
+  /// после того, как переключатель тронули (как и раньше): первое же
+  /// сохранение реквизитов не должно записывать решение за администратора.
+  /// У «Цадмир» (модуля нет) — всё как было: не задано — выключено.
+  Widget _fourEyesSwitch() {
+    final labOn = ref.watch(labWorkflowOnProvider);
+    final explicit = _base?.fourEyes != null || _fourEyesTouched;
+    final value = fourEyesShown(
+      labWorkflow: labOn,
+      explicitValue: explicit ? _fourEyes : null,
+    );
+    final note = labOn ? kFourEyesNoteLab : kFourEyesNote;
+    return SwitchListTile(
+      key: const ValueKey('four_eyes_switch'),
+      value: value,
+      contentPadding: EdgeInsets.zero,
+      title: const Text(kFourEyesLabel),
+      subtitle: Text(
+        explicit
+            ? note
+            : labOn
+            ? '$note $kFourEyesDefaultOnNote'
+            : '$note Не задано — запишется, только если переключить.',
+      ),
+      onChanged: _saving
+          ? null
+          : (v) => setState(() {
+              _fourEyes = v;
+              _fourEyesTouched = true;
+            }),
     );
   }
 

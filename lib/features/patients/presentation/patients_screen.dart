@@ -21,6 +21,8 @@ import '../../../core/utils/input_formatters.dart';
 import '../../../core/widgets/async_value_widget.dart';
 import '../../../core/widgets/detail_sheet.dart';
 import '../../../core/widgets/koz_widgets.dart';
+import '../../access_log/data/access_log_repository.dart';
+import '../../access_log/domain/access_log_entry.dart' show kAccessView;
 import '../../analyses/data/analyses_repository.dart';
 import '../../analyses/domain/analysis_record.dart';
 import '../../analyses/domain/analysis_result_view.dart';
@@ -31,6 +33,7 @@ import '../../attachments/presentation/attachments_card.dart';
 import '../../messaging/domain/patient_message.dart';
 import '../../therapy/presentation/courses_card.dart';
 import '../../messaging/presentation/send_message_dialog.dart';
+import '../../analyses/domain/result_status.dart';
 import '../../analyses/domain/trend.dart';
 import '../../auth/application/auth_controller.dart';
 import '../../encounters/data/encounters_repository.dart';
@@ -995,6 +998,21 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
 
   _PatientKey get _key => (id: _patient.id, fullName: _patient.fullName);
 
+  @override
+  void initState() {
+    super.initState();
+    // Журнал доступа к медданным (фаза 3, контракт P5): карта открыта.
+    // Здесь, а не в каждом месте открытия, — карту открывают из списка,
+    // из recall-листа, из проверки дублей. Вне клиники с «Лабораторным
+    // процессом» запись не пишется вовсе: у «Цадмир» открытие карты как
+    // было, без лишних записей.
+    unawaited(
+      ref
+          .read(accessLogRepositoryProvider)
+          .log(patientId: widget.patient.id, action: kAccessView),
+    );
+  }
+
   Future<void> _edit() async {
     final updated = await showDialog<Patient>(
       context: context,
@@ -1169,7 +1187,14 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
     if (series.every((s) => !s.hasDynamics)) return const SizedBox.shrink();
     return Padding(
       padding: const EdgeInsets.only(bottom: 16),
-      child: PatientTrendCard(series: series),
+      child: PatientTrendCard(
+        series: series,
+        // Черновики и «готово» лаборатории в график не идут (ревью фазы
+        // 3) — сказано, сколько их; у «Цадмир» статусов нет, строки нет.
+        unapprovedLeftOut: a
+            .where((r) => !r.voided && r.unapprovedLabResult && r.hasResult)
+            .length,
+      ),
     );
   }
 
@@ -1685,7 +1710,13 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
                     _historyRow(
                       date: _isoToDmy(r.date),
                       title: r.analysisType,
-                      subtitle: _analysisSummary(r),
+                      subtitle: <String>[
+                        ?patientCardStatusLine(
+                          r,
+                          labWorkflow: ref.watch(labWorkflowOnProvider),
+                        ),
+                        _analysisSummary(r),
+                      ].join(' · '),
                       voided: r.voided,
                       badgeColor: AppColors.blue,
                       badgeBg: AppColors.blueBg,

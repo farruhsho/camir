@@ -1,3 +1,5 @@
+import 'package:cloud_firestore/cloud_firestore.dart' show Timestamp;
+
 import 'analysis_value.dart';
 
 /// Запись лабораторного анализа (коллекция Firestore `analyses`).
@@ -38,6 +40,29 @@ class AnalysisRecord {
     this.templateTracked = false,
     this.templateVersion,
     this.resultValue,
+    this.status,
+    this.visitId,
+    this.studyNo,
+    this.studyYear,
+    this.collectedAt,
+    this.performedBy,
+    this.performedByName,
+    this.performedAt,
+    this.verifiedBy,
+    this.verifiedByName,
+    this.verifiedAt,
+    this.approvedBy,
+    this.approvedByName,
+    this.approvedByPosition,
+    this.approvedAt,
+    this.labComment,
+    this.labCommentBy,
+    this.labCommentAt,
+    this.conclusion,
+    this.conclusionBy,
+    this.conclusionAt,
+    this.createdBy,
+    this.valueEditors = const <String>[],
   });
 
   final String id;
@@ -107,15 +132,101 @@ class AnalysisRecord {
   /// — они показываются по-прежнему.
   final AnalysisValue? resultValue;
 
+  // ── Статус результата (фаза 3 «Ибн Сина», контракт P3) ──────────────────
+  //
+  // Только у записей клиники с «Лабораторным процессом». У записей «Цадмир»
+  // и у записей лаборатории, внесённых до фазы 3, ключа `status` нет —
+  // [status] `null`, «статус не вёлся» (`result_status.dart`). Такая запись
+  // НИКОГДА не считается утверждённой: иначе старый результат без подписи
+  // «Утвердил» ушёл бы пациенту номерным бланком как проверенный.
+
+  /// `draft` / `done` / `verified` / `approved` или `null` — статус не вёлся.
+  /// Значение вне списка тоже `null`: неизвестное слово в документе не
+  /// должно выдавать себя ни за какой статус, тем более за «утверждено».
+  final String? status;
+
+  /// Приём, по которому назначено исследование (копия из назначения).
+  final String? visitId;
+
+  /// Номер исследования (`counters/<клиника>__lab-<год>`, присвоен при
+  /// взятии материала, копия из назначения) и его год. Показ —
+  /// `formatStudyNo` (`orders/domain/study_number.dart`).
+  final int? studyNo;
+  final int? studyYear;
+
+  /// Когда взят материал (копия из назначения).
+  final DateTime? collectedAt;
+
+  /// Кто завёл запись (`created_by`). Только для «четырёх глаз»: результат
+  /// лаборатории не утверждает и тот, кто его завёл (интеграция фазы 3), —
+  /// иначе заведующий, внёсший цифры и отдавший «готово» лаборанту на
+  /// одну правку комментария, утверждал бы свои значения сам. В [toJson] не
+  /// пишется: он служит журналу «было → стало», а автор записи не меняется.
+  final String? createdBy;
+
+  /// Все, кто вносил ЗНАЧЕНИЯ результата лаборатории (`value_editors`), —
+  /// в том числе в черновик. Только для «четырёх глаз» (ревью фазы 3):
+  /// черновик правился без подписи, и заведующий, вписавший цифры в
+  /// черновик лаборанта, после «Готово» лаборанта утверждал их сам. Как и
+  /// [createdBy], в [toJson] не пишется: список ведут правила (дописать
+  /// можно только себя), а журнал «было → стало» он не объясняет.
+  final List<String> valueEditors;
+
+  /// Кто выполнил: ставится, когда результат становится «готово», — тот,
+  /// кто вошёл (`performed_by == auth.uid`), имя — из его профиля.
+  final String? performedBy;
+  final String? performedByName;
+  final DateTime? performedAt;
+
+  /// Кто проверил (явное право `analyses.verify`).
+  final String? verifiedBy;
+  final String? verifiedByName;
+  final DateTime? verifiedAt;
+
+  /// Кто утвердил (явное право `analyses.approve`) — его ФИО и должность
+  /// печатаются в строке «Утвердил» бланка, а не того, кто нажал «Печать».
+  final String? approvedBy;
+  final String? approvedByName;
+  final String? approvedByPosition;
+  final DateTime? approvedAt;
+
+  /// Комментарий лаборанта — с автором и временем.
+  final String? labComment;
+  final String? labCommentBy;
+  final DateTime? labCommentAt;
+
+  /// Заключение специалиста — пишет только утверждающий.
+  final String? conclusion;
+  final String? conclusionBy;
+  final DateTime? conclusionAt;
+
+  /// Статус результата ведётся (ключ `status` со значением из списка).
+  bool get statusTracked => status != null;
+
+  /// Результат утверждён. Только явный статус `approved`: запись без статуса
+  /// («статус не вёлся») утверждённой не бывает никогда.
+  bool get isApproved => status == 'approved';
+
   /// Нормы для этой записи не утверждены: внесена в клинике с
   /// «Лабораторным процессом», когда утверждённой версии норм вида не было.
   bool get normsNotApproved => templateTracked && templateVersion == null;
 
+  /// Результат лаборатории ещё НЕ УТВЕРЖДЁН (черновик, «готово»,
+  /// «проверено»). Запись без статуса («Цадмир», записи до модуля) — нет.
+  ///
+  /// В расчёты, график динамики, индексы фиброза и контроль наблюдения
+  /// такое значение не идёт (ревью фазы 3): черновик с опечаткой (АЛТ 999
+  /// вместо 99) ложился на кривую красной точкой рядом с утверждёнными и
+  /// входил в FIB-4/APRI утверждённого результата, хотя его никто не
+  /// проверял. До утверждения не считается ничего.
+  bool get unapprovedLabResult => statusTracked && !isApproved;
+
   /// Годна ли запись для клинических расчётов и графиков динамики.
   ///
   /// Отдельный признак, а не `hasResult`: результат у погашенной записи как
-  /// раз ЕСТЬ — именно поэтому её нельзя молча оставить в выборке.
-  bool get isUsable => !voided && hasResult;
+  /// раз ЕСТЬ — именно поэтому её нельзя молча оставить в выборке. Не
+  /// утверждённый результат лаборатории ([unapprovedLabResult]) — тоже нет.
+  bool get isUsable => !voided && hasResult && !unapprovedLabResult;
 
   /// Запись — панель (есть хотя бы один показатель).
   bool get isPanel => results.isNotEmpty;
@@ -200,6 +311,32 @@ class AnalysisRecord {
     templateTracked: templateTracked,
     templateVersion: templateVersion,
     resultValue: resultValue ?? this.resultValue,
+    // Статус и подписи — как есть: копия для показа (без погашения в
+    // выгрузке, без флагов неутверждённых норм) не должна терять, кто
+    // выполнил и кто утвердил, и не может их подменить.
+    status: status,
+    visitId: visitId,
+    studyNo: studyNo,
+    studyYear: studyYear,
+    collectedAt: collectedAt,
+    performedBy: performedBy,
+    performedByName: performedByName,
+    performedAt: performedAt,
+    verifiedBy: verifiedBy,
+    verifiedByName: verifiedByName,
+    verifiedAt: verifiedAt,
+    approvedBy: approvedBy,
+    approvedByName: approvedByName,
+    approvedByPosition: approvedByPosition,
+    approvedAt: approvedAt,
+    labComment: labComment,
+    labCommentBy: labCommentBy,
+    labCommentAt: labCommentAt,
+    conclusion: conclusion,
+    conclusionBy: conclusionBy,
+    conclusionAt: conclusionAt,
+    createdBy: createdBy,
+    valueEditors: valueEditors,
   );
 
   /// Разбор документа Firestore.
@@ -247,7 +384,61 @@ class AnalysisRecord {
       resultValue: rawValue is Map
           ? AnalysisValue.fromMap(rawValue.cast<String, dynamic>())
           : null,
+      status: kResultStatusKeys.contains(json['status'])
+          ? json['status'] as String
+          : null,
+      visitId: _str(json['visit_id']),
+      studyNo: _posInt(json['study_no']),
+      studyYear: _posInt(json['study_year']),
+      collectedAt: _ts(json['collected_at']),
+      performedBy: _str(json['performed_by']),
+      performedByName: _str(json['performed_by_name']),
+      performedAt: _ts(json['performed_at']),
+      verifiedBy: _str(json['verified_by']),
+      verifiedByName: _str(json['verified_by_name']),
+      verifiedAt: _ts(json['verified_at']),
+      approvedBy: _str(json['approved_by']),
+      approvedByName: _str(json['approved_by_name']),
+      // Ключ правил — `approved_position` (сверяется с профилем). Прежнее
+      // имя из текста контракта читается запасным: документ, записанный по
+      // нему, иначе потерял бы должность на бланке.
+      approvedByPosition:
+          _str(json['approved_position']) ?? _str(json['approved_by_position']),
+      approvedAt: _ts(json['approved_at']),
+      labComment: _str(json['lab_comment']),
+      labCommentBy: _str(json['lab_comment_by']),
+      labCommentAt: _ts(json['lab_comment_at']),
+      conclusion: _str(json['conclusion']),
+      conclusionBy: _str(json['conclusion_by']),
+      conclusionAt: _ts(json['conclusion_at']),
+      createdBy: _str(json['created_by']),
+      valueEditors: _strList(json['value_editors']),
     );
+  }
+
+  // Необязательные поля фазы 3 читаются МЯГКО, в отличие от обязательных
+  // выше: битое значение статусного поля — это «не указано» (и запись не
+  // утверждена), а не повод выбросить из журнала весь результат.
+  static String? _str(dynamic v) {
+    if (v is! String) return null;
+    final t = v.trim();
+    return t.isEmpty ? null : t;
+  }
+
+  static List<String> _strList(dynamic v) => v is List
+      ? <String>[
+          for (final e in v)
+            if (e is String && e.trim().isNotEmpty) e.trim(),
+        ]
+      : const <String>[];
+
+  static int? _posInt(dynamic v) =>
+      v is num && v >= 1 && v == v.truncate() ? v.toInt() : null;
+
+  static DateTime? _ts(dynamic v) {
+    if (v is Timestamp) return v.toDate();
+    if (v is DateTime) return v;
+    return null;
   }
 
   Map<String, dynamic> toJson() => <String, dynamic>{
@@ -268,8 +459,43 @@ class AnalysisRecord {
     if (analysisTypeId != null) 'analysis_type_id': analysisTypeId,
     if (templateTracked) 'template_version': templateVersion,
     if (resultValue != null) 'result_value': resultValue!.toMap(),
+    // Поля фазы 3 — только когда есть: запись «Цадмир» сериализуется байт в
+    // байт как раньше.
+    if (status != null) 'status': status,
+    if (visitId != null) 'visit_id': visitId,
+    if (studyNo != null) 'study_no': studyNo,
+    if (studyYear != null) 'study_year': studyYear,
+    if (collectedAt != null) 'collected_at': collectedAt,
+    if (performedBy != null) 'performed_by': performedBy,
+    if (performedByName != null) 'performed_by_name': performedByName,
+    if (performedAt != null) 'performed_at': performedAt,
+    if (verifiedBy != null) 'verified_by': verifiedBy,
+    if (verifiedByName != null) 'verified_by_name': verifiedByName,
+    if (verifiedAt != null) 'verified_at': verifiedAt,
+    if (approvedBy != null) 'approved_by': approvedBy,
+    if (approvedByName != null) 'approved_by_name': approvedByName,
+    if (approvedByPosition != null) 'approved_position': approvedByPosition,
+    if (approvedAt != null) 'approved_at': approvedAt,
+    if (labComment != null) 'lab_comment': labComment,
+    if (labCommentBy != null) 'lab_comment_by': labCommentBy,
+    if (labCommentAt != null) 'lab_comment_at': labCommentAt,
+    if (conclusion != null) 'conclusion': conclusion,
+    if (conclusionBy != null) 'conclusion_by': conclusionBy,
+    if (conclusionAt != null) 'conclusion_at': conclusionAt,
   };
 }
+
+/// Значения поля `status` результата (контракт P3) — в порядке маршрута.
+///
+/// Здесь, а не в `result_status.dart`: модель читает статус и обязана
+/// отбросить слово вне списка, а `result_status.dart` знает о правах и
+/// пользователе — модели это знать не нужно.
+const List<String> kResultStatusKeys = <String>[
+  'draft',
+  'done',
+  'verified',
+  'approved',
+];
 
 /// Справочник видов анализов гематологического центра — источник для выпадашки
 /// при создании записи. Порядок фиксированный (как задал профиль клиники).

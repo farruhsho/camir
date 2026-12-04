@@ -523,6 +523,34 @@ service cloud.firestore {
         ? dflt
         : get(/databases/$(database)/documents/clinics/$(c)).data.get(k, dflt);
     }
+    // «Лабораторный процесс» ЯВНО включён у клиники c: документ клиники есть,
+    // и его сохранённый список modules называет ключ (фаза 3 «Ибн Сина»).
+    //
+    // ТОЛЬКО ДЛЯ ЗАКРЫТИЯ ПРЕЖНИХ ПУТЕЙ — условием `!labWorkflowListed(
+    // myClinic())` в allow прежней ветки: результат без статуса процесса,
+    // бланк с любым номером, «материал взят» без номера исследования, шаг
+    // счётчика бланков без записи о выдаче. В лаборатории они обходили бы
+    // утверждение и реестр. НОВЫЕ ветки открывает clinicHasModule(myClinic(),
+    // 'lab_workflow') рядом с moduleOn('analyses') / moduleOn('orders');
+    // положительное использование этой функции сторож запрещает
+    // (labWorkflowGateProblems, test/rules_modules_guard_test.dart).
+    //
+    // ПОЧЕМУ НЕ !clinicHasModule. У клиники без документа или без списка
+    // модулей («наследие», см. clinicAllows) clinicHasModule отвечает «все
+    // модули включены». Для новых веток это безопасно, а отрицание закрыло
+    // бы такой клинике прежние пути: «Цадмир (основная)», окажись у неё
+    // документ без списка, наутро после выкатки не внесла бы ни одного
+    // результата и не напечатала бы ни одного номерного бланка. Здесь
+    // «наследие» — клиника без лаборатории: прежние пути открыты. Ключа нет в
+    // modulesV2(), поэтому старый список без modules_v читается буквально.
+    function labWorkflowListed(c) {
+      return c != ''
+        && exists(/databases/$(database)/documents/clinics/$(c))
+        && get(/databases/$(database)/documents/clinics/$(c)).data
+             .get('modules', null) is list
+        && get(/databases/$(database)/documents/clinics/$(c)).data
+             .modules.hasAny(['lab_workflow']);
+    }
     // Право p у вошедшего БЕЗ повторной проверки профиля и клиники. Только
     // для правил, где на верхнем уровне уже стоит hasPerm(...)/isActive().
     function permNow(p) {
@@ -944,23 +972,159 @@ service cloud.firestore {
     // значений: сравнение `a == b` по отсутствующему полю — ошибка
     // вычисления, а запись поля, которого не было, сравнение через .get()
     // не замечает.
+    //
+    // ЛАБОРАТОРИЯ (фаза 3 «Ибн Сина», модуль lab_workflow) — своя пара
+    // веток, прежняя пара в такой клинике закрыта (labWorkflowListed):
+    //  * назначение с приёмом рождается ТЕМ ЖЕ пакетом, что приём
+    //    (регистрация создаёт назначения, PLAN 3.1 P1). Раньше назначение
+    //    на уже оплаченный приём того же пациента «оплачивалось» им: любой
+    //    держатель orders.write дописывал к оплаченному ОАК биохимию, и
+    //    материал брали без денег. Назначение без приёма — как раньше
+    //    (в клинике с кассой его материал не взять: orderPaidUp);
+    //  * «материал взят» — только с номером исследования из счётчика
+    //    counters/<клиника>__lab-ГГГГ, шагнувшего в том же пакете
+    //    (labCollectOk). Номер и год потом неизменны: они на пробирке, на
+    //    направлении и на бланке;
+    //  * «результат внесён» — только вместе с результатом этого назначения,
+    //    который после пакета выполнен (labResultedOk): иначе «resulted»
+    //    стоял бы у назначения без единой цифры.
+    // Ключи номера и взятия в прежней ветке закреплены — в клинике без
+    // модуля их не пишет никто.
     match /orders/{id} {
       allow read: if hasPerm('orders.read') && moduleOn('orders')
         && (sameClinic() || isPlatform());
-      allow create: if hasPerm('orders.write') && moduleOn('orders')
+      allow create: if !labWorkflowListed(myClinic())
+        && hasPerm('orders.write') && moduleOn('orders')
         && request.resource.data.status == 'ordered'
         && request.resource.data.patient_id is string
         && request.resource.data.patient_id != ''
+        && !request.resource.data.keys().hasAny(labOrderKeys())
         && createSameClinic();
-      allow update: if hasPerm('orders.write') && moduleOn('orders')
+      allow create: if hasPerm('orders.write') && moduleOn('orders')
+        && clinicHasModule(myClinic(), 'lab_workflow')
+        && request.resource.data.status == 'ordered'
+        && request.resource.data.patient_id is string
+        && request.resource.data.patient_id != ''
+        && createSameClinic()
+        && labOrderBornOk(request.resource.data);
+      allow update: if !labWorkflowListed(myClinic())
+        && hasPerm('orders.write') && moduleOn('orders')
         && sameClinic() && createSameClinic()
         && !touched().hasAny(['patient_id', 'day', 'analysis_type_name',
-                              'visit_id', 'payment_id', 'service_id'])
+                              'visit_id', 'payment_id', 'service_id',
+                              'study_no', 'study_year', 'collected_at',
+                              'collected_by', 'collected_by_name'])
         && orderStepOk(resource.data.status, request.resource.data.status);
+      allow update: if hasPerm('orders.write') && moduleOn('orders')
+        && clinicHasModule(myClinic(), 'lab_workflow')
+        && sameClinic() && createSameClinic()
+        && !touched().hasAny(['patient_id', 'day', 'analysis_type_name',
+                              'analysis_type_id', 'visit_id', 'payment_id',
+                              'service_id'])
+        && labOrderStepOk(id, resource.data.status,
+                          request.resource.data.status);
       // УДАЛЕНИЕ ЗАКРЫТО ВСЕМ. Раньше супер-админ удалял любое назначение,
       // в том числе оплаченное, — оно исчезало бесследно. Ошибочное
       // назначение отменяют переходом в cancelled (маршрут выше).
       allow delete: if false;
+    }
+    // Ключи номера исследования и взятия материала (фаза 3).
+    function labOrderKeys() {
+      return ['study_no', 'study_year', 'collected_at', 'collected_by',
+              'collected_by_name'];
+    }
+    // Назначение лаборатории рождается «назначено» без номера, без взятия и
+    // без результата. Автор и время, если есть, — вошедший и сервер. Приём
+    // (visit_id) — создаётся этим же пакетом (до пакета его нет), своей
+    // клиники и того же пациента: правило читает его ПОСЛЕ пакета.
+    function labOrderBornOk(d) {
+      return !d.keys().hasAny(labOrderKeys().concat(['result_id']))
+        && d.get('created_by', request.auth.uid) == request.auth.uid
+        && d.get('created_at', request.time) == request.time
+        && (d.get('visit_id', null) == null || orderVisitBorn(d.visit_id, d));
+    }
+    function orderVisitBorn(vid, d) {
+      return vid is string && vid != ''
+        && !exists(/databases/$(database)/documents/visits/$(vid))
+        && visitOfOrder(
+             getAfter(/databases/$(database)/documents/visits/$(vid)).data, d);
+    }
+    function visitOfOrder(v, d) {
+      return v.get('clinic_id', '') == d.clinic_id
+        && v.get('patient_id', '') == d.patient_id;
+    }
+    // Маршрут назначения лаборатории: тот же, что orderStepOk, плюс номер
+    // исследования при взятии и закрытие только результатом. Номер, год и
+    // взятие вне перехода «материал взят» не трогаются.
+    function labOrderStepOk(oid, was, now) {
+      return was == 'ordered' && now == 'collected'
+        ? (labCollectOk(oid) && orderPaidUp())
+        : (!touched().hasAny(labOrderKeys())
+           && ((was == 'ordered' && now == 'cancelled')
+               || (was == 'collected' && now in ['in_progress', 'cancelled'])
+               || (was == 'paid' && now in ['in_progress', 'cancelled'])
+               || (was == 'in_progress' && now == 'cancelled')
+               || (was in ['collected', 'in_progress'] && now == 'resulted'
+                   && labResultedOk(oid))));
+    }
+    // Взятие материала: номер исследования = значение счётчика ПОСЛЕ пакета,
+    // а до пакета счётчик стоял на единицу ниже (нет документа — 0). Номер
+    // не по счётчику, повтор и пропуск не проходят: повтор — счётчик не
+    // шагнул, пропуск — шагнул не туда. Год — местный или UTC «сегодня»
+    // (около полуночи 31 декабря они расходятся). Кто взял — вошедший, ФИО —
+    // из его профиля, время — серверное.
+    //
+    // Шаг — ЭТОГО назначения: счётчик после пакета называет его
+    // (last_order_id). Без этого пакет «один шаг счётчика + два назначения
+    // с одним номером» проходил: оба назначения видели «после — n, до —
+    // n − 1», и номер исследования стоял на пробирках двух пациентов
+    // (найдено проверкой интеграции фазы 3).
+    function labCollectOk(oid) {
+      let d = request.resource.data;
+      return d.get('study_no', null) is int && d.get('study_year', null) is int
+        && localYearOk(d.study_year)
+        && d.get('collected_by', '') == request.auth.uid
+        && d.get('collected_at', null) == request.time
+        && d.get('collected_by_name', '')
+             == staffData().get('full_name', '').trim()
+        && labCounterStepFor(resource.data.clinic_id + '__lab-'
+                               + string(d.study_year), d.study_no, oid);
+    }
+    function labCounterStepFor(ctr, n, oid) {
+      return counterStepTo(ctr, n)
+        && getAfter(/databases/$(database)/documents/counters/$(ctr)).data
+             .get('last_order_id', '') == oid;
+    }
+    // Счётчик counters/<ctr> в ЭТОМ пакете шагнул ровно на n: после пакета
+    // — n, до пакета — n − 1 (документа не было — 0). Сам шаг (+1) держит
+    // правило счётчика; здесь — что номер документа и есть этот шаг.
+    function counterStepTo(ctr, n) {
+      return getAfter(/databases/$(database)/documents/counters/$(ctr)).data
+               .get('seq', 0) == n
+        && (exists(/databases/$(database)/documents/counters/$(ctr))
+              ? get(/databases/$(database)/documents/counters/$(ctr)).data
+                  .get('seq', 0)
+              : 0) == n - 1;
+    }
+    // Год номера: «сегодня» по UTC или по Бишкеку (UTC+6).
+    function localYearOk(y) {
+      return y == request.time.year()
+        || y == (request.time + duration.value(6, 'h')).year();
+    }
+    // Назначение закрывается результатом result_id, который ПОСЛЕ пакета —
+    // этого назначения, своей клиники, выполнен (или уже проверен) и не
+    // погашен.
+    function labResultedOk(oid) {
+      let rid = request.resource.data.get('result_id', '');
+      return rid is string && rid != ''
+        && resultClosesOrder(
+             getAfter(/databases/$(database)/documents/analyses/$(rid)).data,
+             oid, resource.data.clinic_id);
+    }
+    function resultClosesOrder(a, oid, c) {
+      return a.get('order_id', '') == oid && a.get('clinic_id', '') == c
+        && a.get('status', '') in ['done', 'verified', 'approved']
+        && a.get('voided', false) == false;
     }
     function orderStepOk(was, now) {
       return (was == 'ordered'
@@ -1088,27 +1252,346 @@ service cloud.firestore {
     }
 
     // ---- анализы ----
+    //
+    // ДВЕ ФОРМЫ РЕЗУЛЬТАТА.
+    //  * Прежняя — без статуса процесса («Цадмир (основная)» и любая клиника
+    //    без «Лабораторного процесса»): создаётся, правится и гасится как
+    //    раньше. Ключей процесса (labResultKeys) у неё нет и не появляется:
+    //    иначе прямым запросом заводили бы «утверждённый» результат мимо
+    //    проверки, а запись без статуса правкой {status: 'approved'}
+    //    становилась бы бланком пациенту.
+    //  * Лаборатория (фаза 3 «Ибн Сина», модуль lab_workflow, PLAN 2.5):
+    //    draft → done → verified → approved, плюс гашение с причиной.
+    //    Внести и исправить значения — analyses.write (draft/done; кто
+    //    записал значения в done — тот исполнитель). Проверить — ЯВНОЕ
+    //    analyses.verify, утвердить — ЯВНОЕ analyses.approve
+    //    (hasExplicitPerm: супер-админ — администратор, не врач — молча их
+    //    не получает, владелец платформы не освобождён). «Проверить и
+    //    утвердить» одним шагом — оба кода. «Четыре глаза» — утверждающий
+    //    не исполнитель (clinic_settings.four_eyes, нет — включено).
+    //    Утверждённое неизменно, кроме гашения держателем analyses.approve:
+    //    ошибку в фазе 3 исправляют гашением и новой записью. Ничего не
+    //    утверждается само: каждый переход — отдельная запись с подписью
+    //    вошедшего, временем сервера и ФИО из его профиля.
+    //    Прежняя ветка создания в такой клинике закрыта: новый результат
+    //    без статуса обходил бы утверждение, а «статус не вёлся» у
+    //    свежей записи был бы неправдой. Записи без статуса, внесённые до
+    //    модуля, правятся и гасятся по-прежнему — в процесс их не перевести.
+    //
+    // Порядок условий: сначала дешёвые сравнения статуса, по которым ветка
+    // понимает «это не мой переход», потом права и модуль — так переходы
+    // лаборатории не платят за чужие ветки предел в 1000 выражений.
     match /analyses/{id} {
       allow read: if hasPerm('analyses.read') && moduleOn('analyses')
         && (sameClinic() || isPlatform());
-      allow create: if hasPerm('analyses.write') && moduleOn('analyses')
+      allow create: if !request.resource.data.keys().hasAny(labResultKeys())
+        && !labWorkflowListed(myClinic())
+        && hasPerm('analyses.write') && moduleOn('analyses')
         && createSameClinic()
         && analysisTemplateOk(request.resource.data);
-      // Обычная правка — только живой записи и не трогая поля гашения:
-      // проставить `voided` мимо обязательной причины нельзя.
-      allow update: if hasPerm('analyses.write') && moduleOn('analyses')
+      // Результат лаборатории рождается черновиком или выполненным — по
+      // назначению со взятым материалом (labResultBornOk).
+      allow create: if hasPerm('analyses.write') && moduleOn('analyses')
+        && clinicHasModule(myClinic(), 'lab_workflow')
+        && createSameClinic()
+        && analysisTemplateOk(request.resource.data)
+        && labResultBornOk(request.resource.data);
+      // Обычная правка — только живой записи прежней формы и не трогая поля
+      // гашения: проставить `voided` мимо обязательной причины нельзя.
+      allow update: if !('status' in resource.data)
+        && hasPerm('analyses.write') && moduleOn('analyses')
         && sameClinic() && createSameClinic()
         && notVoided()
         && !touched().hasAny(voidKeys())
+        && !touched().hasAny(labResultKeys())
         && analysisLinkKept();
       // Гашение вместо удаления. РАНЬШЕ ЗДЕСЬ БЫЛО `allow delete`, и любой, кто
       // может вносить результаты, мог стереть чужой анализ бесследно: строка
       // аудита оставалась, но само значение — по которому считали FIB-4 и
       // назначали терапию — исчезало без возможности восстановить.
-      allow update: if hasPerm('analyses.write') && moduleOn('analyses')
+      // Утверждённый результат лаборатории — ветка ниже (analyses.approve):
+      // гасить выданный пациенту бланк — решение ответственного, а не любого,
+      // кто вносит значения.
+      allow update: if request.resource.data.get('voided', false) == true
+        && resource.data.get('status', '') != 'approved'
+        && hasPerm('analyses.write') && moduleOn('analyses')
+        && sameClinic() && createSameClinic()
+        && isVoiding();
+      // Лаборатория: значения (draft → draft, draft/done → done).
+      allow update: if resource.data.get('status', '') in ['draft', 'done']
+        && request.resource.data.get('status', '') in ['draft', 'done']
+        && hasPerm('analyses.write') && moduleOn('analyses')
+        && clinicHasModule(myClinic(), 'lab_workflow')
+        && sameClinic() && createSameClinic()
+        && labWorkOk();
+      // Лаборатория: проверка (done → verified).
+      allow update: if resource.data.get('status', '') == 'done'
+        && request.resource.data.get('status', '') == 'verified'
+        && hasExplicitPerm('analyses.verify') && moduleOn('analyses')
+        && clinicHasModule(myClinic(), 'lab_workflow')
+        && sameClinic() && createSameClinic()
+        && labVerifyOk();
+      // Лаборатория: утверждение (verified → approved) и «Проверить и
+      // утвердить» одним шагом (done → approved).
+      allow update: if request.resource.data.get('status', '') == 'approved'
+        && resource.data.get('status', '') in ['done', 'verified']
+        && hasExplicitPerm('analyses.approve') && moduleOn('analyses')
+        && clinicHasModule(myClinic(), 'lab_workflow')
+        && sameClinic() && createSameClinic()
+        && labApproveOk();
+      // Лаборатория: заключение до утверждения (verified → verified).
+      allow update: if resource.data.get('status', '') == 'verified'
+        && request.resource.data.get('status', '') == 'verified'
+        && hasExplicitPerm('analyses.approve') && moduleOn('analyses')
+        && clinicHasModule(myClinic(), 'lab_workflow')
+        && sameClinic() && createSameClinic()
+        && labConclusionOk();
+      // Лаборатория: гашение утверждённого (с причиной, isVoiding).
+      allow update: if resource.data.get('status', '') == 'approved'
+        && request.resource.data.get('voided', false) == true
+        && hasExplicitPerm('analyses.approve') && moduleOn('analyses')
+        && clinicHasModule(myClinic(), 'lab_workflow')
         && sameClinic() && createSameClinic()
         && isVoiding();
       allow delete: if false;
+    }
+
+    // Ключи процесса исследования (фаза 3): пишет ТОЛЬКО ветка лаборатории.
+    // order_id здесь нет: прежний клиент «Цадмир» пишет его, закрывая
+    // назначение результатом.
+    function labResultKeys() {
+      return ['status', 'visit_id', 'study_no', 'study_year', 'collected_at',
+              'performed_by', 'performed_by_name', 'performed_at',
+              'verified_by', 'verified_by_name', 'verified_at',
+              'approved_by', 'approved_by_name', 'approved_position',
+              'approved_at', 'lab_comment', 'lab_comment_by', 'lab_comment_at',
+              'conclusion', 'conclusion_by', 'conclusion_at', 'value_editors'];
+    }
+    // Не меняются после записи результата лаборатории: личность записи
+    // (автор, пациент, вид, назначение, номер исследования, взятие) и
+    // подписи проверки и утверждения — их пишут только свои переходы. Вид —
+    // целиком, а не «проставить, если не было», как у старых записей
+    // (analysisLinkKept): у результата лаборатории вид сверен с назначением
+    // при создании, и проставленный позже обошёл бы эту сверку. Держит это
+    // закрытый список правки labWorkKeys (ниже): этих ключей в нём нет —
+    // created_by, created_at, patient_id, analysis_type_id, analysis_type,
+    // template_version, order_id, visit_id, study_no, study_year,
+    // collected_at, verified_*, approved_*, conclusion*, ключи гашения.
+    // Сверяет test/lab3_result_keys_guard_test.dart.
+    // Подпись на бланке («Исполнитель», «Проверил», «Утвердил») — ФИО из
+    // ЖИВОГО профиля вошедшего, не на слово (как approved_by_name версии
+    // норм). Пустое ФИО — не подпись: бланк с безымянным утверждающим —
+    // дефект, клиент обязан сказать «в профиле не указано ФИО».
+    function signerOk(n) {
+      return n is string && n.size() >= 1 && n.size() <= 120
+        && n == staffData().get('full_name', '').trim();
+    }
+    // a — то, что записал клиент, b — поле профиля: null и '' — одно и то
+    // же «не задано», края профиля обрезаются (клиент пишет trim(), как
+    // full_name у подписей).
+    function sameText(a, b) {
+      return (a == null ? '' : a) == (b == null ? '' : b.trim());
+    }
+    // Исполнитель — вошедший, время — сервер, ФИО — из профиля.
+    function performedNow(d) {
+      return d.get('performed_by', '') == request.auth.uid
+        && d.get('performed_at', null) == request.time
+        && signerOk(d.get('performed_by_name', null));
+    }
+    // Текст с автором (lab_comment, conclusion): тронут текст или его
+    // подпись — пишет вошедший и сейчас; текст — строка не длиннее max.
+    // Подписать чужой комментарий своим именем (или наоборот) нельзя.
+    function labNoteOk(d, keys, k, max) {
+      return !keys.hasAny([k, k + '_by', k + '_at'])
+        || (d.get(k, null) is string && d[k].size() <= max
+            && d.get(k + '_by', '') == request.auth.uid
+            && d.get(k + '_at', null) == request.time);
+    }
+    // Рождение результата лаборатории: черновик (без исполнителя) или
+    // выполнен (исполнитель — вошедший); без проверки, утверждения,
+    // заключения и гашения; автор и время — вошедший и сервер; по
+    // назначению (labOrderLinkOk).
+    function labResultBornOk(d) {
+      return d.get('status', '') in ['draft', 'done']
+        && !d.keys().hasAny(['verified_by', 'verified_by_name', 'verified_at',
+             'approved_by', 'approved_by_name', 'approved_position',
+             'approved_at', 'conclusion', 'conclusion_by', 'conclusion_at',
+             'void_reason', 'voided_by', 'voided_at'])
+        && d.get('voided', false) == false
+        && d.get('created_by', '') == request.auth.uid
+        && d.get('created_at', null) == request.time
+        && d.get('value_editors', [request.auth.uid]) == [request.auth.uid]
+        && (d.status == 'done'
+            ? performedNow(d)
+            : !d.keys().hasAny(['performed_by', 'performed_by_name',
+                                'performed_at']))
+        && labNoteOk(d, d.keys(), 'lab_comment', 2000)
+        && labOrderLinkOk(d);
+    }
+    // Результат лаборатории — ТОЛЬКО по назначению своей клиники и того же
+    // пациента, у которого материал уже взят. Без этого в клинике с кассой
+    // результат вносили бы за неоплаченный анализ (оплату правила
+    // проверяют на взятии материала, orderPaidUp), а номер исследования на
+    // бланке был бы любым числом. Номер, год, приём и время взятия —
+    // копия назначения; вид — тот же, если у назначения он указан.
+    function labOrderLinkOk(d) {
+      return d.get('order_id', null) is string && d.order_id != ''
+        && d.get('patient_id', null) is string && d.patient_id != ''
+        && orderGivesResult(
+             get(/databases/$(database)/documents/orders/$(d.order_id)).data, d);
+    }
+    function orderGivesResult(o, d) {
+      return o.get('clinic_id', '') == d.clinic_id
+        && o.get('patient_id', '') == d.patient_id
+        && o.get('status', '') in ['collected', 'in_progress', 'resulted']
+        && o.get('study_no', null) == d.get('study_no', null)
+        && o.get('study_year', null) == d.get('study_year', null)
+        && o.get('visit_id', null) == d.get('visit_id', null)
+        && (d.get('collected_at', null) == null
+            ? o.get('collected_at', null) == null
+            : sameMoment(d.collected_at, o.get('collected_at', null)))
+        && (o.get('analysis_type_id', null) == null
+            || o.analysis_type_id == d.get('analysis_type_id', null));
+    }
+    // Время взятия, скопированное клиентом: на web DateTime держит
+    // миллисекунды, а сервер — микросекунды, поэтому допуск в секунду.
+    function sameMoment(a, b) {
+      return a is timestamp && b is timestamp
+        && a > b - duration.value(1, 's') && a < b + duration.value(1, 's');
+    }
+    // Значения: черновик правится черновиком; переход в done и правка
+    // значений в done переподписывают исполнителя на вошедшего. Иначе
+    // заведующий, поправив цифры за лаборантом, утверждал бы их сам при
+    // «четырёх глазах», а на бланке исполнителем стоял бы не тот, кто
+    // записал значения. Из done назад в черновик — нет.
+    //
+    // Правка ОДНОГО комментария в done исполнителя НЕ трогает (у
+    // комментария своя подпись lab_comment_by), и переподписать
+    // исполнителя без правки значений нельзя. Раньше трогала — и
+    // лаборант, дописавший комментарий к цифрам заведующего, становился
+    // «Исполнителем» на бланке, а заведующий проходил «четыре глаза» и
+    // утверждал свои же значения (найдено проверкой интеграции фазы 3).
+    //
+    // ВСЕ, КТО ВНОСИЛ ЗНАЧЕНИЯ, — в value_editors (ревью фазы 3). Раньше
+    // черновик правился без подписи: лаборант завёл черновик, заведующий
+    // вписал в него цифры, лаборант без правки нажал «Готово» (исполнитель —
+    // лаборант), и заведующий проходил «четыре глаза» и утверждал цифры,
+    // которые вписал сам. Теперь правка значений (results, result,
+    // result_value) — только если вошедший ПОСЛЕ записи есть в
+    // value_editors, а сам список меняется лишь добавлением вошедшего
+    // (arrayUnion клиента); fourEyesOk отказывает каждому из списка.
+    //
+    // Набор ключей закрыт (labWorkKeys): переподписать исполнителя
+    // правкой даты или другого поля мимо значений нельзя (раньше в
+    // «готово» любая правка не одного комментария шла в performedNow).
+    // Прежние запреты — личность записи (labFrozenKeys), гашение, ссылка
+    // на вид и версию — держит тот же список: их ключей в нём нет.
+    function labWorkKeys() {
+      return ['status', 'result', 'results', 'result_value', 'value_editors',
+              'performed_by', 'performed_by_name', 'performed_at',
+              'lab_comment', 'lab_comment_by', 'lab_comment_at',
+              'updated_by', 'updated_at'];
+    }
+    function labWorkOk() {
+      let d = request.resource.data;
+      let keys = touched();
+      let vals = keys.hasAny(['result', 'results', 'result_value']);
+      return notVoided()
+        && keys.hasOnly(labWorkKeys())
+        && (!keys.hasAny(['updated_by']) || d.updated_by == request.auth.uid)
+        && (!vals || request.auth.uid in d.get('value_editors', []))
+        && (!keys.hasAny(['value_editors'])
+            || (d.value_editors is list
+                && d.value_editors.toSet() == resource.data
+                     .get('value_editors', []).toSet()
+                     .union([request.auth.uid].toSet())))
+        && (d.get('status', '') == 'done'
+            ? (resource.data.get('status', '') == 'done' && !vals
+               ? !keys.hasAny(['performed_by', 'performed_by_name',
+                               'performed_at'])
+               : performedNow(d))
+            : (resource.data.get('status', '') == 'draft'
+               && !keys.hasAny(['performed_by', 'performed_by_name',
+                                'performed_at'])))
+        && labNoteOk(d, keys, 'lab_comment', 2000);
+    }
+    // Проверка: только статус и подпись проверившего — значения, заключение
+    // и исполнитель не трогаются.
+    function labVerifyOk() {
+      let d = request.resource.data;
+      return notVoided()
+        && touched().hasOnly(['status', 'verified_by', 'verified_by_name',
+                              'verified_at', 'updated_by', 'updated_at'])
+        && d.get('verified_by', '') == request.auth.uid
+        && d.get('verified_at', null) == request.time
+        && signerOk(d.get('verified_by_name', null));
+    }
+    function approveKeys() {
+      return ['status', 'approved_by', 'approved_by_name', 'approved_position',
+              'approved_at', 'conclusion', 'conclusion_by', 'conclusion_at',
+              'updated_by', 'updated_at'];
+    }
+    // Утверждение: подпись утверждающего (ФИО и должность — из профиля),
+    // заключение — только здесь или до утверждения им же; из done — ещё и
+    // подпись проверившего, и тогда нужен ЯВНЫЙ analyses.verify. Значения
+    // не трогаются.
+    function labApproveOk() {
+      let d = request.resource.data;
+      let keys = touched();
+      return notVoided()
+        && (resource.data.get('status', '') == 'verified'
+            ? keys.hasOnly(approveKeys())
+            : (keys.hasOnly(approveKeys().concat(['verified_by',
+                 'verified_by_name', 'verified_at']))
+               && staffData().get('permissions', []).hasAny(['analyses.verify'])
+               && d.get('verified_by', '') == request.auth.uid
+               && d.get('verified_at', null) == request.time
+               && signerOk(d.get('verified_by_name', null))))
+        && d.get('approved_by', '') == request.auth.uid
+        && d.get('approved_at', null) == request.time
+        && signerOk(d.get('approved_by_name', null))
+        && sameText(d.get('approved_position', null),
+                    staffData().get('position', null))
+        && labNoteOk(d, keys, 'conclusion', 4000)
+        && d.get('conclusion_by', null) in [null, request.auth.uid]
+        && fourEyesOk(resource.data.get('performed_by', ''),
+                      resource.data.get('created_by', ''),
+                      resource.data.get('value_editors', []));
+    }
+    // «Четыре глаза» (PLAN 2.5; решение владельца 2 — у лаборатории
+    // включены по умолчанию): утверждающий — не исполнитель и не тот, кто
+    // завёл запись (автор — с интеграции фазы 3: исполнителя переподписывает
+    // последняя правка значений, и автор, отдавший запись на правку другому,
+    // иначе утверждал бы свои цифры). Выключает только явное four_eyes:
+    // false в clinic_settings; нет документа, нет поля или null — включено.
+    // exists() перед get(): настроек у клиники может не быть, и get() их
+    // отсутствия отказал бы КАЖДОМУ утверждению. Настройки читаются, только
+    // когда утверждающий вносил результат.
+    //
+    // Заключение после утверждения — подписано утверждающим (PLAN 2.5
+    // «заключение правит только утверждающий»): заключение другого
+    // держателя analyses.approve, внесённое до утверждения, утверждающий
+    // переподписывает в том же шаге — иначе на бланке «Утвердил» один, а
+    // заключение писал другой (labApproveOk).
+    //
+    // editors — value_editors записи: все, кто вносил значения, в том
+    // числе в черновик (ревью фазы 3: черновик правился без подписи, и
+    // заведующий утверждал цифры, вписанные им самим, если «Готово»
+    // нажимал лаборант).
+    function fourEyesOk(performer, creator, editors) {
+      return (performer != request.auth.uid && creator != request.auth.uid
+              && !(request.auth.uid in editors))
+        || (exists(/databases/$(database)/documents/clinic_settings/$(resource.data.clinic_id))
+            && get(/databases/$(database)/documents/clinic_settings/$(resource.data.clinic_id)).data
+                 .get('four_eyes', true) == false);
+    }
+    // Заключение до утверждения: только текст заключения с подписью.
+    function labConclusionOk() {
+      return notVoided()
+        && touched().hasOnly(['conclusion', 'conclusion_by', 'conclusion_at',
+                              'updated_by', 'updated_at'])
+        && touched().hasAny(['conclusion'])
+        && labNoteOk(request.resource.data, touched(), 'conclusion', 4000);
     }
 
     // ---- фиброскан ----
@@ -2925,15 +3408,38 @@ service cloud.firestore {
       return request.resource.data.seq is int
         && request.resource.data.seq == 1;
     }
+    // Назначение, которому шаг счётчика исследований выдаёт номер: после
+    // пакета оно своей клиники, с этим номером и годом счётчика. Документа
+    // нет — get ошибка, то есть отказ.
+    function labCounterOrderOk(ctr) {
+      let oid = request.resource.data.get('last_order_id', '');
+      return oid is string && oid != ''
+        && labCounterOrderIs(
+             getAfter(/databases/$(database)/documents/orders/$(oid)).data, ctr);
+    }
+    function labCounterOrderIs(o, ctr) {
+      return o.get('clinic_id', '') == myClinic()
+        && o.get('study_no', null) == request.resource.data.seq
+        && 'lab-' + string(o.get('study_year', 0)) == ctr.split('__')[1];
+    }
     match /counters/{doc} {
       // Счётчики карт (`__patients`) и талонов (`__visits`) — регистратура.
+      //
+      // Номера бланков (`__docs-ГГГГ`) и исследований (`__lab-ГГГГ`) — своими
+      // ветками ниже (фаза 3 «Ибн Сина»). Раньше эта ветка принимала ЛЮБОЙ
+      // счётчик своей клиники: регистратор крутил бы номер бланка мимо
+      // записи о выдаче, а номер исследования — мимо взятия материала. Бланки
+      // регистратура не печатает (у неё нет ни analyses.read, ни
+      // fibroscan.read), так что у «Цадмир» от этого не меняется ничего.
       allow read: if (hasPerm('patients.create') || hasPerm('visits.create'))
         && doc.split('__')[0] == myClinic();
-      allow create: if (hasPerm('patients.create') || hasPerm('visits.create'))
+      allow create: if !doc.matches('.*__(docs|lab)-[0-9]{4}')
         && doc.split('__')[0] == myClinic()
+        && (hasPerm('patients.create') || hasPerm('visits.create'))
         && counterStart();
-      allow update: if (hasPerm('patients.create') || hasPerm('visits.create'))
+      allow update: if !doc.matches('.*__(docs|lab)-[0-9]{4}')
         && doc.split('__')[0] == myClinic()
+        && (hasPerm('patients.create') || hasPerm('visits.create'))
         && counterStep();
       // Счётчик номеров печатных БЛАНКОВ (`__docs-ГГГГ`).
       //
@@ -2952,18 +3458,79 @@ service cloud.firestore {
         && (hasPerm('analyses.read')
             || hasPerm('fibroscan.read')
             || hasPerm('encounters.read'));
+      //
+      // В клинике с «Лабораторным процессом» прежней ветки нет: номер бланка
+      // там шагает ТОЛЬКО вместе с записью о выдаче этого номера (ветка
+      // ниже). Прежний клиент (issueDocumentNumber) сначала крутит счётчик,
+      // потом пишет выдачу отдельно и печатает номер, даже если запись
+      // выдачи отклонена: в лаборатории это был бы бланк с номером, которого
+      // нет в реестре. Теперь там отказывает сам шаг, и бланк выходит с
+      // пометкой «номер не присвоен».
       allow create: if doc.split('__')[0] == myClinic()
         && doc.split('__')[1].matches('docs-[0-9]{4}')
+        && !labWorkflowListed(myClinic())
         && (hasPermOpen('analyses.read')
             || hasPermOpen('fibroscan.read')
             || hasPermOpen('encounters.read'))
         && counterStart();
       allow update: if doc.split('__')[0] == myClinic()
         && doc.split('__')[1].matches('docs-[0-9]{4}')
+        && !labWorkflowListed(myClinic())
         && (hasPermOpen('analyses.read')
             || hasPermOpen('fibroscan.read')
             || hasPermOpen('encounters.read'))
         && counterStep();
+      // Лаборатория (фаза 3, PLAN 2.6): шаг ровно +1 и в ТОМ ЖЕ пакете —
+      // запись о выдаче document_issues/<этот счётчик>__<новый номер>
+      // СОЗДАНА этим пакетом (до пакета её нет, после — есть). Дубликат
+      // счётчик не крутит: его id другой. Печать идёт и при истёкшей оплате
+      // (hasPermOpen), как прежде.
+      //
+      // «Создана этим пакетом», а не просто existsAfter (ревью фазы 3):
+      // запись с таким id, заведённая заранее (прежней веткой реестра —
+      // она принимала любой id, в том числе сотрудником другой клиники),
+      // давала шаг счётчика без выдачи — номер пропадал без объяснения.
+      allow create: if doc.split('__')[0] == myClinic()
+        && doc.split('__')[1].matches('docs-[0-9]{4}')
+        && hasPermOpen('analyses.read') && moduleOn('analyses')
+        && clinicHasModule(myClinic(), 'lab_workflow')
+        && counterStart()
+        && !exists(/databases/$(database)/documents/document_issues/$(doc + '__1'))
+        && existsAfter(/databases/$(database)/documents/document_issues/$(doc + '__1'));
+      allow update: if doc.split('__')[0] == myClinic()
+        && doc.split('__')[1].matches('docs-[0-9]{4}')
+        && hasPermOpen('analyses.read') && moduleOn('analyses')
+        && clinicHasModule(myClinic(), 'lab_workflow')
+        && counterStep()
+        && !exists(/databases/$(database)/documents/document_issues/$(doc + '__' + string(request.resource.data.seq)))
+        && existsAfter(/databases/$(database)/documents/document_issues/$(doc + '__' + string(request.resource.data.seq)));
+      // Номер исследования (`__lab-ГГГГ`, фаза 3, PLAN 2.5): присваивается
+      // при взятии материала, одной транзакцией с назначением (labCollectOk
+      // сверяет назначение со счётчиком). Шагает тот, кто берёт материал или
+      // вносит результат, — держатель orders.write / analyses.write своей
+      // клиники с «Назначениями» и lab_workflow. Ровно +1, как остальные.
+      //
+      // И только вместе с назначением, которому номер выдан (last_order_id):
+      // после пакета у него этот номер и этот год. Раньше шаг без
+      // назначения проходил — дыры в нумерации исследований без объяснения
+      // (повтора не было: повтор закрывает labCollectOk).
+      allow read: if doc.split('__')[0] == myClinic()
+        && doc.split('__')[1].matches('lab-[0-9]{4}')
+        && (hasPerm('orders.read') || hasPerm('analyses.read'));
+      allow create: if doc.split('__')[0] == myClinic()
+        && doc.split('__')[1].matches('lab-[0-9]{4}')
+        && (hasPerm('orders.write') || hasPerm('analyses.write'))
+        && moduleOn('orders')
+        && clinicHasModule(myClinic(), 'lab_workflow')
+        && counterStart()
+        && labCounterOrderOk(doc);
+      allow update: if doc.split('__')[0] == myClinic()
+        && doc.split('__')[1].matches('lab-[0-9]{4}')
+        && (hasPerm('orders.write') || hasPerm('analyses.write'))
+        && moduleOn('orders')
+        && clinicHasModule(myClinic(), 'lab_workflow')
+        && counterStep()
+        && labCounterOrderOk(doc);
       // Удаление счётчика обнулило бы нумерацию так же, как запись нуля.
       allow delete: if false;
     }
@@ -3046,19 +3613,207 @@ service cloud.firestore {
     // Создание — через hasPermOpen: печать работает и при истёкшей оплате
     // (см. счётчик бланков выше), а номер без записи о выдаче не с чем
     // сверить.
+    //
+    // РЕЕСТР ЛАБОРАТОРИИ (фаза 3 «Ибн Сина», PLAN 2.6). Прежняя запись
+    // принимала ЛЮБОЙ непустой номер отдельным add() после транзакции
+    // счётчика: «номер не по счётчику» и «повтор номера» проходили, и
+    // реестру нельзя было верить. В клинике с lab_workflow прежней ветки нет
+    // (labWorkflowListed), а выдача — две узкие ветки:
+    //  * kind 'issue' — id ровно '<клиника>__docs-<год>__<seq>', номер —
+    //    formatDocumentNumber(год, seq), и счётчик бланков шагнул на seq в
+    //    ЭТОМ ЖЕ пакете (counterStepTo). Только по результату своей клиники
+    //    в статусе approved, по утверждённой версии норм (template_version —
+    //    число) и не погашенному: номерной бланк пациенту — только
+    //    утверждённый (PLAN 2.5). Снимок (snapshot) — то, что напечатано:
+    //    дубликат печатается с него, а не с живой записи;
+    //  * kind 'reprint' — id '<выдача>__dup<k>' (k по порядку, без
+    //    пропусков), тот же номер, что у выдачи своей клиники, счётчик не
+    //    шагает. Дубликат погашенного результата не печатается.
+    // Набор ключей закрыт: лишнее поле читалось бы реестром как часть
+    // выдачи. Кто выдал — вошедший (ФИО из профиля), когда — сервер.
+    // «Цадмир» и клиники без модуля — прежняя ветка, без изменений.
     match /document_issues/{id} {
-      allow read: if (hasPerm('analyses.read')
+      // Запись прежнего вида (номер и ссылка, без содержания) — как раньше:
+      // любой, кто печатает бланки (анализы, фиброскан, приёмы).
+      //
+      // Выдача и дубликат лаборатории (kind 'issue'/'reprint') несут СНИМОК
+      // бланка — значения, нормы, флаги, заключение, дату рождения. Их
+      // читает только держатель analyses.read при модуле «Анализы» (ревью
+      // фазы 3): прежняя ветка отдавала снимок и тому, кому сам результат
+      // (analyses/<id>) закрыт, — с одним fibroscan.read или encounters.read
+      // по галочке. «Цадмир» реестр не читает вовсе (только add()).
+      //
+      // resource.data.kind — БЕЗ .get(…, ''): в запросе списка поле, которое
+      // запрос не ограничивает, .get() отдаёт значением по умолчанию, и
+      // «вид — не выдача» считался доказанным для всего реестра — эмулятор
+      // отдал врачу с одним фибросканом все снимки запросом where(clinic_id)
+      // (найдено тестом при ревью фазы 3). Без умолчания такой запрос
+      // отклоняется; записи прежнего вида kind несут всегда (issueDocument-
+      // Number пишет его обязательным параметром).
+      allow read: if !(resource.data.kind in ['issue', 'reprint'])
+        && (hasPerm('analyses.read')
             || hasPerm('fibroscan.read')
             || hasPerm('encounters.read'))
         && (sameClinic() || isPlatform());
-      allow create: if (hasPermOpen('analyses.read')
+      allow read: if hasPerm('analyses.read') && moduleOn('analyses')
+        && (sameClinic() || isPlatform());
+      // Прежняя ветка (add() клиента «Цадмир»). Вид записи лаборатории
+      // (issue/reprint) и id её формы ('<клиника>__docs-<год>__…') ей
+      // ЗАКРЫТЫ (ревью фазы 3). Раньше она принимала любой id и любое
+      // содержание: сотрудник любой клиники без модуля заранее «занимал»
+      // id следующей выдачи лаборатории (её транзакция получала отказ на
+      // каждой попытке, а причину — чужой документ — никто не видел), а
+      // запись kind 'issue' с выдуманным снимком потом печаталась
+      // «Дубликатом» с номером реестра. Прежний клиент пишет add() со
+      // случайным id и своими видами (analysis_result, …) — для него не
+      // меняется ничего.
+      allow create: if !(request.resource.data.get('kind', '') in ['issue', 'reprint'])
+        && !id.matches('.*__docs-[0-9]{4}__.*')
+        && !labWorkflowListed(myClinic())
+        && (hasPermOpen('analyses.read')
             || hasPermOpen('fibroscan.read')
             || hasPermOpen('encounters.read'))
         && createSameClinic()
         && request.resource.data.number is string
         && request.resource.data.number != ''
         && request.resource.data.issued_by == request.auth.uid;
+      allow create: if request.resource.data.get('kind', '') == 'issue'
+        && hasPermOpen('analyses.read') && moduleOn('analyses')
+        && clinicHasModule(myClinic(), 'lab_workflow')
+        && createSameClinic()
+        && labIssueOk(id, request.resource.data);
+      allow create: if request.resource.data.get('kind', '') == 'reprint'
+        && hasPermOpen('analyses.read') && moduleOn('analyses')
+        && clinicHasModule(myClinic(), 'lab_workflow')
+        && createSameClinic()
+        && labReprintOk(id, request.resource.data);
       allow update, delete: if false;
+    }
+    function issueKeys() {
+      return ['clinic_id', 'number', 'seq', 'year', 'kind', 'analysis_id',
+              'patient_id', 'revision', 'format', 'layout_version', 'snapshot',
+              'issued_by', 'issued_by_name', 'issued_at'];
+    }
+    function reprintKeys() {
+      return ['clinic_id', 'number', 'kind', 'ref_issue_id', 'analysis_id',
+              'patient_id', 'format', 'layout_version', 'issued_by',
+              'issued_by_name', 'issued_at'];
+    }
+    // Кто выдал: вошедший, время сервера, ФИО — из профиля (может быть
+    // пустым, если в профиле его нет: в реестре тогда видно uid).
+    function issuedNow(d) {
+      return d.get('issued_by', '') == request.auth.uid
+        && d.get('issued_at', null) == request.time
+        && d.get('issued_by_name', '') == staffData().get('full_name', '').trim();
+    }
+    // formatDocumentNumber (lib/core/pdf/document_number.dart): ГГГГ-NNNNNN.
+    function docNumber(y, n) {
+      return string(y) + '-'
+        + (string(n).size() >= 6
+            ? string(n)
+            : '000000'[0:6 - string(n).size()] + string(n));
+    }
+    function labIssueOk(iid, d) {
+      return d.keys().hasOnly(issueKeys())
+        && d.get('seq', null) is int && d.seq >= 1
+        && d.get('year', null) is int && localYearOk(d.year)
+        && iid == d.clinic_id + '__docs-' + string(d.year) + '__'
+                    + string(d.seq)
+        && d.get('number', null) == docNumber(d.year, d.seq)
+        && d.get('revision', null) == 1
+        && d.get('format', null) == 'pdf'
+        && d.get('layout_version', null) is int && d.layout_version >= 1
+        && d.get('snapshot', null) is map
+        && issuedNow(d)
+        && d.get('analysis_id', null) is string && d.analysis_id != ''
+        && counterStepTo(d.clinic_id + '__docs-' + string(d.year), d.seq)
+        && issuable(
+             get(/databases/$(database)/documents/analyses/$(d.analysis_id)).data,
+             d);
+    }
+    function issuable(a, d) {
+      return a.get('clinic_id', '') == d.clinic_id
+        && a.get('status', '') == 'approved'
+        && a.get('template_version', null) is int
+        && a.get('voided', false) == false
+        && a.get('patient_id', '') == d.get('patient_id', null);
+    }
+    function labReprintOk(iid, d) {
+      return d.keys().hasOnly(reprintKeys())
+        && d.get('ref_issue_id', null) is string
+        && iid.matches('.+__dup[1-9][0-9]{0,3}')
+        && dupInOrder(d.ref_issue_id, iid.split('__dup'))
+        && (d.get('format', null) == null || d.format == 'pdf')
+        && (d.get('layout_version', null) == null
+            || (d.layout_version is int && d.layout_version >= 1))
+        && issuedNow(d)
+        && reprintOf(
+             get(/databases/$(database)/documents/document_issues/$(d.ref_issue_id)).data,
+             d);
+    }
+    // '<выдача>__dup<k>': k = 1 или предыдущий дубликат уже есть.
+    function dupInOrder(ref, parts) {
+      return parts.size() == 2 && parts[0] == ref
+        && (parts[1] == '1'
+            || exists(/databases/$(database)/documents/document_issues/$(ref + '__dup' + string(int(parts[1]) - 1))));
+    }
+    // Выдача своей клиники, номер — её; копии ссылок (если есть) — её же.
+    //
+    // И выдача — НАСТОЯЩАЯ (ревью фазы 3): id формы
+    // '<клиника>__docs-<год>__<seq>', номер — docNumber(год, seq), и её
+    // результат и сейчас выдаваем (issuable: утверждён, по утверждённой
+    // версии, не погашен, тот же пациент). Раньше хватало kind 'issue', и
+    // запись, заведённая прежней веткой с любым id и выдуманным снимком
+    // (пока у клиники не было модуля), печаталась «Дубликатом» с номером
+    // реестра — по результату, который никто не утверждал.
+    function reprintOf(r, d) {
+      return r.get('clinic_id', '') == d.clinic_id
+        && r.get('kind', '') == 'issue'
+        && d.ref_issue_id == r.clinic_id + '__docs-' + string(r.get('year', 0))
+                               + '__' + string(r.get('seq', 0))
+        && r.get('number', '') == docNumber(r.get('year', 0), r.get('seq', 0))
+        && d.get('number', null) == r.number
+        && d.get('analysis_id', r.get('analysis_id', '')) == r.get('analysis_id', '')
+        && d.get('patient_id', r.get('patient_id', '')) == r.get('patient_id', '')
+        && issuable(
+             get(/databases/$(database)/documents/analyses/$(r.get('analysis_id', ''))).data,
+             r);
+    }
+
+    // ---- журнал доступа к медданным (фаза 3 «Ибн Сина», PLAN 2.8, 3.1) ----
+    // Кто открыл карту пациента, напечатал бланк, выгрузил медданные. Пишет
+    // КЛИЕНТ (сервера нет), поэтому в интерфейсе журнал честно назван
+    // «журнал, который ведёт приложение»: изменённый клиент его пропустит.
+    // Правила держат то, что могут: запись только о себе (uid), в свою
+    // клинику, временем сервера, закрытым набором ключей и действием из
+    // списка — подложить чужое имя или «вчерашнее» открытие нельзя. Правки
+    // и удаления нет ни у кого: журнал, который можно подчистить, не журнал.
+    // Пишется и в режиме «только просмотр» (clinicOpen), как печать и аудит.
+    // Владелец платформы пишет и в чужую клинику: его доступ к медданным
+    // клиники — именно то, что журнал обязан показать ей.
+    // Читают супер-админ и держатель audit.read своей клиники, владелец
+    // платформы. Модулем не закрыт (как client_errors): журнал ведётся у
+    // клиник с «Лабораторным процессом» и не должен пропадать от выключения
+    // другого модуля.
+    match /access_log/{id} {
+      allow read: if (hasPerm('audit.read') && sameClinic()) || isPlatform();
+      allow create: if clinicOpen()
+        && request.resource.data.keys().hasOnly(['clinic_id', 'uid',
+             'patient_id', 'action', 'object_id', 'at'])
+        && request.resource.data.get('uid', '') == request.auth.uid
+        && request.resource.data.get('at', null) == request.time
+        && request.resource.data.get('action', '') in ['view', 'print', 'export']
+        && accessEntryOk(request.resource.data)
+        && (createSameClinic() || isPlatform());
+      allow update, delete: if false;
+    }
+    // Пациент — строка до 200 знаков; пустая — только у выгрузки журнала
+    // (в ней не один пациент). object_id — номер бланка или id записи.
+    function accessEntryOk(d) {
+      return d.get('patient_id', null) is string && d.patient_id.size() <= 200
+        && (d.patient_id.size() >= 1 || d.action == 'export')
+        && (d.get('object_id', null) == null
+            || (d.object_id is string && d.object_id.size() <= 200));
     }
 
     // ---- отчёты об ошибках клиента ----

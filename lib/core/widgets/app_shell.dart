@@ -194,6 +194,20 @@ const kAppDestinations = <AppDestination>[
     '/kkm',
     permissions: ['kkm.manage'],
   ),
+  // Лаборатория (модуль «Лабораторный процесс», фаза 3 «Ибн Сина»): взятие
+  // материала с номером исследования, результаты, утверждение и выданные
+  // бланки одним экраном. Модуль закрыт, пока документ клиники не загружен
+  // (kModulesClosedWhileUnknown), — у «Цадмир» пункт не мелькает. Права —
+  // любое из тех, по которым видна хоть одна вкладка. Домом пункт не
+  // становится: выше по меню у этих ролей Регистратура, а у лаборанта и
+  // заведующего дом — «Анализы» (kRoleHome).
+  AppDestination(
+    Icons.vaccines_outlined,
+    Icons.vaccines,
+    'Лаборатория',
+    '/lab',
+    permissions: ['orders.read', 'analyses.read', 'analyses.write'],
+  ),
   // Назначения — рабочий список исследований (назначено → оплачено → в работе).
   AppDestination(
     Icons.assignment_outlined,
@@ -241,6 +255,18 @@ const kAppDestinations = <AppDestination>[
     Icons.history,
     'Журнал',
     '/audit',
+    permissions: ['audit.read'],
+  ),
+  // Журнал доступа к медданным (модуль «Лабораторный процесс», фаза 3):
+  // кто открывал карту, печатал бланк, выгружал. Право то же, что у журнала
+  // изменений (audit.read; супер-админу — через can). Сразу после
+  // «Журнала»: домом не становится ни у кого — у держателей audit.read
+  // раньше по меню есть Регистратура или Дашборд.
+  AppDestination(
+    Icons.policy_outlined,
+    Icons.policy,
+    'Журнал доступа',
+    '/access-log',
     permissions: ['audit.read'],
   ),
   // Справочник анализов — каталог типов лабораторных исследований.
@@ -360,6 +386,9 @@ const Map<String, String> kRouteModule = <String, String>{
   '/kkm': kModKkm,
   '/reports': kModReports,
   '/orders': kModOrders,
+  // «Лабораторный процесс», а не «Назначения»: экран — процесс лаборатории
+  // целиком; без модуля «Назначения» вкладка взятия говорит это словами.
+  '/lab': kModLabWorkflow,
   '/followup': kModFollowup,
   '/notices': kModNotices,
   '/devices': kModDevices,
@@ -370,6 +399,9 @@ const Map<String, String> kRouteModule = <String, String>{
   // «Лабораторный процесс» — не «Лаборатория»: у «Цадмир (основная)»
   // лаборатория есть, а утверждения норм нет.
   '/lab-refs': kModLabWorkflow,
+  // Журнал доступа пишется только в клинике с «Лабораторным процессом»
+  // (access_log, контракт P5) — без модуля смотреть нечего.
+  '/access-log': kModLabWorkflow,
   '/inventory': kModInventory,
   '/audit': kModAudit,
   '/patients': kModPatients,

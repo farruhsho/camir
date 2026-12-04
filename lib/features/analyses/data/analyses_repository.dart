@@ -9,9 +9,14 @@ import '../../../core/auth/clinic_scope.dart';
 import '../../../core/search/patient_search_index.dart';
 import '../../../core/utils/date_range.dart';
 import '../../../core/utils/error_reporter.dart';
+import '../../../core/utils/server_ack.dart';
 import '../../audit/data/audit_repository.dart';
+import '../../auth/domain/auth_user.dart';
+import '../../orders/domain/lab_order.dart' show isPermissionDenied;
 import '../domain/analysis_record.dart';
 import '../domain/analysis_value.dart';
+import '../domain/result_status.dart';
+import '../domain/result_writes.dart';
 import '../../../core/constants/period_scan.dart';
 
 final analysesRepositoryProvider = Provider<AnalysesRepository>(
@@ -266,38 +271,38 @@ class AnalysesRepository {
     bool trackTemplate = false,
     int? templateVersion,
     AnalysisValue? resultValue,
+    Map<String, dynamic> labFields = const <String, dynamic>{},
   }) async {
     // Номер версии без модуля не пишется никогда: у клиники без
     // «Лабораторного процесса» нормы берутся из справочника, и ссылка на
     // версию в такой записи была бы неправдой.
     assert(trackTemplate || templateVersion == null);
-    // Пустые показатели панели не пишем: «результат ожидается» — это ОТСУТСТВИЕ
-    // значения, а не строка с пустыми полями.
-    final filled = results.where((v) => v.hasValue).toList();
-    final ref = await _col.add(<String, dynamic>{
-      // Мульти-клиничность: запись принадлежит клинике текущей сессии
-      // (штампуется только при создании; на update не перезаписывается).
-      'clinic_id': ClinicScope.current,
-      if (patientId != null && patientId.isNotEmpty) 'patient_id': patientId,
-      'full_name': fullName,
-      // По нему запись без карты находит карту пациента при любом написании
-      // (ё/е, регистр, лишние пробелы) — см. [listForPatient].
-      'full_name_norm': normalizeForSearch(fullName),
-      'birth_year': birthYear,
-      if (phone != null && phone.isNotEmpty) 'phone': phone,
-      'analysis_type': analysisType,
-      if (result != null && result.isNotEmpty) 'result': result,
-      if (filled.isNotEmpty) 'results': filled.map((v) => v.toMap()).toList(),
-      if (orderId != null && orderId.isNotEmpty) 'order_id': orderId,
-      'date': date,
-      if (analysisTypeId != null && analysisTypeId.isNotEmpty)
-        'analysis_type_id': analysisTypeId,
-      if (trackTemplate) 'template_version': templateVersion,
-      if (trackTemplate && resultValue != null && resultValue.hasValue)
-        'result_value': resultValue.toMap(),
-      'created_by': _uid,
-      'created_at': FieldValue.serverTimestamp(),
-    });
+    // Поля статуса (фаза 3) — только у записи по шаблону лаборатории: у
+    // «Цадмир» статусов нет, и запись должна остаться прежней формы.
+    assert(trackTemplate || labFields.isEmpty);
+    // Документ собирает чистая функция (result_writes.dart): ключи записи
+    // сверяются тестом, а не глазами. Ключи и порядок — прежние.
+    final ref = await _col.add(
+      buildAnalysisCreateDoc(
+        clinicId: ClinicScope.current,
+        uid: _uid,
+        patientId: patientId,
+        fullName: fullName,
+        birthYear: birthYear,
+        phone: phone,
+        analysisType: analysisType,
+        result: result,
+        results: results,
+        orderId: orderId,
+        date: date,
+        analysisTypeId: analysisTypeId,
+        trackTemplate: trackTemplate,
+        templateVersion: templateVersion,
+        resultValue: resultValue,
+        extra: labFields,
+        serverTime: FieldValue.serverTimestamp(),
+      ),
+    );
     await logAudit(
       module: 'analyses',
       entity: 'analysis',
@@ -330,32 +335,19 @@ class AnalysesRepository {
     AnalysisValue? resultValue,
     bool clearResultValue = false,
   }) async {
-    final data = <String, dynamic>{
-      'updated_by': _uid,
-      'updated_at': FieldValue.serverTimestamp(),
-    };
-    // Необязательные текстовые поля: пустая строка очищает поле (пишет null).
-    if (result != null) data['result'] = _clean(result);
-    if (results != null) {
-      final filled = results.where((v) => v.hasValue).toList();
-      // Пустой список стирает панель целиком (исправление ошибочного ввода).
-      data['results'] = filled.isEmpty
-          ? null
-          : filled.map((v) => v.toMap()).toList();
-    }
-    if (phone != null) data['phone'] = _clean(phone);
-    if (analysisType != null) data['analysis_type'] = analysisType;
-    if (date != null) data['date'] = date;
-    if (fullName != null) {
-      data['full_name'] = fullName.trim();
-      data['full_name_norm'] = normalizeForSearch(fullName);
-    }
-    if (birthYear != null) data['birth_year'] = birthYear;
-    if (resultValue != null && resultValue.hasValue) {
-      data['result_value'] = resultValue.toMap();
-    } else if (clearResultValue || resultValue != null) {
-      data['result_value'] = null;
-    }
+    final data = buildUpdateDoc(
+      uid: _uid,
+      serverTime: FieldValue.serverTimestamp(),
+      result: result,
+      results: results,
+      analysisType: analysisType,
+      date: date,
+      phone: phone,
+      fullName: fullName,
+      birthYear: birthYear,
+      resultValue: resultValue,
+      clearResultValue: clearResultValue,
+    );
 
     // Прежнее значение читаем ДО перезаписи: правка идёт на месте, и после
     // update() старого результата не существует больше нигде. Раньше аудит
@@ -370,24 +362,7 @@ class AnalysesRepository {
     final doc = await _col.doc(id).get();
     final record = AnalysisRecord.fromJson({...?doc.data(), 'id': doc.id});
 
-    // В журнал идут только реально изменённые поля, и каждое — парой
-    // «было → стало». Поля-штампы не пишем: они меняются при каждой правке и
-    // засоряли бы запись, не объясняя ничего.
-    final changes = <String, dynamic>{};
-    for (final key in data.keys) {
-      // `full_name_norm` — служебная копия ФИО: правка видна по `full_name`.
-      if (key == 'updated_by' ||
-          key == 'updated_at' ||
-          key == 'full_name_norm') {
-        continue;
-      }
-      final was = prev[key];
-      final now = data[key];
-      if (was?.toString() != now?.toString()) {
-        changes[key] = <String, dynamic>{'было': was, 'стало': now};
-      }
-    }
-
+    final changes = auditChanges(prev, data);
     await logAudit(
       module: 'analyses',
       entity: 'analysis',
@@ -397,6 +372,470 @@ class AnalysesRepository {
       changes: changes.isEmpty ? null : changes,
     );
     return record;
+  }
+
+  /// Документ правки [update] — чистой функцией, чтобы ключи сверял тест.
+  ///
+  /// ЗАЧЕМ ОТДЕЛЬНО. При выносе значений в [_putEditedValues] (фаза 3) правка
+  /// перестала их писать вовсе: «Изменить» → АЛТ 900 → 40 у «Цадмир»
+  /// закрывалось снэком «Запись обновлена», а в базе оставалось 900, и в
+  /// журнале не было строки «было → стало». Тест на собственный, руками
+  /// собранный словарь этого не видел. Теперь правка и тест берут документ
+  /// отсюда. Ключи и их порядок — как до фазы 3.
+  static Map<String, dynamic> buildUpdateDoc({
+    required String? uid,
+    required Object serverTime,
+    String? result,
+    List<AnalysisValue>? results,
+    String? analysisType,
+    String? date,
+    String? phone,
+    String? fullName,
+    int? birthYear,
+    AnalysisValue? resultValue,
+    bool clearResultValue = false,
+  }) {
+    final data = <String, dynamic>{'updated_by': uid, 'updated_at': serverTime};
+    _putEditedValues(data, result: result, results: results);
+    if (phone != null) data['phone'] = _clean(phone);
+    if (analysisType != null) data['analysis_type'] = analysisType;
+    if (date != null) data['date'] = date;
+    if (fullName != null) {
+      data['full_name'] = fullName.trim();
+      data['full_name_norm'] = normalizeForSearch(fullName);
+    }
+    if (birthYear != null) data['birth_year'] = birthYear;
+    _putEditedValues(
+      data,
+      resultValue: resultValue,
+      clearResultValue: clearResultValue,
+    );
+    return data;
+  }
+
+  /// Значения результата в правке [data]: строка, панель, снимок
+  /// одиночного. Общий для прежней правки и правки результата лаборатории.
+  ///
+  /// Пустая строка очищает поле (пишет null); пустой список стирает панель
+  /// целиком (исправление ошибочного ввода).
+  static void _putEditedValues(
+    Map<String, dynamic> data, {
+    String? result,
+    List<AnalysisValue>? results,
+    AnalysisValue? resultValue,
+    bool clearResultValue = false,
+  }) {
+    if (result != null) data['result'] = _clean(result);
+    if (results != null) {
+      final filled = results.where((v) => v.hasValue).toList();
+      data['results'] = filled.isEmpty
+          ? null
+          : filled.map((v) => v.toMap()).toList();
+    }
+    if (resultValue != null && resultValue.hasValue) {
+      data['result_value'] = resultValue.toMap();
+    } else if (clearResultValue || resultValue != null) {
+      data['result_value'] = null;
+    }
+  }
+
+  /// В журнал идут только реально изменённые поля, и каждое — парой
+  /// «было → стало». Поля-штампы (`*_by`, `*_at`, служебная копия ФИО) не
+  /// пишем: они меняются при каждой правке и засоряли бы запись, не
+  /// объясняя ничего; кто правил — и так в самой записи журнала.
+  static Map<String, dynamic> auditChanges(
+    Map<String, dynamic> prev,
+    Map<String, dynamic> data,
+  ) {
+    final changes = <String, dynamic>{};
+    for (final key in data.keys) {
+      if (key == 'updated_by' ||
+          key == 'updated_at' ||
+          key == 'full_name_norm' ||
+          // Кто вносил значения (результат лаборатории) — служебный список
+          // «четырёх глаз», дописывается arrayUnion; «было → стало» он не
+          // объясняет, как и подписи *_by.
+          key == 'value_editors' ||
+          key.endsWith('_by') ||
+          key.endsWith('_at')) {
+        continue;
+      }
+      final was = prev[key];
+      final now = data[key];
+      if (was?.toString() != now?.toString()) {
+        changes[key] = <String, dynamic>{'было': was, 'стало': now};
+      }
+    }
+    return changes;
+  }
+
+  // ── Результат лаборатории: статусы (фаза 3, контракт P3) ────────────────
+
+  /// Подписант — вошедший сотрудник с ФИО и должностью из его ПРОФИЛЯ,
+  /// прочитанного сейчас (см. [ResultSigner]). `null` — в профиле нет ФИО.
+  Future<ResultSigner?> currentSigner() async {
+    final uid = _uid;
+    if (uid == null) return null;
+    final snap = await _db.collection('staff').doc(uid).get();
+    return ResultSigner.fromStaff(uid, snap.data());
+  }
+
+  /// Назначение [orderId] — свежим чтением, для результата по нему.
+  ///
+  /// `null` — документа нет или он чужой клиники (как
+  /// `OrdersRepository.byId`). Нужно право `orders.read`.
+  Future<ResultOrderLink?> orderLink(String orderId) async {
+    final snap = await _db.collection('orders').doc(orderId).get();
+    final data = snap.data();
+    if (data == null || data['clinic_id'] != ClinicScope.current) return null;
+    return ResultOrderLink.fromOrderData(snap.id, data, toDate: _toDate);
+  }
+
+  static DateTime? _toDate(Object? v) {
+    if (v is Timestamp) return v.toDate();
+    if (v is DateTime) return v;
+    return null;
+  }
+
+  /// Все результаты назначения [orderId] (и погашенные) — чтобы ввод по
+  /// назначению правил действующий черновик, а не заводил второй результат.
+  ///
+  /// Только фильтры равенства — составной индекс не нужен.
+  Future<AnalysisRecordList> listForOrder(String orderId) async {
+    final snap = await _col
+        .where('clinic_id', isEqualTo: ClinicScope.current)
+        .where('order_id', isEqualTo: orderId)
+        .get();
+    return _parseDocs(snap.docs, operation: 'parse_order_results');
+  }
+
+  /// Потолок рабочих списков лаборатории («Результаты», «На утверждение»).
+  static const int kLabWorklistCeiling = 300;
+
+  /// Результаты клиники в статусах [statuses], САМЫЕ ДАВНИЕ сверху (по дате
+  /// анализа) — рабочие списки лаборатории.
+  ///
+  /// Индекс — `analyses (clinic_id, status, voided, date)` по возрастанию. Свежие
+  /// сверху здесь были бы неправдой о работе: результат, ждущий подписи с
+  /// позавчера, уезжал бы вниз. Читается на одну больше потолка — чтобы
+  /// честно сказать «показаны не все» ([AnalysisRecordList.truncated]).
+  /// Погашенные в список не входят: проверять и утверждать их нечего.
+  Future<AnalysisRecordList> listByStatus(
+    List<String> statuses, {
+    int limit = kLabWorklistCeiling,
+  }) async {
+    // `voided == false`: гашение статус не меняет, и без этого фильтра
+    // погашенные записи навсегда занимали бы самые давние места в окне
+    // выборки (см. labResultCreateFields — результат лаборатории рождается
+    // с `voided: false`). Индекс — (clinic_id, status, voided, date).
+    final snap = await _col
+        .where('clinic_id', isEqualTo: ClinicScope.current)
+        .where('status', whereIn: statuses)
+        .where('voided', isEqualTo: false)
+        .orderBy('date')
+        .limit(limit + 1)
+        .get();
+    final parsed = _parseDocs(
+      snap.docs.take(limit),
+      operation: 'parse_lab_worklist',
+      truncated: snap.docs.length > limit,
+    );
+    final live = parsed.where((r) => !r.voided).toList()
+      ..sort(compareForApproval);
+    return AnalysisRecordList(
+      live,
+      unreadable: parsed.unreadable,
+      truncated: parsed.truncated,
+    );
+  }
+
+  /// Сохраняет результат лаборатории: новый ([existing] `null`) или правку
+  /// черновика/«готово», как черновик или «Готово» ([done]), вместе с шагом
+  /// назначения [order] (P3: черновик — назначение «в работе», готово —
+  /// «результат внесён»).
+  ///
+  /// Результат и шаг назначения — ОДНИМ пакетом. «Готово» прямо из
+  /// «материал взят» — две записи (см. [OrderStepPlan]): сначала назначение
+  /// «в работу» (`OrdersRepository.takeInWork` — его аудит и проверка
+  /// маршрута), затем пакет. Этот первый шаг делает [takeInWork], который
+  /// передаёт экран.
+  ///
+  /// Ждёт подтверждения СЕРВЕРА (`awaitWriteConfirmed`): с офлайн-кэшем
+  /// пакет «завершился» бы сразу, и лаборант увидел бы «Готово» по записи,
+  /// которую правила потом отклонят. Нет ответа за [ackTimeout] —
+  /// [WriteNotConfirmed]: запись в очереди, повторять нельзя.
+  ///
+  /// Возвращает id результата.
+  Future<String> saveLabResult({
+    AnalysisRecord? existing,
+    required ResultSigner signer,
+    required bool done,
+    ResultOrderLink? order,
+    Future<void> Function()? takeInWork,
+    // Новый результат:
+    String? patientId,
+    String? fullName,
+    int? birthYear,
+    String? phone,
+    String? analysisType,
+    String? analysisTypeId,
+    int? templateVersion,
+    String? date,
+    // Значения (у правки `null` — не трогали):
+    String? result,
+    List<AnalysisValue>? results,
+    AnalysisValue? resultValue,
+    bool clearResultValue = false,
+    String? labComment,
+    Duration ackTimeout = kServerAckTimeout,
+  }) async {
+    final clinicId = ClinicScope.current;
+    if (clinicId == null || clinicId.isEmpty) {
+      throw LabResultRefused('Клиника не выбрана — результат не сохранён.');
+    }
+    final server = FieldValue.serverTimestamp();
+    final ref = existing == null ? _col.doc() : _col.doc(existing.id);
+
+    // Шаг назначения решается ДО записи: отказ словами лучше, чем
+    // «Недостаточно прав» от правил маршрута.
+    OrderStepPlan? orderPlan;
+    if (order != null) {
+      orderPlan = planOrderStep(
+        orderStatus: order.status,
+        done: done,
+        resultId: ref.id,
+        clinicId: clinicId,
+        uid: _uid,
+        serverTime: server,
+      );
+      final refusal = orderPlan.refusal;
+      if (refusal != null) throw LabResultRefused(refusal);
+    }
+
+    final Map<String, dynamic> doc;
+    if (existing == null) {
+      doc = buildAnalysisCreateDoc(
+        clinicId: clinicId,
+        uid: _uid,
+        patientId: patientId,
+        fullName: fullName ?? '',
+        birthYear: birthYear ?? 0,
+        phone: phone,
+        analysisType: analysisType ?? '',
+        result: result,
+        results: results ?? const <AnalysisValue>[],
+        orderId: order?.orderId,
+        date: date ?? '',
+        analysisTypeId: analysisTypeId,
+        trackTemplate: true,
+        templateVersion: templateVersion,
+        resultValue: resultValue,
+        extra: labResultCreateFields(
+          status: done ? kResultDone : kResultDraft,
+          signer: signer,
+          order: order,
+          labComment: labComment,
+          serverTime: server,
+        ),
+        serverTime: server,
+      );
+    } else {
+      final valuesChanged =
+          result != null ||
+          results != null ||
+          resultValue != null ||
+          clearResultValue;
+      doc = <String, dynamic>{
+        'updated_by': _uid,
+        'updated_at': server,
+        ...labResultEditFields(
+          current: existing,
+          markDone: done,
+          valuesChanged: valuesChanged,
+          signer: signer,
+          labComment: labComment,
+          serverTime: server,
+          editorAdded: (uid) => FieldValue.arrayUnion(<String>[uid]),
+        ),
+      };
+      _putEditedValues(
+        doc,
+        result: result,
+        results: results,
+        resultValue: resultValue,
+        clearResultValue: clearResultValue,
+      );
+    }
+
+    if (orderPlan?.before != null) {
+      if (takeInWork == null) {
+        throw LabResultRefused(
+          'Назначение ещё не «в работе» — результат не сохранён. Обновите '
+          'список и повторите.',
+        );
+      }
+      await takeInWork();
+    }
+
+    final batch = _db.batch();
+    if (existing == null) {
+      batch.set(ref, doc);
+    } else {
+      batch.update(ref, doc);
+    }
+    final orderUpdate = orderPlan?.withResult;
+    if (order != null && orderUpdate != null) {
+      batch.update(_db.collection('orders').doc(order.orderId), orderUpdate);
+    }
+
+    final what = existing == null
+        ? (done ? 'Внесён результат (готово)' : 'Сохранён черновик результата')
+        : (done && existing.status == kResultDraft
+              ? 'Результат отмечен «Готово»'
+              : 'Изменён результат (${resultStatusLabel(existing)})');
+    Future<void> journal() => logAudit(
+      module: 'analyses',
+      entity: 'analysis',
+      entityId: ref.id,
+      action: existing == null ? 'create' : 'update',
+      summary:
+          '$what: «${existing?.analysisType ?? analysisType}» — '
+          '${existing?.fullName ?? fullName}',
+      changes: existing == null
+          ? null
+          : _nonEmpty(auditChanges(existing.toJson(), doc)),
+    );
+    final commit = batch.commit();
+    try {
+      await awaitWriteConfirmed(
+        commit,
+        done ? 'результат «Готово»' : 'черновик результата',
+        ackTimeout,
+        (e) => unawaited(
+          reportError(e, module: 'analyses', operation: 'lab_result_late'),
+        ),
+      );
+    } on WriteNotConfirmed {
+      // Пакет в очереди и может лечь на сервер позже. Строка журнала
+      // пишется ТОГДА, когда он лёг: раньше она не писалась вовсе, и
+      // результат, принятый сервером после таймаута, был в карте, но не в
+      // журнале действий (интеграция фазы 3).
+      unawaited(commit.then((_) => journal()).catchError((Object _) {}));
+      rethrow;
+    }
+    await journal();
+    return ref.id;
+  }
+
+  static Map<String, dynamic>? _nonEmpty(Map<String, dynamic> m) =>
+      m.isEmpty ? null : m;
+
+  /// Проверка / утверждение результата [r] шагом [step] от имени [user].
+  ///
+  /// ТРАНЗАКЦИЕЙ, а не пакетом: в ней перечитываются сам результат (его
+  /// могли за это время проверить, утвердить или погасить), профиль
+  /// подписанта (ФИО и должность для строки «Утвердил» — какие они СЕЙЧАС)
+  /// и «четыре глаза» клиники. Транзакции нужен сервер (офлайн она
+  /// отказывает сразу), поэтому «утверждено» на экране значит «записано на
+  /// сервере», а не «лежит в очереди кэша»: утверждённое для пациента
+  /// печатается только после подтверждения сервером (PLAN §2.5).
+  ///
+  /// Отказ — значением из транзакции ([ResultStepPlan]), исключение —
+  /// после неё: на web текст исключения из обработчика теряется.
+  /// Нет подтверждения за [ackTimeout] — [WriteNotConfirmed].
+  Future<void> applyResultStep(
+    AnalysisRecord r,
+    ResultStep step, {
+    required AuthUser? user,
+    String? conclusion,
+    Duration ackTimeout = kServerAckTimeout,
+  }) async {
+    final clinicId = ClinicScope.current ?? '';
+    if (user == null) throw LabResultRefused('Вход не выполнен.');
+    if (ClinicScope.isForeign) {
+      throw LabResultRefused(
+        'Это не ваша домашняя клиника: здесь только просмотр.',
+      );
+    }
+    final ref = _col.doc(r.id);
+    final staffRef = _db.collection('staff').doc(user.id);
+    final settingsRef = _db.collection('clinic_settings').doc(clinicId);
+    final seen = r.status ?? '';
+    final tx = _db.runTransaction<ResultStepPlan>((tx) async {
+      final snap = await tx.get(ref);
+      final staff = await tx.get(staffRef);
+      final settings = await tx.get(settingsRef);
+      final stored = settings.data()?['four_eyes'];
+      final plan = planResultStep(
+        step: step,
+        seenStatus: seen,
+        recordId: r.id,
+        data: snap.data(),
+        clinicId: clinicId,
+        user: user,
+        staffData: staff.data(),
+        storedFourEyes: stored is bool ? stored : null,
+        conclusion: conclusion,
+        serverTime: FieldValue.serverTimestamp(),
+      );
+      final update = plan.update;
+      if (update != null) tx.update(ref, update);
+      return plan;
+    });
+    final label = switch (step) {
+      ResultStep.verify => 'Проверен',
+      ResultStep.approve => 'Утверждён',
+      ResultStep.verifyAndApprove => 'Проверен и утверждён',
+    };
+    Future<void> journal(ResultStepPlan plan) async {
+      if (plan.refusal != null || plan.update == null) return;
+      await logAudit(
+        module: 'analyses',
+        entity: 'analysis',
+        entityId: r.id,
+        // Код из словаря журнала (audit_labels_guard_test): «Смена
+        // статуса»; что именно — проверка или утверждение — в summary.
+        action: 'status_change',
+        summary: '$label результат «${r.analysisType}» — ${r.fullName}',
+        changes: <String, dynamic>{
+          'status': <String, dynamic>{
+            'было': r.status,
+            'стало': plan.update?['status'],
+          },
+        },
+      );
+    }
+
+    final outcome = Completer<ResultStepPlan>();
+    try {
+      await awaitWriteConfirmed(
+        tx.then(outcome.complete),
+        step == ResultStep.verify ? 'проверку результата' : 'утверждение',
+        ackTimeout,
+        (e) => unawaited(
+          reportError(e, module: 'analyses', operation: 'result_step_late'),
+        ),
+      );
+    } on WriteNotConfirmed {
+      // Ответ сервера не пришёл за таймаут, но транзакция могла лечь
+      // позже. Тогда «Утверждён …» должно встать в журнал — раньше эта
+      // строка терялась, хотя подпись утверждающего в записи была.
+      unawaited(tx.then(journal).catchError((Object _) {}));
+      rethrow;
+    } catch (e) {
+      // Отказ правил при кнопке, которую клиент показал: права клиента — из
+      // роли, правила — из сохранённых staff.permissions. У заведующего,
+      // заведённого до фазы 3, кодов проверки и утверждения в базе нет, и
+      // «Недостаточно прав» не говорило, что делать.
+      if (isPermissionDenied(e)) {
+        throw LabResultRefused(resultStepDeniedText(step));
+      }
+      rethrow;
+    }
+    final plan = await outcome.future;
+    final refusal = plan.refusal;
+    if (refusal != null) throw LabResultRefused(refusal);
+    await journal(plan);
   }
 
   /// Привязывает запись, заведённую без карты, к карте пациента [patientId].
@@ -556,6 +995,16 @@ class AnalysesRepository {
     final t = v?.trim();
     return (t == null || t.isEmpty) ? null : t;
   }
+}
+
+/// Отказ правил в проверке/утверждении — словами, с самой частой причиной.
+String resultStepDeniedText(ResultStep step) {
+  final what = step == ResultStep.verify ? 'проверке' : 'утверждении';
+  return 'Сервер отказал в $what. Частая причина — права в базе отстали от '
+      'роли: у сотрудника, заведённого до этой версии, «Проверка '
+      'результатов анализов» и «Утверждение результатов анализов» появятся, '
+      'когда супер-админ нажмёт «Привести права к ролям» в разделе '
+      '«Сотрудники». Ничего не записано.';
 }
 
 /// Список анализов для экрана (autoDispose — обновляется через invalidate после

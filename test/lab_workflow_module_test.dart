@@ -54,6 +54,28 @@ void main() {
       });
     });
 
+    test('без «Назначений» модуль остаётся включённым, но помечен '
+        'неработающим (фаза 3)', () {
+      // Правила в такой клинике закрыли прежнее создание результата, а
+      // результат процесса — только по назначению со взятым материалом.
+      // Снимать модуль нельзя (клиент ушёл бы на закрытые пути), молчать —
+      // тоже: владелец видел бы его работающим.
+      expect(kClientOnlyWorksWith, <String, Set<String>>{
+        kModLabWorkflow: <String>{kModOrders},
+      });
+      final working = effectiveModules({kModAnalyses, kModLabWorkflow});
+      expect(working, contains(kModLabWorkflow));
+      expect(moduleWorksWithMissing(kModLabWorkflow, working), [kModOrders]);
+      expect(
+        moduleWorksWithMissing(
+          kModLabWorkflow,
+          effectiveModules({kModAnalyses, kModOrders, kModLabWorkflow}),
+        ),
+        isEmpty,
+      );
+      expect(moduleWorksWithMissing(kModAnalyses, working), isEmpty);
+    });
+
     test('НЕ в модулях версии 2 и НЕ в шаблонах профилей', () {
       expect(kModulesAddedInV2, isNot(contains(kModLabWorkflow)));
       for (final t in kClinicTypes) {

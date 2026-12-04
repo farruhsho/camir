@@ -14,6 +14,7 @@ import '../../../core/utils/server_ack.dart';
 import '../../audit/data/audit_repository.dart';
 import '../../auth/application/auth_controller.dart';
 import '../../finance/domain/cash_register.dart';
+import '../../orders/domain/visit_lab_orders.dart';
 import '../../finance/domain/payment_refund.dart' show kOverrideReasonMinLength;
 import '../../payments/application/cash_providers.dart'
     show cashAvailabilityProvider;
@@ -80,6 +81,19 @@ const String kVisitCashUnknownMessage =
     'Сервер не принял платную запись: смена кассы не открыта или касса ещё не '
     'заведена в системе после обновления. Попросите кассира открыть смену в '
     'Кассе. Приёмы врача, анализы и карты от кассы не зависят.';
+
+/// Отказ сервера в записи посещения с назначениями в лабораторию, когда
+/// кассы в записи нет (бесплатное посещение или клиника без «Кассы»):
+/// отклонить могли только назначения (фаза 3 «Ибн Сина»).
+const String kVisitLabOrdersRefusedMessage =
+    'Сервер не принял назначения в лабораторию — посещение не записано. '
+    'Проверьте, что у клиники включён модуль «Назначения» и у вас есть право '
+    '«Назначения: оформление»; иначе сообщите администратору.';
+
+/// Хвост к тексту отказа кассы, когда в пакете были и назначения.
+const String kVisitLabOrdersRefusalTail =
+    'Если смена кассы открыта, сервер мог не принять назначения в '
+    'лабораторию (модуль «Назначения», право «Назначения: оформление»).';
 
 /// Отказ правил в платной записи — словами и с причиной.
 ///
@@ -343,6 +357,13 @@ class VisitRepository {
   /// итог считает только эта функция, а расхождение ловит отчёт
   /// «отклонение от прайса». `null` — прежний приём с одной услугой, ровно
   /// как раньше.
+  ///
+  /// [labOrders] — назначения в лабораторию (фаза 3 «Ибн Сина», P1): каждое
+  /// уходит в `orders` ТЕМ ЖЕ пакетом, что посещение, со ссылкой на него
+  /// (см. [visitLabOrderDoc]). Посещение без своих назначений или назначения
+  /// без посещения при сбое на середине не остаются. `null` или пусто — ни
+  /// одной лишней записи: клиника без «Лабораторного процесса» и услуги без
+  /// связи с видами анализов пишут ровно то же, что раньше.
   Future<Visit> create({
     String? patientId,
     required String mrn,
@@ -357,6 +378,7 @@ class VisitRepository {
     String? note,
     String? overrideReason,
     List<VisitItem>? items,
+    List<LabOrderDraft>? labOrders,
   }) async {
     // Содержимое документа — общей чистой функцией: её форму (строки, итог,
     // сводка, отсутствие service_id) проверяет тест против контракта правил,
@@ -379,6 +401,22 @@ class VisitRepository {
     final day = todayIso();
     final uid = FirebaseAuth.instance.currentUser?.uid;
     final docRef = _col.doc();
+    final orders = labOrders ?? const <LabOrderDraft>[];
+    if (orders.isNotEmpty && (patientId == null || patientId.isEmpty)) {
+      // Назначение без карты правила не примут, а лаборатория не нашла бы
+      // его в истории пациента.
+      throw const VisitException(
+        'Назначения в лабораторию создаются только для карты пациента — '
+        'посещение не записано.',
+      );
+    }
+    if (orders.length > kVisitLabOrdersMax) {
+      throw VisitException(
+        'Слишком много назначений в одном посещении (${orders.length}, не '
+        'больше $kVisitLabOrdersMax) — проверьте количество. Посещение не '
+        'записано.',
+      );
+    }
     final cash = visitCashFields(
       clinicId: ClinicScope.current ?? '',
       servicePrice: servicePrice,
@@ -418,6 +456,22 @@ class VisitRepository {
           'created_by': uid,
           'created_at': FieldValue.serverTimestamp(),
         });
+        for (final o in orders) {
+          tx.set(
+            _db.collection('orders').doc(),
+            visitLabOrderDoc(
+              draft: o,
+              visitId: docRef.id,
+              clinicId: ClinicScope.current ?? '',
+              patientId: patientId!,
+              patientName: patientName,
+              mrn: mrn,
+              day: day,
+              uid: uid,
+              serverTime: FieldValue.serverTimestamp(),
+            ),
+          );
+        }
       });
     } on FirebaseException catch (e) {
       // Отказ правил у платного приёма почти всегда означает кассу: смена не
@@ -426,11 +480,25 @@ class VisitRepository {
       // кассы), и иначе он искал бы ошибку в своей роли. Причина — типом
       // (VisitFailure), экран решает по нему, а не по тексту.
       final level = ClinicScope.accessLevel;
-      if (e.code == 'permission-denied' &&
-          cash.containsKey('register_id') &&
+      final denied =
+          e.code == 'permission-denied' &&
           level != ClinicAccessLevel.readOnly &&
-          level != ClinicAccessLevel.suspended) {
+          level != ClinicAccessLevel.suspended;
+      if (denied && cash.containsKey('register_id')) {
+        if (orders.isNotEmpty) {
+          // С назначениями в пакете отказ мог прийти и от них (модуль
+          // «Назначения» выключен, правило назначений не приняло) — по
+          // ответу сервера не узнать, какой документ отклонён. Называем обе
+          // причины, а не уверенно «касса закрыта».
+          final refusal = visitCashRefusal(await _cashAfterRefusal());
+          throw VisitException(
+            '${refusal.message} $kVisitLabOrdersRefusalTail',
+          );
+        }
         throw visitCashRefusal(await _cashAfterRefusal());
+      }
+      if (denied && orders.isNotEmpty) {
+        throw const VisitException(kVisitLabOrdersRefusedMessage);
       }
       rethrow;
     }
@@ -443,7 +511,10 @@ class VisitRepository {
         entity: 'visit',
         entityId: docRef.id,
         action: 'create',
-        summary: 'Регистрация приёма № $queueNumber — $patientName',
+        summary: orders.isEmpty
+            ? 'Регистрация приёма № $queueNumber — $patientName'
+            : 'Регистрация приёма № $queueNumber — $patientName · '
+                  'назначено анализов: ${orders.length}',
       );
     } else {
       // Запись платного приёма при закрытой кассе — исключение, и в журнале
@@ -494,6 +565,19 @@ class VisitRepository {
       return null;
     }
   }
+
+  /// Живой документ приёма [id] — экран взятия материала показывает по нему,
+  /// оплачено ли посещение назначения («не оплачено — взятие недоступно»).
+  ///
+  /// `null` — документа нет или он чужой клиники (точечное чтение чужого
+  /// правила и так не пропустят; здесь — чтобы не показать его даже из
+  /// кэша).
+  Stream<Visit?> watchById(String id) => _col.doc(id).snapshots().map((doc) {
+    final data = doc.data();
+    if (!doc.exists || data == null) return null;
+    if (data['clinic_id'] != ClinicScope.current) return null;
+    return Visit.fromMap({...data, 'id': doc.id});
+  });
 
   /// Запрос «приёмы за сегодня» (по возрастанию `queue_number`). Общий для
   /// разового чтения и для живой подписки, чтобы они не разошлись.
