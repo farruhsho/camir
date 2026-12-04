@@ -3,9 +3,12 @@ import 'package:cadmir/features/audit/data/audit_repository.dart';
 import 'package:cadmir/features/finance/domain/cash_adjustment.dart';
 import 'package:cadmir/features/finance/domain/finance_ledger.dart';
 import 'package:cadmir/features/finance/domain/payment_refund.dart';
+import 'package:cadmir/features/finance/domain/service_contribution.dart'
+    show KpiSourceState;
 import 'package:cadmir/features/finance/reports/report_context.dart';
 import 'package:cadmir/features/finance/reports/report_definitions.dart';
 import 'package:cadmir/features/finance/reports/report_engine.dart';
+import 'package:cadmir/features/finance/reports/report_income_direction.dart';
 import 'package:cadmir/features/payments/domain/cash_expense.dart';
 import 'package:cadmir/features/payments/domain/cash_shift.dart';
 import 'package:cadmir/features/payments/domain/cash_withdrawal.dart';
@@ -268,6 +271,18 @@ ReportContext _ctx() {
     today: _today,
     clinicLabel: 'Цадмир',
     audit: const AuditPage(entries: [], truncated: false),
+    // Прайс с направлениями — чтобы «каждый разрез каждого отчёта» ниже
+    // проверял и «Доходы → По направлениям» на настоящих строках (без
+    // прайса разрез пуст и проверять в нём нечего). «uzi» в прайсе нет.
+    directions: const DirectionSources(
+      catalog: KpiSourceState.loaded,
+      serviceReferrals: <String, String?>{
+        'fib': 'fibroscan',
+        'cons': 'consultation',
+        'pack': null,
+      },
+      kindsState: KpiSourceState.loaded,
+    ),
   );
 }
 

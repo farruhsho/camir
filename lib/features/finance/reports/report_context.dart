@@ -6,6 +6,7 @@ import '../domain/cash_adjustment.dart';
 import '../domain/finance_ledger.dart';
 import '../domain/service_contribution.dart' show ServiceKpiSources;
 import '../domain/ledger_operation.dart';
+import 'report_income_direction.dart' show DirectionSources;
 
 /// Состояние прошлого периода для сравнения.
 ///
@@ -78,6 +79,7 @@ class ReportContext {
     this.kkm = true,
     this.previous = ReportPrevious.off,
     this.serviceKpi,
+    this.directions,
   });
 
   final FinanceLedger ledger;
@@ -125,6 +127,12 @@ class ReportContext {
   /// читают.
   final ServiceKpiSources? serviceKpi;
 
+  /// Прайс (направление каждой услуги) и справочник направлений — только
+  /// для разреза «Доходы → По направлениям», читаются лениво, когда он
+  /// выбран. `null` — не загружали: разрез говорит «разбивка недоступна»,
+  /// а не раскладывает строки по догадке. Остальные отчёты поле не читают.
+  final DirectionSources? directions;
+
   DateRange get range => ledger.range;
   LedgerCompleteness get completeness => ledger.completeness;
   LedgerTotals get totals => ledger.totals;
@@ -150,6 +158,7 @@ class ReportContext {
     kkm: kkm,
     previous: previous,
     serviceKpi: serviceKpi,
+    directions: directions,
   );
 
   /// Сотрудник по uid — по имени; без имени — «Сотрудник без имени · хвост»,
