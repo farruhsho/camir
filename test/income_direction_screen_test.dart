@@ -8,6 +8,7 @@ import 'package:cadmir/features/clinics/domain/clinic.dart';
 import 'package:cadmir/features/finance/application/finance_providers.dart';
 import 'package:cadmir/features/finance/data/finance_load.dart';
 import 'package:cadmir/features/finance/data/service_kpi_load.dart';
+import 'package:cadmir/features/finance/domain/finance_ledger.dart';
 import 'package:cadmir/features/finance/presentation/reports/reports_tab.dart';
 import 'package:cadmir/features/referrals/data/referral_kinds_repository.dart';
 import 'package:cadmir/features/referrals/domain/referral_kind.dart';
@@ -47,9 +48,9 @@ class _Reader implements ServiceKpiReader {
   }
 }
 
-FinanceLoad _load() {
-  final now = DateTime.now();
-  final range = PeriodSelection.of(PeriodPreset.thisMonth).range;
+FinanceLoad _load({DateRange? over, DateTime? at, num price = 2500}) {
+  final now = at ?? DateTime.now();
+  final range = over ?? PeriodSelection.of(PeriodPreset.thisMonth).range;
   final day = DateRange.iso(now);
   final raw = ClinicRaw(
     clinicId: 'c1',
@@ -65,11 +66,11 @@ FinanceLoad _load() {
             <String, dynamic>{
               'service': 'Фиброскан',
               'service_id': 'fib',
-              'price': 2500,
+              'price': price,
               'qty': 1,
             },
           ],
-          'total': 2500,
+          'total': price,
           'method': 'cash',
           'status': 'paid',
           'day': day,
@@ -87,7 +88,7 @@ FinanceLoad _load() {
   );
 }
 
-Widget _app(AuthUser user, _Reader reader) {
+Widget _app(AuthUser user, _Reader reader, {FinanceLedger? previous}) {
   final load = _load();
   final ledger = load.compute();
   return ProviderScope(
@@ -96,7 +97,7 @@ Widget _app(AuthUser user, _Reader reader) {
       currentClinicProvider.overrideWith((ref) => Stream<Clinic?>.value(null)),
       currentFinanceLoadProvider.overrideWith((ref) async => load),
       currentLedgerProvider.overrideWith((ref) async => ledger),
-      previousLedgerProvider.overrideWith((ref) async => null),
+      previousLedgerProvider.overrideWith((ref) async => previous),
       serviceKpiReaderProvider.overrideWithValue(reader),
       allReferralKindsProvider.overrideWith(
         (ref) async => const ReferralKindsLoad(
@@ -180,6 +181,26 @@ void main() {
     expect(find.text('Эластография'), findsWidgets);
     expect(find.text('Начислено по направлениям'), findsWidgets);
     expect(find.text('Направление'), findsWidgets);
+  });
+
+  testWidgets('сравнение с прошлым периодом считается с прайсом, а не с '
+      'пустым разрезом первого кадра', (tester) async {
+    // Разрез не ждёт прайс: на первом кадре направлений ещё нет, и прежде
+    // сравнение, посчитанное тогда (прошлый период — ноль «Начислено»),
+    // оставалось в кэше: «↑ +2 500 сом» вместо «+1 500 сом».
+    wide(tester);
+    final sel = PeriodSelection.of(PeriodPreset.thisMonth);
+    final prevRange = sel.previous.normalized();
+    final previous = _load(
+      over: prevRange,
+      at: prevRange.from,
+      price: 1000,
+    ).compute();
+    await tester.pumpWidget(_app(_director, _Reader(), previous: previous));
+    await tester.pumpAndSettle();
+    await _openByDirection(tester);
+    expect(find.textContaining('+1 500 сом'), findsWidgets);
+    expect(find.textContaining('+2 500 сом'), findsNothing);
   });
 
   testWidgets('без права на прайс — словами, без строк и без запроса', (

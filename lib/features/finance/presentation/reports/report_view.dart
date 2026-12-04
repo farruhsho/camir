@@ -281,6 +281,7 @@ class _ReportViewState extends ConsumerState<ReportView> {
   // для отчётов, чей график сравнивает с прошлым.
   FinanceLedger? _memoPrevLedger;
   String? _memoPrevKey;
+  DirectionSources? _memoPrevDirections;
   ReportComparison? _memoPrev;
 
   ReportVisualPrefs _visualPrefs = const ReportVisualPrefs();
@@ -352,7 +353,14 @@ class _ReportViewState extends ConsumerState<ReportView> {
     if (pctx == null) return null;
     final prev = pctx.ledger;
     final key = values.entries.map((e) => '${e.key}=${e.value}').join('&');
-    if (identical(_memoPrevLedger, prev) && _memoPrevKey == key) {
+    // Прайс и направления входят в ключ: разрез «По направлениям» не ждёт
+    // их (см. build), и сравнение, посчитанное на первом кадре без них,
+    // осталось бы закэшированным — прошлый период с нулём «Начислено», и
+    // изменение на главной цифре мерилось бы от нуля («↑ +2 500» вместо
+    // «+1 500»).
+    if (identical(_memoPrevLedger, prev) &&
+        _memoPrevKey == key &&
+        _memoPrevDirections == pctx.directions) {
       return _memoPrev;
     }
     final data = widget.def.build(pctx, values);
@@ -371,6 +379,7 @@ class _ReportViewState extends ConsumerState<ReportView> {
           );
     _memoPrevLedger = prev;
     _memoPrevKey = key;
+    _memoPrevDirections = pctx.directions;
     _memoPrev = cmp;
     return cmp;
   }
