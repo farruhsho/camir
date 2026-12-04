@@ -2894,8 +2894,9 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
     return TextFormField(
       key: const Key('reception-service-price'),
       controller: _servicePrice,
-      keyboardType: const TextInputType.numberWithOptions(decimal: true),
-      inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'[0-9.,]'))],
+      // Целые сомы: запятая «1,500» иначе читалась бы как 1,5 сома.
+      keyboardType: TextInputType.number,
+      inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'[0-9 ]'))],
       textInputAction: TextInputAction.done,
       // Enter — «Зарегистрировать», как в «Телефоне».
       onFieldSubmitted: (_) => _save(),
@@ -2972,7 +2973,9 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
   /// Услуга без цены подписана [kServiceNoPrice], а не «0 сом»: раньше
   /// битая цена в прайсе читалась как ноль, и приём уходил бесплатным.
   static String _serviceLabel(ServiceItem s) =>
-      '${s.name} · ${_servicePriceText(s)}';
+      '${s.name} · ${_servicePriceText(s)}'
+      // Нефиксированная цена видна ещё до выбора: в прайсе — подсказка.
+      '${s.priceFixed ? '' : ' · $kServicePriceAtRegistration'}';
 
   static String _servicePriceText(ServiceItem s) {
     final p = s.price;

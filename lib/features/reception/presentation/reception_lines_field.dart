@@ -328,9 +328,10 @@ class ReceptionLinesField extends StatelessWidget {
           child: TextFormField(
             key: Key('reception-line-price-${l.service.id}'),
             initialValue: l.priceText ?? servicePriceInput(now.price!),
-            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+            // Целые сомы — как в форме одной услуги.
+            keyboardType: TextInputType.number,
             inputFormatters: [
-              FilteringTextInputFormatter.allow(RegExp(r'[0-9.,]')),
+              FilteringTextInputFormatter.allow(RegExp(r'[0-9 ]')),
             ],
             decoration: const InputDecoration(
               labelText: 'Стоимость за ед., сом',

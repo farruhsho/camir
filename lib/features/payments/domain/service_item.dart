@@ -187,14 +187,22 @@ String servicePriceInput(num v) {
 
 /// Сумма, введённая регистратором для услуги с нефиксированной ценой, или
 /// `null`, если такую записать нельзя (см. [validateRegistrationPrice]).
-/// Запятая — как точка.
+///
+/// ТОЛЬКО ЦЕЛЫЕ СОМЫ, пробелы между разрядами допустимы («1 500»). Раньше
+/// запятая читалась как десятичная точка, и «1,500» (тысяча пятьсот с
+/// разделителем разрядов) записывало приём и платёж на 1,5 сома. Отличить
+/// «1,500» от «1,5» нельзя, поэтому знаков нет вовсе — сумма у стойки
+/// целая.
 num? parseRegistrationPrice(String? text) {
-  final n = num.tryParse((text ?? '').trim().replaceAll(',', '.'));
-  if (n == null || !n.isFinite || n <= 0 || n >= kServicePriceLimit) {
-    return null;
-  }
+  final t = _registrationPriceDigits(text);
+  if (!RegExp(r'^[0-9]+$').hasMatch(t)) return null;
+  final n = int.tryParse(t);
+  if (n == null || n <= 0 || n >= kServicePriceLimit) return null;
   return n;
 }
+
+String _registrationPriceDigits(String? text) =>
+    (text ?? '').replaceAll(RegExp(r'[\s ]'), '');
 
 /// Ошибка суммы, введённой при регистрации, или `null`.
 ///
@@ -204,10 +212,13 @@ num? parseRegistrationPrice(String? text) {
 /// Ноль не принимается: «бесплатно» — не сумма услуги, а приём ушёл бы
 /// мимо кассы.
 String? validateRegistrationPrice(String? text) {
-  final t = (text ?? '').trim();
+  final t = _registrationPriceDigits(text);
   if (t.isEmpty) return 'Введите стоимость услуги';
-  final n = num.tryParse(t.replaceAll(',', '.'));
-  if (n == null || !n.isFinite || n <= 0) {
+  if (!RegExp(r'^-?[0-9]+$').hasMatch(t)) {
+    return 'Стоимость — целое число сом, без запятых и точек (например, 1500)';
+  }
+  final n = int.tryParse(t);
+  if (n == null || n <= 0) {
     return 'Стоимость — число больше нуля';
   }
   if (n >= kServicePriceLimit) {

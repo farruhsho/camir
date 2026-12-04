@@ -138,8 +138,19 @@ void main() {
 
     test('сумма при регистрации: число > 0 и < 10^9, иначе — словами', () {
       expect(parseRegistrationPrice('1500'), 1500);
-      expect(parseRegistrationPrice('1500,5'), 1500.5);
       expect(parseRegistrationPrice(' 900 '), 900);
+      // Пробелы между разрядами — да.
+      expect(parseRegistrationPrice('1 500'), 1500);
+      expect(parseRegistrationPrice('1 500'), 1500);
+      // Запятая и точка — НЕТ: «1,500» прежде записывало 1,5 сома.
+      for (final sep in <String>['1,500', '1.500', '1500,5', '1500.0']) {
+        expect(parseRegistrationPrice(sep), isNull, reason: sep);
+        expect(
+          validateRegistrationPrice(sep),
+          contains('целое число сом'),
+          reason: sep,
+        );
+      }
       for (final bad in <String?>[null, '', '0', '-5', 'abc', '1000000000']) {
         expect(parseRegistrationPrice(bad), isNull, reason: '$bad');
         expect(validateRegistrationPrice(bad), isNotNull, reason: '$bad');
