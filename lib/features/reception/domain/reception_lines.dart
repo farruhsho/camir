@@ -44,14 +44,22 @@ bool registerPricedWhenCashClosedFor({
     clinic.id == sessionClinicId &&
     clinic.registerPricedWhenCashClosed;
 
-/// Строка формы: услуга прайса (как её видели при выборе) и количество.
+/// Строка формы: услуга прайса (как её видели при выборе), количество и —
+/// у услуги с нефиксированной ценой — сумма за единицу, как её набрали.
 class ReceptionLine {
-  const ReceptionLine(this.service, {this.qty = 1});
+  const ReceptionLine(this.service, {this.qty = 1, this.priceText});
 
   final ServiceItem service;
   final int qty;
 
-  ReceptionLine withQty(int q) => ReceptionLine(service, qty: q);
+  /// Набранная «Стоимость за ед.» (текст поля, как есть): только у услуги
+  /// с нефиксированной ценой ([ServiceItem.priceFixed] = false). `null` —
+  /// не набирали: берётся цена прайса. Текст, а не число: стёртое поле —
+  /// это «сумма не введена», а не прежняя цена и не ноль.
+  final String? priceText;
+
+  ReceptionLine withQty(int q) =>
+      ReceptionLine(service, qty: q, priceText: priceText);
 }
 
 /// Отметить услугу [s] (строка с количеством 1) или снять, если она уже
@@ -59,10 +67,20 @@ class ReceptionLine {
 ///
 /// Сверх [kVisitItemsMax] строк правила не примут — но строку не теряем
 /// молча: она добавляется, а форма красным говорит, сколько лишних.
+///
+/// У услуги с нефиксированной ценой сумма строки сразу — цена прайса
+/// (подсказка): поле на экране и итог показывают одно и то же, даже если
+/// прайс поправят, пока форма открыта.
 List<ReceptionLine> toggleLine(List<ReceptionLine> lines, ServiceItem s) {
   if (!s.hasPrice) return lines;
   if (lines.any((l) => l.service.id == s.id)) return removeLine(lines, s.id);
-  return <ReceptionLine>[...lines, ReceptionLine(s)];
+  return <ReceptionLine>[
+    ...lines,
+    ReceptionLine(
+      s,
+      priceText: s.priceFixed ? null : servicePriceInput(s.price!),
+    ),
+  ];
 }
 
 /// Отметить услугу [s], если она ещё не отмечена (Enter в поиске).
@@ -80,6 +98,30 @@ List<ReceptionLine> setLineQty(
     for (final l in lines)
       if (l.service.id == serviceId) l.withQty(qty) else l,
   ];
+}
+
+/// «Стоимость за ед.» строки услуги [serviceId] — как набрана; проверка —
+/// в [receptionLinesProblem].
+List<ReceptionLine> setLinePrice(
+  List<ReceptionLine> lines,
+  String serviceId,
+  String text,
+) => <ReceptionLine>[
+  for (final l in lines)
+    if (l.service.id == serviceId)
+      ReceptionLine(l.service, qty: l.qty, priceText: text)
+    else
+      l,
+];
+
+/// Цена ОДНОЙ единицы строки [l] по нынешней услуге [now]: фиксированная —
+/// из прайса; нефиксированная — набранная (не набирали — цена прайса;
+/// набрали неверно — `null`). Услуги нет или нет её цены — `null`.
+num? lineUnitPrice(ReceptionLine l, ServiceItem? now) {
+  if (now == null || !now.hasPrice) return null;
+  if (now.priceFixed) return now.price;
+  final t = l.priceText;
+  return t == null ? now.price : parseRegistrationPrice(t);
 }
 
 /// Убрать строку услуги [serviceId].
@@ -162,14 +204,24 @@ ServiceItem? currentService(ReceptionLine line, List<ServiceItem> catalog) {
   return null;
 }
 
-/// Итог формы: сумма «цена × количество» по нынешнему прайсу. `null` —
-/// хотя бы у одной строки цены нет или услуги в прайсе больше нет: такой
-/// итог неизвестен, и на кнопке «оплатить N сом» стоять не должен.
-num? receptionLinesTotal(List<ReceptionLine> lines, List<ServiceItem> catalog) {
+/// Итог формы: сумма «цена × количество» по нынешнему прайсу (у
+/// нефиксированной цены — по набранной, [lineUnitPrice]). `null` — хотя бы
+/// у одной строки цены нет, услуги в прайсе больше нет или сумма набрана
+/// неверно: такой итог неизвестен, и на кнопке «оплатить N сом» стоять не
+/// должен.
+///
+/// [listPrices] — итог по ценам ПРАЙСА, без набранных сумм: по нему экран
+/// решает «запись платная», пока сумму ещё набирают.
+num? receptionLinesTotal(
+  List<ReceptionLine> lines,
+  List<ServiceItem> catalog, {
+  bool listPrices = false,
+}) {
   if (lines.isEmpty) return null;
   num sum = 0;
   for (final l in lines) {
-    final price = currentService(l, catalog)?.price;
+    final now = currentService(l, catalog);
+    final price = listPrices ? now?.price : lineUnitPrice(l, now);
     if (price == null) return null;
     sum += price * l.qty;
   }
@@ -196,6 +248,11 @@ String? receptionLinesProblem(
       return 'У услуги «$name» $kServiceNoPrice — уберите её или задайте '
           'цену в «Направления и услуги»';
     }
+    final t = l.priceText;
+    if (!s.priceFixed && t != null) {
+      final err = validateRegistrationPrice(t);
+      if (err != null) return 'Стоимость «$name»: $err';
+    }
     if (l.qty < 1 || l.qty > kVisitItemQtyMax) {
       return 'Количество «$name» — от 1 до $kVisitItemQtyMax';
     }
@@ -203,8 +260,9 @@ String? receptionLinesProblem(
   return null;
 }
 
-/// Строки посещения из строк формы — по НЫНЕШНЕМУ прайсу [catalog], со
-/// снимком названия направления каждой услуги из справочника [kinds].
+/// Строки посещения из строк формы — по НЫНЕШНЕМУ прайсу [catalog] (у
+/// нефиксированной цены — набранная сумма), со снимком названия
+/// направления каждой услуги из справочника [kinds].
 ///
 /// Вызывать после [receptionLinesProblem] == `null`: строки без цены или
 /// без услуги здесь пропускаются бы молча, поэтому функция на них бросает.
@@ -216,7 +274,7 @@ List<VisitItem> buildVisitItems(
   final out = <VisitItem>[];
   for (final l in lines) {
     final s = currentService(l, catalog);
-    final price = s?.price;
+    final price = lineUnitPrice(l, s);
     if (s == null || price == null) {
       throw StateError('Строка «${l.service.name}» не прошла проверку');
     }

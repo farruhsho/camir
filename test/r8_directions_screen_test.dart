@@ -12,6 +12,8 @@ import 'package:cadmir/features/payments/data/services_repository.dart';
 import 'package:cadmir/features/payments/domain/service_item.dart';
 import 'package:cadmir/features/referrals/data/referral_kinds_repository.dart';
 import 'package:cadmir/features/referrals/domain/referral_kind.dart';
+import 'package:cadmir/features/referrals/presentation/direction_dialogs.dart'
+    show kServicePriceVariableHint;
 import 'package:cadmir/features/referrals/presentation/directions_logic.dart';
 import 'package:cadmir/features/referrals/presentation/directions_screen.dart';
 import 'package:flutter/material.dart';
@@ -129,11 +131,13 @@ class _FakeServices implements ServicesRepository {
     String? referral,
     String? kind,
     List<String>? analysisTypeIds,
+    bool priceFixed = true,
   }) async {
     if (_adds++ == failAddAt) throw Exception('Нет связи с сервером.');
     calls.add(
       'add:$name:$price:$category:$referral${kind == null ? '' : ':$kind'}'
-      '${analysisTypeIds == null ? '' : ':types=${analysisTypeIds.join(',')}'}',
+      '${analysisTypeIds == null ? '' : ':types=${analysisTypeIds.join(',')}'}'
+      '${priceFixed ? '' : ':price_fixed=false'}',
     );
   }
 
@@ -146,10 +150,12 @@ class _FakeServices implements ServicesRepository {
     String? referral,
     String? kind,
     List<String>? analysisTypeIds,
+    bool? priceFixed,
   }) async => calls.add(
     'update:$id:$name:$price:$category:$referral'
     '${kind == null ? '' : ':$kind'}'
-    '${analysisTypeIds == null ? '' : ':types=${analysisTypeIds.join(',')}'}',
+    '${analysisTypeIds == null ? '' : ':types=${analysisTypeIds.join(',')}'}'
+    '${priceFixed == null ? '' : ':price_fixed=$priceFixed'}',
   );
 
   @override
@@ -914,6 +920,75 @@ void main() {
       await tester.pumpAndSettle();
       expect(services.calls, hasLength(1));
       expect(services.calls.single, contains(':999999999:'));
+    });
+
+    testWidgets('«Фиксированная цена»: выключатель уходит в запись услуги; '
+        'правка без него поле не трогает; свободная цена видна в строке', (
+      tester,
+    ) async {
+      await _phone(tester);
+      const variable = ServiceItem(
+        id: 's9',
+        name: 'Фиброскан с CAP',
+        price: 1800,
+        referral: 'fibroscan',
+        priceFixed: false,
+      );
+      final services = _FakeServices([_fibro, variable]);
+      await tester.pumpWidget(
+        _app(kinds: _FakeKinds(_saved()), services: services),
+      );
+      await tester.pumpAndSettle();
+      // Свободная цена — словами рядом с ценой; у фиксированной пометки нет.
+      expect(
+        find.byKey(const Key('service-price-variable-s9')),
+        findsOneWidget,
+      );
+      expect(find.text(kServicePriceAtRegistration), findsOneWidget);
+      expect(find.byKey(const Key('service-price-variable-s1')), findsNothing);
+
+      // Правка цены без выключателя — поле price_fixed не пишется.
+      await tester.tap(find.text(_fibro.name));
+      await tester.pumpAndSettle();
+      final fields = find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.byType(TextFormField),
+      );
+      await tester.enterText(fields.at(1), '2600');
+      await tester.tap(find.text('Сохранить'));
+      await tester.pumpAndSettle();
+      expect(services.calls.last, isNot(contains('price_fixed')));
+
+      // Выключили — уходит price_fixed=false, цена прайса остаётся.
+      await tester.tap(find.text(_fibro.name));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('service-price-fixed')));
+      await tester.pumpAndSettle();
+      expect(find.text(kServicePriceVariableHint), findsOneWidget);
+      await tester.tap(find.text('Сохранить'));
+      await tester.pumpAndSettle();
+      expect(
+        services.calls.last,
+        'update:s1:${_fibro.name}:2500:Диагностика:fibroscan'
+        ':price_fixed=false',
+      );
+
+      // Новая услуга с выключенной — add с price_fixed=false.
+      await tester.tap(find.text('Добавить услугу').first);
+      await tester.pumpAndSettle();
+      final add = find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.byType(TextFormField),
+      );
+      await tester.enterText(add.at(0), 'Фиброскан детский');
+      await tester.enterText(add.at(1), '1000');
+      await tester.tap(find.byKey(const Key('service-price-fixed')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Сохранить'));
+      await tester.pumpAndSettle();
+      expect(services.calls.last, endsWith(':price_fixed=false'));
+      expect(services.calls.last, startsWith('add:Фиброскан детский:1000:'));
+      expect(tester.takeException(), isNull);
     });
   });
 }

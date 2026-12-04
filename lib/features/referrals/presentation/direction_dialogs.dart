@@ -30,12 +30,18 @@ class ServiceDraft {
     this.referral,
     this.kind,
     this.analysisTypeIds,
+    this.priceFixed = true,
   });
 
   final String name;
 
-  /// Цена, сом; всегда > 0 — диалог иначе не сохраняет.
+  /// Цена, сом; всегда > 0 — диалог иначе не сохраняет. У услуги с
+  /// нефиксированной ценой ([priceFixed] = false) — подсказка, которую
+  /// Регистратура подставляет в поле суммы.
   final num price;
+
+  /// Выключатель «Фиксированная цена» ([ServiceItem.priceFixed]).
+  final bool priceFixed;
   final String? category;
 
   /// Ключ направления; `null` — только у старой услуги, которую оставили
@@ -232,6 +238,11 @@ String? validateServiceName(String? v) {
   return null;
 }
 
+/// Подсказка выключенной «Фиксированной цены» — одна на диалог и тесты.
+const String kServicePriceVariableHint =
+    'Цена меняется — регистратор вводит сумму при записи (например, '
+    'фиброскан). Цена в прайсе подставляется как подсказка.';
+
 /// Ошибка цены услуги или `null`: число > 0 и меньше [kServicePriceLimit]
 /// (как в правилах). Запятая — как точка.
 String? validateServicePrice(String? v) {
@@ -243,7 +254,8 @@ String? validateServicePrice(String? v) {
   return null;
 }
 
-/// Диалог услуги: название, фиксированная цена, категория, направление.
+/// Диалог услуги: название, цена и выключатель «Фиксированная цена»,
+/// категория, направление.
 ///
 /// [presetReferral] — направление новой услуги (кнопка «Добавить услугу» в
 /// карточке направления). [requireDirection] — режим «Перенести в
@@ -314,13 +326,16 @@ class _ServiceDialogState extends State<_ServiceDialog> {
   late final TextEditingController _price = TextEditingController(
     text: widget.existing?.price == null
         ? ''
-        : _trimZeros(widget.existing!.price!),
+        : servicePriceInput(widget.existing!.price!),
   );
   late final TextEditingController _category = TextEditingController(
     text: widget.existing?.category ?? '',
   );
   late String? _referral = _initialReferral();
   late String? _kind = widget.existing?.kind;
+
+  /// «Фиксированная цена»: у новой услуги — да (как у всех до выключателя).
+  late bool _priceFixed = widget.existing?.priceFixed ?? true;
   bool _saving = false;
   String? _error;
 
@@ -348,11 +363,6 @@ class _ServiceDialogState extends State<_ServiceDialog> {
     if (link.types == null) return null;
     if (!_typesTouched) return null;
     return List<String>.of(_types);
-  }
-
-  static String _trimZeros(num v) {
-    final s = v.toString();
-    return s.endsWith('.0') ? s.substring(0, s.length - 2) : s;
   }
 
   bool get _isNew => widget.existing == null;
@@ -525,6 +535,7 @@ class _ServiceDialogState extends State<_ServiceDialog> {
           referral: _referral,
           kind: _kind,
           analysisTypeIds: _draftTypes(),
+          priceFixed: _priceFixed,
         ),
       );
       if (mounted) Navigator.pop(context, true);
@@ -620,12 +631,39 @@ class _ServiceDialogState extends State<_ServiceDialog> {
                   inputFormatters: [
                     FilteringTextInputFormatter.allow(RegExp(r'[0-9.,]')),
                   ],
-                  decoration: const InputDecoration(
-                    labelText: 'Цена, сом',
-                    helperText: 'Фиксированная: в Регистратуре её не правят',
+                  decoration: InputDecoration(
+                    labelText: _priceFixed
+                        ? 'Цена, сом'
+                        : 'Цена в прайсе (подсказка), сом',
+                    helperText: _priceFixed
+                        ? 'Фиксированная: в Регистратуре её не правят'
+                        : null,
                     isDense: true,
                   ),
                   validator: validateServicePrice,
+                ),
+                // Рядом с ценой: выключатель о ней же. Цена в прайсе
+                // обязательна и при свободной цене — правила требуют её у
+                // каждой услуги, а регистратору она нужна как подсказка.
+                SwitchListTile(
+                  key: const Key('service-price-fixed'),
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  title: const Text('Фиксированная цена'),
+                  subtitle: Text(
+                    _priceFixed
+                        ? 'Регистратура берёт цену из прайса.'
+                        : kServicePriceVariableHint,
+                    key: const Key('service-price-fixed-hint'),
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: _priceFixed ? AppColors.sub : AppColors.amber,
+                    ),
+                  ),
+                  value: _priceFixed,
+                  onChanged: _saving
+                      ? null
+                      : (v) => setState(() => _priceFixed = v),
                 ),
                 // «Перенести в направление» — про направление: вид услуги
                 // правят обычной правкой, а не переносом.

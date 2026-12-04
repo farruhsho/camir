@@ -528,6 +528,7 @@ class _DirectionsScreenState extends ConsumerState<DirectionsScreen> {
             referral: d.referral,
             kind: d.kind,
             analysisTypeIds: d.analysisTypeIds,
+            priceFixed: d.priceFixed,
           );
         } else {
           await repo.update(
@@ -538,6 +539,11 @@ class _DirectionsScreenState extends ConsumerState<DirectionsScreen> {
             referral: d.referral,
             kind: d.kind,
             analysisTypeIds: d.analysisTypeIds,
+            // Выключатель пишется, только если его меняли: правка цены
+            // старой услуги не добавляет в документ поле, которого не было.
+            priceFixed: d.priceFixed == existing.priceFixed
+                ? null
+                : d.priceFixed,
           );
         }
       }),
@@ -1153,12 +1159,29 @@ class _ServiceRow extends StatelessWidget {
             // Цены нет — словами и янтарём, а не «0 сом»: такую услугу
             // нельзя выбрать для приёма или добавить в платёж.
             s.hasPrice
-                ? Text(
-                    formatMoney(s.price.toString()),
-                    style: TextStyle(
-                      fontWeight: FontWeight.w700,
-                      color: s.active ? AppColors.ink : AppColors.muted,
-                    ),
+                ? Column(
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: [
+                      Text(
+                        formatMoney(s.price.toString()),
+                        style: TextStyle(
+                          fontWeight: FontWeight.w700,
+                          color: s.active ? AppColors.ink : AppColors.muted,
+                        ),
+                      ),
+                      // Свободная цена — рядом с ценой: иначе в списке
+                      // «Фиброскан · 1 200 сом» читался бы как цена, по
+                      // которой его продают всегда.
+                      if (!s.priceFixed)
+                        Text(
+                          kServicePriceAtRegistration,
+                          key: Key('service-price-variable-${s.id}'),
+                          style: const TextStyle(
+                            fontSize: 11.5,
+                            color: AppColors.amber,
+                          ),
+                        ),
+                    ],
                   )
                 : const Text(
                     kNoPriceLabel,
