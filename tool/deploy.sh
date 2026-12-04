@@ -347,7 +347,13 @@ fi
 
 DEPLOY_STAGE="indexes"
 step "2/7 Индексы"
-firebase deploy --only firestore:indexes --project "$PROJECT" --non-interactive
+# Правила — копией без строк-комментариев (tool/rules_for_deploy.mjs):
+# firestore.rules с пояснениями больше предела Firebase 262 144 байт, а
+# сервер проверяет и компилирует правила уже на шаге индексов. Поэтому и
+# индексы, и правила выкатываются с firebase.deploy.json, который указывает
+# на build/deploy/firestore.rules. Hosting — с обычным firebase.json.
+node tool/rules_for_deploy.mjs
+firebase deploy --only firestore:indexes --config firebase.deploy.json   --project "$PROJECT" --non-interactive
 
 step "3/7 Ждём построения индексов (до ${WAIT_SECONDS} с)"
 deadline=$(( $(date +%s) + WAIT_SECONDS ))
@@ -371,7 +377,7 @@ done
 
 DEPLOY_STAGE="rules"
 step "4/7 Правила"
-firebase deploy --only firestore:rules --project "$PROJECT" --non-interactive
+firebase deploy --only firestore:rules --config firebase.deploy.json   --project "$PROJECT" --non-interactive
 DEPLOY_STAGE="app"
 # Storage может быть не инициализирован на проекте (это делается один раз в
 # консоли с выбором региона). Тогда правила Storage не выкатываются, и об
