@@ -40,6 +40,45 @@ void main() {
     );
   });
 
+  test('каждый провайдер с дневным запросом сбрасывается в полночь — и '
+      'autoDispose тоже', () {
+    // ЗАЧЕМ (ревью фазы 4б). Дневной запрос (`day == сегодня`) фиксирует
+    // день в момент подписки, а сторож полуночи (`DayRolloverGuard`)
+    // пересоздаёт подписки ТОЛЬКО через этот список. Платежи дня для
+    // плиток очереди (`todayPaymentsLiveProvider`) — autoDispose, поэтому
+    // первый тест их не видел: Регистратура, оставленная открытой на ночь,
+    // весь следующий день читала ВЧЕРАШНИЕ платежи, и каждая оплаченная
+    // сегодня плитка «Цадмир» говорила «не проверено» с ложной причиной
+    // «платёж не среди сегодняшних». autoDispose здесь не спасает: экран не
+    // закрывается, и провайдер живёт, пока он открыт.
+    //
+    // Признак дневного запроса — в теле объявления: вызов `watch…Today…(`,
+    // `watchForDay(`, `…todayIso()` или период «последние N дней»
+    // (`DateRange.lastDays(` — «К оплате» за «Сегодня / 3 дня / …», открытая
+    // на ночь, иначе весь следующий день показывала бы вчерашний список).
+    // Вызов спрятан глубже (метод репозитория без «Today» в имени) — сторож
+    // его не увидит; поэтому ниже ещё и нижняя граница найденного.
+    final day = _dayKeyedProviders();
+    final listed = _providersInResetList();
+    expect(
+      day.length,
+      greaterThanOrEqualTo(10),
+      reason:
+          'Разбор нашёл подозрительно мало дневных провайдеров ($day) — '
+          'сторож, вероятно, перестал их узнавать.',
+    );
+    final missing = day.where((p) => !listed.contains(p)).toList()..sort();
+    expect(
+      missing,
+      isEmpty,
+      reason:
+          'Эти провайдеры строят запрос по сегодняшнему дню и не '
+          'пересоздаются в полночь: открытый на ночь экран весь следующий '
+          'день показывает вчерашнее. Добавьте их в kClinicScopedProviders '
+          '(lib/core/auth/clinic_session.dart):\n  ${missing.join('\n  ')}',
+    );
+  });
+
   test('в списке сброса нет несуществующих провайдеров', () {
     // Переименовали провайдер, а строку в списке забыли — сброс молча
     // перестал бы его касаться.
@@ -97,6 +136,28 @@ Set<String> _declaredProviders() {
   for (final f in _dartFiles(Directory('lib'))) {
     for (final m in re.allMatches(f.readAsStringSync())) {
       out.add(m.group(1)!);
+    }
+  }
+  return out;
+}
+
+/// Провайдеры любого вида (и autoDispose), в объявлении которых — запрос по
+/// сегодняшнему дню.
+///
+/// Объявление — от `final xProvider =` до следующей строки, начинающейся с
+/// первой колонки (так в `lib` заканчивается каждое верхнеуровневое
+/// объявление: `);`, `});` или следующий комментарий).
+Set<String> _dayKeyedProviders() {
+  final decl = RegExp(r'^final\s+(\w+Provider)\s*=');
+  final dayQuery = RegExp(
+    r'\.watch\w*Today\w*\(|\.watchForDay\(|[tT]odayIso\(\)|lastDays\(',
+  );
+  final out = <String>{};
+  for (final f in _dartFiles(Directory('lib'))) {
+    final src = f.readAsStringSync().replaceAll('\r\n', '\n');
+    for (final chunk in src.split(RegExp(r'\n(?=\S)'))) {
+      final m = decl.firstMatch(chunk);
+      if (m != null && dayQuery.hasMatch(chunk)) out.add(m.group(1)!);
     }
   }
   return out;

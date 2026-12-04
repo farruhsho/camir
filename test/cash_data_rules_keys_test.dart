@@ -7,6 +7,7 @@ import 'package:cadmir/features/payments/data/cash_docs.dart';
 import 'package:cadmir/features/payments/domain/cash_shift.dart';
 import 'package:cadmir/features/payments/domain/invoice.dart';
 import 'package:cadmir/features/payments/domain/payment.dart';
+import 'package:cadmir/features/payments/domain/refund_lines.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 /// Сторож совпадения ключей: что пишет клиент — и что пропускают правила.
@@ -141,11 +142,66 @@ void main() {
       );
 
   test('возврат: ключи документа = hasOnly payment_refunds', () {
+    // Возврат по строкам (K1, фаза 4б) пишет ещё и items — какие строки.
+    final byLines = buildRefundWrite(
+      payment: Payment(
+        id: 'pay3',
+        patientName: 'Иванов',
+        items: const [
+          PaymentItem(service: 'ОАК', price: 300, serviceId: 'oak'),
+          PaymentItem(service: 'Глюкоза', price: 200, serviceId: 'glu'),
+        ],
+        total: 500,
+        method: kPayCash,
+        status: kPayPaid,
+        day: '2026-12-03',
+      ),
+      amounts: const MethodAmounts(cash: 200),
+      reason: 'Пациент отказался',
+      refundId: 'r2',
+      lock: shiftLock,
+      clinicId: clinic,
+      day: '2026-12-03',
+      by: uid,
+      serverTime: st,
+      lines: const <RefundLine>[
+        RefundLine(
+          lineIndex: 1,
+          serviceId: 'glu',
+          name: 'Глюкоза',
+          qty: 1,
+          amount: 200,
+        ),
+      ],
+      previousLines: const <List<RefundLine>?>[],
+    );
     final client = <String>{
       ...refund(shiftLock, 300).refundDoc.keys,
       ...refund(overrideLock, 300, byInvoice: true).refundDoc.keys,
+      ...byLines.refundDoc.keys,
     };
     expect(client, listAfter('match /payment_refunds/{id}'));
+    // Возврат суммой (вся «Цадмир») — без items, как раньше.
+    expect(refund(shiftLock, 300).refundDoc.containsKey('items'), isFalse);
+  });
+
+  test('отмена назначения возвратом строки: ключи = ветка правил orders', () {
+    // Кассир отменяет назначение возвращённой строки по ветке правил для
+    // payments.refund (K1): лишний ключ (например clinic_id) — отказ.
+    final keys = buildRefundOrderCancel(
+      refundId: 'r1',
+      line: 0,
+      reason: 'Возврат оплаты: отказ',
+      by: uid,
+      serverTime: st,
+    ).keys.toSet();
+    expect(
+      keys,
+      listAfter(
+        "touched().hasOnly(['status', 'cancel_reason', 'cancel_refund_id'",
+        opener: '([',
+      ),
+    );
   });
 
   test('возврат: правка платежа = hasOnly refundUpdate', () {
@@ -356,6 +412,44 @@ void main() {
     expect(update, containsAll(<String>['status', 'payment_id']));
   });
 
+  // K2 (частичная оплата посещения): приём «оплачен» со ссылкой на счёт
+  // остатка. Ссылка ставится только переходом в «оплачен» — во всех прочих
+  // переходах правила её закрепляют тем же списком, что payment_id. Клиент,
+  // переставший писать invoice_id, получил бы отказ на платеже меньше цены
+  // (paysBack), а правила, забывшие закрепить ключ, — переписываемую ссылку.
+  test(
+    'частичная оплата: invoice_id приёма — только переходом в «оплачен»',
+    () {
+      final pinned = listAfter(
+        'function visitStatusOk(vid)',
+        opener: 'keys.hasAny([',
+      );
+      final update = buildVisitPaidUpdate(
+        paymentId: 'pay1',
+        by: uid,
+        serverTime: st,
+        invoiceId: visitDebtInvoiceId('pay1'),
+      );
+      expect(update['invoice_id'], 'pay1__debt');
+      expect(update.keys.toSet().intersection(pinned), isEmpty);
+      // Прочие переходы: invoice_id закреплён рядом с payment_id.
+      final others = listAfter(
+        'function visitStatusOk(vid)',
+        opener: ": (!keys.hasAny([",
+      );
+      expect(others, containsAll(<String>['payment_id', 'invoice_id']));
+      // Полная оплата — без ключа (ровно прежняя правка «Цадмир»).
+      expect(
+        buildVisitPaidUpdate(
+          paymentId: 'pay1',
+          by: uid,
+          serverTime: st,
+        ).containsKey('invoice_id'),
+        isFalse,
+      );
+    },
+  );
+
   test('счёт: ключи создания = invoiceKeys() правил', () {
     Map<String, dynamic> inv(CashLock lock) => buildInvoiceDoc(
       clinicId: clinic,
@@ -407,6 +501,15 @@ void main() {
       by: uid,
       serverTime: st,
     ).keys.toSet();
-    expect(keys, listAfter("hasOnly(['status', 'cancel_reason'", opener: '(['));
+    // Якорь — с третьим ключом: с фазы 4б «hasOnly(['status',
+    // 'cancel_reason'» начинается и ветка отмены назначения возвратом
+    // (orders), и короткий якорь находил её вместо счёта.
+    expect(
+      keys,
+      listAfter(
+        "hasOnly(['status', 'cancel_reason', 'cancelled_by'",
+        opener: '([',
+      ),
+    );
   });
 }

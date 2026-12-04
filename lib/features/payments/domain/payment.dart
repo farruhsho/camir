@@ -269,6 +269,7 @@ class PaymentItem {
     this.performerId,
     this.performerName,
     this.discount = 0,
+    this.partUnits,
   });
 
   /// Название услуги — остаётся как есть: чек должен читаться и тогда, когда
@@ -295,6 +296,28 @@ class PaymentItem {
   /// она была невидима для отчётности, аудита и расчёта маржи.
   final num discount;
 
+  /// Часть строки посещения, разделённой частичной оплатой (K2, фаза 4б
+  /// «Ибн Сина»): сколько единиц ВСЕЙ строки засчитывается этой части — у
+  /// части в платеже это количество строки посещения, у части в счёте 0.
+  /// `null` — строка целая (так у всех строк «Цадмир» и у всех неразделённых).
+  ///
+  /// ЗАЧЕМ (ревью фазы 4б). Разделённая строка — «Глюкоза (часть)» 100 в
+  /// платеже и «Глюкоза (часть)» 100 в счёте — это ОДНА оказанная услуга.
+  /// По [qty] (1 + 1) отчёты «По услугам», «По направлениям» и 15
+  /// («Прибыльность услуг») считали её дважды: «Услуг» вдвое больше,
+  /// расходники по нормам — тоже, маржа занижена. Отчёты считают «оказано»
+  /// по [units]; цена части — не цена прайса, и отчёт 16 её с прайсом не
+  /// сравнивает ([isPart]). Ключ `part_units`: правила строк не обходят
+  /// (циклов нет), прежние документы его не имеют.
+  final int? partUnits;
+
+  /// Строка — часть разделённой строки посещения (см. [partUnits]).
+  bool get isPart => partUnits != null;
+
+  /// Сколько единиц услуги «оказано» по этой строке — для отчётов
+  /// («Услуг», расходники по нормам). У целой строки — [qty].
+  int get units => partUnits ?? qty;
+
   /// Стоимость строки ДО скидки.
   num get gross => price * qty;
 
@@ -316,6 +339,7 @@ class PaymentItem {
       'performer_id': performerId,
     if (performerName != null && performerName!.isNotEmpty)
       'performer_name': performerName,
+    'part_units': ?partUnits,
   };
 
   PaymentItem copyWith({
@@ -334,6 +358,7 @@ class PaymentItem {
     performerId: performerId ?? this.performerId,
     performerName: performerName ?? this.performerName,
     discount: discount ?? this.discount,
+    partUnits: partUnits,
   );
 
   factory PaymentItem.fromMap(Map<String, dynamic> m) {
@@ -350,6 +375,12 @@ class PaymentItem {
       performerId: str(m['performer_id']),
       performerName: str(m['performer_name']),
       discount: (m['discount'] as num?) ?? 0,
+      // Нечитаемое (не число, меньше нуля) — как целая строка: «оказано»
+      // тогда считается по qty, как до фазы 4б.
+      partUnits: switch (m['part_units']) {
+        final num n when n >= 0 => n.toInt(),
+        _ => null,
+      },
     );
   }
 }
@@ -379,6 +410,7 @@ List<PaymentItem> withPerformer(
         discount: i.discount,
         performerId: id,
         performerName: performerName,
+        partUnits: i.partUnits,
       ),
   ];
 }
@@ -396,6 +428,10 @@ List<PaymentItem> withPerformer(
 ///    возврат в день `refund_day` ([isLegacyRefund]);
 ///  * новая — документы `payment_refunds` (частичные и полные) плюс
 ///    накопленная сумма `refunded_amount` на платеже ([tracksRefundDocs]).
+/// Начало пометки платежа части посещения, остаток которого ушёл в долг
+/// (K2, фаза 4б «Ибн Сина»; пишет `visitDebtNote` в `cash_docs.dart`).
+const String kVisitDebtNotePrefix = 'Остаток в долг: ';
+
 class Payment {
   const Payment({
     required this.id,
@@ -637,6 +673,15 @@ class Payment {
   /// Оплата долга по счёту (а не прямая продажа). Начисление по ней уже
   /// учтено счётом — второй раз она в «начислено» не входит.
   bool get isDebtPayment => invoiceId != null;
+
+  /// Оплата ЧАСТИ посещения (K2, фаза 4б «Ибн Сина»): остаток ушёл в долг
+  /// счётом тем же пакетом. Узнаётся по пометке [kVisitDebtNotePrefix],
+  /// которую пишет только такая оплата (`visitDebtNote`): ссылки на счёт у
+  /// платежа посещения быть не может — правила (`payLinksOk`) пускают либо
+  /// приём, либо счёт. Чек печатает пометку, окно возврата говорит, что
+  /// возврат этот долг не гасит.
+  bool get leftVisitDebt =>
+      visitId != null && (note?.startsWith(kVisitDebtNotePrefix) ?? false);
 
   /// Краткое перечисление услуг для строки списка.
   String get itemsSummary => items

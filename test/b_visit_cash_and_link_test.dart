@@ -307,7 +307,8 @@ void main() {
       expect(gateAt, greaterThan(pay));
       expect(gateAt, lessThan(check));
       final dialog = src.indexOf('_askPaymentMethod(', pay);
-      final create = src.indexOf('await payments.create(', pay);
+      // Проведение — общим путём (K3, фаза 4б): `_charge` зовёт контроллер.
+      final create = src.indexOf('await _charge(v, choice)', pay);
       expect(check, greaterThan(pay));
       expect(check, lessThan(dialog));
       expect(check, lessThan(create));
@@ -315,7 +316,7 @@ void main() {
       final link = src.indexOf('Future<bool> _linkExistingPayment(');
       expect(link, isNonNegative);
       final call = src.indexOf('.linkExistingPayment(visit, payment)', link);
-      final finish = src.indexOf('_payAttempts.finish(visit.id)', link);
+      final finish = src.indexOf('_payController.finish(visit.id)', link);
       expect(call, greaterThan(link));
       expect(finish, greaterThan(call));
     });

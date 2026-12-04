@@ -88,6 +88,7 @@ class Visit {
     this.cancelReason,
     this.registerId,
     this.paymentId,
+    this.invoiceId,
     this.overrideReason,
     this.items,
     this.itemsUnreadable = 0,
@@ -172,6 +173,15 @@ class Visit {
   /// пакетом, что и платёж: раньше приём становился «оплаченным» без денег
   /// (правом регистратуры), и «оплаченные услуги» по статусу были вымыслом.
   final String? paymentId;
+
+  /// Счёт на остаток, если посещение оплачено ЧАСТЬЮ (K2, фаза 4б «Ибн
+  /// Сина», `invoice_id`): ставится только тем же пакетом, что и платёж
+  /// части. Только читается — [toMap] его не пишет: при записи приёма
+  /// ключ запрещён правилами (`visitCreateOk`).
+  ///
+  /// Нужен отчёту 16: строки такого посещения разделены между платежом и
+  /// счётом, и с прайсом сверяются строки самого посещения (ревью фазы 4б).
+  final String? invoiceId;
 
   /// Причина записи платного приёма при ЗАКРЫТОЙ кассе (исключение по праву
   /// `cash.override`). Правило причину не требует, но без неё исключение в
@@ -347,6 +357,7 @@ class Visit {
       cancelReason: str(map['cancel_reason']),
       registerId: str(map['register_id']),
       paymentId: str(map['payment_id']),
+      invoiceId: str(map['invoice_id']),
       overrideReason: str(map['override_reason']),
       items: parsed?.items,
       itemsUnreadable: parsed?.unreadable ?? 0,

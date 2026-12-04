@@ -5,7 +5,9 @@ import '../../../core/utils/formatters.dart';
 import '../../../core/widgets/detail_sheet.dart';
 import '../../../core/widgets/koz_widgets.dart';
 import '../../referrals/domain/referral_kind.dart';
+import '../../visit_journal/domain/visit_journal_status.dart';
 import '../domain/visit.dart';
+import '../domain/visit_queue_money.dart';
 
 /// Плитка приёма для списка «Сегодня» регистратуры: пациент, услуга, статус и
 /// действия по стадии приёма.
@@ -36,7 +38,26 @@ class VisitTile extends StatelessWidget {
     this.onOpenCard,
     this.referralKinds = const <ReferralKind>[],
     this.labOrdersLine,
+    this.money,
+    this.moneyDetail,
   });
+
+  /// Статус посещения по его деньгам (см. [queueVisitStatus]) — та же
+  /// функция, что у журнала посещений. `null` — сведений о деньгах нет, и
+  /// подпись — хранимого статуса, как раньше.
+  ///
+  /// ЗАЧЕМ. Возвращённое посещение показывало «Оплачено»: перехода
+  /// «возвращено» у посещения нет, деньги возвращает платёж. Журнал и карта
+  /// пациента о том же посещении уже писали «Возвращено». Теперь плитка —
+  /// тоже, а если возвраты не проверены — «Оплачено?» / «Завершён?», как
+  /// «Оплачен?» / «Завершён?» в журнале, а не догадка. Роли с кассой — ещё
+  /// и строка «возвраты не проверены — см. кассу» (роли без кассы её нет:
+  /// «Кассу» ей не открыть).
+  final VisitStatusView? money;
+
+  /// Деньги посещения словами для деталей по тапу (см.
+  /// [queueMoneyDetail]); `null` — строки нет.
+  final String? moneyDetail;
 
   /// Назначения посещения в лабораторию словами («В лабораторию назначено
   /// анализов: 5 · материал взят: 2») — только у клиники с «Лабораторным
@@ -98,11 +119,64 @@ class VisitTile extends StatelessWidget {
   /// [paymentsOn]).
   bool get _registeredOnly => !paymentsOn && visit.isAwaitingPayment;
 
-  String get _statusLabel =>
-      _registeredOnly ? 'Зарегистрирован' : visit.statusLabel;
+  /// Оплаченное или завершённое посещение со сведениями о деньгах.
+  VisitStatusView? get _paidMoney =>
+      (visit.isPaid || visit.isDone) ? money : null;
 
-  BadgeKind get _statusKind =>
-      _registeredOnly ? BadgeKind.info : visit.statusKind;
+  String get _statusLabel {
+    if (_registeredOnly) return 'Зарегистрирован';
+    final m = _paidMoney;
+    if (m != null && m.status == JournalStatus.refunded) {
+      return m.refund == VisitRefund.full
+          ? 'Возвращено'
+          : 'Возвращено частично';
+    }
+    // Возвраты проверить не удалось: «Оплачено» / «Завершён» были бы
+    // догадкой (деньги могли вернуть), но и стадию прятать нельзя — она
+    // известна (статус и payment_id). Поэтому стадия с вопросом, как
+    // «Оплачен?» / «Завершён?» в журнале.
+    // Ревью фазы 4б: прежняя подпись «Оплата: см. кассу» стояла у
+    // «Регистратора» (без payments.read) на КАЖДОЙ оплаченной плитке и
+    // читалась как «отправьте пациента в кассу».
+    // Повторная проверка 4б: завершённое писалось «Завершён» без вопроса.
+    // Для платного приёма это то же утверждение «возвратов нет», что и
+    // «Оплачено», — журнал о том же посещении уже говорил «Завершён?».
+    if (m != null && m.refund == VisitRefund.unknown) {
+      return visit.isPaid ? 'Оплачено?' : 'Завершён?';
+    }
+    return visit.statusLabel;
+  }
+
+  BadgeKind get _statusKind {
+    if (_registeredOnly) return BadgeKind.info;
+    final m = _paidMoney;
+    // Возвращённое и непроверенное — тоном журнала посещений
+    // ([VisitStatusView.kind]), а не своим: об одном посещении плитка и
+    // журнал не должны говорить разными цветами. Раньше тон плитки был
+    // записан здесь отдельно — второй источник, который мог разойтись с
+    // журналом незаметно.
+    if (m != null &&
+        (m.status == JournalStatus.refunded ||
+            m.refund == VisitRefund.unknown)) {
+      return m.kind;
+    }
+    return visit.statusKind;
+  }
+
+  /// «возвраты не проверены — см. кассу» под значком оплаченного или
+  /// завершённого посещения, возвраты которого не проверены, — только той
+  /// роли, которой «Касса» открывается.
+  String? get _moneyNote {
+    final m = _paidMoney;
+    if (m == null || m.refund != VisitRefund.unknown) return null;
+    // Повторная проверка 4б: у «Регистратора» (нет payments.read) строка
+    // стояла под КАЖДОЙ оплаченной плиткой весь день и отправляла на экран,
+    // которого у роли нет. Почему не проверено — в деталях по тапу
+    // (строка «Деньги»: «касса вашей роли не видна»); значок «Оплачено?» /
+    // «Завершён?» и так говорит, что возвраты не проверены.
+    if (m.unknown == VisitMoneyUnknown.noAccess) return null;
+    return kQueueMoneyUnknown;
+  }
 
   /// Открывает единый детальный просмотр «список → деталь» со ВСЕМИ полями приёма.
   void _showDetail(BuildContext context) {
@@ -129,6 +203,7 @@ class VisitTile extends StatelessWidget {
       rows: [
         DetailRow('№ приёма', '${v.queueNumber}', strong: true),
         DetailRow('Статус', _statusLabel, strong: true),
+        if (moneyDetail != null) DetailRow('Деньги', moneyDetail!),
         DetailRow.section('Пациент'),
         DetailRow('ФИО', v.patientName),
         DetailRow('№ карты', v.mrn),
@@ -262,6 +337,25 @@ class VisitTile extends StatelessWidget {
                       crossAxisAlignment: CrossAxisAlignment.end,
                       children: [
                         StatusBadge(_statusLabel, kind: _statusKind),
+                        if (_moneyNote != null) ...[
+                          const SizedBox(height: 4),
+                          // Узкой колонкой и в несколько строк: столбец
+                          // значка берёт ширину самого широкого ребёнка, и
+                          // строка в одну линию на телефоне (375 px)
+                          // выдавливала имя пациента за край плитки.
+                          ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 120),
+                            child: Text(
+                              _moneyNote!,
+                              key: const Key('visit-tile-money-note'),
+                              textAlign: TextAlign.end,
+                              style: const TextStyle(
+                                fontSize: 11.5,
+                                color: AppColors.amber,
+                              ),
+                            ),
+                          ),
+                        ],
                         if (_referralLabel != null) ...[
                           const SizedBox(height: 6),
                           Pill(

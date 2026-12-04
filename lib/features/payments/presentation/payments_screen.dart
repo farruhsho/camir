@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../../core/auth/clinic_scope.dart';
 import '../../../core/auth/clinic_types.dart';
 import '../../../core/auth/module_access.dart';
 import '../../../core/export/xlsx_export.dart';
@@ -20,11 +21,13 @@ import '../../../core/widgets/koz_widgets.dart';
 import '../../../core/widgets/patient_search.dart';
 import '../../../core/widgets/pay_method_selector.dart';
 import '../../auth/application/auth_controller.dart';
+import '../../clinics/data/clinics_repository.dart' show currentClinicProvider;
 import '../../finance/domain/finance_ledger.dart';
 import '../../finance/domain/ledger_operation.dart';
 import '../../finance/domain/shift_report.dart';
 import '../../patients/data/patients_repository.dart';
 import '../../patients/domain/patient.dart';
+import '../../reception/domain/reception_lines.dart' show labReceptionEnabled;
 import '../../staff/data/staff_repository.dart';
 import '../../staff/domain/staff_member.dart';
 import '../application/cash_providers.dart';
@@ -48,6 +51,7 @@ import 'cash_report_pdf.dart';
 import 'cash_shift_line_card.dart';
 import 'cash_shift_screen.dart';
 import 'cash_ui_logic.dart';
+import 'awaiting_payment_tab.dart';
 import 'payment_receipt_dialog.dart';
 import 'receipt_print.dart';
 import 'receipt_settings_dialog.dart';
@@ -212,143 +216,175 @@ class PaymentsScreen extends ConsumerWidget {
       }
     }
 
-    return Scaffold(
-      backgroundColor: AppColors.bg,
-      appBar: AppBar(
-        title: const Text('Касса'),
-        actions: [
-          // Прайс живёт на экране «Направления и услуги» ('/directions'):
-          // услуга принадлежит направлению, и править цену в отрыве от него
-          // значило бы снова завести прайс, которого Регистратура не видит.
-          if (canManageServices)
-            IconButton(
-              tooltip: 'Прайс-лист',
-              icon: const Icon(Icons.sell_outlined, size: 20),
-              onPressed: () => context.push('/directions'),
-            ),
-          if (canKkm)
-            IconButton(
-              tooltip: 'ККМ: фискальные смены и Z-отчёты',
-              icon: const Icon(Icons.receipt_long_outlined, size: 20),
-              onPressed: () => context.push('/kkm'),
-            ),
-          IconButton(
-            tooltip: 'Печать чеков: бумага, копии, автопечать',
-            icon: const Icon(Icons.print_outlined, size: 20),
-            onPressed: () => showReceiptSettings(context),
-          ),
-          IconButton(
-            tooltip: 'История кассы и смен',
-            icon: const Icon(Icons.history, size: 20),
-            onPressed: () => context.push('/cash-history'),
-          ),
-          IconButton(
-            tooltip: 'Отчёт кассы (печать / Excel)',
-            icon: const Icon(Icons.summarize_outlined, size: 20),
-            onPressed: () => _exportReport(context, ref, names),
-          ),
-          IconButton(
-            tooltip: 'Обновить',
-            icon: const Icon(Icons.refresh, size: 20),
-            onPressed: () => _refreshAll(ref),
-          ),
-        ],
+    final actions = <Widget>[
+      // Прайс живёт на экране «Направления и услуги» ('/directions'):
+      // услуга принадлежит направлению, и править цену в отрыве от него
+      // значило бы снова завести прайс, которого Регистратура не видит.
+      if (canManageServices)
+        IconButton(
+          tooltip: 'Прайс-лист',
+          icon: const Icon(Icons.sell_outlined, size: 20),
+          onPressed: () => context.push('/directions'),
+        ),
+      if (canKkm)
+        IconButton(
+          tooltip: 'ККМ: фискальные смены и Z-отчёты',
+          icon: const Icon(Icons.receipt_long_outlined, size: 20),
+          onPressed: () => context.push('/kkm'),
+        ),
+      IconButton(
+        tooltip: 'Печать чеков: бумага, копии, автопечать',
+        icon: const Icon(Icons.print_outlined, size: 20),
+        onPressed: () => showReceiptSettings(context),
       ),
-      floatingActionButton: fab,
-      // Тело НЕ заворачивается целиком в загрузку: состояние кассы и
-      // управление сменой видны всегда, а сбой сводки показывается на месте
-      // сводки (раньше сбой одного запроса прятал и кнопки смены).
-      body: SafeArea(
-        child: LayoutBuilder(
-          builder: (context, c) {
-            final wide = c.maxWidth >= 1100;
-            return ListView(
-              padding: const EdgeInsets.fromLTRB(16, 16, 16, 96),
-              children: [
-                Center(
-                  child: ConstrainedBox(
-                    constraints: BoxConstraints(maxWidth: wide ? 1200 : 760),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        // Незакрытые смены вне замка — ПЕРВЫМИ: пока они
-                        // висят, их деньги не сверены, а новую смену поверх
-                        // них система не откроет.
-                        for (final st in stale)
-                          _StaleShiftCard(
-                            shift: st,
-                            canManage: canCreate,
-                            onClose: () =>
-                                _closeShift(context, ref, st, stale: true),
-                          ),
-                        _CashHeader(
-                          availability: availability,
-                          cashierName: availability.shift == null
-                              ? null
-                              : cashStaffName(
-                                  availability.shift!.openedBy,
-                                  names,
-                                ),
-                          canCreate: canCreate,
-                          reach: reach,
-                          canAdjust: user?.can('cash.adjust') ?? false,
-                          blockedBy: stale.isEmpty ? null : stale.first,
-                          onRetry: () => _refreshAll(ref),
-                          onOpen: () => _openShift(context, ref),
+      IconButton(
+        tooltip: 'История кассы и смен',
+        icon: const Icon(Icons.history, size: 20),
+        onPressed: () => context.push('/cash-history'),
+      ),
+      IconButton(
+        tooltip: 'Отчёт кассы (печать / Excel)',
+        icon: const Icon(Icons.summarize_outlined, size: 20),
+        onPressed: () => _exportReport(context, ref, names),
+      ),
+      IconButton(
+        tooltip: 'Обновить',
+        icon: const Icon(Icons.refresh, size: 20),
+        onPressed: () => _refreshAll(ref),
+      ),
+    ];
+    // Тело НЕ заворачивается целиком в загрузку: состояние кассы и
+    // управление сменой видны всегда, а сбой сводки показывается на месте
+    // сводки (раньше сбой одного запроса прятал и кнопки смены).
+    final cashBody = SafeArea(
+      child: LayoutBuilder(
+        builder: (context, c) {
+          final wide = c.maxWidth >= 1100;
+          return ListView(
+            padding: const EdgeInsets.fromLTRB(16, 16, 16, 96),
+            children: [
+              Center(
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(maxWidth: wide ? 1200 : 760),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      // Незакрытые смены вне замка — ПЕРВЫМИ: пока они
+                      // висят, их деньги не сверены, а новую смену поверх
+                      // них система не откроет.
+                      for (final st in stale)
+                        _StaleShiftCard(
+                          shift: st,
+                          canManage: canCreate,
                           onClose: () =>
-                              _closeShift(context, ref, availability.shift!),
-                          onDeposit: () => _deposit(context, ref),
-                          onWithdraw: () =>
-                              _withdraw(context, ref, availability),
-                          onExpense: () => _expense(context, ref, availability),
-                          onCorrection: () => _correction(context, ref),
-                          onShiftCard: availability.shift == null
-                              ? null
-                              : () => openShiftCard(
-                                  context,
-                                  availability.shift!.id,
-                                ),
+                              _closeShift(context, ref, st, stale: true),
                         ),
-                        const SizedBox(height: 16),
-                        viewAsync.when(
-                          skipLoadingOnReload: true,
-                          loading: () => const Padding(
-                            padding: EdgeInsets.symmetric(vertical: 32),
-                            child: Center(child: CircularProgressIndicator()),
-                          ),
-                          error: (e, _) => _InlineError(
-                            text:
-                                'Сводка кассы не загрузилась: '
-                                '${friendlyError(e)}. Суммы неизвестны — это '
-                                'НЕ ноль.',
-                            onRetry: () => _refreshAll(ref),
-                          ),
-                          data: (view) => _CashBody(
-                            view: view,
-                            availability: availability,
-                            names: names,
-                            wide: wide,
-                            canRefund: user?.can('payments.refund') ?? false,
-                            kkmOn: kkmOn,
-                            canFiscalize:
-                                kkmOn &&
-                                ((user?.can('payments.create') ?? false) ||
-                                    (user?.can('kkm.manage') ?? false)),
-                            canAdjust: user?.can('cash.adjust') ?? false,
-                            onRefund: (p, access) =>
-                                startCashRefund(context, ref, p, access),
-                            onAttachFiscal: (p) =>
-                                _attachFiscal(context, ref, p),
-                            onVoid: (op) => _void(context, ref, view, op),
-                          ),
+                      _CashHeader(
+                        availability: availability,
+                        cashierName: availability.shift == null
+                            ? null
+                            : cashStaffName(
+                                availability.shift!.openedBy,
+                                names,
+                              ),
+                        canCreate: canCreate,
+                        reach: reach,
+                        canAdjust: user?.can('cash.adjust') ?? false,
+                        blockedBy: stale.isEmpty ? null : stale.first,
+                        onRetry: () => _refreshAll(ref),
+                        onOpen: () => _openShift(context, ref),
+                        onClose: () =>
+                            _closeShift(context, ref, availability.shift!),
+                        onDeposit: () => _deposit(context, ref),
+                        onWithdraw: () => _withdraw(context, ref, availability),
+                        onExpense: () => _expense(context, ref, availability),
+                        onCorrection: () => _correction(context, ref),
+                        onShiftCard: availability.shift == null
+                            ? null
+                            : () => openShiftCard(
+                                context,
+                                availability.shift!.id,
+                              ),
+                      ),
+                      const SizedBox(height: 16),
+                      viewAsync.when(
+                        skipLoadingOnReload: true,
+                        loading: () => const Padding(
+                          padding: EdgeInsets.symmetric(vertical: 32),
+                          child: Center(child: CircularProgressIndicator()),
                         ),
-                      ],
-                    ),
+                        error: (e, _) => _InlineError(
+                          text:
+                              'Сводка кассы не загрузилась: '
+                              '${friendlyError(e)}. Суммы неизвестны — это '
+                              'НЕ ноль.',
+                          onRetry: () => _refreshAll(ref),
+                        ),
+                        data: (view) => _CashBody(
+                          view: view,
+                          availability: availability,
+                          names: names,
+                          wide: wide,
+                          canRefund: user?.can('payments.refund') ?? false,
+                          kkmOn: kkmOn,
+                          canFiscalize:
+                              kkmOn &&
+                              ((user?.can('payments.create') ?? false) ||
+                                  (user?.can('kkm.manage') ?? false)),
+                          canAdjust: user?.can('cash.adjust') ?? false,
+                          onRefund: (p, access) =>
+                              startCashRefund(context, ref, p, access),
+                          onAttachFiscal: (p) => _attachFiscal(context, ref, p),
+                          onVoid: (op) => _void(context, ref, view, op),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
-              ],
-            );
-          },
+              ),
+            ],
+          );
+        },
+      ),
+    );
+
+    // «К оплате» (K4, фаза 4б) — только у клиники СЕССИИ с модулем
+    // `lab_reception`: закрыто, пока документ клиники неизвестен или чужой
+    // (`labReceptionEnabled`). У «Цадмир (основная)» «Касса» — прежняя, без
+    // вкладок: ни одной новой кнопки у живой кассы.
+    final awaitingTab = labReceptionEnabled(
+      clinic: ref.watch(currentClinicProvider).valueOrNull,
+      sessionClinicId: ClinicScope.current,
+      moduleOn: ref.watch(moduleOnProvider(kModLabReception)),
+    );
+    if (!awaitingTab) {
+      return Scaffold(
+        backgroundColor: AppColors.bg,
+        appBar: AppBar(title: const Text('Касса'), actions: actions),
+        floatingActionButton: fab,
+        body: cashBody,
+      );
+    }
+    return DefaultTabController(
+      length: 2,
+      child: Scaffold(
+        backgroundColor: AppColors.bg,
+        appBar: AppBar(
+          title: const Text('Касса'),
+          actions: actions,
+          bottom: const TabBar(
+            tabs: [
+              Tab(key: Key('cash-tab-cash'), text: 'Касса'),
+              Tab(key: Key('cash-tab-awaiting'), text: 'К оплате'),
+            ],
+          ),
+        ),
+        floatingActionButton: fab,
+        body: TabBarView(
+          children: [
+            cashBody,
+            const SafeArea(child: AwaitingPaymentTab()),
+          ],
         ),
       ),
     );

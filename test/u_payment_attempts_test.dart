@@ -47,19 +47,25 @@ void main() {
   // Сторож связи логики с экраном: без него «id попытки» мог бы снова
   // перестать доходить до репозитория, и тест выше остался бы зелёным.
   test('регистратура передаёт id попытки в оплату приёма', () {
-    final src = File(
+    // С фазы 4б (K3) оплата приёма — общий контроллер Регистратуры и «К
+    // оплате»: экран зовёт его, а id попытки живёт в нём.
+    final screen = File(
       'lib/features/reception/presentation/reception_screen.dart',
     ).readAsStringSync();
+    expect(screen, contains('_payController.charge('));
+    final src = File(
+      'lib/features/payments/application/visit_payment_controller.dart',
+    ).readAsStringSync();
     final call = src.indexOf('await payments.create(');
-    expect(call, isNonNegative, reason: 'оплата приёма в регистратуре');
+    expect(call, isNonNegative, reason: 'оплата приёма в контроллере');
     final end = src.indexOf(');', call);
     final args = src.substring(call, end);
     expect(args, contains('visitId: v.id'));
     expect(args, contains('paymentId: attemptId'));
     // id берётся из попыток ЭТОГО приёма и сбрасывается только после
     // подтверждённой оплаты.
-    expect(src, contains('_payAttempts.idFor(v.id)'));
-    final finish = src.indexOf('_payAttempts.finish(v.id)');
+    expect(src, contains('attempts.idFor(v.id)'));
+    final finish = src.indexOf('attempts.finish(v.id)', call);
     expect(finish, greaterThan(call));
     final queued = src.indexOf('on WriteNotConfirmed', call);
     expect(

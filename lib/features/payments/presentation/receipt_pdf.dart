@@ -228,6 +228,8 @@ ReceiptText receiptText(ReceiptDoc d, PdfBrand brand) {
 
   final notes = <String>[
     if (d.debtPayment && !d.isRefund) 'Оплата долга по счёту',
+    // Часть посещения (K2): остаток — счётом в «Долгах».
+    if (!d.isRefund && d.visitDebtNote != null) d.visitDebtNote!,
     if (d.sample) 'Пробная печать: данные выдуманы' else kReceiptNotFiscal,
     if (d.hasFiscal)
       d.isRefund

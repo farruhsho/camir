@@ -97,6 +97,7 @@ class _FakePayments implements PaymentsRepository {
     String? paymentId,
     String? overrideReason,
     void Function(Object error)? onRejectedLater,
+    VisitDebt? visitDebt,
   }) async => Payment(
     id: paymentId ?? 'p-new',
     patientName: patientName,

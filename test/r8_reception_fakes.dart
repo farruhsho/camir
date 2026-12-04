@@ -252,6 +252,7 @@ class FakePayments implements PaymentsRepository {
     String? paymentId,
     String? overrideReason,
     void Function(Object error)? onRejectedLater,
+    VisitDebt? visitDebt,
   }) async {
     calls.add(<String, Object?>{
       'visit_id': visitId,

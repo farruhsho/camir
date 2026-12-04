@@ -284,15 +284,29 @@ void main() {
     });
 
     test('регистратура снимает «в очереди», когда пришёл откат', () {
+      // С фазы 4б (K3) платёж проводит общий контроллер: он передаёт
+      // обработчик отказа репозиторию, экран — свой обработчик контроллеру.
+      final ctl = File(
+        'lib/features/payments/application/visit_payment_controller.dart',
+      ).readAsStringSync();
+      final create = ctl.indexOf('await payments.create(');
+      expect(create, isNonNegative);
+      final createEnd = ctl.indexOf('\n      );', create);
+      expect(
+        ctl.substring(create, createEnd),
+        contains('onRejectedLater?.call(req.total)'),
+      );
       final src = File(
         'lib/features/reception/presentation/reception_screen.dart',
       ).readAsStringSync();
-      final call = src.indexOf('await payments.create(');
+      final call = src.indexOf('await _payController.charge(');
       expect(call, isNonNegative);
       final end = src.indexOf(');', call);
       expect(
         src.substring(call, end),
-        contains('onRejectedLater: (_) => _queuedPaymentRejected(v, price)'),
+        contains(
+          'onRejectedLater: (taken) => _queuedPaymentRejected(v, taken)',
+        ),
       );
       final handler = _body(
         'lib/features/reception/presentation/reception_screen.dart',

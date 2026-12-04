@@ -89,10 +89,23 @@ const Map<PriceLineState, String> kPriceLineStateLabels =
 const String kPriceSourcePayment = 'payment';
 const String kPriceSourceVisit = 'visit';
 
+/// Приём, оплаченный ЧАСТЬЮ (K2, фаза 4б): остаток — счётом. Сверяется по
+/// своим строкам, а не по чеку части (см. [visitPriceLines]). В фильтре
+/// «Строки» — среди приёмов ([kPriceSourceVisit]): у клиник без частичной
+/// оплаты («Цадмир») фильтр не меняется.
+const String kPriceSourceVisitPart = 'visit_part';
+
 const Map<String, String> kPriceSourceLabels = <String, String>{
   kPriceSourcePayment: 'Чек',
   kPriceSourceVisit: 'Приём без чека',
+  kPriceSourceVisitPart: 'Приём, часть в долг',
 };
+
+/// Варианты фильтра «Строки» — прежние два.
+const List<String> _priceSourceFilter = <String>[
+  kPriceSourcePayment,
+  kPriceSourceVisit,
+];
 
 /// Строка документа, которую сверяем с прайсом.
 class PriceLine {
@@ -198,25 +211,49 @@ PriceLineState priceLineState(PriceLine l, PriceCatalog c) {
 }
 
 /// Строки платежей периода: по одной на строку чека.
+///
+/// Оплата ЧАСТИ посещения (K2, [Payment.leftVisitDebt]) здесь не
+/// сверяется: её строки — доли строк посещения («Глюкоза (часть)» 100 — не
+/// цена прайса), остаток — в счёте, а счета отчёт не читает. Такое
+/// посещение сверяется по СВОИМ строкам ([visitPriceLines]). Ревью фазы 4б:
+/// раньше цена части при каждой частичной оплате была «Цена отличается», а
+/// строки, ушедшие в счёт, не сверялись нигде.
 List<PriceLine> paymentPriceLines(Iterable<Payment> payments) => <PriceLine>[
   for (final p in payments)
-    for (var i = 0; i < p.items.length; i++)
-      PriceLine(
-        id: 'payments/${p.id}#$i',
-        source: kPriceSourcePayment,
-        day: p.day,
-        document: 'Чек ${receiptShortNo(p.id)}',
-        patient: p.patientName.trim().isEmpty
-            ? 'Без карты'
-            : p.patientName.trim(),
-        service: p.items[i].service.trim().isEmpty
-            ? 'Услуга без названия'
-            : p.items[i].service.trim(),
-        qty: p.items[i].qty,
-        price: p.items[i].price,
-        serviceId: _blank(p.items[i].serviceId),
-      ),
+    if (!p.leftVisitDebt)
+      for (var i = 0; i < p.items.length; i++)
+        PriceLine(
+          id: 'payments/${p.id}#$i',
+          source: kPriceSourcePayment,
+          day: p.day,
+          document: 'Чек ${receiptShortNo(p.id)}',
+          patient: p.patientName.trim().isEmpty
+              ? 'Без карты'
+              : p.patientName.trim(),
+          service: p.items[i].service.trim().isEmpty
+              ? 'Услуга без названия'
+              : p.items[i].service.trim(),
+          qty: p.items[i].qty,
+          price: p.items[i].price,
+          serviceId: _blank(p.items[i].serviceId),
+        ),
 ];
+
+/// Чеки части приёма (K2, [Payment.leftVisitDebt]), которые
+/// [paymentPriceLines] пропускает: id чека → id его приёма (`null` — без
+/// ссылки).
+///
+/// ЗАЧЕМ (перепроверка фазы 4б). Пропуск считался только по ПРИЁМАМ
+/// ([visitPriceLines], `partPaid`): в отборе «Строки: Чек» отчёт писал
+/// «сверен по своим строкам», хотя строк приёмов в этом отборе нет, а если
+/// «Приёмы» не загрузились (или приём записан в другом периоде), `partPaid`
+/// был 0 и чек части выпадал из сверки молча. Платежи есть всегда, когда
+/// есть строки чеков, — по ним пропуск и считается.
+Map<String, String?> partPaymentChecks(Iterable<Payment> payments) =>
+    <String, String?>{
+      for (final p in payments)
+        if (p.leftVisitDebt) p.id: _blank(p.visitId),
+    };
 
 /// Статусы приёмов, по которым денег не было: сверять нечего.
 const Set<String> _visitNoMoney = <String>{'cancelled', 'no_show'};
@@ -230,25 +267,48 @@ const Set<String> _visitPaid = <String>{'paid', 'done'};
 /// посещения пишет строку чека на каждую его услугу (C3), и вторая строка
 /// того же приёма задвоила бы суммы отчёта.
 ///
+/// Кроме приёма, оплаченного ЧАСТЬЮ (`invoice_id`, K2): его строки делятся
+/// между чеком части и счётом на остаток, и сверяются строки самого приёма
+/// ([kPriceSourceVisitPart]); чек части [paymentPriceLines] пропускает —
+/// двойного счёта нет. Считаются в `partPaid`, их id — в `partIds`: по
+/// ним отчёт находит чек части, чей приём сверить не удалось
+/// ([partPaymentChecks]).
+///
 /// У посещения из нескольких услуг — по строке на услугу, у прежнего
 /// приёма — одна (его услуга и цена). Возвращает ещё, сколько приёмов
 /// пропущено и почему, — пропуск говорится словами.
-({List<PriceLine> lines, int noMoney, int noService, int paid}) visitPriceLines(
-  Iterable<Visit> visits,
-) {
+({
+  List<PriceLine> lines,
+  int noMoney,
+  int noService,
+  int paid,
+  int partPaid,
+  Set<String> partIds,
+})
+visitPriceLines(Iterable<Visit> visits) {
   final lines = <PriceLine>[];
   var noMoney = 0;
   var noService = 0;
   var paid = 0;
+  var partPaid = 0;
+  final partIds = <String>{};
   for (final v in visits) {
     if (_visitNoMoney.contains(v.status)) {
       noMoney++;
       continue;
     }
-    if (_visitPaid.contains(v.status) && _blank(v.paymentId) != null) {
+    final part =
+        _visitPaid.contains(v.status) &&
+        _blank(v.paymentId) != null &&
+        _blank(v.invoiceId) != null;
+    if (part) {
+      partPaid++;
+      partIds.add(v.id);
+    } else if (_visitPaid.contains(v.status) && _blank(v.paymentId) != null) {
       paid++;
       continue;
     }
+    final source = part ? kPriceSourceVisitPart : kPriceSourceVisit;
     final patient = v.patientName.trim().isEmpty
         ? 'Без имени'
         : v.patientName.trim();
@@ -259,7 +319,7 @@ const Set<String> _visitPaid = <String>{'paid', 'done'};
         lines.add(
           PriceLine(
             id: 'visits/${v.id}#$i',
-            source: kPriceSourceVisit,
+            source: source,
             day: v.day,
             document: doc,
             patient: patient,
@@ -274,7 +334,7 @@ const Set<String> _visitPaid = <String>{'paid', 'done'};
         lines.add(
           PriceLine(
             id: 'visits/${v.id}#unreadable',
-            source: kPriceSourceVisit,
+            source: source,
             day: v.day,
             document: doc,
             patient: patient,
@@ -297,7 +357,7 @@ const Set<String> _visitPaid = <String>{'paid', 'done'};
     lines.add(
       PriceLine(
         id: 'visits/${v.id}#0',
-        source: kPriceSourceVisit,
+        source: source,
         day: v.day,
         document: doc,
         patient: patient,
@@ -308,7 +368,14 @@ const Set<String> _visitPaid = <String>{'paid', 'done'};
       ),
     );
   }
-  return (lines: lines, noMoney: noMoney, noService: noService, paid: paid);
+  return (
+    lines: lines,
+    noMoney: noMoney,
+    noService: noService,
+    paid: paid,
+    partPaid: partPaid,
+    partIds: partIds,
+  );
 }
 
 String? _blank(String? s) {
@@ -359,8 +426,8 @@ final ReportDefinition kReportPriceDeviation = ReportDefinition(
       key: 'source',
       label: 'Строки',
       options: <ReportFilterOption>[
-        for (final e in kPriceSourceLabels.entries)
-          ReportFilterOption(e.key, e.value),
+        for (final k in _priceSourceFilter)
+          ReportFilterOption(k, kPriceSourceLabels[k]!),
       ],
     ),
     const ReportFilter(
@@ -430,6 +497,22 @@ ReportData _buildPriceDeviation(ReportContext ctx, Map<String, String?> f) {
     if (source != kPriceSourcePayment) ...visits.lines,
   ];
   final showVisits = source != kPriceSourcePayment;
+  final showPayments = source != kPriceSourceVisit;
+  // Чеки части приёма — по платежам (см. [partPaymentChecks]). В отборе
+  // «Все» чек части, чей приём не сверен (не загрузился, не в выборке
+  // периода), назван отдельно: его строки не сверены нигде.
+  final partChecks = showPayments
+      ? partPaymentChecks(ctx.input.payments)
+      : const <String, String?>{};
+  final partUnchecked = showVisits
+      ? partChecks.values
+            .where((v) => v == null || !visits.partIds.contains(v))
+            .length
+      : 0;
+  final partWhy = c.isFailed(kSecVisits)
+      ? 'строки их приёмов не прочитаны — «Приёмы» не загрузились'
+      : 'их приёмы среди сверенных не нашлись (записаны в другом периоде, '
+            'не прочитаны или уже не числятся оплаченными частью)';
 
   final counts = <PriceLineState, int>{};
   // Сумма строк «цена при регистрации» — по ВСЕМ строкам периода, а не по
@@ -495,6 +578,10 @@ ReportData _buildPriceDeviation(ReportContext ctx, Map<String, String?> f) {
       if (showVisits && visits.noService > 0)
         'Приёмов без услуги и без цены: ${visits.noService} — сверять не с '
             'чем.',
+      if (partUnchecked > 0)
+        'Чеков части приёма (остаток — счётом в «Долгах»): $partUnchecked — '
+            'не сверены: строки «(часть)» с прайсом не сравниваются, а '
+            '$partWhy. Это НЕ значит, что отклонений нет.',
     ],
     failedSections: <String>[
       for (final s in sections)
@@ -527,6 +614,19 @@ ReportData _buildPriceDeviation(ReportContext ctx, Map<String, String?> f) {
         'Оплаченный приём сверяется по строкам своего чека '
             '(${visits.paid} за период), приём без чека — по своим строкам: '
             'одна услуга не считается дважды.',
+      // Только там, где строки приёмов показаны: в отборе «Чек» их нет, и
+      // «сверен» было бы неправдой (перепроверка фазы 4б).
+      if (showVisits && visits.partPaid > 0)
+        'Приём, оплаченный частью (остаток — счётом в «Долгах»): '
+            '${visits.partPaid} за период — сверен по своим строкам, а чек '
+            'части — нет: строки «(часть)» — доли строк приёма, а не цены '
+            'прайса.',
+      if (!showVisits && partChecks.isNotEmpty)
+        'Чеков части приёма (остаток — счётом в «Долгах»): '
+            '${partChecks.length} — в этом отборе не сверялись: строки '
+            '«(часть)» — доли строк приёма, а не цены прайса. Такой приём '
+            'сверяется по своим строкам — отбор «Строки»: «Все» или «Приём '
+            'без чека».',
     ],
     emptyText: lines.isEmpty || all
         ? 'За период строк нет'

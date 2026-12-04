@@ -3382,7 +3382,7 @@ List<_PairPortion> _pairPortions(LedgerOperation op) {
         : it.serviceId!;
     final cell = out.putIfAbsent('$p|$sv', () => _PairPortion(p, sv));
     cell.amount += it.subtotal;
-    cell.qty += it.qty;
+    cell.qty += it.units; // часть строки K2 — не вторая услуга
     allocated += it.subtotal;
   }
   final rest = op.amount - allocated;
@@ -3530,7 +3530,7 @@ ReportData _buildSlice(
       for (final it in o.items) {
         if (!mine(it, key) || !crossOk(it)) continue;
         amount += it.subtotal;
-        qty += it.qty;
+        qty += it.units; // часть строки K2 — не вторая услуга
         any = true;
       }
       if (any) out.add(o.slice(amount: amount, qty: qty));

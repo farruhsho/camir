@@ -7,6 +7,7 @@ import '../../features/followup/data/followup_repository.dart';
 import '../../features/icd/data/icd_repository.dart';
 import '../../features/notices/data/notices_repository.dart';
 import '../../features/orders/data/orders_repository.dart';
+import '../../features/orders/presentation/reception_lab_orders.dart';
 import '../../features/payments/data/invoices_repository.dart';
 import '../../features/service_costing/data/service_materials_repository.dart';
 import '../../features/therapy/data/courses_repository.dart';
@@ -26,6 +27,7 @@ import '../../features/lab_refs/domain/lab_workflow_gate.dart';
 import '../../features/patients/application/search_index_healer.dart';
 import '../../features/patients/presentation/patients_screen.dart';
 import '../../features/payments/application/cash_providers.dart';
+import '../../features/payments/data/awaiting_visits_repository.dart';
 import '../../features/payments/data/cash_adjustments_repository.dart';
 import '../../features/payments/data/cash_repository.dart';
 import '../../features/payments/data/refunds_repository.dart';
@@ -51,6 +53,9 @@ import 'module_access.dart';
 ///
 /// autoDispose-провайдеры сюда не входят: они перечитаются сами при заходе на
 /// экран. Инвалидировать их всё равно безопасно (no-op, если не активны).
+/// Исключение — ДНЕВНЫЕ autoDispose (запрос по «сегодня»): открытый экран
+/// держит их через полночь, а сторож полуночи сбрасывает только этот
+/// список (см. конец списка и test/clinic_scope_guard_test.dart).
 final List<ProviderOrFamily> kClinicScopedProviders = <ProviderOrFamily>[
   todayVisitsProvider,
   todayPaymentsProvider,
@@ -162,6 +167,19 @@ final List<ProviderOrFamily> kClinicScopedProviders = <ProviderOrFamily>[
   todayRefundDocsProvider,
   todayAdjustmentsProvider,
   todayInvoicesProvider,
+  // Дневные autoDispose-провайдеры открытого экрана (ревью фазы 4б).
+  // Регистратура живёт, пока её не закроют, и её подписки — тоже: платежи
+  // дня для плиток очереди и назначения дня на плитках строятся по
+  // «сегодня» на момент подписки. Без сброса в полночь (DayRolloverGuard
+  // пересоздаёт подписки только по этому списку) экран, оставленный на
+  // ночь, весь день читал вчерашние платежи — и каждая оплаченная сегодня
+  // плитка говорила «не проверено». Сторож — test/clinic_scope_guard_test.
+  todayPaymentsLiveProvider,
+  todayLabOrdersByVisitProvider,
+  // «К оплате» (K4): период «Сегодня / 3 дня / …» считается от дня
+  // подписки — вкладка, открытая на ночь, весь день показывала бы вчерашний
+  // список и не видела сегодняшних записей. Семейство — сбрасываются все.
+  awaitingVisitsProvider,
 ];
 
 /// Сбрасывает все привязанные к клинике провайдеры.

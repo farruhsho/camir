@@ -256,6 +256,7 @@ class ReceivablesSummary {
     this.paidAwaitingCount = 0,
     this.visitsUnchecked = false,
     this.undatedRefunds = 0,
+    this.partLines = 0,
   });
 
   /// Счета с остатком, самые старые сверху.
@@ -264,8 +265,16 @@ class ReceivablesSummary {
   /// Σ остатков по счетам — АРИФМЕТИКА, а не статус счёта.
   final num invoicesDue;
 
-  /// Сколько услуг (строк × количество) в этих счетах.
+  /// Сколько услуг (строк × количество) в этих счетах. Часть разделённой
+  /// строки (K2) — 0: услуга сосчитана частью в платеже
+  /// (`PaymentItem.units`), и долг по ней виден суммой [invoicesDue].
   final int invoiceLines;
+
+  /// Сколько строк этих счетов — части разделённых строк (K2): остаток
+  /// за услугу, которую «Оплачено услуг» уже сосчитало целиком. Без этого
+  /// карточка «Не оплачено услуг» показывала бы «0» рядом с суммой долга
+  /// и не говорила бы, откуда долг (перепроверка фазы 4б).
+  final int partLines;
 
   /// Σ цен приёмов «ждёт оплаты» с известной ценой.
   final num visitsDue;
@@ -384,9 +393,17 @@ ReceivablesSummary receivablesOf(
     undatedRefunds: undated,
     debts: debts,
     invoicesDue: debts.fold<num>(0, (sum, b) => sum + b.due),
+    // units, а не qty (перепроверка фазы 4б): часть разделённой строки в
+    // счёте на остаток (K2) несёт 0 — услугу целиком уже сосчитала часть в
+    // платеже («Оплачено услуг»). По qty одна услуга была сразу и
+    // оплаченной, и неоплаченной. У целых строк units == qty.
     invoiceLines: debts.fold<int>(
       0,
-      (sum, b) => sum + b.invoice.items.fold<int>(0, (n, i) => n + i.qty),
+      (sum, b) => sum + b.invoice.items.fold<int>(0, (n, i) => n + i.units),
+    ),
+    partLines: debts.fold<int>(
+      0,
+      (sum, b) => sum + b.invoice.items.where((i) => i.isPart).length,
     ),
     visitsDue: visitsDue,
     visitsCount: visits,
@@ -1273,7 +1290,12 @@ class FinanceLedger {
       directCount++;
       if (!p.isFullyRefunded) {
         for (final it in p.items) {
-          paidQty += it.qty;
+          // units, а не qty (перепроверка фазы 4б): часть строки «2 × 900»,
+          // разделённой частичной оплатой (K2), — одна строка с qty 1, и
+          // «Оплачено услуг» считало две оказанные услуги одной. Как у
+          // отчёта 10: часть в платеже несёт все единицы строки, часть в
+          // счёте — 0 (PaymentItem.partUnits). У целых строк units == qty.
+          paidQty += it.units;
           paidAmount += it.subtotal;
         }
       }
@@ -1673,7 +1695,9 @@ class FinanceLedger {
       sums[key] = (
         label: cur?.label ?? label,
         amount: (cur?.amount ?? 0) + it.subtotal,
-        qty: (cur?.qty ?? 0) + it.qty,
+        // «Оказано» — units: часть разделённой строки посещения (K2) не
+        // считает услугу второй раз (см. PaymentItem.partUnits).
+        qty: (cur?.qty ?? 0) + it.units,
       );
       allocated += it.subtotal;
     }

@@ -233,9 +233,15 @@ void main() {
         'lib/features/reception/presentation/reception_screen.dart',
       );
       expect(src.contains('.markPaid('), isFalse);
-      expect(RegExp(r'payments\.create\(').hasMatch(src), isTrue);
-      expect(src.contains('visitId: v.id'), isTrue);
-      expect(src.contains('overrideReason: choice.overrideReason'), isTrue);
+      // С фазы 4б (K3) платёж проводит общий контроллер оплаты посещения.
+      expect(src.contains('_payController.charge('), isTrue);
+      final ctl = read(
+        'lib/features/payments/application/visit_payment_controller.dart',
+      );
+      expect(ctl.contains('.markPaid('), isFalse);
+      expect(RegExp(r'payments\.create\(').hasMatch(ctl), isTrue);
+      expect(ctl.contains('visitId: v.id'), isTrue);
+      expect(ctl.contains('overrideReason: choice.overrideReason'), isTrue);
     });
 
     test('markPaid в lib больше не вызывает никто', () {

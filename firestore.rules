@@ -729,8 +729,10 @@ service cloud.firestore {
                            'patient_name', 'referral', 'referral_name',
                            'items'])
         && (was == 'awaiting_payment' && now == 'paid'
-            ? visitPaymentOk(vid, request.resource.data.get('payment_id', ''))
-            : (!keys.hasAny(['payment_id'])
+            ? visitPaymentOk(vid, request.resource.data)
+            // invoice_id (частичная оплата) ставится только переходом в
+            // «оплачен» и дальше неизменен — как payment_id.
+            : (!keys.hasAny(['payment_id', 'invoice_id'])
                && ((was == 'awaiting_payment'
                      && now in ['cancelled', 'no_show'])
                    || (was == 'paid' && now == 'done')
@@ -742,11 +744,107 @@ service cloud.firestore {
                    || (was == 'awaiting_payment' && now == 'done'
                        && !clinicHasModule(myClinic(), 'payments')))));
     }
-    function visitPaymentOk(vid, pid) {
-      return pid is string && pid != ''
-        && paysVisit(
-             getAfter(/databases/$(database)/documents/payments/$(pid)).data,
-             vid, resource.data.clinic_id);
+    // v — приём после пакета. Платёж v.payment_id — этого приёма,
+    // проведён, своей клиники; ссылка на счёт (частичная оплата) — только
+    // с проверкой пары (visitPartialOk).
+    //
+    // Проверок «payment_id — непустая строка» здесь больше нет (фаза 4б):
+    // чтение по пустому или не строковому id — ошибка вычисления, то есть
+    // тот же отказ, а два сравнения на каждой оплате оплачивали проверку
+    // частичной оплаты. Замер: приём при оплате 117 → 120 без них, с
+    // частичной оплатой — 118 (docs/ibn_sina/budget.md, «Фаза 4б»); тест
+    // «payment_id пустой, числом или чужой» в rules.test.js держит отказ.
+    function visitPaymentOk(vid, v) {
+      return paysVisit(
+               getAfter(/databases/$(database)/documents/payments/$(v.payment_id)).data,
+               vid, resource.data.clinic_id)
+        && (v.get('invoice_id', null) == null || visitPartialOk(vid, v));
+    }
+    // ЧАСТИЧНАЯ ОПЛАТА ПОСЕЩЕНИЯ (фаза 4б «Ибн Сина», K2; PLAN 2.4).
+    // Пациент платит часть, остаток — счёт (invoices, модуль «Долги»)
+    // ТЕМ ЖЕ пакетом; приём «оплачен» с payment_id и invoice_id. Раньше
+    // меньшая сумма проходила только скидкой (paysBack), то есть остаток
+    // либо прощали правом payments.discount, либо пациента не принимали.
+    //
+    // Пара «платёж — счёт» проверяется ЗДЕСЬ, на правке приёма, а не на
+    // платеже (самый узкий путь «Цадмир», запас 36): платёж
+    // принимает недоплату, только если приём после пакета ссылается на
+    // счёт, а сослаться на счёт приём может только этой проверкой (ключ
+    // закреплён во всех прочих переходах, visitStatusOk).
+    //
+    // ЗАПАС ЭТОГО ПУТИ — НЕ запас полной оплаты. Приём при полной оплате
+    // имеет ~118, но при частичной (visitPartialOk вызывается) — 31 у
+    // клиники старой схемы и 37 у v2 («Ибн Сина»), после проверки карты
+    // перепроверки фазы 4б (до неё 33 / 39). Платёж части — 34 / 34, счёт
+    // — 61 / 66: у клиники старой схемы самый узкий документ пакета —
+    // приём, у v2 — платёж. Раньше здесь стояло «запас ~117», и следующая
+    // правка могла добавить 35–40 условий, уронив КАЖДУЮ частичную оплату
+    // при зелёной полной; потом — «не больше, чем у платежа части (34)», что
+    // для v2 (39) было неверно: цифры сравнивают по варианту клиники. Любое
+    // новое условие здесь или в partialCovers — только с замером «Частичная
+    // оплата посещения | приём» и «Частичная оплата, клиника v2 | приём»
+    // (measure_budget.mjs). Условия:
+    //  * счёт НОВЫЙ — создан этим пакетом (до пакета его нет): значит, его
+    //    создание прошло правило счёта (открыт, не оплачен, касса, своя
+    //    клиника — та же, что у приёма: обе записи — в клинике вошедшего);
+    //    старым или чужим счётом остаток не «закрыть»;
+    //  * счёт — на этот приём и этого пациента, и карта пациента приёма —
+    //    документ patients этой клиники (partialCovers);
+    //  * платёж (до скидки) + счёт ≥ цены приёма;
+    //  * модули — у САМОЙ клиники: строки (lab_reception — частичная оплата
+    //    есть только в окне посещения из нескольких услуг) и «Долги»
+    //    (владельца платформы moduleOn('debts') у счёта не держит). У
+    //    «Цадмир (основная)» нет ни того, ни другого.
+    // Полная оплата (invoice_id нет или null) сюда не заходит.
+    function visitPartialOk(vid, v) {
+      let iid = v.invoice_id;
+      return iid is string && iid != ''
+        && !exists(/databases/$(database)/documents/invoices/$(iid))
+        && clinicHasModule(myClinic(), 'lab_reception')
+        && clinicHasModule(myClinic(), 'debts')
+        && partialCovers(
+             getAfter(/databases/$(database)/documents/invoices/$(iid)).data,
+             getAfter(/databases/$(database)/documents/payments/$(v.payment_id)).data,
+             v, vid);
+    }
+    // Пациент счёта — карта приёма, и карта приёма — НАСТОЯЩАЯ карта этой
+    // клиники (документ patients). Ревью фазы 4б: прежнее
+    // `inv.get('patient_id', '') == v.get('patient_id', null)` у приёма без
+    // карты (посещение «с улицы») сравнивало null с null — кассир без права
+    // скидки одним пакетом брал 100 из 2350, а 2250 уходили счётом «на
+    // никого»: поиск долгов по карте его не находит, то есть остаток списан
+    // без payments.discount. Клиент частичную оплату без карты и не
+    // предлагает (visitPartialPaymentAvailable).
+    //
+    // Перепроверка фазы 4б: заменившая сверку `v.patient_id.matches('.+')`
+    // проверяла СТРОКУ, а не карту. visitCreateOk карту приёма не смотрит
+    // (запись «с улицы» законна), и регистратор прямым запросом записывал
+    // приём с patient_id 'nobody-card' или ' ' — тот же кассир брал 100 из
+    // 2350, а 2250 уходили счётом на карту, которой нет (воспроизведено на
+    // эмуляторе). Теперь карту ЧИТАЮТ: get() отсутствующего документа —
+    // null, и `.data` по нему — ошибка вычисления, то есть отказ; ключа
+    // нет, null или '' — тоже отказ (держат тесты «приём без карты» и
+    // «выдуманная карта»: без этой строки null и '' снова проходят).
+    // Клиника карты сверяется с клиникой ПРИЁМА (resource.data, как в
+    // paysVisit), а не с myClinic(): тот же allow требует sameClinic(),
+    // значит, это одна клиника, а сверка с приёмом дешевле на 2 единицы
+    // запаса. Карта без clinic_id (наследие до мультиарендности) — тоже
+    // ошибка, отказ.
+    //
+    // Чтение карты — ещё одно обращение к документу. По разбору правил у
+    // приёма частичной оплаты их теперь шесть (платёж и счёт после пакета,
+    // счёт до пакета, профиль, клиника, карта) при пределе 10 на документ
+    // запроса и 20 на пакет; у полной оплаты сюда не заходят.
+    //
+    // Замер приёма частичной оплаты (клиника старой схемы / v2), единицы
+    // measure_budget.mjs: `matches('.+')` — 33 / 39; карта через get() и
+    // myClinic() — 29 / 34; через get() и resource.data.clinic_id — 31 / 37.
+    function partialCovers(inv, p, v, vid) {
+      return inv.get('visit_id', '') == vid
+        && get(/databases/$(database)/documents/patients/$(v.patient_id)).data.clinic_id
+             == resource.data.clinic_id
+        && inv.get('patient_id', '') == v.patient_id
+        && p.get('gross_total', p.total) + inv.total - v.service_price > -0.005;
     }
     function paysVisit(p, vid, c) {
       return p.get('visit_id', '') == vid
@@ -783,10 +881,17 @@ service cloud.firestore {
     // «отклонение от прайса» — так же, как у строк платежа (validDiscount).
     // Здесь — то, что проверяемо: список от 1 до 40 строк, итог — честное
     // число, сводка есть и не длиннее 200.
+    //
+    // invoice_id (счёт остатка частичной оплаты, фаза 4б) — тоже след оплаты
+    // и при записи запрещён. Без этого приём рождался со ссылкой на
+    // несуществующий счёт («invoice_id: junk»), и полная оплата такого
+    // приёма отказывала навсегда: переход в «оплачен» видел ссылку на счёт и
+    // требовал пару «платёж + счёт» (visitPartialOk). Замер интеграции фазы
+    // 4б: элемент списка запаса записи не стоит (99/58/82/97 — как было).
     function visitCreateOk(d) {
       let price = d.get('service_price', null);
       return d.get('status', '') == 'awaiting_payment'
-        && !d.keys().hasAny(['payment_id', 'paid_at', 'done_at'])
+        && !d.keys().hasAny(['payment_id', 'invoice_id', 'paid_at', 'done_at'])
         && (d.get('items', null) == null
             ? (price == null
                 ? !d.keys().hasAny(['service_id', 'service_name'])
@@ -1023,10 +1128,70 @@ service cloud.firestore {
                               'service_id'])
         && labOrderStepOk(id, resource.data.status,
                           request.resource.data.status);
+      // ВОЗВРАТ СТРОКИ ОТМЕНЯЕТ ЕЁ НАЗНАЧЕНИЯ (фаза 4б «Ибн Сина», K1).
+      // Отменить назначение мог только держатель orders.write, а у кассира
+      // и директора, которые возвращают деньги, его нет. Деньги за анализ
+      // возвращены, а назначение оставалось «назначено», и лаборатория
+      // брала материал по анализу, которого никто не оплатил: orderPaidUp
+      // смотрит статус ПЛАТЕЖА, а возврат одной строки его не меняет.
+      //
+      // Ветка узкая: только «назначено» → «отменено», только ключами
+      // отмены, только по возврату, в строках которого есть услуга ЭТОГО
+      // назначения (cancel_refund_line — номер строки в items возврата), по
+      // платежу ЭТОГО приёма, и причина — «Возврат оплаты: <причина
+      // возврата>» (orderRefundCancelOk). Взятый материал так не отменяется:
+      // это решение лаборатории, клиент говорит его словами. Возврат —
+      // этого пакета или прежний: если отмена не прошла вместе с ним,
+      // её повторяют следующей записью, а отменить назначение возвращённой
+      // строки законно в любой момент.
+      //
+      // Первыми — дешёвые различители перехода: у прочих правок назначения
+      // ветка отказывает на них. Модуль — «Лабораторный процесс»: назначение
+      // с приёмом и услугой строки рождается только в нём (labOrderBornOk),
+      // а строки возврата — только у клиники со строками (refundItemsOk).
+      allow update: if resource.data.get('status', '') == 'ordered'
+        && request.resource.data.get('status', '') == 'cancelled'
+        && touched().hasOnly(['status', 'cancel_reason', 'cancel_refund_id',
+                              'cancel_refund_line', 'updated_by',
+                              'updated_at'])
+        && hasPerm('payments.refund') && moduleOn('orders')
+        && clinicHasModule(myClinic(), 'lab_workflow')
+        && sameClinic() && createSameClinic()
+        && orderRefundCancelOk(request.resource.data);
       // УДАЛЕНИЕ ЗАКРЫТО ВСЕМ. Раньше супер-админ удалял любое назначение,
       // в том числе оплаченное, — оно исчезало бесследно. Ошибочное
       // назначение отменяют переходом в cancelled (маршрут выше).
       allow delete: if false;
+    }
+    // Отмена назначения возвратом его строки (K1): ссылка на документ
+    // возврата и номер строки в его items, подпись — вошедший, время —
+    // серверное. У назначения есть приём и услуга: по ним сверяется
+    // возврат. Документ возврата читается ПОСЛЕ пакета — он создаётся
+    // этим же пакетом или уже есть.
+    function orderRefundCancelOk(d) {
+      let rid = d.get('cancel_refund_id', '');
+      let i = d.get('cancel_refund_line', -1);
+      let vid = resource.data.get('visit_id', '');
+      return rid is string && rid != '' && i is int && i >= 0
+        && vid is string && vid != ''
+        && resource.data.get('service_id', null) is string
+        && d.get('updated_by', '') == request.auth.uid
+        && d.get('updated_at', null) == request.time
+        && refundCancelsLine(
+             getAfter(/databases/$(database)/documents/payment_refunds/$(rid)).data,
+             i, d, vid);
+    }
+    // Возврат r — этой клиники, его строка i — услуга этого назначения,
+    // причина отмены — его причина, а платёж возврата — платёж этого
+    // приёма. Без последнего возврат «Глюкозы» одного пациента отменял бы
+    // «Глюкозу» любого другого посещения клиники.
+    function refundCancelsLine(r, i, d, vid) {
+      return r.get('clinic_id', '') == resource.data.clinic_id
+        && r.get('items', null) is list && i < r.items.size()
+        && r.items[i].get('service_id', '') == resource.data.service_id
+        && d.get('cancel_reason', '') == 'Возврат оплаты: ' + r.reason
+        && get(/databases/$(database)/documents/payments/$(r.payment_id)).data
+             .get('visit_id', '') == vid;
     }
     // Ключи номера исследования и взятия материала (фаза 3).
     function labOrderKeys() {
@@ -2153,7 +2318,16 @@ service cloud.firestore {
         && v.get('status', '') == 'paid'
         && v.get('payment_id', '') == pid
         && (!(v.get('service_price', null) is number)
-            || d.get('gross_total', d.total) - v.service_price > -0.005);
+            || d.get('gross_total', d.total) - v.service_price > -0.005
+            // ЧАСТИЧНАЯ ОПЛАТА (фаза 4б «Ибн Сина», K2): приём после пакета
+            // ссылается на счёт на остаток. Что счёт создан ЭТИМ пакетом, на
+            // этот приём и этого пациента и что платёж + счёт покрывают цену,
+            // проверяет правка приёма (visitPartialOk) — она обязательна в
+            // пакете: приём после пакета оплачен этим платежом, а стать
+            // «оплаченным» он может только своей правкой. Здесь — одно
+            // сравнение, и только у платежа меньше цены: запас самого узкого
+            // пути (этот документ) не тратится на проверку пары.
+            || v.get('invoice_id', null) != null);
     }
 
     function shiftDoc(id) {
@@ -2357,27 +2531,14 @@ service cloud.firestore {
             'clinic_id', 'payment_id', 'invoice_id', 'amount', 'cash_amount',
             'card_amount', 'transfer_amount', 'reason', 'register_id',
             'shift_id', 'override_reason', 'refund_day', 'fiscal_number',
-            'created_by', 'created_at'])
-        && request.resource.data.created_by == request.auth.uid
-        && request.resource.data.created_at == request.time
-        // День возврата — текущий: иначе возврат «уводили» бы в
-        // произвольный день и вынимали деньги из чужого отчёта.
-        && isCurrentDay(request.resource.data.get('refund_day', ''))
-        // Причина ОБЯЗАТЕЛЬНА (раньше поле было подписано «необязательно»):
-        // возврат — это деньги, ушедшие из кассы.
-        && request.resource.data.reason is string
-        && request.resource.data.reason.trim().size() >= 3
-        && money(request.resource.data.amount)
-        && request.resource.data.amount > 0
-        && refundPartsOk(request.resource.data)
-        && request.resource.data.payment_id is string
-        && request.resource.data.payment_id != ''
+            'created_by', 'created_at', 'items'])
+        // Поля и деньги — функциями, документ передаётся аргументом ОДИН
+        // раз (фаза 4б, см. комментарий у refundFieldsOk). Права и модуль —
+        // здесь, отдельными условиями, на прежнем месте.
+        && refundFieldsOk(request.resource.data)
         && hasPerm('payments.refund') && moduleOn('payments')
         && createSameClinic()
-        && cashOpenOk(request.resource.data)
-        && refundFitsPayment(request.resource.data, id,
-             get(/databases/$(database)/documents/payments/$(request.resource.data.payment_id)).data,
-             getAfter(/databases/$(database)/documents/payments/$(request.resource.data.payment_id)).data);
+        && refundMoneyOk(request.resource.data, id);
       // Единственная правка — разовая привязка номера чека ККМ возврата (как
       // у платежа: требовать чек в момент возврата значит останавливать
       // кассу вместе с аппаратом). Сумма, причина и смена неизменны. Только
@@ -2393,6 +2554,56 @@ service cloud.firestore {
         && sameClinic();
       // Денежный документ не удаляется никем.
       allow delete: if false;
+    }
+    // Строки возврата (K1): список {line_index — номер строки в items
+    // платежа, service_id, name, qty, amount}, от 1 до 40 (как строки
+    // посещения, visitItemsOk). Каждую строку правила не обходят (циклов
+    // нет): что amount возврата — сумма строк и что строка есть в платеже,
+    // проверяет клиент. Строки — форма посещения из нескольких услуг, и
+    // модуль спрашивается у САМОЙ клиники (clinicHasModule, как у записи
+    // посещения со строками): у «Цадмир (основная)» его нет, и возврат со
+    // строками там не записать даже прямым запросом.
+    function refundItemsOk(l) {
+      return l is list && l.size() >= 1 && l.size() <= 40
+        && clinicHasModule(myClinic(), 'lab_reception');
+    }
+    // Условия создания возврата (allow create payment_refunds): поля до
+    // прав и касса с платежом после них. Документ — аргументом d, а не
+    // request.resource.data в каждом условии: каждое обращение
+    // request.resource.data.<поле> стоит выражений заново, и строки
+    // возврата (K1) сняли бы с самого тяжёлого возврата — по счёту — 3
+    // единицы запаса (58 → 55). С аргументом запас не ниже прежнего (замер
+    // — docs/ibn_sina/budget.md, «Фаза 4б»). Условия и их порядок —
+    // прежние; строки — последним условием.
+    function refundFieldsOk(d) {
+      return d.created_by == request.auth.uid
+        && d.created_at == request.time
+        // День возврата — текущий: иначе возврат «уводили» бы в
+        // произвольный день и вынимали деньги из чужого отчёта.
+        && isCurrentDay(d.get('refund_day', ''))
+        // Причина ОБЯЗАТЕЛЬНА (раньше поле было подписано «необязательно»):
+        // возврат — это деньги, ушедшие из кассы.
+        && d.reason is string
+        && d.reason.trim().size() >= 3
+        && money(d.amount)
+        && d.amount > 0
+        && refundPartsOk(d)
+        && d.payment_id is string
+        && d.payment_id != '';
+    }
+    function refundMoneyOk(d, rid) {
+      return cashOpenOk(d)
+        && refundFitsPayment(d, rid,
+             get(/databases/$(database)/documents/payments/$(d.payment_id)).data,
+             getAfter(/databases/$(database)/documents/payments/$(d.payment_id)).data)
+        // СТРОКИ ВОЗВРАТА (фаза 4б «Ибн Сина», K1) — необязательный items:
+        // какие строки платежа возвращены. По ним отменяются назначения
+        // возвращённой строки (orders, ветка возврата). Граница денег —
+        // прежняя: сумма не больше возвращаемого, по способам (refundUpdate);
+        // строки её не расширяют. Проверка ПОСЛЕДНЯЯ: возврат без строк
+        // («Цадмир» возвращает платёж целиком) платит за неё одно сравнение
+        // с null.
+        && (d.get('items', null) == null || refundItemsOk(d.items));
     }
     function refundPartsOk(r) {
       return r.get('cash_amount', 0) >= 0

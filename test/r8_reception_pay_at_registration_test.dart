@@ -279,7 +279,14 @@ void main() {
       'lib/features/reception/presentation/reception_screen.dart',
     ).readAsStringSync();
     // Ровно одно проведение платежа в экране — общее для плитки и записи.
-    expect(RegExp(r'payments\.create\(').allMatches(src), hasLength(1));
+    // С фазы 4б (K3) оно — вызов общего контроллера оплаты, а сам
+    // `payments.create(` живёт только в нём, тоже ровно один раз.
+    expect(RegExp(r'payments\.create\(').allMatches(src), isEmpty);
+    expect(RegExp(r'_payController\.charge\(').allMatches(src), hasLength(1));
+    final ctl = File(
+      'lib/features/payments/application/visit_payment_controller.dart',
+    ).readAsStringSync();
+    expect(RegExp(r'payments\.create\(').allMatches(ctl), hasLength(1));
     final reg = src.indexOf('Future<void> _payAtRegistration(');
     expect(reg, isNonNegative);
     final next = src.indexOf('Future<void> _charge(', reg);

@@ -44,8 +44,9 @@ class PerformerEarnings {
   /// выдать за факт.
   final int partialRefundChecks;
 
-  /// Сколько услуг оказано (с учётом количества в строке) — по ПРЯМЫМ
-  /// продажам. Оплаты долгов сюда не входят: долг платят частями, и каждая
+  /// Сколько услуг оказано (с учётом количества в строке, у части
+  /// разделённой строки K2 — `PaymentItem.units`) — по ПРЯМЫМ продажам.
+  /// Оплаты долгов сюда не входят: долг платят частями, и каждая
   /// часть разложена по строкам счёта (`invoicePaymentItems`) — считать их
   /// услугами значило бы насчитать фиброскан, оплаченный в три приёма,
   /// трижды. Сколько оплат долгов вошло в выработку — [debtPayments].
@@ -140,7 +141,10 @@ List<PerformerEarnings> earningsByPerformer({
       acc[id] = (
         name: item.performerName ?? cur?.name ?? id,
         revenue: _tyiyn((cur?.revenue ?? 0) + kept[k]),
-        count: (cur?.count ?? 0) + (isDebt ? 0 : item.qty),
+        // units, а не qty (перепроверка фазы 4б): часть строки «2 × 900»,
+        // разделённой частичной оплатой (K2), — строка с qty 1, и врачу
+        // засчитывалась одна услуга из двух. У целых строк units == qty.
+        count: (cur?.count ?? 0) + (isDebt ? 0 : item.units),
       );
       if (isPartial) (partial[id] ??= <String>{}).add(p.id);
       if (isDebt) (debts[id] ??= <String>{}).add(p.id);

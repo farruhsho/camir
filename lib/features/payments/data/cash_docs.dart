@@ -15,6 +15,7 @@
 library;
 
 import '../../../core/auth/clinic_types.dart' show clinicToday;
+import '../../../core/utils/formatters.dart' show formatMoney;
 import '../../finance/domain/cash_adjustment.dart';
 import '../../finance/domain/cash_register.dart';
 import '../../finance/domain/payment_refund.dart';
@@ -23,6 +24,7 @@ import '../domain/cash_expense.dart' show validateVoidReason;
 import '../domain/cash_shift.dart';
 import '../domain/invoice.dart';
 import '../domain/payment.dart';
+import '../domain/refund_lines.dart';
 
 /// Ошибка проведения денежной операции с уже готовым для показа русским
 /// текстом (`toString()` возвращает сообщение как есть, поэтому
@@ -250,17 +252,60 @@ Map<String, dynamic> buildPaymentDoc({
 /// ждёт оплаты», и кассир брал деньги второй раз. Правила теперь пропускают
 /// `awaiting_payment → paid` только с `payment_id` платежа этого приёма, а
 /// платёж с `visit_id` — только если приём в итоге пакета оплачен им же.
+///
+/// [invoiceId] — частичная оплата посещения (K2, фаза 4б «Ибн Сина»):
+/// остаток ушёл счётом ТЕМ ЖЕ пакетом, и посещение ссылается на него.
+/// Правила принимают ссылку только переходом «ждёт оплаты → оплачен» и
+/// только на счёт, созданный этим пакетом (`visitPartialOk`); без неё
+/// посещение — ровно прежнее.
 Map<String, dynamic> buildVisitPaidUpdate({
   required String paymentId,
   required String? by,
   required Object serverTime,
+  String? invoiceId,
 }) => <String, dynamic>{
   'status': 'paid',
   'payment_id': paymentId,
+  'invoice_id': ?invoiceId,
   'paid_at': serverTime,
   'updated_by': by,
   'updated_at': serverTime,
 };
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Частичная оплата посещения: остаток — счётом тем же пакетом (K2)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Остаток посещения в долг (K2, фаза 4б «Ибн Сина»): строки счёта на
+/// остаток, который уходит ТЕМ ЖЕ пакетом, что платёж части и отметка
+/// посещения «оплачен» (см. `PaymentsRepository.create`, `visitDebt`).
+///
+/// Раньше меньшая сумма за посещение проходила только скидкой: остаток либо
+/// прощали правом `payments.discount`, либо пациента не принимали, а долг
+/// заводили руками в «Долгах» — отдельной записью, которая могла не
+/// случиться, и посещение «оплачено» без следа, что половина в долг.
+class VisitDebt {
+  const VisitDebt(this.items);
+
+  /// Строки счёта (без скидки — она вся в платеже, см.
+  /// `planVisitPartialPayment`).
+  final List<PaymentItem> items;
+
+  /// Итог счёта — сколько в долг.
+  num get total => items.fold<num>(0, (s, i) => s + i.subtotal);
+}
+
+/// Id счёта на остаток — из id попытки оплаты, а не новый на каждый
+/// повтор: попытка, ушедшая в очередь без связи, и её повтор пишут ОДИН
+/// счёт (как `__payout` у выплаты процента). Правило `visitPartialOk`
+/// требует, чтобы счёта до пакета не было, — повтор уже проведённой
+/// попытки находит платёж раньше (`_existing`) и пакета не пишет.
+String visitDebtInvoiceId(String paymentId) => '${paymentId}__debt';
+
+/// Пометка платежа части посещения: сколько ушло в долг и где его гасить.
+String visitDebtNote(num debt) =>
+    '$kVisitDebtNotePrefix${formatMoney(debt.toString())} — счёт на '
+    'пациента, оплата в «Долгах»';
 
 /// Можно ли оплатить приём платежом [paymentId]: `null` — можно, иначе
 /// текст отказа.
@@ -560,11 +605,40 @@ RefundWrite buildRefundWrite({
   String? fiscalNumber,
   bool strictMethods = true,
   Invoice? invoice,
+  List<RefundLine>? lines,
+  PreviousRefundLines? previousLines,
 }) {
   if (payment.status != kPayPaid) {
     throw const PaymentException(
       'Платёж уже возвращён полностью — повторный возврат невозможен.',
     );
+  }
+  // Возврат по строкам (K1, фаза 4б): сумма возврата — это сумма строк.
+  // Правила строки не пересчитывают (циклов нет), поэтому сверка — здесь,
+  // до любой записи: иначе документ говорил бы «вернули Глюкозу», а денег
+  // выдали бы на другую сумму.
+  //
+  // [previousLines] — строки ВСЕХ прежних возвратов платежа, свежие с
+  // сервера (как [payment] и [previous]): без них окно, открытое до чужого
+  // возврата той же строки, вернуло бы её второй раз (ревью фазы 4б,
+  // [refundLinesFreshProblem]). Не прочитаны — возврата по строкам нет.
+  final picked = (lines == null || lines.isEmpty) ? null : lines;
+  if (picked != null) {
+    if (!sameMoney(refundLinesTotal(picked), amounts.total)) {
+      throw PaymentException(refundLinesMismatchText(refundLinesTotal(picked)));
+    }
+    if (previousLines == null) {
+      throw const PaymentException(
+        'Прежние возвраты этого платежа по строкам не прочитаны — какие '
+        'строки свободны, неизвестно. Обновите данные и повторите.',
+      );
+    }
+    final problem = refundLinesFreshProblem(
+      payment: payment,
+      previous: previousLines,
+      picked: picked,
+    );
+    if (problem != null) throw PaymentException(problem);
   }
   final invoiceId = blankToNull(payment.invoiceId);
   if (invoiceId != null && (invoice == null || invoice.id != invoiceId)) {
@@ -599,6 +673,9 @@ RefundWrite buildRefundWrite({
     ...lock.toFields(),
     'refund_day': day,
     'fiscal_number': ?blankToNull(fiscalNumber),
+    // Какие строки возвращены (K1) — только у возврата по строкам; возврат
+    // суммой пишется без ключа, как раньше.
+    if (picked != null) 'items': [for (final l in picked) l.toMap()],
     'created_by': by,
     'created_at': serverTime,
   };
@@ -633,6 +710,30 @@ RefundWrite buildRefundWrite({
     invoiceReopens: inv?.reopens ?? false,
   );
 }
+
+/// Правка назначения лаборатории, отменённого возвратом его строки (K1,
+/// фаза 4б): «назначено» → «отменено» со ссылкой на документ возврата
+/// [refundId] и номер строки [line] в его `items`.
+///
+/// Ключи — ровно ветка правил `orders` «возврат строки отменяет её
+/// назначения» (`touched().hasOnly([...cancel_refund_id...])`): её дают
+/// держателю `payments.refund`, у которого `orders.write` нет (кассир).
+/// `clinic_id` не пишется: ключа в той ветке нет. Сверяет
+/// `test/cash_data_rules_keys_test.dart`.
+Map<String, dynamic> buildRefundOrderCancel({
+  required String refundId,
+  required int line,
+  required String reason,
+  required String? by,
+  required Object serverTime,
+}) => <String, dynamic>{
+  'status': 'cancelled',
+  'cancel_reason': reason,
+  'cancel_refund_id': refundId,
+  'cancel_refund_line': line,
+  'updated_by': by,
+  'updated_at': serverTime,
+};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Внесения, корректировки, расходы, изъятия, сторно

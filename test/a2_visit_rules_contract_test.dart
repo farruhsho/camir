@@ -30,8 +30,13 @@ void main() {
       fn('visitCreateOk'),
       contains("d.get('status', '') == '$kVisitAwaitingPayment'"),
     );
-    // Следы оплаты на создании запрещены — клиент их не пишет.
-    expect(fn('visitCreateOk'), contains("'payment_id', 'paid_at', 'done_at'"));
+    // Следы оплаты на создании запрещены — клиент их не пишет. С фазы 4б
+    // след оплаты — и ссылка на счёт остатка частичной оплаты (invoice_id):
+    // приём, рождённый с ней, нельзя было оплатить уже никогда.
+    expect(
+      fn('visitCreateOk'),
+      contains("'payment_id', 'invoice_id', 'paid_at', 'done_at'"),
+    );
   });
 
   test('причина исключения: правило и клиент требуют одну длину', () {

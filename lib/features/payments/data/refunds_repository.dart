@@ -8,6 +8,7 @@ import '../../../core/auth/clinic_scope.dart';
 import '../../../core/auth/module_access.dart';
 import '../../../core/constants/period_scan.dart';
 import '../../../core/utils/date_range.dart';
+import '../../../core/utils/error_reporter.dart';
 import '../../../core/utils/server_ack.dart';
 import '../../audit/data/audit_repository.dart';
 import '../../finance/domain/doc_parse.dart';
@@ -16,6 +17,7 @@ import '../application/rejected_write.dart';
 import '../domain/fiscal.dart';
 import '../domain/invoice.dart';
 import '../domain/payment.dart';
+import '../domain/refund_lines.dart';
 import 'cash_docs.dart';
 import 'cash_register_repository.dart';
 
@@ -170,6 +172,40 @@ class RefundsRepository {
     );
   }
 
+  /// Строки прежних возвратов платежа [paymentId] — С СЕРВЕРА, по порядку
+  /// оформления: у возврата без строк (суммой) — `null`, у нечитаемых
+  /// строк — тоже `null` (какие строки возвращены, неизвестно).
+  ///
+  /// Нужны окну возврата по строкам (K1): сколько каждой строки уже
+  /// вернули. Модель [PaymentRefund] строк не читает — её используют отчёты
+  /// и касса, которым строки не нужны.
+  Future<PreviousRefundLines> refundedLines(String paymentId) async {
+    try {
+      final snap = await _refunds
+          .where('clinic_id', isEqualTo: ClinicScope.current)
+          .where('payment_id', isEqualTo: paymentId)
+          .orderBy('created_at')
+          .get(_server);
+      return <List<RefundLine>?>[
+        for (final d in snap.docs) _linesOf(d.data()['items']),
+      ];
+    } on FirebaseException catch (e) {
+      if (e.code == 'unavailable') throw _offline();
+      rethrow;
+    }
+  }
+
+  static List<RefundLine>? _linesOf(Object? raw) {
+    if (raw is! List) return null;
+    final out = <RefundLine>[];
+    for (final e in raw) {
+      final l = RefundLine.fromMap(e);
+      if (l == null) return null;
+      out.add(l);
+    }
+    return out;
+  }
+
   /// Оформляет возврат по платежу [payment] суммами [amounts] по способам.
   ///
   /// Платёж и прежние возвраты ПЕРЕЧИТЫВАЮТСЯ с сервера (переданный
@@ -182,6 +218,9 @@ class RefundsRepository {
   /// [refundId] — id попытки из [newRefundId] (идемпотентность повтора).
   /// [fiscalNumber] — номер чека возврата ККМ, если он уже есть.
   /// [strictMethods] — возвращать только теми способами, которыми платили.
+  /// [lines] — возврат по строкам (K1): какие строки и сколько; сумма строк
+  /// обязана равняться [amounts] (иначе — ошибка до записи). `null` —
+  /// возврат суммой, как раньше.
   ///
   /// Сверх оставшейся суммы — понятная ошибка домена, до любой записи.
   ///
@@ -195,6 +234,7 @@ class RefundsRepository {
     String? refundId,
     String? fiscalNumber,
     bool strictMethods = true,
+    List<RefundLine>? lines,
   }) async {
     final clinic = _clinic();
     final uid = FirebaseAuth.instance.currentUser?.uid;
@@ -219,6 +259,13 @@ class RefundsRepository {
 
     final fresh = await freshPayment(payment.id);
     final previous = await forPayment(payment.id, fromServer: true);
+    // Возврат по строкам: строки прежних возвратов — тоже с сервера, а не
+    // из окна, прочитавшего их при открытии (ревью фазы 4б: строку,
+    // возвращённую за это время на другом месте, возвращали второй раз).
+    // Возврат суммой («Цадмир») этого чтения не делает.
+    final previousLines = (lines == null || lines.isEmpty)
+        ? null
+        : await refundedLines(payment.id);
     final invoice = await _freshInvoice(fresh.invoiceId);
     final lock = await _registers.lockForMoney(
       overrideReason: overrideReason,
@@ -239,6 +286,8 @@ class RefundsRepository {
       fiscalNumber: fiscalNumber,
       strictMethods: strictMethods,
       invoice: invoice,
+      lines: lines,
+      previousLines: previousLines,
     );
     final batch = _db.batch()
       ..set(rref, write.refundDoc)
@@ -349,6 +398,66 @@ class RefundsRepository {
     );
   }
 
+  /// Отменяет назначения лаборатории [cancels] возвратом [refundId] (K1):
+  /// ОДНИМ пакетом, с ожиданием подтверждения сервера.
+  ///
+  /// Отдельной записью ПОСЛЕ возврата, а не в его пакете: возврат — самый
+  /// узкий денежный путь, и отказ по одному назначению (лаборатория взяла
+  /// материал секунду назад) не должен отменять возврат денег. Правило
+  /// отмены возвратом читает документ возврата после пакета — прежний
+  /// возврат годится так же, как возврат этого пакета.
+  ///
+  /// [reason] — «Возврат оплаты: <причина возврата>» (ровно так сверяют
+  /// правила). Без связи — [WriteNotConfirmed]: отмены в очереди и уйдут
+  /// сами.
+  Future<void> cancelOrdersForRefund({
+    required String refundId,
+    required String reason,
+    required List<({String orderId, int line})> cancels,
+  }) async {
+    if (cancels.isEmpty) return;
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    final st = FieldValue.serverTimestamp();
+    final batch = _db.batch();
+    for (final c in cancels) {
+      batch.update(
+        _db.collection('orders').doc(c.orderId),
+        buildRefundOrderCancel(
+          refundId: refundId,
+          line: c.line,
+          reason: reason,
+          by: uid,
+          serverTime: st,
+        ),
+      );
+    }
+    await awaitWriteConfirmed(
+      batch.commit(),
+      'отмену назначений',
+      kServerAckTimeout,
+      // Отмена из очереди позже отклонена (материал взяли, пока не было
+      // связи): след — в журнале ошибок; назначение осталось, решает
+      // лаборатория.
+      (e) => unawaited(
+        reportError(e, module: 'orders', operation: 'refund_cancel_rejected'),
+      ),
+    );
+    unawaited(
+      logAudit(
+        module: 'orders',
+        entity: 'payment_refund',
+        entityId: refundId,
+        action: 'status_change',
+        summary:
+            'Отменено назначений возвратом строк: ${cancels.length} · $reason',
+        changes: <String, dynamic>{
+          'orders': [for (final c in cancels) c.orderId],
+          'status': 'cancelled',
+        },
+      ),
+    );
+  }
+
   /// Счёт платежа С СЕРВЕРА (`null` — платёж без счёта): правило счёта
   /// сверяет `paid_amount == прежний − возврат`, и копия из кэша дала бы
   /// отказ.
@@ -404,6 +513,8 @@ class RefundsRepository {
         'transfer_amount': w.refundDoc['transfer_amount'],
         'refunded_amount': w.refundedAfter,
         'reason': w.refundDoc['reason'],
+        // Возврат по строкам (K1): какие услуги — в журнал тоже.
+        'items': ?w.refundDoc['items'],
         'invoice_id': ?w.invoiceId,
         if (lock.isOverride) 'override_reason': lock.overrideReason,
       },

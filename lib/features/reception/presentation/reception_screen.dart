@@ -42,21 +42,28 @@ import '../../payments/application/cash_providers.dart'
         CashStatus,
         cashAvailabilityProvider,
         staleOpenShiftsProvider;
+import '../../payments/application/visit_payment_controller.dart';
 import '../../payments/data/cash_register_repository.dart'
     show cashRegisterRepositoryProvider;
 import '../../payments/data/payments_repository.dart';
+import '../../payments/data/pending_payment_attempts.dart'
+    show pendingPaymentAttemptsStoreProvider;
 import '../../staff/data/staff_repository.dart';
 import '../../staff/domain/staff_member.dart';
 import '../../payments/data/services_repository.dart';
 import '../../payments/domain/payment.dart';
 import '../../payments/presentation/payment_receipt_dialog.dart';
+import '../../payments/presentation/pending_payments_banner.dart'
+    show PendingPaymentsBanner;
 import '../../payments/presentation/receipt_print.dart';
+import '../../payments/presentation/visit_payment_dialog.dart';
 import '../../payments/domain/service_item.dart';
 import '../../visits/data/visit_repository.dart';
 import '../../cabinets/data/cabinets_repository.dart';
 import '../../cabinets/domain/cabinet.dart';
 import '../../visits/domain/visit.dart';
 import '../../visits/domain/visit_payment_lines.dart';
+import '../../visits/domain/visit_queue_money.dart';
 import '../../visits/presentation/visit_tile.dart';
 import '../../referrals/data/referral_kinds_repository.dart';
 import '../../referrals/domain/referral_kind.dart';
@@ -65,9 +72,11 @@ import '../domain/payment_attempts.dart';
 import '../domain/reception_auto_pay.dart';
 import '../domain/reception_cash.dart';
 import '../domain/reception_lines.dart';
+import '../domain/reception_pay_options.dart';
 import '../domain/reception_referrals.dart';
 import 'reception_cash_notice.dart';
 import 'reception_lines_field.dart';
+import 'reception_pay_options.dart';
 
 // «+ Своя услуга» (название и цена, набранные руками на каждого пациента)
 // из Регистратуры УБРАНА — решение владельца. Цена приёма — только из прайса:
@@ -183,12 +192,20 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
   /// Ошибка поля «Услуги» формы нескольких услуг (проверка — в [_save]).
   String? _linesError;
 
-  /// Id попыток оплаты приёмов: повтор оплаты того же приёма после сбоя
-  /// идёт с тем же id и не создаёт второй платёж (см.
-  /// [VisitPaymentAttempts]). `late` — генератору нужен `ref`, а он
-  /// доступен только после создания состояния.
-  late final VisitPaymentAttempts _payAttempts = VisitPaymentAttempts(
-    () => ref.read(paymentsRepositoryProvider).newPaymentId(),
+  /// Проведение оплаты приёмов — общий путь Регистратуры и «К оплате»
+  /// «Кассы» ([VisitPaymentController], K3): строки, id попытки (повтор
+  /// оплаты того же приёма после сбоя идёт с тем же id и не создаёт второй
+  /// платёж, см. [VisitPaymentAttempts]), ответ сервера. `late` —
+  /// генератору нужен `ref`, а он доступен только после создания состояния.
+  ///
+  /// Незавершённые попытки держатся в хранилище рабочего места (K6) только
+  /// у клиники с «Несколькими услугами» ([_multiOn]); у «Цадмир» — только в
+  /// памяти экрана, как было.
+  late final VisitPaymentController _payController = VisitPaymentController(
+    newPaymentId: () => ref.read(paymentsRepositoryProvider).newPaymentId(),
+    store: ref.read(pendingPaymentAttemptsStoreProvider),
+    persist: _multiOn,
+    clinicId: () => ClinicScope.current,
   );
 
   /// Вкладки «Регистрация | Очередь» на узкой области. Свой контроллер, а не
@@ -228,6 +245,11 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
   /// Исполнитель услуги в форме «Оплата при регистрации» (необязателен —
   /// то же поле «Кто оказал услугу», что в окне оплаты).
   String? _payPerformerId;
+
+  /// «Скидка или несколько способов» в форме «Оплата при регистрации»
+  /// (только `lab_reception`, K5): после записи — окно оплаты, а не оплата
+  /// тем же нажатием (см. [registrationPayModeFor]).
+  bool _payInWindow = false;
 
   /// Счётчик сбросов формы: меняет ключ выпадашек (направление, услуга), чтобы
   /// после регистрации они визуально очистились (DropdownButtonFormField хранит
@@ -739,7 +761,10 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
     // оплатить», и проводим ровно то, что регистратор видел.
     final payMode = registerOnly
         ? RegistrationPayment.viaQueue
-        : _paymentModeFor(servicePrice);
+        : registrationPayModeFor(
+            _paymentModeFor(servicePrice),
+            viaWindow: _payInWindow && _multiOn(),
+          );
     final payChoice = payMode == RegistrationPayment.payNow
         ? _formPayChoice()
         : null;
@@ -1172,24 +1197,17 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
   /// касса закрыта.
   Future<bool> _pay(Visit v, {String? overrideHint}) async {
     if (_slotBusy()) return false;
-    final price = v.servicePrice ?? 0;
-    if (price <= 0) {
-      _snack('У приёма не указана цена услуги', error: true);
+    // Решение «можно ли» — общее с «К оплате» ([planVisitPayment]): нет
+    // цены или строки посещения не сходятся — окно не открываем и говорим,
+    // что делать. Касса закрыта и исключения нет — тоже: в окне нечего
+    // подтвердить. Кнопки «Оплатить» в этом состоянии в очереди нет; сюда
+    // попадаем, если смену закрыли, пока экран перестраивался.
+    final plan = planVisitPayment(v, ref.read(cashAvailabilityProvider));
+    if (plan.problem != null) {
+      _snack(plan.problem!, error: true);
       return false;
     }
-    // Посещение из нескольких услуг платится строками: если их не собрать
-    // честно (строка не читается, итог не равен цене), окно оплаты не
-    // открываем — говорим, что делать.
-    final linesProblem = visitLinesProblem(v);
-    if (linesProblem != null) {
-      _snack(linesProblem, error: true);
-      return false;
-    }
-    // Касса закрыта и исключения нет — окно оплаты не открываем: в нём всё
-    // равно нечего подтвердить. Кнопки «Оплатить» в этом состоянии в очереди
-    // нет; сюда попадаем, если смену закрыли, пока экран перестраивался.
-    final gate = paymentGate(ref.read(cashAvailabilityProvider));
-    if (gate == ReceptionCashGate.blocked) {
+    if (plan.cashClosed) {
       _cashClosedSnack();
       return false;
     }
@@ -1226,7 +1244,7 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
       choice = await _modal(
         () => _askPaymentMethod(
           v,
-          needsReason: gate == ReceptionCashGate.needsOverride,
+          needsReason: plan.needsReason,
           initialReason: overrideHint,
         ),
       );
@@ -1377,7 +1395,6 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
     VoidCallback? onSettled,
     bool quiet = false,
   }) async {
-    final price = v.servicePrice ?? 0;
     void failed(String reason) {
       if (!mounted) return;
       if (registeredTicket != null) {
@@ -1397,132 +1414,124 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
     // бросает исключение.
     final container = ProviderScope.containerOf(context, listen: false);
     final payments = container.read(paymentsRepositoryProvider);
-    // Id попытки — тот же, пока оплата ЭТОГО приёма не подтверждена: если
-    // ответ сервера потерялся и кассир жмёт «Оплатить» снова, репозиторий
-    // находит уже проведённый платёж с этим id и не пишет второй. Раньше id
-    // не передавали (правило отказывало в чтении ещё не созданного
-    // платежа — теперь `allow get` при `resource == null`), и повтор
-    // заканчивался отказом «недостаточно прав» без ответа, взяты ли деньги.
-    final attemptId = _payAttempts.idFor(v.id);
     try {
-      final payment = await payments.create(
-        patientId: v.patientId,
-        patientName: v.patientName,
-        mrn: v.mrn,
-        visitId: v.id,
-        // Строки — общей функцией (visitPaymentItems): у приёма с одной
-        // услугой одна строка с service_id приёма (без него выручка по
-        // услугам считалась бы совпадением названий; у приёмов до поля его
-        // нет — строка честно останется без ссылки), у посещения из
-        // нескольких услуг — строка на каждую. Исполнитель — вход расчёта
-        // выработки: без него услуга попадает в «выручку без исполнителя», а
-        // не теряется.
-        items: visitPaymentItems(
-          v,
-          performerId: choice.performerId,
-          performerName: choice.performerName,
-        ),
-        method: choice.method,
-        overrideReason: choice.overrideReason,
-        paymentId: attemptId,
+      // Строки, id попытки и ТОТ ЖЕ пакет «платёж + отметка приёма» — общим
+      // путём [VisitPaymentController.charge] (K3): вкладка «К оплате»
+      // «Кассы» проводит оплату им же, второй копии этого кода нет. Окна —
+      // здесь: они встроены в слот занятости и счётчик окон экрана.
+      final outcome = await _payController.charge(
+        payments: payments,
+        visit: v,
+        choice: choice,
         // Платёж из очереди сервер ПОЗЖЕ отклонил: снять «в очереди» с
         // плитки и сказать, что деньги уже взяты (см. _queuedPaymentRejected).
-        onRejectedLater: (_) => _queuedPaymentRejected(v, price),
+        // Сумма — взятая (после скидки), а не цена приёма.
+        onRejectedLater: (taken) => _queuedPaymentRejected(v, taken),
       );
       onSettled?.call();
-      // Оплата подтверждена: следующая оплата этого приёма (после возврата)
-      // — уже новая попытка с новым id.
-      _payAttempts.finish(v.id);
-      // Способ запоминаем, как только платёж принят: кассир, который весь
-      // день берёт картой, не должен каждый раз переключать «Наличные».
-      container.read(lastPayMethodProvider.notifier).state = choice.method;
-      // Очередь и касса — живые подписки и обновятся сами; перезапуск
-      // очереди лишь ускоряет смену плитки на «Оплачен» у медленной связи.
-      container.invalidate(todayVisitsProvider);
-      // Окно «Чек» — после КАЖДОЙ оплаты, то же, что в Кассе: в нём
-      // печатается чек пациенту (Enter), а у клиники с модулем «ККМ» для
-      // наличных и карты ещё и вводится номер чека ККМ. Раньше окно
-      // открывалось только ради номера ККМ: при оплате переводом и в
-      // клинике без аппарата пациент уходил вовсе без бумаги.
-      //
-      // Через [_modal], как и все окна экрана. Раньше «Чек» в [_modalDepth]
-      // не учитывался: если в это время заканчивалась регистрация, [_save]
-      // вызывал [_focusLastName], и курсор уходил из «Номера чека ККМ» в
-      // «Фамилию» за окном — цифры чека отсекались фильтром ФИО, а Enter
-      // уводил дальше по форме.
-      //
-      // «Оплата без подтверждений» — окна нет (просьба владельца: «Чек →
-      // Готово» на каждого пациента у живой очереди). Бумагу, которую
-      // рабочее место просило печатать сразу после оплаты, при этом не
-      // теряем: печать идёт сама, без окна. Чек — кнопкой в снэке или
-      // «Печать чека» у приёма в очереди.
-      if (quiet) {
-        final printed = await autoPrintJustPaid(container, payment);
-        if (mounted) _autoPaidSnack(v, payment, printed: printed);
-        return;
-      }
-      if (mounted) {
-        await _modal(
-          () => showPaymentReceipt(context, payment, afterPayment: true),
-        );
-      }
-      // Кассир остаётся в Регистратуре. Раньше после каждой оплаты с
-      // направлением программа сама уводила его на Анализы/Фиброскан:
-      // очередь пропадала из виду, наполовину введённый следующий пациент
-      // терялся, а на новом экране пациент даже не был подставлен. Теперь
-      // переход — по кнопке в снэке, и пациент передаётся туда намерением.
-      if (mounted) _paidSnack(v, registeredTicket: registeredTicket);
-    } on WriteNotConfirmed catch (e) {
-      // Третий путь оплаты. В кассе и в задолженностях это предупреждение уже
-      // показывается диалогом, а здесь оставалось всплывашкой — она уедет
-      // раньше, чем кассир прочтёт главное: повторять НЕЛЬЗЯ, платёж уже в
-      // очереди и уйдёт сам.
-      //
-      // Отметку приёма отдельно больше не ставим: она в ТОМ ЖЕ пакете, что и
-      // платёж, и уйдёт вместе с ним. Раньше её приходилось досылать вслед
-      // отдельной записью, и без неё приём навсегда оставался «ждёт оплаты».
-      onSettled?.call();
-      container.invalidate(todayVisitsProvider);
-      // Платёж уже в очереди и уйдёт сам — способ выбран осознанно,
-      // запоминаем его так же, как при подтверждённой оплате.
-      container.read(lastPayMethodProvider.notifier).state = choice.method;
-      if (!mounted) return;
-      // Блокируем ЭТОТ приём, а не кассу целиком: раньше один обрыв связи
-      // выключал оплату для всех приёмов до перезапуска приложения.
-      setState(() => _queuedOffline.add(v.id));
-      // Через [_modal] — по той же причине, что и «Чек» выше: иначе
-      // законченная в это время регистрация уводила фокус из окна в форму.
-      await _modal(
-        () => showDialog<void>(
-          context: context,
-          barrierDismissible: false,
-          builder: (ctx) => AlertDialog(
-            title: const Text('Оплата не подтверждена'),
-            content: Text(e.toString()),
-            actions: [
-              FilledButton(
-                onPressed: () => Navigator.pop(ctx),
-                child: const Text('Понятно'),
+      switch (outcome) {
+        case VisitCharged(:final payment):
+          // Способ запоминаем, как только платёж принят: кассир, который
+          // весь день берёт картой, не должен каждый раз переключать
+          // «Наличные».
+          container.read(lastPayMethodProvider.notifier).state = choice.method;
+          // Очередь и касса — живые подписки и обновятся сами; перезапуск
+          // очереди лишь ускоряет смену плитки на «Оплачен» у медленной
+          // связи.
+          container.invalidate(todayVisitsProvider);
+          // Окно «Чек» — после КАЖДОЙ оплаты, то же, что в Кассе: в нём
+          // печатается чек пациенту (Enter), а у клиники с модулем «ККМ» для
+          // наличных и карты ещё и вводится номер чека ККМ. Раньше окно
+          // открывалось только ради номера ККМ: при оплате переводом и в
+          // клинике без аппарата пациент уходил вовсе без бумаги.
+          //
+          // Через [_modal], как и все окна экрана. Раньше «Чек» в
+          // [_modalDepth] не учитывался: если в это время заканчивалась
+          // регистрация, [_save] вызывал [_focusLastName], и курсор уходил
+          // из «Номера чека ККМ» в «Фамилию» за окном — цифры чека
+          // отсекались фильтром ФИО, а Enter уводил дальше по форме.
+          //
+          // «Оплата без подтверждений» — окна нет (просьба владельца: «Чек →
+          // Готово» на каждого пациента у живой очереди). Бумагу, которую
+          // рабочее место просило печатать сразу после оплаты, при этом не
+          // теряем: печать идёт сама, без окна. Чек — кнопкой в снэке или
+          // «Печать чека» у приёма в очереди.
+          if (quiet) {
+            final printed = await autoPrintJustPaid(container, payment);
+            if (mounted) _autoPaidSnack(v, payment, printed: printed);
+            return;
+          }
+          if (mounted) {
+            await _modal(
+              () => showPaymentReceipt(context, payment, afterPayment: true),
+            );
+          }
+          // Кассир остаётся в Регистратуре. Раньше после каждой оплаты с
+          // направлением программа сама уводила его на Анализы/Фиброскан:
+          // очередь пропадала из виду, наполовину введённый следующий
+          // пациент терялся, а на новом экране пациент даже не был
+          // подставлен. Теперь переход — по кнопке в снэке, и пациент
+          // передаётся туда намерением.
+          if (mounted) {
+            _paidSnack(
+              v,
+              registeredTicket: registeredTicket,
+              debtNote: payment.leftVisitDebt ? payment.note : null,
+            );
+          }
+        case VisitChargeQueued(:final error):
+          // Третий путь оплаты. В кассе и в задолженностях это
+          // предупреждение уже показывается диалогом, а здесь оставалось
+          // всплывашкой — она уедет раньше, чем кассир прочтёт главное:
+          // повторять НЕЛЬЗЯ, платёж уже в очереди и уйдёт сам.
+          //
+          // Отметку приёма отдельно больше не ставим: она в ТОМ ЖЕ пакете,
+          // что и платёж, и уйдёт вместе с ним. Раньше её приходилось
+          // досылать вслед отдельной записью, и без неё приём навсегда
+          // оставался «ждёт оплаты».
+          container.invalidate(todayVisitsProvider);
+          // Платёж уже в очереди и уйдёт сам — способ выбран осознанно,
+          // запоминаем его так же, как при подтверждённой оплате.
+          container.read(lastPayMethodProvider.notifier).state = choice.method;
+          if (!mounted) return;
+          // Блокируем ЭТОТ приём, а не кассу целиком: раньше один обрыв
+          // связи выключал оплату для всех приёмов до перезапуска
+          // приложения.
+          setState(() => _queuedOffline.add(v.id));
+          // Через [_modal] — по той же причине, что и «Чек» выше: иначе
+          // законченная в это время регистрация уводила фокус из окна в
+          // форму.
+          await _modal(
+            () => showDialog<void>(
+              context: context,
+              barrierDismissible: false,
+              builder: (ctx) => AlertDialog(
+                title: const Text('Оплата не подтверждена'),
+                content: Text(error.toString()),
+                actions: [
+                  FilledButton(
+                    onPressed: () => Navigator.pop(ctx),
+                    child: const Text('Понятно'),
+                  ),
+                ],
               ),
-            ],
-          ),
-        ),
-      );
-    } on PaymentException catch (e) {
-      onSettled?.call();
-      // Смену закрыли между открытием окна и проведением — тот же ответ,
-      // что и у кнопки: куда идти, а не «ошибка».
-      if (!mounted) return;
-      if (e.message == kNoShiftMessage) {
-        if (registeredTicket != null) {
-          failed(kReceptionCashClosed);
-        } else {
-          _cashClosedSnack();
-        }
-      } else {
-        failed(e.message);
+            ),
+          );
+        case VisitChargeNoShift():
+          // Смену закрыли между открытием окна и проведением — тот же ответ,
+          // что и у кнопки: куда идти, а не «ошибка».
+          if (!mounted) return;
+          if (registeredTicket != null) {
+            failed(kReceptionCashClosed);
+          } else {
+            _cashClosedSnack();
+          }
+        case VisitChargeFailed(:final message):
+          failed(message);
       }
     } catch (e) {
+      // Сбой уже после ответа сервера (окно «Чек», печать) — словами, как
+      // и раньше, когда эти окна жили в одном try с записью.
       onSettled?.call();
       failed(friendlyError(e));
     } finally {
@@ -1598,7 +1607,7 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
           .linkExistingPayment(visit, payment);
       // Приём оплачен — следующая попытка оплаты (после возврата) будет уже
       // новой, с новым id.
-      _payAttempts.finish(visit.id);
+      _payController.finish(visit.id);
       container.invalidate(todayVisitsProvider);
       if (mounted) {
         _snack(
@@ -1668,7 +1677,7 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
   ///
   /// [registeredTicket] — оплата прошла сразу при регистрации: снэк говорит
   /// и о записи, и об оплате.
-  void _paidSnack(Visit v, {String? registeredTicket}) {
+  void _paidSnack(Visit v, {String? registeredTicket, String? debtNote}) {
     final go = _profileRoute(v);
     final action = go == null
         ? null
@@ -1676,9 +1685,10 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
-          registeredTicket == null
-              ? 'Оплата проведена'
-              : '$registeredTicket записан и оплачен',
+          // Часть посещения (K2): остаток — счётом в «Долгах». Сказать это
+          // регистратору, а не только напечатать в чеке.
+          '${registeredTicket == null ? 'Оплата проведена' : '$registeredTicket записан и оплачен'}'
+          '${debtNote == null ? '' : '. $debtNote'}',
         ),
         duration: Duration(seconds: action == null ? 4 : 6),
         // Снэк с кнопкой по умолчанию висит до закрытия руками — здесь он
@@ -1830,186 +1840,37 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
     Visit v, {
     bool needsReason = false,
     String? initialReason,
-  }) async {
-    // Начинаем с последнего способа этой сессии: раньше всегда стояли
-    // «Наличные», и оплата картой, если не заметить, уходила в кассу
-    // наличными.
-    final last = ref.read(lastPayMethodProvider);
-    var method = kPayMethods.contains(last) ? last : kPayCash;
-    // Предзаполняем врачом приёма, если он известен.
-    String? performerId = (v.doctorId?.isNotEmpty ?? false) ? v.doctorId : null;
-    final specialists =
-        ref.read(specialistsProvider).valueOrNull ?? const <StaffMember>[];
-    // Исполнитель — данные самого платежа (их читают и отчёты), поэтому поле
-    // остаётся и без «Выработки». Подсказка про процент — только при ней:
-    // иначе она отсылала бы к разделу, которого у клиники нет.
-    final payrollOn = ref.read(moduleOnProvider(kModPayroll));
-    final sum = formatMoney((v.servicePrice ?? 0).toString());
-    final reason = TextEditingController(text: initialReason ?? '');
-    final choice = await showDialog<_PayChoice>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setLocal) {
-          final reasonError = needsReason
-              ? validateCashOverrideReason(reason.text)
-              : null;
-          return AlertDialog(
-            title: Text(
-              needsReason ? 'Оплата при закрытой кассе' : 'Оплата приёма',
-            ),
-            // Ширина задана явно: AlertDialog меряет содержимое по
-            // собственной ширине, а ряд кнопок способа оплаты растягивается
-            // на всю доступную — без рамки окно стало бы узким и подписи
-            // обрезались.
-            content: SizedBox(
-              width: 420,
-              child: SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      v.patientName,
-                      style: const TextStyle(
-                        fontWeight: FontWeight.w700,
-                        color: AppColors.ink,
-                      ),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      '${v.hasItems ? (v.serviceLabel ?? 'Услуги') : (v.serviceName ?? 'Приём')} · $sum',
-                      style: const TextStyle(color: AppColors.sub),
-                    ),
-                    // Посещение из нескольких услуг: что именно оплачивают —
-                    // каждой строкой, как в чеке.
-                    for (final line in v.serviceLines)
-                      Padding(
-                        padding: const EdgeInsets.only(top: 2),
-                        child: Text(
-                          line,
-                          style: const TextStyle(
-                            fontSize: 12.5,
-                            color: AppColors.sub,
-                          ),
-                        ),
-                      ),
-                    const SizedBox(height: 14),
-                    const Text(
-                      'Способ оплаты',
-                      style: TextStyle(fontSize: 12.5, color: AppColors.sub),
-                    ),
-                    const SizedBox(height: 6),
-                    PayMethodSelector(
-                      value: method,
-                      onChanged: (x) => setLocal(() => method = x),
-                    ),
-                    if (ref.read(specialistsProvider).hasError)
-                      const Padding(
-                        padding: EdgeInsets.only(top: 12),
-                        child: Text(
-                          'Список специалистов не загрузился — исполнитель '
-                          'записан не будет.',
-                          style: TextStyle(fontSize: 12, color: AppColors.red),
-                        ),
-                      ),
-                    if (specialists.isNotEmpty) ...[
-                      const SizedBox(height: 12),
-                      DropdownButtonFormField<String?>(
-                        initialValue: performerId,
-                        isExpanded: true,
-                        decoration: InputDecoration(
-                          labelText: 'Кто оказал услугу',
-                          helperText: payrollOn
-                              ? 'Нужно для выработки и процента специалиста'
-                              : null,
-                          isDense: true,
-                        ),
-                        items: [
-                          const DropdownMenuItem<String?>(
-                            value: null,
-                            child: Text('не указан'),
-                          ),
-                          for (final sp in specialists)
-                            DropdownMenuItem<String?>(
-                              value: sp.uid,
-                              child: Text('${sp.fullName} · ${sp.role}'),
-                            ),
-                        ],
-                        onChanged: (x) => setLocal(() => performerId = x),
-                      ),
-                    ],
-                    if (needsReason) ...[
-                      const SizedBox(height: 14),
-                      const Text(
-                        kReceptionPaymentOverride,
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          color: AppColors.amber,
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-                      TextField(
-                        controller: reason,
-                        // Причину печатают первой: способ и исполнитель уже
-                        // подставлены, а без причины оплата не пройдёт.
-                        autofocus: (initialReason ?? '').isEmpty,
-                        maxLength: 160,
-                        onChanged: (_) => setLocal(() {}),
-                        decoration: InputDecoration(
-                          labelText: 'Причина оплаты без смены',
-                          hintText: 'напр. кассир заболел, смену откроют позже',
-                          errorText: reason.text.isEmpty ? null : reasonError,
-                          isDense: true,
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(ctx),
-                child: const Text('Отмена'),
-              ),
-              FilledButton(
-                // Enter подтверждает оплату сразу — сумма и способ уже на
-                // экране. При исключении фокус сначала в поле причины.
-                autofocus: !needsReason || (initialReason ?? '').isNotEmpty,
-                onPressed: reasonError != null
-                    ? null
-                    : () => Navigator.pop(
-                        ctx,
-                        _PayChoice(
-                          method: method,
-                          performerId: performerId,
-                          performerName: performerId == null
-                              ? null
-                              : specialists
-                                    .firstWhere(
-                                      (sp) => sp.uid == performerId,
-                                      orElse: () => specialists.first,
-                                    )
-                                    .fullName,
-                          overrideReason: needsReason
-                              ? reason.text.trim()
-                              : null,
-                        ),
-                      ),
-                child: Text(
-                  needsReason
-                      ? 'Оплатить исключением · $sum'
-                      : 'Оплатить · $sum',
-                ),
-              ),
-            ],
-          );
-        },
-      ),
+  }) {
+    // Окно — общее с вкладкой «К оплате» «Кассы» ([askVisitPayChoice]):
+    // при интеграции фазы 4б у двух копий нашёлся один и тот же дефект
+    // (исполнитель «первый в списке»), а третья правка разошлась бы снова.
+    // Заголовок — прежний «Оплата приёма».
+    //
+    // Скидка и оплата несколькими способами (K5) — только у клиники СЕССИИ
+    // с `lab_reception`, закрыто при неизвестности ([_multiOn]). У «Цадмир
+    // (основная)» опций нет: окно и платёж — прежние, строка в строку.
+    // Часть сейчас, остаток в долг (K2) — там же и только с «Долгами» по
+    // документу клиники (не `moduleOnProvider` с его «пока не знаем — да»:
+    // долг — это счёт) и картой пациента.
+    final multi = _multiOn();
+    final clinicDoc = ref.read(currentClinicProvider).valueOrNull;
+    return askVisitPayChoice(
+      context,
+      ref,
+      v,
+      needsReason: needsReason,
+      initialReason: initialReason,
+      withOptions: multi,
+      partialAllowed:
+          multi &&
+          visitPartialPaymentAvailable(
+            enabled: kVisitPartialPaymentEnabled,
+            multi: multi,
+            debtsOn: clinicDoc?.has(kModDebts) ?? false,
+            patientId: v.patientId,
+          ),
+      title: 'Оплата приёма',
     );
-    reason.dispose();
-    return choice;
   }
 
   /// Общий слот [_busyId] занят окном или платежом другого приёма: говорим
@@ -2201,6 +2062,8 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
       // его уже запомнил), исполнитель — заново для следующего пациента.
       _payMethod = null;
       _payPerformerId = null;
+      // Скидка — решение о ЭТОМ пациенте: следующего платим как обычно.
+      _payInWindow = false;
       _error = null;
       _birthDate = null;
       _birthDateError = null;
@@ -2523,7 +2386,11 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
           : gate == ReceptionCashGate.registerOnly
           ? kReceptionRegisterWithoutPayment
           : payNow
-          ? kRegisterAndPayLabel
+          // Оплата окном после записи (отметка K5) — кнопка не обещает
+          // «оплатить» этим нажатием.
+          ? (_payInWindow && _multiOn()
+                ? kRegisterThenPayWindowLabel
+                : kRegisterAndPayLabel)
           : _existingPatient == null
           ? 'Зарегистрировать'
           : 'Зарегистрировать приём',
@@ -3385,10 +3252,15 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
             ),
           ),
           const SizedBox(height: 2),
-          const Text(
-            'Оплата проводится тем же нажатием, без отдельного '
-            'подтверждения.',
-            style: TextStyle(fontSize: 12, color: AppColors.sub),
+          // С отметкой «Скидка или несколько способов» (только lab_reception)
+          // оплата идёт окном после записи — обещать «тем же нажатием» было
+          // бы неправдой (так и было в первой версии фазы 4б).
+          Text(
+            _payInWindow && _multiOn()
+                ? kPayInWindowBoxText
+                : 'Оплата проводится тем же нажатием, без отдельного '
+                      'подтверждения.',
+            style: const TextStyle(fontSize: 12, color: AppColors.sub),
           ),
           if (quiet)
             const Text(
@@ -3405,6 +3277,13 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
             value: method,
             onChanged: (x) => setState(() => _payMethod = x),
           ),
+          // Скидка и несколько способов — только окном (K5, lab_reception):
+          // у «Цадмир (основная)» отметки нет, оплата — тем же нажатием.
+          if (_multiOn())
+            ReceptionPayInWindowToggle(
+              value: _payInWindow,
+              onChanged: (x) => setState(() => _payInWindow = x),
+            ),
           if (specialistsAsync.hasError)
             const Padding(
               padding: EdgeInsets.only(top: 8),
@@ -3511,6 +3390,9 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
         )
         ? ref.watch(todayLabOrdersByVisitProvider)
         : null;
+    // Деньги посещений очереди — ОДНОЙ подпиской на платежи дня (не чтением
+    // на плитку): у возвращённого посещения плитка говорила «Оплачено».
+    final dayPayments = _queueDayPayments(paymentsOn);
     return AppCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -3524,9 +3406,19 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
                 ),
               ),
               IconButton(
+                key: const Key('reception-queue-refresh'),
                 tooltip: 'Обновить',
                 icon: const Icon(Icons.refresh, size: 20),
-                onPressed: () => ref.invalidate(todayVisitsProvider),
+                // Вся очередь, а не только список приёмов: платежи дня
+                // (статус «Оплачено / Возвращено» плиток) и назначения дня —
+                // тоже её данные. Раньше «Обновить» пересоздавал одни приёмы,
+                // и упавшая подписка платежей («платежи дня не загрузились»)
+                // не повторялась, пока не уйдёшь из Регистратуры (ревью 4б).
+                onPressed: () {
+                  ref.invalidate(todayVisitsProvider);
+                  ref.invalidate(todayPaymentsLiveProvider);
+                  ref.invalidate(todayLabOrdersByVisitProvider);
+                },
               ),
             ],
           ),
@@ -3543,6 +3435,18 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
             ),
             const SizedBox(height: 10),
           ],
+          // Оплаты, отправленные с этого компьютера без ответа сервера (K6),
+          // — словами и с «Проверить». Только у клиники с «Несколькими
+          // услугами»: у «Цадмир» попытки хранятся лишь в памяти экрана.
+          if (canPay &&
+              labReceptionEnabled(
+                clinic: ref.watch(currentClinicProvider).valueOrNull,
+                sessionClinicId: ClinicScope.current,
+                moduleOn: ref.watch(moduleOnProvider(kModLabReception)),
+              ))
+            PendingPaymentsBanner(
+              onResolved: () => ref.invalidate(todayVisitsProvider),
+            ),
           AsyncValueWidget<List<Visit>>(
             value: queue,
             onRetry: () => ref.invalidate(todayVisitsProvider),
@@ -3627,6 +3531,19 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
                         visit: v,
                         referralKinds: referralKinds,
                         labOrdersLine: receptionLabOrdersLine(labOrders, v.id),
+                        money: queueVisitStatus(
+                          v,
+                          cashModuleOn: paymentsOn,
+                          day: dayPayments,
+                        ),
+                        moneyDetail: queueMoneyDetail(
+                          queueVisitStatus(
+                            v,
+                            cashModuleOn: paymentsOn,
+                            day: dayPayments,
+                          ),
+                          gap: dayPayments.gap,
+                        ),
                         busy: _busyId == v.id || _writing.contains(v.id),
                         paymentsOn: paymentsOn,
                         onPay:
@@ -3676,6 +3593,37 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
         ],
       ),
     );
+  }
+
+  /// Платежи дня для статуса плиток «Оплачено / Возвращено» (см.
+  /// [queueVisitStatus]) — тем же способом, каким журнал посещений читает
+  /// деньги посещений.
+  ///
+  /// Без «Кассы» деньги не читаются вовсе (плитка о них не говорит). Без
+  /// права `payments.read` не подписываемся: правила откажут, а
+  /// «Оплачено?» / «Завершён?» (без строки «см. кассу» — «Кассу» этой
+  /// роли не открыть) — честный ответ без запроса. Повторная проверка 4б:
+  /// выключение этой проверки не ловил ни один из 86 тестов — теперь её
+  /// держит `test/k_tiles_registrar_queue_test.dart` (ноль подписок у
+  /// «Регистратора»). Сбой, загрузка и ответ из кэша — тоже «не
+  /// проверено», а не «возвратов нет».
+  QueueDayPayments _queueDayPayments(bool paymentsOn) {
+    if (!paymentsOn) return const QueueDayPayments.known(<Payment>[]);
+    final canRead =
+        ref.watch(authControllerProvider).user?.can('payments.read') ?? false;
+    if (!canRead) return const QueueDayPayments.unknown(QueueMoneyGap.noAccess);
+    final day = ref.watch(todayPaymentsLiveProvider);
+    if (day.hasError) {
+      return const QueueDayPayments.unknown(QueueMoneyGap.failed);
+    }
+    final snap = day.valueOrNull;
+    if (snap == null) {
+      return const QueueDayPayments.unknown(QueueMoneyGap.loading);
+    }
+    if (snap.fromCache) {
+      return const QueueDayPayments.unknown(QueueMoneyGap.offline);
+    }
+    return QueueDayPayments.known(snap.payments);
   }
 
   /// Плитка приёма и под ней «Печать чека» — у оплаченного приёма, если
@@ -3955,27 +3903,12 @@ class _SubmitState {
   bool get payNow => payMode == RegistrationPayment.payNow;
 }
 
-/// Ответ диалога оплаты приёма: способ плюс исполнитель.
+/// Ответ диалога оплаты приёма: способ плюс исполнитель (и причина
+/// исключения, и опции окна K5).
 ///
 /// Отдельный тип, а не строка со способом: исполнитель нужен расчёту
 /// выработки, и протаскивать его вторым возвращаемым значением через
-/// `showDialog` иначе нечем.
-class _PayChoice {
-  const _PayChoice({
-    required this.method,
-    required this.performerId,
-    required this.performerName,
-    this.overrideReason,
-  });
-
-  final String method;
-
-  /// `null` — специалист не выбран. Касса из-за этого не останавливается, но
-  /// выручка попадёт в строку «без исполнителя» на экране «Выработка».
-  final String? performerId;
-  final String? performerName;
-
-  /// Причина оплаты «без смены» (исключение `cash.override`); `null` —
-  /// обычная оплата в открытую смену.
-  final String? overrideReason;
-}
+/// `showDialog` иначе нечем. Сам тип — общий с «К оплате» «Кассы»
+/// ([VisitPayChoice] контроллера оплаты, K3): одно окно отдаёт ровно то,
+/// что проводит общий путь.
+typedef _PayChoice = VisitPayChoice;

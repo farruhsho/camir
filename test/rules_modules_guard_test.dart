@@ -224,14 +224,14 @@ void main() {
     expect(
       moduleGateProblems(
         spoil(
+          // Фаза 4б: касса и платёж возврата — в refundMoneyOk (документ
+          // передаётся аргументом ради запаса), модуль — по-прежнему здесь.
           "&& hasPerm('payments.refund') && moduleOn('payments')\n"
               '        && createSameClinic()\n'
-              '        && cashOpenOk(request.resource.data)\n'
-              '        && refundFitsPayment(',
+              '        && refundMoneyOk(',
           "&& hasPerm('payments.refund')\n"
               '        && createSameClinic()\n'
-              '        && cashOpenOk(request.resource.data)\n'
-              '        && refundFitsPayment(',
+              '        && refundMoneyOk(',
         ),
       ),
       isNotEmpty,
@@ -991,6 +991,93 @@ void main() {
     expect(moduleInfo(kModKkm)?.requires, <String>{kModPayments});
     expect(rules, contains("(m != 'kkm' || rawHave(d, 'payments'))"));
   });
+
+  // Фаза 4б «Ибн Сина», K1: держатель payments.refund отменяет назначение
+  // возвращённой строки, только если причина отмены — ровно «<префикс>
+  // <причина возврата>» (refundCancelsLine). Префикс правила знают
+  // литералом, клиент — своей строкой: расхождение в один символ — и
+  // кассир получает «Недостаточно прав» на каждой отмене, а назначение
+  // остаётся «назначено» по возвращённым деньгам. Эмулятор этого не
+  // поймает: он проверяет то, что написали в тесте, а не то, что пишет
+  // клиент.
+  final libText = _dartSources();
+  final clientCancels = libText.contains("'cancel_refund_id'");
+  test(
+    'отмена назначения возвратом: префикс причины в правилах — тот же, что '
+    'пишет клиент',
+    () {
+      final problems = refundCancelReasonProblems(rules, libText);
+      expect(problems, isEmpty, reason: problems.join('\n'));
+    },
+    skip: clientCancels
+        ? false
+        : 'клиент ещё не пишет отмену назначения возвратом (cancel_refund_id) '
+              '— сверять префикс не с чем',
+  );
+
+  test('сторож префикса отмены возвратом видит то, что охраняет', () {
+    const client =
+        "final reason = 'Возврат оплаты: \$r';\n"
+        "batch.update(o, {'cancel_refund_id': rid});";
+    expect(refundCancelReasonProblems(rules, client), isEmpty);
+    // Клиент пишет другой префикс.
+    expect(
+      refundCancelReasonProblems(
+        rules,
+        client.replaceFirst('Возврат оплаты: ', 'Возврат: '),
+      ),
+      isNotEmpty,
+    );
+    // Правила сменили префикс, клиент — нет.
+    expect(
+      refundCancelReasonProblems(
+        rules.replaceFirst(
+          "'Возврат оплаты: ' + r.reason",
+          "'Возврат: ' + r.reason",
+        ),
+        client,
+      ),
+      isNotEmpty,
+    );
+    // Правила перестали сверять причину — сторож обязан сказать, что ему
+    // нечего сверять, а не молча пройти.
+    expect(
+      refundCancelReasonProblems(
+        rules.replaceFirst(
+          "&& d.get('cancel_reason', '') == 'Возврат оплаты: ' + r.reason",
+          '',
+        ),
+        client,
+      ),
+      isNotEmpty,
+    );
+  });
+}
+
+/// Расхождение префикса причины «отмены назначения возвратом» между
+/// правилами (`'<префикс>' + r.reason` в refundCancelsLine) и клиентом
+/// (пусто — совпадают). Клиент — текст lib без комментариев: префикс
+/// должен стоять в нём строковым литералом (`'<префикс>…`).
+List<String> refundCancelReasonProblems(String rulesText, String libText) {
+  final text = _stripComments(_lf(rulesText));
+  final m = RegExp(
+    r"cancel_reason', ''\) == '([^']+)' \+ r\.reason",
+  ).allMatches(text).toList();
+  if (m.length != 1) {
+    return <String>[
+      'В правилах ${m.length} сверок «cancel_reason == \'<префикс>\' + '
+          "r.reason» (нужна ровно одна, refundCancelsLine) — сверять нечего",
+    ];
+  }
+  final prefix = m.single.group(1)!;
+  if (!libText.contains("'$prefix")) {
+    return <String>[
+      'Правила ждут причину отмены «$prefix<причина возврата>», а в lib '
+          'нет литерала, начинающегося с «$prefix»: отмена назначения '
+          'возвратом получит отказ правил',
+    ];
+  }
+  return const <String>[];
 }
 
 String _lf(String s) => s.replaceAll('\r\n', '\n');

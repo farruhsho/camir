@@ -99,6 +99,7 @@ class ReceiptDoc {
     this.paymentDay,
     this.paymentTotal,
     this.debtPayment = false,
+    this.visitDebtNote,
     this.sample = false,
   });
 
@@ -149,6 +150,12 @@ class ReceiptDoc {
 
   /// Оплата долга по счёту.
   final bool debtPayment;
+
+  /// Оплата ЧАСТИ посещения (K2): сколько ушло в долг и где гасить —
+  /// пометка платежа (`Payment.leftVisitDebt`). Пациент уносит чек на часть
+  /// суммы, и без этой строки чек выглядел бы оплатой посещения целиком.
+  /// `null` — обычная оплата (в том числе вся «Цадмир»).
+  final String? visitDebtNote;
 
   /// Пробная печать: чек-ОБРАЗЕЦ, не документ об оплате.
   final bool sample;
@@ -244,6 +251,7 @@ ReceiptDoc receiptOfPayment(
           )
         : null,
     debtPayment: p.isDebtPayment,
+    visitDebtNote: p.leftVisitDebt ? p.note : null,
   );
 }
 

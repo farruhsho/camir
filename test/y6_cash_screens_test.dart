@@ -76,6 +76,7 @@ class _FakePayments implements PaymentsRepository {
     String? paymentId,
     String? overrideReason,
     void Function(Object error)? onRejectedLater,
+    VisitDebt? visitDebt,
   }) async {
     created.add(items);
     return Payment(

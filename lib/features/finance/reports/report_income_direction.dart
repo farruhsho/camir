@@ -300,7 +300,8 @@ class DirectionResolver {
       final cur = sums[key];
       sums[key] = (
         amount: (cur?.amount ?? 0) + it.subtotal,
-        qty: (cur?.qty ?? 0) + it.qty,
+        // Часть строки K2 — не вторая услуга (PaymentItem.partUnits).
+        qty: (cur?.qty ?? 0) + it.units,
       );
       allocated += it.subtotal;
     }

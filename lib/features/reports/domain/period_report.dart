@@ -290,7 +290,11 @@ renderedServicesOf(LedgerInput input) {
       final cur = acc[id];
       acc[id] = (
         name: cur?.name ?? it.service,
-        count: (cur?.count ?? 0) + it.qty,
+        // units, а не qty (перепроверка фазы 4б): часть строки «2 × 900»,
+        // разделённой частичной оплатой (K2), — строка с qty 1, и
+        // расходники по нормам выходили вдвое меньше, маржа — завышенной.
+        // У целых строк units == qty (см. PaymentItem.partUnits).
+        count: (cur?.count ?? 0) + it.units,
         revenue: (cur?.revenue ?? 0) + it.subtotal,
       );
     }

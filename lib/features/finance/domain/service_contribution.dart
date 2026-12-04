@@ -308,7 +308,9 @@ Map<String, ServiceLines> serviceLinesOf(
           paymentId: paymentId,
         ),
       );
-      if (accrues) s.qty += it.qty;
+      // units, а не qty: разделённая частичной оплатой строка (K2) —
+      // одна услуга в платеже и счёте (PaymentItem.partUnits).
+      if (accrues) s.qty += it.units;
     }
   }
   return out;

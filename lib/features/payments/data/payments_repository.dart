@@ -25,12 +25,18 @@ import 'refunds_repository.dart';
 // Экраны импортируют ошибку кассы и текст «смена не открыта» отсюда, как и
 // раньше; живут они теперь рядом с построителями документов (cash_docs.dart),
 // чтобы те могли бросать их без цикла импортов.
-export 'cash_docs.dart' show PaymentException, kNoShiftMessage;
+export 'cash_docs.dart' show PaymentException, kNoShiftMessage, VisitDebt;
 
 /// Отказ платежу, переданному и с приёмом, и со счётом
 /// ([PaymentsRepository.create]).
 const String kPaymentVisitAndInvoiceMessage =
     'Платёж относится либо к приёму, либо к счёту — не к обоим сразу.';
+
+/// Долг на остаток передан не к оплате посещения или пустым
+/// ([PaymentsRepository.create], `visitDebt`).
+const String kVisitDebtMisuseMessage =
+    'Остаток в долг оформляется только при оплате посещения и только '
+    'непустым счётом — оплата не проведена.';
 
 final paymentsRepositoryProvider = Provider<PaymentsRepository>(
   (ref) => PaymentsRepository(
@@ -59,6 +65,29 @@ final todayPaymentsProvider = StreamProvider<List<Payment>>(
 final todayRefundsProvider = StreamProvider<List<Payment>>(
   (ref) => ref.watch(paymentsRepositoryProvider).watchRefundsToday(),
 );
+
+/// Платежи дня вместе с признаком «ответ из кэша устройства».
+class TodayPaymentsSnapshot {
+  const TodayPaymentsSnapshot(this.payments, {required this.fromCache});
+
+  final List<Payment> payments;
+
+  /// Ответ из офлайн-кэша: возврат, оформленный на другом компьютере, в нём
+  /// может не быть — статус «возвращено» по такому ответу не подтверждён.
+  final bool fromCache;
+}
+
+/// Платежи дня для статуса плиток очереди Регистратуры («Оплачено /
+/// Возвращено», см. `queueVisitStatus`) — ОДНА подписка на всю очередь, тот
+/// же запрос, что [todayPaymentsProvider] у «Кассы», но с признаком кэша.
+///
+/// autoDispose: живёт, пока открыта очередь; читать его можно только с
+/// `payments.read` (без права экран и не подписывается — плитка говорит
+/// «Оплачено?» / «Завершён?», без строки «см. кассу»).
+final todayPaymentsLiveProvider =
+    StreamProvider.autoDispose<TodayPaymentsSnapshot>(
+      (ref) => ref.watch(paymentsRepositoryProvider).watchTodayWithMeta(),
+    );
 
 /// Касса «Цадмир» в **Firestore** (коллекция `payments`) — без бэкенда, клиент
 /// пишет/читает напрямую. Ключи snake_case. Валюта — KGS «сом».
@@ -141,6 +170,15 @@ class PaymentsRepository {
   /// отклонил (смену закрыли на другом месте, приём оплатили там же): экран
   /// снимает свою отметку «в очереди» и говорит кассиру, что делать. След в
   /// журналах ошибок и действий пишется независимо от него.
+  ///
+  /// [visitDebt] — частичная оплата посещения (K2, фаза 4б «Ибн Сина»):
+  /// платёж — часть, остаток — счёт `invoices/<id попытки>__debt` на этого
+  /// пациента и это посещение, и посещение «оплачено» со ссылкой на счёт —
+  /// ВСЁ ОДНИМ пакетом (правила `paysBack` и `visitPartialOk`: платёж меньше
+  /// цены проходит только с этим счётом, а счёт — только новый, этого
+  /// пакета). Только вместе с [visitId] и без [invoiceId]. Платёж несёт
+  /// пометку [visitDebtNote] — её печатает чек и читает окно возврата.
+  /// `null` — оплата целиком, ровно как раньше.
   Future<Payment> create({
     String? patientId,
     required String patientName,
@@ -156,6 +194,7 @@ class PaymentsRepository {
     String? paymentId,
     String? overrideReason,
     void Function(Object error)? onRejectedLater,
+    VisitDebt? visitDebt,
   }) async {
     // Платёж со ссылкой и на приём, и на счёт правила отвергают (RV-1): у
     // них разные пакеты (отметка «оплачен» у приёма, paid_amount у счёта), и
@@ -167,6 +206,17 @@ class PaymentsRepository {
     }
     if (items.isEmpty) {
       throw const PaymentException('В чеке нет ни одной услуги.');
+    }
+    // Долг на остаток — только у оплаты посещения (K2): счёт ссылается на
+    // посещение, а посещение — на счёт. Без посещения такой пакет правила
+    // отвергнут; говорим это до любого чтения.
+    final debt = visitDebt;
+    if (debt != null &&
+        (blankToNull(visitId) == null ||
+            blankToNull(invoiceId) != null ||
+            debt.items.isEmpty ||
+            debt.total <= 0)) {
+      throw const PaymentException(kVisitDebtMisuseMessage);
     }
     // Те же правила независимо проверяет firestore.rules: клиент даёт понятную
     // ошибку, граница — гарантию.
@@ -181,6 +231,7 @@ class PaymentsRepository {
     final ref = _col.doc(blankToNull(paymentId));
     final vid = blankToNull(visitId);
     final iid = blankToNull(invoiceId);
+    final debtId = debt == null ? null : visitDebtInvoiceId(ref.id);
     final total = items.fold<num>(0, (acc, i) => acc + i.subtotal);
     // Нормализация до записи: ошибка разбивки — до любых сетевых чтений.
     final choice = normalizePaymentMethod(
@@ -240,7 +291,8 @@ class PaymentsRepository {
             items: items,
             method: choice.method,
             splits: choice.splits,
-            note: note,
+            // Часть посещения: чек и окно возврата узнают долг по пометке.
+            note: debt == null ? note : visitDebtNote(debt.total),
             fiscalNumber: fiscalNumber,
             discountReason: discountReason,
             day: todayIso(),
@@ -249,10 +301,34 @@ class PaymentsRepository {
             serverTime: st,
           ),
         );
+      if (debt != null && debtId != null) {
+        // Остаток — счёт ТЕМ ЖЕ пакетом и той же кассой (замок), что платёж:
+        // половинок «часть взяли, долга нет» не бывает.
+        batch.set(
+          _db.collection('invoices').doc(debtId),
+          buildInvoiceDoc(
+            clinicId: clinic,
+            patientId: patientId,
+            patientName: patientName,
+            mrn: mrn,
+            visitId: vid,
+            items: debt.items,
+            day: todayIso(),
+            lock: lock,
+            createdBy: uid,
+            serverTime: st,
+          ),
+        );
+      }
       if (vid != null) {
         batch.update(
           _db.collection('visits').doc(vid),
-          buildVisitPaidUpdate(paymentId: ref.id, by: uid, serverTime: st),
+          buildVisitPaidUpdate(
+            paymentId: ref.id,
+            by: uid,
+            serverTime: st,
+            invoiceId: debtId,
+          ),
         );
       }
       if (iid != null && invoiceUpdate != null) {
@@ -293,6 +369,8 @@ class PaymentsRepository {
           'method': choice.method,
           'visit_id': ?vid,
           'invoice_id': ?iid,
+          'debt_invoice_id': ?debtId,
+          if (debt != null) 'debt': debt.total,
           'shift_id': ?lock.shiftId,
           if (lock.isOverride) 'override_reason': lock.overrideReason,
         },
@@ -393,8 +471,33 @@ class PaymentsRepository {
           entity: 'visit',
           entityId: vid,
           action: 'mark_paid',
-          summary: 'Приём оплачен · ${formatMoney(total.toString())}',
-          changes: <String, dynamic>{'status': 'paid', 'payment_id': ref.id},
+          summary: debt == null
+              ? 'Приём оплачен · ${formatMoney(total.toString())}'
+              : 'Приём оплачен частью · ${formatMoney(total.toString())}, '
+                    'в долг ${formatMoney(debt.total.toString())}',
+          changes: <String, dynamic>{
+            'status': 'paid',
+            'payment_id': ref.id,
+            'invoice_id': ?debtId,
+          },
+        ),
+      );
+    }
+    if (debt != null && debtId != null) {
+      unawaited(
+        logAudit(
+          module: 'payments',
+          entity: 'invoice',
+          entityId: debtId,
+          action: 'create',
+          summary:
+              'Счёт на остаток посещения: $name · '
+              '${formatMoney(debt.total.toString())}',
+          changes: <String, dynamic>{
+            'visit_id': vid,
+            'payment_id': ref.id,
+            'total': debt.total,
+          },
         ),
       );
     }
@@ -563,6 +666,16 @@ class PaymentsRepository {
 
   /// Живая подписка на платежи за сегодня — тот же запрос, что [listToday].
   Stream<List<Payment>> watchToday() => _todayQuery().snapshots().map(_parse);
+
+  /// Платежи дня с признаком кэша ([TodayPaymentsSnapshot]). С изменениями
+  /// метаданных: иначе ответ «из кэша» не сменился бы ответом сервера, если
+  /// сами документы не изменились.
+  Stream<TodayPaymentsSnapshot> watchTodayWithMeta() => _todayQuery()
+      .snapshots(includeMetadataChanges: true)
+      .map(
+        (s) =>
+            TodayPaymentsSnapshot(_parse(s), fromCache: s.metadata.isFromCache),
+      );
 
   /// Платежи, возвращённые ЦЕЛИКОМ сегодня (по полю `refund_day`).
   Future<List<Payment>> refundsToday() async =>

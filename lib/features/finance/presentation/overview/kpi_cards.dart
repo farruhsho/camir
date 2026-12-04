@@ -965,6 +965,25 @@ class KpiInputs {
 }
 
 /// Пометка под числом — неполнота и пояснения словами.
+/// Подпись карточки «Не оплачено услуг».
+///
+/// Остаток за частично оплаченную услугу (K2, «Ибн Сина») — долг, но не
+/// неоплаченная услуга: её целиком сосчитало «Оплачено услуг». Без слов
+/// карточка показала бы «0» рядом с суммой долга, и было бы непонятно,
+/// откуда долг. У «Цадмир» частей нет — подпись прежняя.
+String unpaidServicesNoteText({
+  required String asOf,
+  required num? amount,
+  required int partLines,
+}) {
+  final base = amount == null
+      ? 'на $asOf'
+      : 'на $asOf · ${financeMoney(amount)}';
+  if (partLines <= 0) return base;
+  return '$base · в т. ч. остаток за частично оплаченные услуги '
+      '($partLines) — сами услуги в «Оплачено услуг»';
+}
+
 KpiNote? kpiNote(KpiSpec s, FinanceLedger l, KpiInputs inputs) {
   final m = s.metric;
   final t = l.totals;
@@ -1050,9 +1069,12 @@ KpiNote? kpiNote(KpiSpec s, FinanceLedger l, KpiInputs inputs) {
       }
       return KpiNote('на $asOf');
     case LedgerMetric.unpaidServices:
-      final amount = t.unpaidServicesAmount;
       return KpiNote(
-        amount == null ? 'на $asOf' : 'на $asOf · ${financeMoney(amount)}',
+        unpaidServicesNoteText(
+          asOf: asOf,
+          amount: t.unpaidServicesAmount,
+          partLines: t.receivables?.partLines ?? 0,
+        ),
       );
     case LedgerMetric.paidServices:
       final amount = t.paidServicesAmount;

@@ -14938,3 +14938,883 @@ describe('Фаза 4а «Ибн Сина»: редакции, замок наз�
     });
   });
 });
+
+// ── Фаза 4б «Ибн Сина»: кассовая половина «Второго круга» ─────────────────
+//
+// Контракты K1 (возврат строк посещения и отмена их назначений), K2
+// (частичная оплата посещения: платёж + счёт на остаток одним пакетом), K5
+// (скидка и смешанная оплата в окне Регистратуры — правила их уже
+// принимают). Каждая проверка — с обеих сторон: «запрещено» отличается от
+// разрешённого ровно проверяемым условием, и зеркальный assertSucceeds стоит
+// рядом. Замеры запаса — docs/ibn_sina/budget.md, «Фаза 4б».
+describe('Фаза 4б «Ибн Сина»: возврат строк, частичная оплата, смешанная оплата', () => {
+  const LAB = 'p4b-lab'; // строки, «Лабораторный процесс», «Долги»; касса открыта
+  const LIVE = 'p4b-live'; // как «Цадмир»: без строк, без лаборатории, без «Долгов»
+  const LIVED = 'p4b-live-debts'; // без строк, но с «Долгами»
+  const LABND = 'p4b-lab-nodebts'; // строки и лаборатория без «Долгов»
+  const OTHER = 'p4b-other'; // другая клиника со строками и «Долгами»
+  const sv = serverTimestamp;
+  const regOf = (c) => `${c}__main`;
+  const shiftOf = (c) => `${c}-sh`;
+  const inShiftOf = (c) => ({ register_id: regOf(c), shift_id: shiftOf(c) });
+  const LIVE_MODS = ALL_MODULE_KEYS.filter(
+    (m) => !['lab_reception', 'lab_workflow', 'debts'].includes(m),
+  );
+  const P4B_STAFF = {
+    p4b_cashL: catalogStaff(LAB, 'Кассир'),
+    p4b_recL: catalogStaff(LAB, 'Ресепшен'),
+    p4b_dirL: catalogStaff(LAB, 'Директор'),
+    p4b_labL: catalogStaff(LAB, 'Лаборант'),
+    p4b_nurseL: catalogStaff(LAB, 'Медсестра'),
+    p4b_cashZ: catalogStaff(LIVE, 'Кассир'),
+    p4b_recZ: catalogStaff(LIVE, 'Ресепшен'),
+    p4b_cashD: catalogStaff(LIVED, 'Кассир'),
+    p4b_cashO: catalogStaff(OTHER, 'Кассир'),
+    p4b_platND: {
+      ...catalogStaff(LABND, 'Супер-админ'), role: 'Владелец платформы',
+      is_platform_admin: true,
+    },
+  };
+
+  // Посещение из трёх строк (у «Ревмотестов» количество 2): 350 + 200 + 1800.
+  const LINES = [
+    { service_id: 'svc-oak', name: 'ОАК', price: 350, qty: 1, analysis_type_ids: ['at-oak'] },
+    { service_id: 'svc-glu', name: 'Глюкоза крови', price: 200, qty: 1, analysis_type_ids: ['at-glu'] },
+    {
+      service_id: 'svc-rheu', name: 'Ревмотесты', price: 900, qty: 2,
+      analysis_type_ids: ['at-crp', 'at-rf'],
+    },
+  ];
+  const TOTAL = 2350;
+  const PAY_LINES = LINES.map((it) => ({
+    service: it.name, price: it.price, qty: it.qty, service_id: it.service_id,
+  }));
+  const lineItem = (i) => ({
+    line_index: i, service_id: LINES[i].service_id, name: LINES[i].name,
+    qty: LINES[i].qty, amount: LINES[i].price * LINES[i].qty,
+  });
+  const REASON = 'Анализ не нужен';
+  const CANCEL = `Возврат оплаты: ${REASON}`;
+
+  const batch = (uid, writes) => {
+    const db = ctx(uid);
+    const b = writeBatch(db);
+    for (const [op, coll, id, data] of writes) {
+      const r = doc(db, coll, id);
+      if (op === 'set') b.set(r, data); else b.update(r, data);
+    }
+    return b.commit();
+  };
+  const seedDocs = async (docs) => {
+    await testEnv.withSecurityRulesDisabled(async (cx) => {
+      for (const [path, data] of Object.entries(docs)) {
+        const [coll, id] = path.split('/');
+        await setDoc(doc(cx.firestore(), coll, id), data);
+      }
+    });
+  };
+  const readDoc = async (coll, id) => {
+    let d = null;
+    await testEnv.withSecurityRulesDisabled(async (cx) => {
+      d = (await getDoc(doc(cx.firestore(), coll, id))).data() ?? null;
+    });
+    return d;
+  };
+
+  // ── Фикстуры ────────────────────────────────────────────────────────────
+  const patientOf = (k) => `p4b-pat-${k}`;
+  const linesVisit = (c, k, over = {}) => ({
+    clinic_id: c, mrn: 'P4B', patient_id: patientOf(k), patient_name: 'Асанова А.',
+    items: LINES, service_name: 'ОАК, Глюкоза крови +1', service_price: TOTAL,
+    status: 'awaiting_payment', queue_number: 1, day: dayKey(), created_by: 'x',
+    created_at: Timestamp.now(), ...over,
+  });
+  // Прежний приём с одной услугой («Цадмир»).
+  const oldVisit = (c, k, over = {}) => ({
+    clinic_id: c, mrn: 'P4B', patient_id: patientOf(k), patient_name: 'Бакиров Б.',
+    service_id: 'svc-fib', service_name: 'Фиброскан', service_price: 2500,
+    status: 'awaiting_payment', queue_number: 2, day: dayKey(), created_by: 'x',
+    created_at: Timestamp.now(), ...over,
+  });
+  const order = (c, k, vid, line, status = 'ordered', over = {}) => ({
+    clinic_id: c, status, patient_id: patientOf(k), patient_name: 'Асанова А.',
+    visit_id: vid, analysis_type_id: LINES[line].analysis_type_ids[0],
+    analysis_type_name: LINES[line].name, service_id: LINES[line].service_id,
+    kind: 'analysis', day: dayKey(), created_by: 'x', created_at: Timestamp.now(),
+    ...(status === 'ordered' ? {} : {
+      study_no: 5, study_year: new Date().getUTCFullYear(),
+      collected_at: Timestamp.now(), collected_by: 'x', collected_by_name: 'Лаборант',
+    }),
+    ...over,
+  });
+  // Оплаченное посещение из трёх строк (смешанный чек: 1350 наличными, 1000
+  // картой) и назначения: ОАК и Глюкоза «назначено», вторая Глюкоза —
+  // материал уже взят, два вида «Ревмотестов» — «назначено».
+  const seedPaidLines = async (c, k) => {
+    const vid = `p4b-v-${k}`;
+    const pid = `p4b-pay-${k}`;
+    const o = (s) => `p4b-o-${k}-${s}`;
+    await seedDocs({
+      [`visits/${vid}`]: linesVisit(c, k, { status: 'paid', payment_id: pid }),
+      [`payments/${pid}`]: {
+        clinic_id: c, patient_id: patientOf(k), patient_name: 'Асанова А.', mrn: 'P4B',
+        visit_id: vid, items: PAY_LINES, total: TOTAL, method: 'mixed',
+        splits: { cash: 1350, card: 1000 }, cash_amount: 1350, card_amount: 1000,
+        transfer_amount: 0, status: 'paid', day: dayKey(), created_by: 'x',
+        created_at: Timestamp.now(), ...inShiftOf(c),
+      },
+      [`orders/${o('oak')}`]: order(c, k, vid, 0),
+      [`orders/${o('glu')}`]: order(c, k, vid, 1),
+      [`orders/${o('glu-col')}`]: order(c, k, vid, 1, 'collected'),
+      [`orders/${o('crp')}`]: order(c, k, vid, 2),
+      [`orders/${o('rf')}`]: order(c, k, vid, 2, 'ordered', {
+        analysis_type_id: 'at-rf',
+      }),
+    });
+    return { vid, pid, o };
+  };
+  // Оплаченный прежний приём «Цадмир» (платёж наличными).
+  const seedPaidOld = async (c, k) => {
+    const vid = `p4b-v-${k}`;
+    const pid = `p4b-pay-${k}`;
+    await seedDocs({
+      [`visits/${vid}`]: oldVisit(c, k, { status: 'paid', payment_id: pid }),
+      [`payments/${pid}`]: {
+        clinic_id: c, patient_id: patientOf(k), patient_name: 'Бакиров Б.', mrn: 'P4B',
+        visit_id: vid, items: [{ service: 'Фиброскан', price: 2500, qty: 1 }],
+        total: 2500, method: 'cash', cash_amount: 2500, card_amount: 0,
+        transfer_amount: 0, status: 'paid', day: dayKey(), created_by: 'x',
+        created_at: Timestamp.now(), ...inShiftOf(c),
+      },
+    });
+    return { vid, pid };
+  };
+  // Пакет возврата: документ (со строками или без), правка платежа и отмены
+  // назначений [id назначения, номер строки в items возврата].
+  const refundWrites = (uid, c, pid, rid, {
+    amount, parts, items, full = false, cancels = [], over = {},
+    cancelOver = {}, paymentBefore = { cash: 0, card: 0, transfer: 0, amount: 0 },
+  }) => {
+    const p = { cash: 0, card: 0, transfer: 0, ...parts };
+    return [
+      ['set', 'payment_refunds', rid, {
+        clinic_id: c, payment_id: pid, amount, cash_amount: p.cash,
+        card_amount: p.card, transfer_amount: p.transfer,
+        ...(items === undefined ? {} : { items }),
+        reason: REASON, refund_day: dayKey(), created_by: uid, created_at: sv(),
+        ...inShiftOf(c), ...over,
+      }],
+      ['update', 'payments', pid, {
+        refunded_amount: paymentBefore.amount + amount, last_refund_id: rid,
+        refunded_cash: paymentBefore.cash + p.cash,
+        refunded_card: paymentBefore.card + p.card,
+        refunded_transfer: paymentBefore.transfer + p.transfer,
+        refunded_by: uid, refunded_at: sv(), updated_by: uid, updated_at: sv(),
+        ...(full ? { status: 'refunded', refund_day: dayKey() } : {}),
+      }],
+      ...cancels.map(([oid, line]) => ['update', 'orders', oid, {
+        status: 'cancelled', cancel_reason: CANCEL, cancel_refund_id: rid,
+        cancel_refund_line: line, updated_by: uid, updated_at: sv(), ...cancelOver,
+      }]),
+    ];
+  };
+  const cancelPatch = (uid, rid, line, over = {}) => ({
+    status: 'cancelled', cancel_reason: CANCEL, cancel_refund_id: rid,
+    cancel_refund_line: line, updated_by: uid, updated_at: sv(), ...over,
+  });
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (cx) => {
+      const db = cx.firestore();
+      for (const [uid, data] of Object.entries(P4B_STAFF)) {
+        await setDoc(doc(db, 'staff', uid), data);
+      }
+      const clinics = {
+        [LAB]: ALL_MODULE_KEYS,
+        [LIVE]: LIVE_MODS,
+        [LIVED]: [...LIVE_MODS, 'debts'],
+        [LABND]: ALL_MODULE_KEYS.filter((m) => m !== 'debts'),
+        [OTHER]: ALL_MODULE_KEYS,
+      };
+      for (const [c, modules] of Object.entries(clinics)) {
+        await setDoc(doc(db, 'clinics', c), {
+          name: `Клиника ${c}`, active: true, modules_v: 2, modules,
+        });
+        await setDoc(doc(db, 'cash_shifts', shiftOf(c)), {
+          clinic_id: c, register_id: regOf(c), day: dayKey(), opening_amount: 0,
+          status: 'open', opened_by: 'x',
+        });
+        await setDoc(doc(db, 'cash_registers', regOf(c)), {
+          clinic_id: c, name: 'Основная касса', open_shift_id: shiftOf(c),
+          last_counted: null, last_closed_shift_id: null,
+        });
+      }
+    });
+  });
+
+  describe('K1: возврат строк посещения и отмена их назначений', () => {
+    it('кассир (без orders.write) возвращает «Глюкозу» и тем же пакетом отменяет её назначение «назначено»', async () => {
+      const f = await seedPaidLines(LAB, 'k1a');
+      await assertSucceeds(batch('p4b_cashL', refundWrites('p4b_cashL', LAB, f.pid, 'p4b-rf-k1a', {
+        amount: 200, parts: { cash: 200 }, items: [lineItem(1)],
+        cancels: [[f.o('glu'), 0]],
+      })));
+      const o = await readDoc('orders', f.o('glu'));
+      assert.equal(o.status, 'cancelled');
+      assert.equal(o.cancel_reason, CANCEL);
+      const r = await readDoc('payment_refunds', 'p4b-rf-k1a');
+      assert.deepEqual(r.items, [lineItem(1)]);
+    });
+
+    it('директор (payments.refund без orders.write) возвращает «Ревмотесты» и отменяет оба их назначения', async () => {
+      const f = await seedPaidLines(LAB, 'k1b');
+      await assertSucceeds(batch('p4b_dirL', refundWrites('p4b_dirL', LAB, f.pid, 'p4b-rf-k1b', {
+        amount: 1800, parts: { cash: 800, card: 1000 }, items: [lineItem(2)],
+        cancels: [[f.o('crp'), 0], [f.o('rf'), 0]],
+      })));
+    });
+
+    it('«Цадмир»: возврат платежа целиком без строк — как раньше; со строками в клинике без модуля строк — отказ', async () => {
+      const z = await seedPaidOld(LIVE, 'k1z');
+      await assertFails(batch('p4b_cashZ', refundWrites('p4b_cashZ', LIVE, z.pid, 'p4b-rf-k1z1', {
+        amount: 2500, parts: { cash: 2500 }, full: true,
+        items: [{ line_index: 0, service_id: 'svc-fib', name: 'Фиброскан', qty: 1, amount: 2500 }],
+      })));
+      await assertSucceeds(batch('p4b_cashZ', refundWrites('p4b_cashZ', LIVE, z.pid, 'p4b-rf-k1z2', {
+        amount: 2500, parts: { cash: 2500 }, full: true,
+      })));
+      const p = await readDoc('payments', z.pid);
+      assert.equal(p.status, 'refunded');
+      // Частичный возврат без строк — тоже как раньше, и в «Ибн Сина».
+      const f = await seedPaidLines(LAB, 'k1z3');
+      await assertSucceeds(batch('p4b_cashL', refundWrites('p4b_cashL', LAB, f.pid, 'p4b-rf-k1z3', {
+        amount: 500, parts: { card: 500 },
+      })));
+    });
+
+    it('строки возврата: не список, пустой список, 41 строка — отказ; 40 — проходит', async () => {
+      const f = await seedPaidLines(LAB, 'k1c');
+      const tryItems = (rid, items) => batch('p4b_cashL', refundWrites('p4b_cashL', LAB, f.pid, rid, {
+        amount: 100, parts: { cash: 100 }, items,
+      }));
+      await assertFails(tryItems('p4b-rf-k1c1', 'Глюкоза'));
+      await assertFails(tryItems('p4b-rf-k1c2', { 0: lineItem(1) }));
+      await assertFails(tryItems('p4b-rf-k1c3', []));
+      await assertFails(tryItems('p4b-rf-k1c4', Array(41).fill(lineItem(1))));
+      await assertSucceeds(tryItems('p4b-rf-k1c5', Array(40).fill(lineItem(1))));
+    });
+
+    it('строки не обходят прежнюю границу: возврат больше оплаченного способом — отказ и со строками', async () => {
+      const f = await seedPaidLines(LAB, 'k1d');
+      // Карта принесла 1000 — вернуть картой 1350 нельзя.
+      await assertFails(batch('p4b_cashL', refundWrites('p4b_cashL', LAB, f.pid, 'p4b-rf-k1d1', {
+        amount: 1350, parts: { card: 1350 }, items: [lineItem(0), lineItem(2)],
+      })));
+      await assertSucceeds(batch('p4b_cashL', refundWrites('p4b_cashL', LAB, f.pid, 'p4b-rf-k1d2', {
+        amount: 1350, parts: { cash: 350, card: 1000 }, items: [lineItem(0), lineItem(2)],
+      })));
+    });
+
+    it('назначение ДРУГОЙ строки возвратом «Глюкозы» не отменить; номер строки вне списка — отказ', async () => {
+      const f = await seedPaidLines(LAB, 'k1e');
+      const withCancel = (rid, cancels) => batch('p4b_cashL', refundWrites('p4b_cashL', LAB, f.pid, rid, {
+        amount: 200, parts: { cash: 200 }, items: [lineItem(1)], cancels,
+      }));
+      await assertFails(withCancel('p4b-rf-k1e1', [[f.o('oak'), 0]]));
+      await assertFails(withCancel('p4b-rf-k1e2', [[f.o('glu'), 1]]));
+      await assertFails(withCancel('p4b-rf-k1e3', [[f.o('glu'), -1]]));
+      await assertSucceeds(withCancel('p4b-rf-k1e4', [[f.o('glu'), 0]]));
+    });
+
+    it('материал уже взят — назначение возвратом не отменяется (говорится лаборатории словами); «назначено» — отменяется', async () => {
+      const f = await seedPaidLines(LAB, 'k1f');
+      await assertFails(batch('p4b_cashL', refundWrites('p4b_cashL', LAB, f.pid, 'p4b-rf-k1f1', {
+        amount: 200, parts: { cash: 200 }, items: [lineItem(1)],
+        cancels: [[f.o('glu-col'), 0]],
+      })));
+      await assertSucceeds(batch('p4b_cashL', refundWrites('p4b_cashL', LAB, f.pid, 'p4b-rf-k1f2', {
+        amount: 200, parts: { cash: 200 }, items: [lineItem(1)],
+        cancels: [[f.o('glu'), 0]],
+      })));
+    });
+
+    it('причина отмены — «Возврат оплаты: <причина возврата>»: другая — отказ', async () => {
+      const f = await seedPaidLines(LAB, 'k1g');
+      const withReason = (rid, reason) => batch('p4b_cashL', refundWrites('p4b_cashL', LAB, f.pid, rid, {
+        amount: 200, parts: { cash: 200 }, items: [lineItem(1)],
+        cancels: [[f.o('glu'), 0]], cancelOver: { cancel_reason: reason },
+      }));
+      await assertFails(withReason('p4b-rf-k1g1', 'Возврат оплаты: передумал'));
+      await assertFails(withReason('p4b-rf-k1g2', REASON));
+      await assertSucceeds(withReason('p4b-rf-k1g3', CANCEL));
+    });
+
+    it('возврат по ЧУЖОМУ приёму не отменяет назначения этого приёма; возврат без строк — тоже', async () => {
+      const f = await seedPaidLines(LAB, 'k1h');
+      const g = await seedPaidLines(LAB, 'k1h2');
+      // Строка той же услуги, но возврат — по платежу другого посещения.
+      await assertFails(batch('p4b_cashL', refundWrites('p4b_cashL', LAB, g.pid, 'p4b-rf-k1h1', {
+        amount: 200, parts: { cash: 200 }, items: [lineItem(1)],
+        cancels: [[f.o('glu'), 0]],
+      })));
+      // Возврат без строк назначений не отменяет.
+      await assertFails(batch('p4b_cashL', refundWrites('p4b_cashL', LAB, f.pid, 'p4b-rf-k1h2', {
+        amount: 200, parts: { cash: 200 }, cancels: [[f.o('glu'), 0]],
+      })));
+      await assertSucceeds(batch('p4b_cashL', refundWrites('p4b_cashL', LAB, f.pid, 'p4b-rf-k1h3', {
+        amount: 200, parts: { cash: 200 }, items: [lineItem(1)],
+        cancels: [[f.o('glu'), 0]],
+      })));
+    });
+
+    it('отмена следующей записью после возврата: кассир — да; без payments.refund (медсестра) — отказ; правка сверх отмены — отказ', async () => {
+      const f = await seedPaidLines(LAB, 'k1i');
+      await assertSucceeds(batch('p4b_cashL', refundWrites('p4b_cashL', LAB, f.pid, 'p4b-rf-k1i', {
+        amount: 1800, parts: { cash: 1350, card: 450 }, items: [lineItem(2)],
+      })));
+      await assertFails(updateDoc(doc(ctx('p4b_nurseL'), 'orders', f.o('crp')),
+        cancelPatch('p4b_nurseL', 'p4b-rf-k1i', 0)));
+      // Сверх отмены — другой пациент в том же пакете правки.
+      await assertFails(updateDoc(doc(ctx('p4b_cashL'), 'orders', f.o('crp')),
+        cancelPatch('p4b_cashL', 'p4b-rf-k1i', 0, { patient_name: 'Другой' })));
+      // Подпись — вошедший.
+      await assertFails(updateDoc(doc(ctx('p4b_cashL'), 'orders', f.o('crp')),
+        cancelPatch('p4b_cashL', 'p4b-rf-k1i', 0, { updated_by: 'p4b_dirL' })));
+      await assertSucceeds(updateDoc(doc(ctx('p4b_cashL'), 'orders', f.o('crp')),
+        cancelPatch('p4b_cashL', 'p4b-rf-k1i', 0)));
+      // Лаборант отменяет своей веткой (orders.write), как раньше.
+      await assertSucceeds(updateDoc(doc(ctx('p4b_labL'), 'orders', f.o('rf')), {
+        status: 'cancelled', cancel_reason: 'Пациент ушёл', clinic_id: LAB,
+        updated_by: 'p4b_labL', updated_at: sv(),
+      }));
+    });
+
+    it('кассир другой клиники не отменяет назначение этой клиники и её возвратом', async () => {
+      const f = await seedPaidLines(LAB, 'k1j');
+      await assertSucceeds(batch('p4b_cashL', refundWrites('p4b_cashL', LAB, f.pid, 'p4b-rf-k1j', {
+        amount: 200, parts: { cash: 200 }, items: [lineItem(1)],
+      })));
+      await assertFails(updateDoc(doc(ctx('p4b_cashO'), 'orders', f.o('glu')),
+        cancelPatch('p4b_cashO', 'p4b-rf-k1j', 0)));
+      await assertSucceeds(updateDoc(doc(ctx('p4b_cashL'), 'orders', f.o('glu')),
+        cancelPatch('p4b_cashL', 'p4b-rf-k1j', 0)));
+    });
+
+    // Интеграция фазы 4б: условие «возврат — этой клиники» в
+    // refundCancelsLine. Проверка поломкой (без этого условия) показала, что
+    // ни один тест его не держал: возврат ЧУЖОЙ клиники, указывающий на
+    // платёж этого посещения (документ возврата другой клиники с чужими
+    // строками), отменял назначение этой клиники.
+    it('возврат ДРУГОЙ клиники (даже по платежу этого посещения) назначение не отменяет; свой — отменяет', async () => {
+      const f = await seedPaidLines(LAB, 'k1x');
+      const refundDoc = (c) => ({
+        clinic_id: c, payment_id: f.pid, amount: 200, cash_amount: 200,
+        card_amount: 0, transfer_amount: 0, items: [lineItem(1)], reason: REASON,
+        refund_day: dayKey(), created_by: 'x', created_at: Timestamp.now(),
+        ...inShiftOf(c),
+      });
+      await seedDocs({
+        'payment_refunds/p4b-rf-k1x-other': refundDoc(OTHER),
+        'payment_refunds/p4b-rf-k1x-own': refundDoc(LAB),
+      });
+      await assertFails(updateDoc(doc(ctx('p4b_cashL'), 'orders', f.o('glu')),
+        cancelPatch('p4b_cashL', 'p4b-rf-k1x-other', 0)));
+      await assertSucceeds(updateDoc(doc(ctx('p4b_cashL'), 'orders', f.o('glu')),
+        cancelPatch('p4b_cashL', 'p4b-rf-k1x-own', 0)));
+    });
+
+    // Интеграция фазы 4б: момент отмены — серверное время. Без проверки
+    // (проверка поломкой: все тесты блока оставались зелёными) отмену
+    // назначения датировали бы задним числом — по ней судят, когда
+    // лаборатория узнала, что анализ не нужен.
+    it('время отмены возвратом — только серверное: своё время — отказ', async () => {
+      const f = await seedPaidLines(LAB, 'k1t');
+      await assertSucceeds(batch('p4b_cashL', refundWrites('p4b_cashL', LAB, f.pid, 'p4b-rf-k1t', {
+        amount: 200, parts: { cash: 200 }, items: [lineItem(1)],
+      })));
+      await assertFails(updateDoc(doc(ctx('p4b_cashL'), 'orders', f.o('glu')),
+        cancelPatch('p4b_cashL', 'p4b-rf-k1t', 0, {
+          updated_at: Timestamp.fromDate(new Date(Date.now() - 864e5)),
+        })));
+      await assertSucceeds(updateDoc(doc(ctx('p4b_cashL'), 'orders', f.o('glu')),
+        cancelPatch('p4b_cashL', 'p4b-rf-k1t', 0)));
+    });
+
+    // Ревью фазы 4б: «новый статус — cancelled» на ветке отмены возвратом
+    // не держал ни один тест — без этого условия все 891 тест правил
+    // оставались зелёными (мутант S01). А без него кассир без orders.write
+    // ключами отмены переводил назначение «назначено» сразу в «взято» или
+    // «готово» — мимо номера исследования, проверки оплаты и результата.
+    // Прежний отказ X07 («материал уже взят») держит СТАРЫЙ статус, не новый.
+    it('ветка отмены возвратом ставит только «отменено»: «взято», «в работе», «готово» ключами отмены — отказ', async () => {
+      const f = await seedPaidLines(LAB, 'k1s');
+      await assertSucceeds(batch('p4b_cashL', refundWrites('p4b_cashL', LAB, f.pid, 'p4b-rf-k1s', {
+        amount: 200, parts: { cash: 200 }, items: [lineItem(1)],
+      })));
+      for (const status of ['collected', 'in_progress', 'resulted']) {
+        await assertFails(updateDoc(doc(ctx('p4b_cashL'), 'orders', f.o('glu')),
+          cancelPatch('p4b_cashL', 'p4b-rf-k1s', 0, { status })));
+      }
+      await assertSucceeds(updateDoc(doc(ctx('p4b_cashL'), 'orders', f.o('glu')),
+        cancelPatch('p4b_cashL', 'p4b-rf-k1s', 0)));
+    });
+
+    // Ревью фазы 4б: «у назначения есть приём» (vid != '') не держал ни один
+    // тест (мутант S03 выживал всем набором). Назначение без приёма законно
+    // (labOrderBornOk пускает visit_id == null), возврат со строками — тоже
+    // на любой платёж, в том числе продажу «Кассы» без приёма. Без условия
+    // сверка «платёж возврата — платёж этого приёма» становилась '' == '', и
+    // возвратом 1 сома любой продажи с услугой S отменялись ВСЕ назначения
+    // S без приёма в клинике — в том числе чужих пациентов.
+    it('назначение БЕЗ приёма возвратом платежа без приёма не отменить; назначение возвращённого посещения — отменяется', async () => {
+      const f = await seedPaidLines(LAB, 'k1n');
+      const loose = order(LAB, 'k1n-free', 'x', 1);
+      delete loose.visit_id;
+      const refundDoc = (pid) => ({
+        clinic_id: LAB, payment_id: pid, amount: 200, cash_amount: 200,
+        card_amount: 0, transfer_amount: 0, items: [lineItem(1)], reason: REASON,
+        refund_day: dayKey(), created_by: 'x', created_at: Timestamp.now(),
+        ...inShiftOf(LAB),
+      });
+      await seedDocs({
+        'orders/p4b-o-k1n-free': loose,
+        'payments/p4b-pay-k1n-free': {
+          clinic_id: LAB, patient_name: 'Продажа без приёма', mrn: '',
+          items: [{ service: 'Глюкоза крови', price: 200, qty: 1, service_id: 'svc-glu' }],
+          total: 200, method: 'cash', cash_amount: 200, card_amount: 0,
+          transfer_amount: 0, status: 'paid', refunded_amount: 200,
+          day: dayKey(), created_by: 'x', created_at: Timestamp.now(), ...inShiftOf(LAB),
+        },
+        'payment_refunds/p4b-rf-k1n-free': refundDoc('p4b-pay-k1n-free'),
+        'payment_refunds/p4b-rf-k1n-own': refundDoc(f.pid),
+      });
+      await assertFails(updateDoc(doc(ctx('p4b_cashL'), 'orders', 'p4b-o-k1n-free'),
+        cancelPatch('p4b_cashL', 'p4b-rf-k1n-free', 0)));
+      await assertSucceeds(updateDoc(doc(ctx('p4b_cashL'), 'orders', f.o('glu')),
+        cancelPatch('p4b_cashL', 'p4b-rf-k1n-own', 0)));
+    });
+
+    // Ревью фазы 4б: модуль «Лабораторный процесс» на ветке отмены
+    // возвратом держала только временная проба проверяющего («vRprobe D»),
+    // в набор она не попала (мутант S02 выживал всем набором). Владелец
+    // включает lab_reception и lab_workflow по отдельности: со строками, но
+    // без «Лабораторного процесса» назначения рождаются прежней веткой, и
+    // кассир без orders.write отменять их не должен.
+    it('клиника со строками, но без «Лабораторного процесса»: отмена назначения возвратом — отказ; в «Ибн Сина» — проходит', async () => {
+      const NW = 'p4b-lab-noworkflow';
+      await seedDocs({
+        [`clinics/${NW}`]: {
+          name: `Клиника ${NW}`, active: true, modules_v: 2,
+          modules: ALL_MODULE_KEYS.filter((m) => m !== 'lab_workflow'),
+        },
+        [`cash_shifts/${shiftOf(NW)}`]: {
+          clinic_id: NW, register_id: regOf(NW), day: dayKey(), opening_amount: 0,
+          status: 'open', opened_by: 'x',
+        },
+        [`cash_registers/${regOf(NW)}`]: {
+          clinic_id: NW, name: 'Основная касса', open_shift_id: shiftOf(NW),
+          last_counted: null, last_closed_shift_id: null,
+        },
+        'staff/p4b_cashNW': catalogStaff(NW, 'Кассир'),
+      });
+      const n = await seedPaidLines(NW, 'k1w');
+      await assertSucceeds(batch('p4b_cashNW', refundWrites('p4b_cashNW', NW, n.pid, 'p4b-rf-k1w', {
+        amount: 200, parts: { cash: 200 }, items: [lineItem(1)],
+      })));
+      await assertFails(updateDoc(doc(ctx('p4b_cashNW'), 'orders', n.o('glu')),
+        cancelPatch('p4b_cashNW', 'p4b-rf-k1w', 0)));
+      // Зеркало: то же в клинике с «Лабораторным процессом».
+      const f = await seedPaidLines(LAB, 'k1w2');
+      await assertSucceeds(batch('p4b_cashL', refundWrites('p4b_cashL', LAB, f.pid, 'p4b-rf-k1w2', {
+        amount: 200, parts: { cash: 200 }, items: [lineItem(1)],
+      })));
+      await assertSucceeds(updateDoc(doc(ctx('p4b_cashL'), 'orders', f.o('glu')),
+        cancelPatch('p4b_cashL', 'p4b-rf-k1w2', 0)));
+    });
+  });
+
+  describe('K2: частичная оплата посещения — платёж + счёт на остаток одним пакетом', () => {
+    // Карта пациента клиники c — документ patients, как его пишет
+    // PatientsRepository (clinic_id сессии).
+    const card = (c) => ({
+      clinic_id: c, full_name: 'Асанова А.', mrn: 'P4B', created_by: 'x',
+      created_at: Timestamp.now(),
+    });
+    // Посещение «ждёт оплаты» и пакет: платёж pay + счёт inv на остаток +
+    // приём → paid с payment_id и invoice_id. Карта пациента посещения —
+    // настоящий документ ЭТОЙ клиники: остаток правила записывают только на
+    // неё (partialCovers, перепроверка фазы 4б).
+    const seedAwaiting = async (c, k, old = false) => {
+      const vid = `p4b-v-${k}`;
+      await seedDocs({
+        [`visits/${vid}`]: old ? oldVisit(c, k) : linesVisit(c, k),
+        [`patients/${patientOf(k)}`]: card(c),
+      });
+      return vid;
+    };
+    // invOmit — ключи, которых у счёта нет вовсе (не null, а нет ключа).
+    const partial = (uid, c, k, vid, {
+      pay = 1000, inv = 1350, invoice = true, invId = `p4b-inv-${k}`, invOver = {},
+      invOmit = [], payOver = {}, visitPatch = {},
+    } = {}) => {
+      const pid = `p4b-pay-${k}`;
+      const writes = [
+        ['set', 'payments', pid, {
+          clinic_id: c, patient_id: patientOf(k), patient_name: 'Асанова А.', mrn: 'P4B',
+          visit_id: vid, items: PAY_LINES, total: pay, method: 'cash', cash_amount: pay,
+          card_amount: 0, transfer_amount: 0, status: 'paid', day: dayKey(),
+          created_by: uid, created_at: sv(), ...inShiftOf(c), ...payOver,
+        }],
+      ];
+      if (invoice) {
+        const invDoc = {
+          clinic_id: c, patient_id: patientOf(k), patient_name: 'Асанова А.', mrn: 'P4B',
+          visit_id: vid, items: [{ service: 'Остаток за посещение', price: inv, qty: 1 }],
+          total: inv, gross_total: inv, status: 'open', day: dayKey(), paid_amount: 0,
+          created_by: uid, created_at: sv(), ...inShiftOf(c), ...invOver,
+        };
+        for (const key of invOmit) delete invDoc[key];
+        writes.push(['set', 'invoices', invId, invDoc]);
+      }
+      writes.push(['update', 'visits', vid, {
+        status: 'paid', payment_id: pid, invoice_id: invId, ...visitPatch,
+      }]);
+      return batch(uid, writes);
+    };
+
+    it('«Ибн Сина»: кассир берёт 1000 из 2350, остаток 1350 — счёт тем же пакетом; потом счёт гасится обычным путём', async () => {
+      const vid = await seedAwaiting(LAB, 'k2a');
+      await assertSucceeds(partial('p4b_cashL', LAB, 'k2a', vid));
+      const v = await readDoc('visits', vid);
+      assert.equal(v.status, 'paid');
+      assert.equal(v.invoice_id, 'p4b-inv-k2a');
+      const inv = await readDoc('invoices', 'p4b-inv-k2a');
+      assert.equal(inv.status, 'open');
+      assert.equal(inv.visit_id, vid);
+      // Долг гасится прежним путём «Долгов»: платёж по счёту без приёма.
+      await assertSucceeds(batch('p4b_cashL', [
+        ['set', 'payments', 'p4b-pay-k2a-debt', {
+          clinic_id: LAB, patient_id: patientOf('k2a'), patient_name: 'Асанова А.',
+          invoice_id: 'p4b-inv-k2a', items: [{ service: 'Оплата долга', price: 1350, qty: 1 }],
+          total: 1350, method: 'card', card_amount: 1350, cash_amount: 0,
+          transfer_amount: 0, status: 'paid', day: dayKey(), created_by: 'p4b_cashL',
+          created_at: sv(), ...inShiftOf(LAB),
+        }],
+        ['update', 'invoices', 'p4b-inv-k2a', {
+          paid_amount: 1350, last_payment_id: 'p4b-pay-k2a-debt', status: 'paid',
+          settle_payment_id: 'p4b-pay-k2a-debt', settled_by: 'p4b_cashL', settled_at: sv(),
+        }],
+      ]));
+    });
+
+    it('недоплата без счёта — отказ (paysBack); полная оплата без счёта — как раньше', async () => {
+      const vid = await seedAwaiting(LAB, 'k2b');
+      await assertFails(partial('p4b_cashL', LAB, 'k2b', vid, {
+        invoice: false, visitPatch: { invoice_id: null },
+      }));
+      await assertSucceeds(partial('p4b_cashL', LAB, 'k2b', vid, {
+        pay: TOTAL, invoice: false, visitPatch: { invoice_id: null },
+      }));
+    });
+
+    it('приём ссылается на счёт, которого пакет не создаёт, — отказ', async () => {
+      const vid = await seedAwaiting(LAB, 'k2c');
+      await assertFails(partial('p4b_cashL', LAB, 'k2c', vid, { invoice: false }));
+      await assertSucceeds(partial('p4b_cashL', LAB, 'k2c', vid));
+    });
+
+    it('счёт, выставленный РАНЬШЕ (не этим пакетом), остатком не считается — отказ', async () => {
+      const vid = await seedAwaiting(LAB, 'k2d');
+      await seedDocs({
+        'invoices/p4b-inv-k2d-old': {
+          clinic_id: LAB, patient_id: patientOf('k2d'), patient_name: 'Асанова А.',
+          visit_id: vid, items: [], total: 1350, status: 'open', day: dayKey(),
+          paid_amount: 0, created_by: 'x',
+        },
+      });
+      await assertFails(partial('p4b_cashL', LAB, 'k2d', vid, {
+        invoice: false, invId: 'p4b-inv-k2d-old',
+      }));
+      await assertSucceeds(partial('p4b_cashL', LAB, 'k2d', vid));
+    });
+
+    // Ревью фазы 4б: у приёма без карты (посещение «с улицы» — запись без
+    // карты законна) прежняя сверка пациента сравнивала null с null, и
+    // кассир без права скидки одним пакетом брал 100 из 2350, а остаток
+    // уходил счётом с patient_id: null — долгом «на никого», которого поиск
+    // по карте не находит. Отдельный тест на каждый вид «карты нет»: без
+    // ключа (так пишет клиент), null и '' (прямая запись).
+    for (const [k, label, over, invPatient] of [
+      ['k2np1', 'без ключа patient_id', null, null],
+      ['k2np2', 'patient_id: null', { patient_id: null }, null],
+      ['k2np3', "patient_id: ''", { patient_id: '' }, ''],
+    ]) {
+      it(`приём без карты (${label}): часть + счёт без пациента — отказ; приём с картой — проходит`, async () => {
+        const vid = `p4b-v-${k}`;
+        const v = linesVisit(LAB, k, over ?? {});
+        if (over === null) delete v.patient_id;
+        await seedDocs({ [`visits/${vid}`]: v });
+        await assertFails(partial('p4b_cashL', LAB, k, vid, {
+          pay: 100, inv: TOTAL - 100, invOver: { patient_id: invPatient },
+        }));
+        const withCard = await seedAwaiting(LAB, `${k}c`);
+        await assertSucceeds(partial('p4b_cashL', LAB, `${k}c`, withCard, {
+          pay: 100, inv: TOTAL - 100,
+        }));
+      });
+    }
+
+    // Перепроверка фазы 4б: `v.patient_id.matches('.+')` проверял, что у
+    // приёма есть НЕПУСТАЯ СТРОКА, а не что это карта. visitCreateOk карту не
+    // смотрит, и регистратор прямым запросом записывал приём с patient_id
+    // 'nobody-card' или ' '; кассир без права скидки брал 100 из 2350, а
+    // 2250 уходили счётом на эту «карту» — долг ничей (воспроизведено на
+    // эмуляторе). Теперь карта приёма — документ patients ЭТОЙ клиники.
+    // Счёт в каждом случае — на ту же «карту», что у приёма: сверка «счёт —
+    // на карту приёма» проходит, и отказ идёт только от проверки карты.
+    // Зеркало «нет карты» и «карта чужой клиники» — ТОТ ЖЕ пакет после
+    // того, как карта с тем же id стала картой этой клиники.
+    it("приём с выдуманной картой 'nobody-card': часть + счёт на неё — отказ; та же карта, заведённая в клинике, — проходит", async () => {
+      const k = 'k2fc1';
+      const vid = `p4b-v-${k}`;
+      await seedDocs({ [`visits/${vid}`]: linesVisit(LAB, k, { patient_id: 'nobody-card' }) });
+      const pack = () => partial('p4b_cashL', LAB, k, vid, {
+        pay: 100, inv: TOTAL - 100,
+        invOver: { patient_id: 'nobody-card' }, payOver: { patient_id: 'nobody-card' },
+      });
+      await assertFails(pack());
+      await seedDocs({ 'patients/nobody-card': card(LAB) });
+      await assertSucceeds(pack());
+    });
+
+    it("приём с картой ' ' (пробел): часть + счёт на неё — отказ; приём с картой клиники — проходит", async () => {
+      const k = 'k2fc2';
+      const vid = `p4b-v-${k}`;
+      await seedDocs({ [`visits/${vid}`]: linesVisit(LAB, k, { patient_id: ' ' }) });
+      await assertFails(partial('p4b_cashL', LAB, k, vid, {
+        pay: 100, inv: TOTAL - 100, invOver: { patient_id: ' ' }, payOver: { patient_id: ' ' },
+      }));
+      const withCard = await seedAwaiting(LAB, `${k}c`);
+      await assertSucceeds(partial('p4b_cashL', LAB, `${k}c`, withCard, {
+        pay: 100, inv: TOTAL - 100,
+      }));
+    });
+
+    it('приём с картой ДРУГОЙ клиники: часть + счёт на неё — отказ; та же карта в этой клинике — проходит', async () => {
+      const k = 'k2fc3';
+      const vid = `p4b-v-${k}`;
+      await seedDocs({
+        [`visits/${vid}`]: linesVisit(LAB, k),
+        [`patients/${patientOf(k)}`]: card(OTHER),
+      });
+      const pack = () => partial('p4b_cashL', LAB, k, vid, { pay: 100, inv: TOTAL - 100 });
+      await assertFails(pack());
+      await seedDocs({ [`patients/${patientOf(k)}`]: card(LAB) });
+      await assertSucceeds(pack());
+    });
+
+    // Перепроверка фазы 4б: «счёт — на карту приёма» (`inv.get('patient_id',
+    // '') == v.patient_id`) при приёме С картой не держал ни один тест —
+    // только конструкция условия; мутант без сверки выживал. «Другая карта»
+    // — настоящая карта ЭТОЙ клиники: отказ обязан идти от сверки, а не от
+    // проверки карты. Зеркало — тот же приём, счёт на его карту.
+    for (const [k, label, invOpts] of [
+      ['k2ip1', 'без ключа patient_id', { invOmit: ['patient_id'] }],
+      ['k2ip2', 'patient_id: null', { invOver: { patient_id: null } }],
+      ['k2ip3', "patient_id: ''", { invOver: { patient_id: '' } }],
+      ['k2ip4', 'на другую карту клиники', { invOver: { patient_id: 'p4b-pat-k2ip-other' } }],
+    ]) {
+      it(`приём с картой, счёт ${label} — отказ; счёт на карту приёма — проходит`, async () => {
+        const vid = await seedAwaiting(LAB, k);
+        await seedDocs({ 'patients/p4b-pat-k2ip-other': card(LAB) });
+        await assertFails(partial('p4b_cashL', LAB, k, vid, {
+          pay: 100, inv: TOTAL - 100, ...invOpts,
+        }));
+        await assertSucceeds(partial('p4b_cashL', LAB, k, vid, { pay: 100, inv: TOTAL - 100 }));
+      });
+    }
+
+    it('счёт на другого пациента или на другое посещение — отказ', async () => {
+      const vid = await seedAwaiting(LAB, 'k2e');
+      await assertFails(partial('p4b_cashL', LAB, 'k2e', vid, {
+        invOver: { patient_id: 'p4b-pat-chuzhoy' },
+      }));
+      await assertFails(partial('p4b_cashL', LAB, 'k2e', vid, {
+        invOver: { visit_id: 'p4b-v-drugoe' },
+      }));
+      await assertSucceeds(partial('p4b_cashL', LAB, 'k2e', vid));
+    });
+
+    it('платёж + счёт меньше цены посещения — отказ; ровно цена — проходит', async () => {
+      const vid = await seedAwaiting(LAB, 'k2f');
+      await assertFails(partial('p4b_cashL', LAB, 'k2f', vid, { pay: 1000, inv: 1349 }));
+      await assertSucceeds(partial('p4b_cashL', LAB, 'k2f', vid, { pay: 1000, inv: 1350 }));
+    });
+
+    it('«Цадмир» (без «Долгов») и клиника с «Долгами», но без строк, — отказ; «Ибн Сина» — проходит', async () => {
+      const z = await seedAwaiting(LIVE, 'k2z', true);
+      await assertFails(partial('p4b_cashZ', LIVE, 'k2z', z, { pay: 1000, inv: 1500 }));
+      const d = await seedAwaiting(LIVED, 'k2zd', true);
+      await assertFails(partial('p4b_cashD', LIVED, 'k2zd', d, { pay: 1000, inv: 1500 }));
+      // Зеркало: прежний приём той же цены в «Ибн Сина» оплачивается частями.
+      const l = await seedAwaiting(LAB, 'k2zl', true);
+      await assertSucceeds(partial('p4b_cashL', LAB, 'k2zl', l, { pay: 1000, inv: 1500 }));
+      // «Цадмир»: полная оплата прежнего приёма — как раньше.
+      await assertSucceeds(partial('p4b_cashZ', LIVE, 'k2z', z, {
+        pay: 2500, invoice: false, visitPatch: { invoice_id: null },
+      }));
+    });
+
+    it('владелец платформы в клинике без «Долгов»: счёт он создать может, но частичной оплаты нет (модуль — у самой клиники)', async () => {
+      const vid = await seedAwaiting(LABND, 'k2g');
+      await assertFails(partial('p4b_platND', LABND, 'k2g', vid));
+      await assertSucceeds(partial('p4b_platND', LABND, 'k2g', vid, {
+        pay: TOTAL, invoice: false, visitPatch: { invoice_id: null },
+      }));
+    });
+
+    it('двойная оплата: оплаченное посещение второй частичной оплатой не оплачивается', async () => {
+      const vid = await seedAwaiting(LAB, 'k2h');
+      await assertSucceeds(partial('p4b_cashL', LAB, 'k2h', vid));
+      await assertFails(partial('p4b_cashL', LAB, 'k2h2', vid, {
+        invOver: { patient_id: patientOf('k2h') },
+        payOver: { patient_id: patientOf('k2h') },
+      }));
+    });
+
+    it('ссылка на счёт закреплена: отмена и «завершён» с правкой invoice_id — отказ, без неё — проходят', async () => {
+      const a = await seedAwaiting(LAB, 'k2i');
+      await assertFails(updateDoc(doc(ctx('p4b_recL'), 'visits', a), {
+        status: 'cancelled', cancel_reason: 'Ушёл', invoice_id: 'p4b-inv-x',
+      }));
+      await assertSucceeds(updateDoc(doc(ctx('p4b_recL'), 'visits', a), {
+        status: 'cancelled', cancel_reason: 'Ушёл',
+      }));
+      const p = await seedAwaiting(LAB, 'k2j');
+      await assertSucceeds(partial('p4b_cashL', LAB, 'k2j', p));
+      await assertFails(updateDoc(doc(ctx('p4b_recL'), 'visits', p), {
+        status: 'done', invoice_id: null,
+      }));
+      await assertSucceeds(updateDoc(doc(ctx('p4b_recL'), 'visits', p), { status: 'done' }));
+    });
+
+    // Интеграция фазы 4б: пакет РОВНО в той форме, что пишет клиент
+    // (PaymentsRepository.create с visitDebt: buildPaymentDoc со строками
+    // «(часть)» и скидкой по строкам, пометкой note; buildInvoiceDoc с id
+    // «<платёж>__debt»; buildVisitPaidUpdate с paid_at/updated_*). Фикстуры
+    // выше упрощены — этот тест держит совпадение формы клиента с правилами.
+    it('клиентская форма пакета частичной оплаты (скидка Ресепшена, строка «(часть)») — проходит; кассиру без права скидки — отказ', async () => {
+      const k = 'k2client';
+      const vid = await seedAwaiting(LAB, k);
+      const pid = `p4b-pay-${k}`;
+      const iid = `${pid}__debt`;
+      const pack = (uid) => batch(uid, [
+        ['set', 'payments', pid, {
+          clinic_id: LAB, patient_id: patientOf(k), patient_name: 'Асанова А.', mrn: 'P4B',
+          visit_id: vid,
+          items: [
+            { service: 'ОАК', price: 350, qty: 1, discount: 32, service_id: 'svc-oak' },
+            { service: 'Глюкоза крови', price: 200, qty: 1, discount: 18, service_id: 'svc-glu' },
+            // part_units — пометка части разделённой строки (ревью фазы 4б):
+            // в платеже — количество строки посещения, в счёте — 0.
+            {
+              service: 'Ревмотесты (часть)', price: 550, qty: 1, discount: 50,
+              service_id: 'svc-rheu', part_units: 2,
+            },
+          ],
+          total: 1000, gross_total: 1100, discount_reason: 'Пенсионер',
+          method: 'mixed', splits: { cash: 600, card: 400 }, cash_amount: 600,
+          card_amount: 400, transfer_amount: 0, status: 'paid',
+          note: 'Остаток в долг: 1 250 сом — счёт на пациента, оплата в «Долгах»',
+          day: dayKey(), created_by: uid, created_at: sv(), ...inShiftOf(LAB),
+        }],
+        ['set', 'invoices', iid, {
+          clinic_id: LAB, patient_id: patientOf(k), patient_name: 'Асанова А.', mrn: 'P4B',
+          visit_id: vid,
+          items: [{
+            service: 'Ревмотесты (часть)', price: 1250, qty: 1, service_id: 'svc-rheu',
+            part_units: 0,
+          }],
+          total: 1250, gross_total: 1250, status: 'open', day: dayKey(),
+          ...inShiftOf(LAB), paid_amount: 0, created_by: uid, created_at: sv(),
+        }],
+        ['update', 'visits', vid, {
+          status: 'paid', payment_id: pid, invoice_id: iid, paid_at: sv(),
+          updated_by: uid, updated_at: sv(),
+        }],
+      ]);
+      await assertFails(pack('p4b_cashL'));
+      await assertSucceeds(pack('p4b_recL'));
+      const v = await readDoc('visits', vid);
+      assert.equal(v.invoice_id, iid);
+    });
+
+    // Интеграция фазы 4б: ссылка на счёт остатка — след оплаты, и при
+    // записи приёма она запрещена, как payment_id. Раньше приём рождался с
+    // invoice_id на несуществующий счёт, и полную оплату такого приёма
+    // правила не принимали уже никогда.
+    it('приём не рождается со ссылкой на счёт («Цадмир»): с invoice_id — отказ, без — записывается и оплачивается', async () => {
+      const vid = 'p4b-v-k2create';
+      const born = (over = {}) => setDoc(doc(ctx('p4b_recZ'), 'visits', vid), {
+        ...oldVisit(LIVE, 'k2create'), created_by: 'p4b_recZ', created_at: sv(),
+        register_id: regOf(LIVE), ...over,
+      });
+      await assertFails(born({ invoice_id: 'junk' }));
+      await assertSucceeds(born());
+      await assertSucceeds(partial('p4b_cashZ', LIVE, 'k2create', vid, {
+        pay: 2500, invoice: false, visitPatch: { invoice_id: null },
+      }));
+    });
+
+    // visitPaymentOk больше не сравнивает payment_id с '' и не проверяет
+    // тип (фаза 4б, ради запаса): отказ держит само чтение платежа. Тест —
+    // что так и есть: пустой, числом, несуществующий и платёж другого
+    // приёма не делают приём «оплаченным».
+    it('приём «оплачен» со ссылкой на платёж пустой, числом, несуществующий или чужой — отказ', async () => {
+      const vid = await seedAwaiting(LAB, 'k2k');
+      const other = await seedPaidLines(LAB, 'k2k-other');
+      for (const pid of ['', 5, 'p4b-pay-nope', other.pid]) {
+        await assertFails(updateDoc(doc(ctx('p4b_cashL'), 'visits', vid), {
+          status: 'paid', payment_id: pid,
+        }));
+      }
+      await assertSucceeds(partial('p4b_cashL', LAB, 'k2k', vid, {
+        pay: TOTAL, invoice: false, visitPatch: { invoice_id: null },
+      }));
+    });
+  });
+
+  describe('K5: скидка и смешанная оплата посещения — правила уже принимают', () => {
+    const seedAwaitingLines = async (k) => {
+      const vid = `p4b-v-${k}`;
+      await seedDocs({ [`visits/${vid}`]: linesVisit(LAB, k) });
+      return vid;
+    };
+    const payMixed = (uid, k, vid, over = {}) => payVisitBatch(uid, vid, `p4b-pay-${k}-${uid}`, {
+      clinic_id: LAB, patient_id: patientOf(k), patient_name: 'Асанова А.', mrn: 'P4B',
+      visit_id: vid, items: PAY_LINES, total: TOTAL, method: 'mixed',
+      splits: { cash: 1000, card: 1000, transfer: 350 }, cash_amount: 1000,
+      card_amount: 1000, transfer_amount: 350, status: 'paid', day: dayKey(),
+      created_by: uid, created_at: sv(), ...inShiftOf(LAB), ...over,
+    });
+    const DISCOUNTED = {
+      total: 2115, gross_total: TOTAL, discount_reason: 'Пенсионер, 10 %',
+      splits: { cash: 1000, card: 1000, transfer: 115 }, transfer_amount: 115,
+    };
+
+    it('смешанная оплата на три способа: кассир — да; разбивка не равна итогу — отказ', async () => {
+      const vid = await seedAwaitingLines('k5a');
+      await assertFails(payMixed('p4b_cashL', 'k5a', vid, {
+        splits: { cash: 1000, card: 1000, transfer: 300 }, transfer_amount: 300,
+      }));
+      await assertSucceeds(payMixed('p4b_cashL', 'k5a', vid));
+    });
+
+    it('скидка с основанием: Ресепшен (payments.discount) — да; кассир без права — отказ', async () => {
+      const vid = await seedAwaitingLines('k5b');
+      await assertFails(payMixed('p4b_cashL', 'k5b', vid, DISCOUNTED));
+      await assertFails(payMixed('p4b_recL', 'k5b', vid, { ...DISCOUNTED, discount_reason: '' }));
+      await assertSucceeds(payMixed('p4b_recL', 'k5b', vid, DISCOUNTED));
+    });
+  });
+});

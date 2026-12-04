@@ -31,6 +31,7 @@ import '../data/expenses_repository.dart';
 import '../domain/cash_shift.dart';
 import '../domain/expense_category.dart';
 import '../domain/payment.dart';
+import '../domain/refund_lines.dart';
 import 'cash_ui_logic.dart';
 import 'shift_report_view.dart';
 
@@ -713,9 +714,26 @@ class CashRefundDialog extends StatefulWidget {
     required this.onRefund,
     this.needsOverride = false,
     this.note,
+    this.loadLines,
+    this.onRefundLines,
   });
 
   final Future<RefundableData> Function() load;
+
+  /// Возврат по строкам (K1, только клиники с `lab_reception`): строки
+  /// прежних возвратов платежа С СЕРВЕРА. `null` — окно прежнее, возврат
+  /// только суммой.
+  final Future<PreviousRefundLines> Function()? loadLines;
+
+  /// Оформить возврат выбранных строк (сумма — их стоимость).
+  final Future<PaymentRefund> Function(
+    Payment payment,
+    MethodAmounts amounts,
+    String reason,
+    String? overrideReason,
+    List<RefundLine> lines,
+  )?
+  onRefundLines;
   final Future<PaymentRefund> Function(
     Payment payment,
     MethodAmounts amounts,
@@ -736,19 +754,72 @@ class CashRefundDialog extends StatefulWidget {
 class _CashRefundDialogState extends State<CashRefundDialog> {
   late Future<RefundableData> _future = widget.load();
 
+  /// Строки прежних возвратов (K1) — отдельно от платежа: их сбой не
+  /// отнимает возврат суммой, он лишь говорит «по строкам — нельзя».
+  late final Future<({PreviousRefundLines? lines, Object? error})>? _lines =
+      _loadLines();
+
+  Future<({PreviousRefundLines? lines, Object? error})>? _loadLines() {
+    final load = widget.loadLines;
+    if (load == null) return null;
+    return load().then<({PreviousRefundLines? lines, Object? error})>(
+      (l) => (lines: l, error: null),
+      onError: (Object e) => (lines: null, error: e),
+    );
+  }
+
   @override
   Widget build(BuildContext context) => FutureBuilder<RefundableData>(
     future: _future,
     builder: (context, snap) {
       if (snap.hasData) {
         final d = snap.data!;
-        return CashRefundForm(
-          payment: d.payment,
-          previous: d.previous,
-          left: d.left,
-          needsOverride: widget.needsOverride,
-          note: widget.note,
-          onRefund: (a, r, o) => widget.onRefund(d.payment, a, r, o),
+        final linesFuture = _lines;
+        if (linesFuture == null || !lineRefundApplies(d.payment)) {
+          return CashRefundForm(
+            payment: d.payment,
+            previous: d.previous,
+            left: d.left,
+            needsOverride: widget.needsOverride,
+            note: widget.note,
+            onRefund: (a, r, o) => widget.onRefund(d.payment, a, r, o),
+          );
+        }
+        return FutureBuilder<({PreviousRefundLines? lines, Object? error})>(
+          future: linesFuture,
+          builder: (context, ls) {
+            if (!ls.hasData) {
+              return const AlertDialog(
+                title: Text('Возврат'),
+                content: Padding(
+                  padding: EdgeInsets.symmetric(vertical: 24),
+                  child: Center(child: CircularProgressIndicator()),
+                ),
+              );
+            }
+            final r = ls.data!;
+            final states = r.lines == null
+                ? null
+                : lineRefundStates(d.payment, r.lines!);
+            final onLines = widget.onRefundLines;
+            return CashRefundForm(
+              payment: d.payment,
+              previous: d.previous,
+              left: d.left,
+              needsOverride: widget.needsOverride,
+              note: widget.note,
+              onRefund: (a, rs, o) => widget.onRefund(d.payment, a, rs, o),
+              lineStates: onLines == null ? null : states,
+              linesNote: r.error != null
+                  ? 'Строки прежних возвратов не прочитались '
+                        '(${friendlyError(r.error)}) — вернуть можно только '
+                        'суммой.'
+                  : (states == null ? kLineRefundUnknownPrevious : null),
+              onRefundLines: onLines == null
+                  ? null
+                  : (a, rs, o, lines) => onLines(d.payment, a, rs, o, lines),
+            );
+          },
         );
       }
       return AlertDialog(
@@ -789,7 +860,27 @@ class CashRefundForm extends StatefulWidget {
     required this.onRefund,
     this.needsOverride = false,
     this.note,
+    this.lineStates,
+    this.linesNote,
+    this.onRefundLines,
   });
+
+  /// Строки платежа для возврата по строкам (K1). `null` — выбора строк
+  /// нет (прежнее окно «Цадмир», платёж из одной строки, прежний возврат
+  /// суммой — тогда почему, говорит [linesNote]).
+  final List<LineRefundState>? lineStates;
+
+  /// Почему выбор строк недоступен — словами (или `null`).
+  final String? linesNote;
+
+  /// Оформить возврат выбранных строк.
+  final Future<PaymentRefund> Function(
+    MethodAmounts amounts,
+    String reason,
+    String? overrideReason,
+    List<RefundLine> lines,
+  )?
+  onRefundLines;
 
   final Payment payment;
   final List<PaymentRefund> previous;
@@ -819,6 +910,9 @@ class _CashRefundFormState extends State<CashRefundForm>
   final _reason = TextEditingController();
   final _override = TextEditingController();
 
+  /// Выбор строк (K1): индекс строки платежа → сколько единиц вернуть.
+  final Map<int, int> _picks = <int, int>{};
+
   @override
   void dispose() {
     for (final c in _fields.values) {
@@ -829,15 +923,67 @@ class _CashRefundFormState extends State<CashRefundForm>
     super.dispose();
   }
 
-  RefundCheck get _check => checkRefund(
-    payment: widget.payment,
-    previous: widget.previous,
-    left: widget.left,
-    inputs: {for (final e in _fields.entries) e.key: e.value.text},
-    reason: _reason.text,
-    needsOverride: widget.needsOverride,
-    overrideReason: _override.text,
-  );
+  /// Выбранные строки (пусто — возврат суммой, как раньше).
+  List<RefundLine> get _lines {
+    final states = widget.lineStates;
+    if (states == null || refundLinesProblem(states, _picks) != null) {
+      return const <RefundLine>[];
+    }
+    return planRefundLines(states, _picks);
+  }
+
+  RefundCheck get _check {
+    final c = checkRefund(
+      payment: widget.payment,
+      previous: widget.previous,
+      left: widget.left,
+      inputs: {for (final e in _fields.entries) e.key: e.value.text},
+      reason: _reason.text,
+      needsOverride: widget.needsOverride,
+      overrideReason: _override.text,
+    );
+    final states = widget.lineStates;
+    if (states == null || c.error == kRefundBreakdownUnknown) return c;
+    // Возврат по строкам: сумма по способам — ровно сумма строк. Сверх
+    // строк вернуть «заодно» нельзя, меньше — тоже: документ говорил бы
+    // одно, а из ящика ушло бы другое.
+    final problem = refundLinesProblem(states, _picks);
+    final lines = _lines;
+    String? err = problem ?? c.error;
+    if (err == null && lines.isNotEmpty) {
+      final total = refundLinesTotal(lines);
+      if (!sameMoney(total, c.amounts.total)) {
+        err = refundLinesMismatchText(total);
+      }
+    }
+    return RefundCheck(amounts: c.amounts, full: c.full, error: err);
+  }
+
+  /// Выбор [qty] единиц строки [i]. Платили одним способом — сумма по нему
+  /// встаёт сама (её можно поправить, но тогда кнопка скажет, что не так).
+  void _pick(int i, int qty) {
+    setState(() {
+      if (qty <= 0) {
+        _picks.remove(i);
+      } else {
+        _picks[i] = qty;
+      }
+      final left = widget.left;
+      final lines = _lines;
+      if (left == null) return;
+      final usable = <String>[
+        for (final m in refundMethodsOf(widget.payment))
+          if (left.of(m) > 0.005) m,
+      ];
+      if (usable.length != 1) return;
+      final total = refundLinesTotal(lines);
+      for (final m in kPayMethods) {
+        _fields[m]!.text = m == usable.single && total > 0
+            ? moneyInputText(total)
+            : '';
+      }
+    });
+  }
 
   bool get _touched =>
       _fields.values.any((c) => c.text.isNotEmpty) || _reason.text.isNotEmpty;
@@ -857,11 +1003,113 @@ class _CashRefundFormState extends State<CashRefundForm>
   void onSubmit() {
     final c = _check;
     if (!c.canSubmit) return;
+    final lines = _lines;
+    final byLines = widget.onRefundLines;
+    if (lines.isNotEmpty && byLines != null) {
+      submit(
+        () => byLines(
+          c.amounts,
+          _reason.text.trim(),
+          widget.needsOverride ? _override.text.trim() : null,
+          lines,
+        ),
+      );
+      return;
+    }
     submit(
       () => widget.onRefund(
         c.amounts,
         _reason.text.trim(),
         widget.needsOverride ? _override.text.trim() : null,
+      ),
+    );
+  }
+
+  /// Выбор строк платежа (K1).
+  List<Widget> _lineSection(List<LineRefundState> states) {
+    final lines = _lines;
+    return <Widget>[
+      const SizedBox(height: 10),
+      const Text(
+        'Что вернуть — по строкам',
+        style: TextStyle(fontWeight: FontWeight.w700),
+      ),
+      const SizedBox(height: 2),
+      const Text(
+        'Выберите услуги и количество — сумма возврата будет их '
+        'стоимостью, а назначения в лабораторию по ним, где материал ещё не '
+        'взят, отменятся. Ничего не выбрано — возврат суммой, как раньше.',
+        style: TextStyle(fontSize: 12, color: AppColors.sub),
+      ),
+      for (final s in states) _lineRow(s),
+      if (lines.isNotEmpty)
+        _row(
+          'Сумма выбранных строк',
+          cashMoney(refundLinesTotal(lines)),
+          strong: true,
+        ),
+    ];
+  }
+
+  Widget _lineRow(LineRefundState s) {
+    final i = s.lineIndex;
+    final q = _picks[i] ?? 0;
+    final it = s.item;
+    final done = s.leftQty <= 0;
+    // Часть строки K2 (остаток услуги — в счёте на долг) по строке не
+    // возвращается: «+» выключен, почему — словами (ревью фазы 4б).
+    final part = s.isPart;
+    final sub = <String>[
+      '${it.qty} × ${cashMoney(it.price)}',
+      if (it.discount > 0) 'скидка ${cashMoney(it.discount)}',
+      if (s.refundedQty > 0) 'уже возвращено ${s.refundedQty}',
+      if (part) kLineRefundPartLine,
+    ].join(' · ');
+    return Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  it.service,
+                  style: TextStyle(
+                    fontSize: 13,
+                    color: done ? AppColors.sub : AppColors.ink,
+                    decoration: done ? TextDecoration.lineThrough : null,
+                  ),
+                ),
+                Text(
+                  done ? '$sub · возвращена полностью' : sub,
+                  style: const TextStyle(fontSize: 11.5, color: AppColors.sub),
+                ),
+              ],
+            ),
+          ),
+          IconButton(
+            key: Key('refund-line-minus-$i'),
+            visualDensity: VisualDensity.compact,
+            onPressed: q > 0 ? () => _pick(i, q - 1) : null,
+            icon: const Icon(Icons.remove, size: 18),
+          ),
+          Text('$q', key: Key('refund-line-qty-$i')),
+          IconButton(
+            key: Key('refund-line-plus-$i'),
+            visualDensity: VisualDensity.compact,
+            onPressed: !part && q < s.leftQty ? () => _pick(i, q + 1) : null,
+            icon: const Icon(Icons.add, size: 18),
+          ),
+          SizedBox(
+            width: 84,
+            child: Text(
+              q > 0 ? cashMoney(s.amountFor(q)) : '',
+              textAlign: TextAlign.end,
+              style: const TextStyle(fontSize: 12.5),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -930,6 +1178,16 @@ class _CashRefundFormState extends State<CashRefundForm>
                 text: 'Платёж возвращён полностью (старая схема).',
               ),
             ],
+            if (widget.linesNote != null) ...[
+              const SizedBox(height: 8),
+              CashNote(
+                key: const Key('cash-refund-lines-note'),
+                text: widget.linesNote!,
+                tone: CashTone.warning,
+              ),
+            ],
+            if (left != null && widget.lineStates != null)
+              ..._lineSection(widget.lineStates!),
             const SizedBox(height: 12),
             if (left == null)
               const CashNote(

@@ -98,6 +98,13 @@ const ROLE_LAB_TECH = [
   'inventory.read', 'inventory.write_off', 'orders.read', 'orders.write',
   'attachments.read', 'attachments.write',
 ];
+// Кассир — ровно roleCashier из role_catalog.dart (фаза 4б): возврат строки
+// посещения делает он, а orders.write у него нет — отмена назначений
+// возвращённой строки идёт веткой возврата, а не веткой лаборатории.
+const ROLE_CASHIER = [
+  'payments.read', 'payments.create', 'payments.refund', 'services.read',
+  'patients.read', 'visits.read', 'visits.update', 'orders.read', 'kkm.manage',
+];
 const COLLECTED = Timestamp.fromDate(new Date(Date.now() - 3600e3));
 
 const REG = `${C}__main`;
@@ -141,6 +148,13 @@ const VARIANTS = {
   lab: { modules: [...V1_MODULES, 'lab_workflow'] },
   // Фаза 3: посещение из строк и назначения тем же пакетом — оба модуля.
   labItems: { modules: [...V1_MODULES, 'lab_reception', 'lab_workflow'] },
+  // Фаза 4б: документ клиники ВЕРСИИ 2 (как у «Ибн Сина»: modules_v: 2,
+  // список читается буквально) — те же модули явно, плюс «Долги» и
+  // «Назначения». Самый дорогой документ (старый список) мерится рядом.
+  labItemsV2: {
+    modules_v: 2,
+    modules: [...V1_MODULES, 'debts', 'orders', 'lab_reception', 'lab_workflow'],
+  },
 };
 
 // Шаблон бланка и его утверждённая версия (фаза 2) — без единиц и норм.
@@ -360,6 +374,46 @@ async function seed(db, variant = 'base') {
     clinic_id: C, analysis_id: 'an-old-iss-m', issue_id: `${C}__docs-${YEAR}__900`,
     number: `${YEAR}-000900`, created_by: 'gt_rec_v1paid', created_at: Timestamp.now(),
   });
+  // Фаза 4б: кассир; оплаченный приём «Цадмир» со смешанным чеком на три
+  // способа (возврат целиком); посещение из двух строк, оплаченное
+  // смешанным чеком, и два назначения второй строки (возврат строки);
+  // посещение из 10 строк «ждёт оплаты» (частичная оплата).
+  await setDoc(doc(db, 'staff', 'gt_cash_v1paid'), {
+    clinic_id: C, role: 'Кассир', permissions: ROLE_CASHIER, full_name: 'Кассир',
+  });
+  await setDoc(doc(db, 'visits', 'vis-whole-m'), visit({
+    status: 'paid', payment_id: 'pay-whole-m', patient_id: 'pat-w',
+  }));
+  await setDoc(doc(db, 'payments', 'pay-whole-m'), {
+    clinic_id: C, patient_id: 'pat-w', patient_name: 'Петров', mrn: '77',
+    visit_id: 'vis-whole-m', items: [{ service: 'Приём', price: 1000, qty: 1 }],
+    total: 1000, method: 'mixed', splits: { cash: 400, card: 300, transfer: 300 },
+    cash_amount: 400, card_amount: 300, transfer_amount: 300, status: 'paid',
+    day: dayKey(), created_by: 'gt_rec_v1paid', created_at: Timestamp.now(), ...inShift,
+  });
+  await setDoc(doc(db, 'visits', 'vis-lines-m'), {
+    ...itemsVisit(2), patient_id: 'pat-l', status: 'paid', payment_id: 'pay-lines-m',
+  });
+  await setDoc(doc(db, 'payments', 'pay-lines-m'), {
+    clinic_id: C, patient_id: 'pat-l', patient_name: 'Петров', mrn: '77',
+    visit_id: 'vis-lines-m', items: payLines(2), total: 200, gross_total: 200,
+    method: 'mixed', splits: { cash: 100, card: 100 },
+    cash_amount: 100, card_amount: 100, transfer_amount: 0, status: 'paid',
+    day: dayKey(), created_by: 'gt_rec_v1paid', created_at: Timestamp.now(), ...inShift,
+  });
+  for (const o of ['ord-line-a', 'ord-line-b']) {
+    await setDoc(doc(db, 'orders', o), ord({
+      visit_id: 'vis-lines-m', patient_id: 'pat-l', service_id: 'svc-1',
+    }));
+  }
+  await setDoc(doc(db, 'visits', 'vis-part-m'), { ...itemsVisit(10), patient_id: 'pat-p' });
+  // Перепроверка фазы 4б: остаток частичной оплаты — долг на карту, и карта
+  // приёма обязана быть документом patients ЭТОЙ клиники (partialCovers).
+  // Без документа карты путь отказывает целиком, и замер писал бы «без
+  // набивки отказ» вместо запаса.
+  await setDoc(doc(db, 'patients', 'pat-p'), {
+    clinic_id: C, full_name: 'Петров', mrn: '77', created_by: 'x',
+  });
 }
 
 // Правила фазы 4а и дальше: выдача бланка пишет ещё и маркер результата
@@ -433,6 +487,23 @@ const PATHS = {
   // Оплата посещения из 1 и из 40 строк (фаза 1 «Ибн Сина»).
   visitPayItems1: payItemsVisit(1, 'vis-i1-m'),
   visitPayItems40: payItemsVisit(40, 'vis-i40-m'),
+  // Самый тяжёлый платёж окна оплаты K5 (фаза 4б; замер верификатора
+  // группы D, перенесён сюда при интеграции): 40 строк, у каждой скидка,
+  // основание, три способа, день −1.
+  visitPayK5: (db) => {
+    const b = writeBatch(db);
+    b.set(doc(db, 'payments', 'pay-k5'), {
+      clinic_id: C, patient_name: 'Петров', mrn: '77', visit_id: 'vis-i40-m',
+      items: payLines(40).map((l) => ({ ...l, discount: 10 })), total: 3600,
+      gross_total: 4000, discount_reason: 'пенсионеру',
+      method: 'mixed', splits: { cash: 1200, card: 1200, transfer: 1200 },
+      cash_amount: 1200, card_amount: 1200, transfer_amount: 1200,
+      status: 'paid', day: dayKey(-1), created_by: 'gt_rec_v1paid',
+      created_at: serverTimestamp(), ...inShift,
+    });
+    b.update(doc(db, 'visits', 'vis-i40-m'), { status: 'paid', payment_id: 'pay-k5' });
+    return b.commit();
+  },
   // Исключение «без смены»: самый длинный путь платежа из тестов «Пределы
   // правил» — скидка (право), исключение (право), смешанная разбивка на
   // три способа, ссылка на приём, день −3. Делает администратор
@@ -742,6 +813,77 @@ const PATHS = {
     });
     return b.commit();
   },
+  // ── Фаза 4б «Ибн Сина» ──
+  // «Цадмир»: возврат платежа приёма ЦЕЛИКОМ — без строк и без счёта, чек
+  // на три способа, день −1 (статус и день возврата на платеже). Так
+  // «Цадмир» возвращает каждый день; до фазы 4б этот путь не мерили —
+  // самым тяжёлым возвратом считали возврат по счёту.
+  refundVisit: (db) => {
+    const b = writeBatch(db);
+    b.set(doc(db, 'payment_refunds', 'rf-whole-m'), {
+      clinic_id: C, payment_id: 'pay-whole-m', amount: 1000,
+      cash_amount: 400, card_amount: 300, transfer_amount: 300,
+      reason: 'Пациент отказался от приёма', refund_day: dayKey(-1),
+      created_by: 'gt_rec_v1paid', created_at: serverTimestamp(), ...inShift,
+    });
+    b.update(doc(db, 'payments', 'pay-whole-m'), {
+      refunded_amount: 1000, last_refund_id: 'rf-whole-m', status: 'refunded',
+      refund_day: dayKey(-1), refunded_cash: 400, refunded_card: 300,
+      refunded_transfer: 300, refunded_by: 'gt_rec_v1paid', refunded_at: serverTimestamp(),
+      updated_by: 'gt_rec_v1paid', updated_at: serverTimestamp(),
+    });
+    return b.commit();
+  },
+  // Возврат строки посещения (K1): документ возврата со строкой, правка
+  // платежа и отмена ДВУХ назначений этой строки одним пакетом. Делает
+  // кассир: orders.write у него нет, назначения отменяет ветка возврата.
+  refundLines: (db) => {
+    const b = writeBatch(db);
+    b.set(doc(db, 'payment_refunds', 'rf-lines-m'), {
+      clinic_id: C, payment_id: 'pay-lines-m', amount: 100,
+      cash_amount: 50, card_amount: 50, transfer_amount: 0,
+      items: [{ line_index: 1, service_id: 'svc-1', name: 'Анализ 2', qty: 1, amount: 100 }],
+      reason: 'Анализ не нужен', refund_day: dayKey(-1),
+      created_by: 'gt_cash_v1paid', created_at: serverTimestamp(), ...inShift,
+    });
+    b.update(doc(db, 'payments', 'pay-lines-m'), {
+      refunded_amount: 100, last_refund_id: 'rf-lines-m', refunded_cash: 50,
+      refunded_card: 50, refunded_transfer: 0, refunded_by: 'gt_cash_v1paid',
+      refunded_at: serverTimestamp(), updated_by: 'gt_cash_v1paid',
+      updated_at: serverTimestamp(),
+    });
+    for (const o of ['ord-line-a', 'ord-line-b']) {
+      b.update(doc(db, 'orders', o), {
+        status: 'cancelled', cancel_reason: 'Возврат оплаты: Анализ не нужен',
+        cancel_refund_id: 'rf-lines-m', cancel_refund_line: 0,
+        updated_by: 'gt_cash_v1paid', updated_at: serverTimestamp(),
+      });
+    }
+    return b.commit();
+  },
+  // Частичная оплата посещения (K2): платёж 300 со скидкой и смешанной
+  // разбивкой + счёт на остаток 700 + приём → paid со ссылкой на счёт.
+  partialPay: (db) => {
+    const b = writeBatch(db);
+    b.set(doc(db, 'payments', 'pay-part-m'), {
+      clinic_id: C, patient_id: 'pat-p', patient_name: 'Петров', mrn: '77',
+      visit_id: 'vis-part-m', items: payLines(3), total: 270, gross_total: 300,
+      discount_reason: 'пенсионеру', method: 'mixed', splits: { cash: 100, card: 170 },
+      cash_amount: 100, card_amount: 170, transfer_amount: 0, status: 'paid',
+      day: dayKey(-1), created_by: 'gt_rec_v1paid', created_at: serverTimestamp(),
+      ...inShift,
+    });
+    b.set(doc(db, 'invoices', 'inv-part-m'), {
+      clinic_id: C, patient_id: 'pat-p', patient_name: 'Петров', mrn: '77',
+      visit_id: 'vis-part-m', items: [{ service: 'Остаток за посещение', price: 700, qty: 1 }],
+      total: 700, gross_total: 700, status: 'open', day: dayKey(-1), paid_amount: 0,
+      created_by: 'gt_rec_v1paid', created_at: serverTimestamp(), ...inShift,
+    });
+    b.update(doc(db, 'visits', 'vis-part-m'), {
+      status: 'paid', payment_id: 'pay-part-m', invoice_id: 'inv-part-m',
+    });
+    return b.commit();
+  },
 };
 
 // Кто делает запрос пути (по умолчанию — Ресепшен, gt_rec_v1paid).
@@ -758,6 +900,7 @@ const PATH_UID = {
   voidRevision: 'gt_head_v1paid',
   oldPrintCounter: 'gt_lab_v1paid',
   oldPrintIssue: 'gt_lab_v1paid',
+  refundLines: 'gt_cash_v1paid',
 };
 
 // Куда вставляется набивка: начало оператора allow, который пропускает
@@ -841,6 +984,10 @@ const ANCHORS = {
     "allow create: if (hasPermOpen('analyses.read')\n            || hasPermOpen('fibroscan.read')\n            || hasPermOpen('encounters.read'))\n        && createSameClinic()",
   ],
   accessLogCreate: "allow create: if clinicOpen()\n        && request.resource.data.keys().hasOnly(['clinic_id', 'uid',",
+  // Фаза 4б: счёт на остаток частичной оплаты; отмена назначения
+  // возвращённой строки держателем payments.refund (ветки до фазы 4б нет).
+  invoiceCreate: 'allow create: if request.resource.data.keys().hasOnly(invoiceKeys())',
+  orderRefundCancel: "allow update: if resource.data.get('status', '') == 'ordered'\n        && request.resource.data.get('status', '') == 'cancelled'",
 };
 
 // [путь, документ, пакет, якорь, вариант клиники]. Первые семь — ровно
@@ -922,6 +1069,24 @@ const CASES = [
   // Ревью фазы 4а: результат заново после погашенного выданного.
   ['Результат заново после погашенного выданного', 'результат', 'reenterLab', 'analysesCreateLab', 'lab'],
   ['Результат заново после погашенного выданного', 'назначение', 'reenterLab', 'orderUpdateLab', 'lab'],
+  // Фаза 4б «Ибн Сина»: касса.
+  ['«Цадмир»: возврат платежа приёма целиком', 'возврат', 'refundVisit', 'refundCreate', 'base'],
+  ['«Цадмир»: возврат платежа приёма целиком', 'платёж', 'refundVisit', 'paymentRefund', 'base'],
+  ['Возврат строки посещения', 'возврат', 'refundLines', 'refundCreate', 'labItems'],
+  ['Возврат строки посещения', 'платёж', 'refundLines', 'paymentRefund', 'labItems'],
+  ['Возврат строки посещения', 'назначение', 'refundLines', 'orderRefundCancel', 'labItems'],
+  ['Частичная оплата посещения', 'платёж', 'partialPay', 'paymentCreate', 'items'],
+  ['Частичная оплата посещения', 'приём', 'partialPay', 'visitStatus', 'items'],
+  ['Частичная оплата посещения', 'счёт', 'partialPay', 'invoiceCreate', 'items'],
+  ['Возврат строки, клиника v2', 'возврат', 'refundLines', 'refundCreate', 'labItemsV2'],
+  ['Возврат строки, клиника v2', 'назначение', 'refundLines', 'orderRefundCancel', 'labItemsV2'],
+  ['Частичная оплата, клиника v2', 'платёж', 'partialPay', 'paymentCreate', 'labItemsV2'],
+  ['Частичная оплата, клиника v2', 'приём', 'partialPay', 'visitStatus', 'labItemsV2'],
+  ['Частичная оплата, клиника v2', 'счёт', 'partialPay', 'invoiceCreate', 'labItemsV2'],
+  // Интеграция фазы 4б: самый тяжёлый платёж окна K5.
+  ['Оплата K5: 40 строк, скидка, 3 способа', 'платёж', 'visitPayK5', 'paymentCreate', 'items'],
+  ['Оплата K5: 40 строк, скидка, 3 способа', 'приём', 'visitPayK5', 'visitStatus', 'items'],
+  ['Оплата K5, клиника v2', 'платёж', 'visitPayK5', 'paymentCreate', 'labItemsV2'],
 ];
 
 function pad(n) {
@@ -998,6 +1163,9 @@ const args = process.argv.slice(2);
 const onlyArg = args.find((a) => a.startsWith('--only='))?.slice(7)
   ?? process.env.MEASURE_ONLY;
 const only = onlyArg ? new RegExp(onlyArg) : null;
+// MEASURE_DOC — то же для документа пакета («платёж», «приём»…): опыт с
+// одним правилом не перемеряет соседние документы (фаза 4б).
+const onlyDoc = process.env.MEASURE_DOC ? new RegExp(process.env.MEASURE_DOC) : null;
 const files = args.filter((a) => !a.startsWith('--'));
 if (files.length === 0) files.push('../../firestore.rules');
 const results = [];
@@ -1006,6 +1174,7 @@ for (const f of files) {
   PHASE4 = rules.includes('match /lab_issue_markers/');
   for (const [path, docName, pathKey, anchorKey, variant] of CASES) {
     if (only && !only.test(path)) continue;
+    if (onlyDoc && !onlyDoc.test(docName)) continue;
     const r = await measure(rules, pathKey, anchorKey, variant);
     results.push({ file: f, path, doc: docName, ...r });
     console.log(`${f}\t${path}\t${docName}\t${r.headroom ?? '—'}\t${r.note}`);
