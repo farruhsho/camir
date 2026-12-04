@@ -158,7 +158,12 @@ final routerProvider = Provider<GoRouter>((ref) {
           GoRoute(
             onExit: confirmLeave,
             path: '/finance',
-            builder: (_, _) => const FinanceScreen(),
+            // `?report=income&view=direction` — сразу отчёт с разрезом
+            // (financeReportLocation, «Подробнее» на дашборде).
+            builder: (_, state) => FinanceScreen(
+              openReport: state.uri.queryParameters['report'],
+              reportView: state.uri.queryParameters['view'],
+            ),
           ),
           // ККМ отдельным разделом — для кассира (kkm.manage без
           // finance.view): фискальная смена живёт рядом с кассой. Модуль
