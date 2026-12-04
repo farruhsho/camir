@@ -129,6 +129,8 @@ class ClinicsScreen extends ConsumerWidget {
                                 _editPaidUntil(context, ref, r.clinic),
                             onEditReceptionPayment: () =>
                                 _editReceptionPayment(context, ref, r.clinic),
+                            onEditAutoPay: () =>
+                                _editAutoPay(context, ref, r.clinic),
                             onEditCashFlags: () =>
                                 _editCashFlags(context, ref, r.clinic),
                             onEdit: () => _editClinic(context, ref, r.clinic),
@@ -266,6 +268,31 @@ class ClinicsScreen extends ConsumerWidget {
     }
   }
 
+  /// «Оплата без подтверждений» — Регистратура проводит оплату при
+  /// регистрации без окна «Чек» и сама открывает смену с остатком
+  /// последнего пересчёта.
+  Future<void> _editAutoPay(
+    BuildContext context,
+    WidgetRef ref,
+    Clinic c,
+  ) async {
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (_) => ReceptionAutoPayDialog(clinic: c),
+    );
+    if (saved == null || !context.mounted) return;
+    if (saved) _refreshAfterChange(ref, c);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          saved
+              ? 'Оплата без подтверждений клиники «${c.name}»: сохранено.'
+              : kAutoPayNothingWritten,
+        ),
+      ),
+    );
+  }
+
   /// «Касса: исключения» — флаги C6: деньги без открытой смены и платная
   /// запись при закрытой кассе.
   Future<void> _editCashFlags(
@@ -372,6 +399,7 @@ class _ClinicTile extends StatelessWidget {
     required this.onEditModules,
     required this.onEditPaid,
     required this.onEditReceptionPayment,
+    required this.onEditAutoPay,
     required this.onEditCashFlags,
     required this.onEdit,
     required this.onViewStaff,
@@ -391,6 +419,7 @@ class _ClinicTile extends StatelessWidget {
   final VoidCallback onEditModules;
   final VoidCallback onEditPaid;
   final VoidCallback onEditReceptionPayment;
+  final VoidCallback onEditAutoPay;
   final VoidCallback onEditCashFlags;
   final VoidCallback onEdit;
   final VoidCallback onViewStaff;
@@ -468,6 +497,11 @@ class _ClinicTile extends StatelessWidget {
                             'Регистратура: оплата '
                             '${receptionPaymentLabel(clinic.receptionPayment)}',
                       ),
+                      // «Без подтверждений» — только когда включено и
+                      // действует (вместе с «при регистрации»): иначе
+                      // плашка обещала бы то, чего Регистратура не делает.
+                      if (clinic.receptionAutoPay && clinic.payAtRegistration)
+                        const Pill(label: kAutoPayTitle),
                       // Исключение «без смены» — на карточке, когда его НЕТ:
                       // владелец должен видеть, что у клиники касса без
                       // исключений, не открывая диалог.
@@ -488,6 +522,7 @@ class _ClinicTile extends StatelessWidget {
                 if (v == 'modules') onEditModules();
                 if (v == 'paid') onEditPaid();
                 if (v == 'reception_payment') onEditReceptionPayment();
+                if (v == 'auto_pay') onEditAutoPay();
                 if (v == 'cash_flags') onEditCashFlags();
                 if (v == 'edit') onEdit();
                 if (v == 'active') onToggleActive();
@@ -503,6 +538,10 @@ class _ClinicTile extends StatelessWidget {
                 const PopupMenuItem(
                   value: 'reception_payment',
                   child: Text('Оплата в Регистратуре'),
+                ),
+                const PopupMenuItem(
+                  value: 'auto_pay',
+                  child: Text(kAutoPayTitle),
                 ),
                 const PopupMenuItem(
                   value: 'cash_flags',
@@ -747,6 +786,13 @@ void _showClinicDetail(
       DetailRow(
         'Оплата в Регистратуре',
         receptionPaymentLabel(c.receptionPayment),
+      ),
+      DetailRow(
+        kAutoPayTitle,
+        c.receptionAutoPay && !c.payAtRegistration
+            ? '${receptionAutoPayWord(true)}, но не действует: оплата в '
+                  'Регистратуре — ${receptionPaymentLabel(c.receptionPayment)}'
+            : receptionAutoPayWord(c.receptionAutoPay),
       ),
       DetailRow(
         'Деньги без открытой смены',
@@ -1692,6 +1738,199 @@ class _ReceptionPaymentDialogState
               : const Text('Сохранить'),
         ),
       ],
+    );
+  }
+}
+
+/// «Оплата без подтверждений» — пункт меню, заголовок диалога и строка
+/// карточки клиники.
+const String kAutoPayTitle = 'Оплата без подтверждений';
+
+/// Подпись переключателя «Оплаты без подтверждений».
+const String kAutoPaySwitchLabel =
+    'Проводить оплату при регистрации без окна «Чек» и открывать смену '
+    'кассы автоматически';
+
+/// Сохранили, ничего не поменяв.
+const String kAutoPayNothingWritten = 'Изменений нет — ничего не записано.';
+
+/// «Оплата без подтверждений» клиники (`reception_auto_pay`) — решение
+/// владельца платформы, по образцу «Касса: исключения».
+///
+/// Просьба владельца «Цадмир (основная)»: оплата у стойки уже проходит
+/// одним нажатием, но за ним каждый раз вставало окно «Чек», а утром —
+/// открытие смены с той же суммой, что кассир вчера пересчитал. Только
+/// владелец платформы и только явная запись со строкой в журнале клиники:
+/// от этого решения зависит, открывает ли Регистратура смену кассы сама.
+///
+/// Сначала читается документ клиники: модель сводит «поля нет» к
+/// «выключено», а здесь нужно сказать «выключено (по умолчанию)».
+class ReceptionAutoPayDialog extends ConsumerStatefulWidget {
+  const ReceptionAutoPayDialog({super.key, required this.clinic});
+
+  final Clinic clinic;
+
+  @override
+  ConsumerState<ReceptionAutoPayDialog> createState() =>
+      _ReceptionAutoPayDialogState();
+}
+
+class _ReceptionAutoPayDialogState
+    extends ConsumerState<ReceptionAutoPayDialog> {
+  /// Записанное значение: `null` — поля нет (по умолчанию выключено).
+  late final Future<bool?> _load = ref
+      .read(clinicsRepositoryProvider)
+      .readReceptionAutoPay(widget.clinic.id);
+
+  /// Выбор владельца; `null` — переключатель не трогали.
+  bool? _value;
+  bool _saving = false;
+
+  Future<void> _save(bool? was) async {
+    setState(() => _saving = true);
+    try {
+      final written = await ref
+          .read(clinicsRepositoryProvider)
+          .setReceptionAutoPay(widget.clinic.id, _value ?? (was ?? false));
+      // `false` — ничего не меняли: не пишем и не рапортуем «сохранено».
+      if (mounted) Navigator.pop(context, written);
+    } catch (e) {
+      if (mounted) {
+        setState(() => _saving = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(friendlyError(e)),
+            backgroundColor: AppColors.red,
+          ),
+        );
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<bool?>(
+      future: _load,
+      builder: (context, snap) {
+        final loaded = snap.connectionState == ConnectionState.done;
+        final failed = loaded && snap.hasError;
+        final ready = loaded && !failed;
+        return AlertDialog(
+          title: const Text(kAutoPayTitle),
+          content: SizedBox(
+            width: 480,
+            child: !ready
+                ? (failed
+                      ? Text(
+                          'Не удалось прочитать клинику: '
+                          '${friendlyError(snap.error)} Настройка не '
+                          'показана — это не значит, что она выключена.',
+                        )
+                      : const SizedBox(
+                          height: 80,
+                          child: Center(child: CircularProgressIndicator()),
+                        ))
+                : _body(snap.data),
+          ),
+          actions: [
+            TextButton(
+              onPressed: _saving ? null : () => Navigator.pop(context),
+              child: const Text('Отмена'),
+            ),
+            FilledButton(
+              onPressed: _saving || !ready ? null : () => _save(snap.data),
+              child: _saving
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Text('Сохранить'),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _body(bool? was) {
+    final c = widget.clinic;
+    final on = _value ?? (was ?? false);
+    const note = TextStyle(fontSize: 12.5, color: AppColors.sub, height: 1.35);
+    const warn = TextStyle(fontSize: 12, color: AppColors.amber);
+    return SingleChildScrollView(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            c.name,
+            style: const TextStyle(fontSize: 12.5, color: AppColors.sub),
+          ),
+          const SizedBox(height: 8),
+          SwitchListTile(
+            key: const Key('auto-pay-switch'),
+            value: on,
+            contentPadding: EdgeInsets.zero,
+            title: const Text(kAutoPaySwitchLabel),
+            subtitle: Text('Сейчас: ${receptionAutoPayLabel(was)}.'),
+            onChanged: _saving ? null : (v) => setState(() => _value = v),
+          ),
+          const SizedBox(height: 4),
+          const Text(
+            'Включено — после «Зарегистрировать и оплатить» окно «Чек» не '
+            'открывается: внизу экрана появляется «Оплачено: сумма · талон '
+            '№ N» с кнопкой «Чек», а у приёма в очереди остаётся «Печать '
+            'чека». Если на рабочем месте включена «Печатать чек сразу после '
+            'оплаты», чек печатается сам, без окна.',
+            style: note,
+          ),
+          const SizedBox(height: 6),
+          const Text(
+            'Смена кассы закрыта — Регистратура откроет её сама с остатком '
+            'последнего пересчёта (в журнале — обычное открытие смены) и тем '
+            'же нажатием проведёт оплату. Если остаток последнего пересчёта '
+            'неизвестен, не закрыта смена прошлого дня или нет связи, смена '
+            'сама не откроется: Регистратура скажет почему, и смену '
+            'открывают в Кассе, как сейчас. Исключение «без смены» с '
+            'причиной эта настройка не создаёт никогда.',
+            style: note,
+          ),
+          const SizedBox(height: 6),
+          const Text(
+            'Действует только вместе с «Оплата в Регистратуре: при '
+            'регистрации». В режиме «через кассу» настройка ни на что не '
+            'влияет.',
+            style: note,
+          ),
+          if (!c.payAtRegistration) ...[
+            const SizedBox(height: 6),
+            Text(
+              'Сейчас у клиники «Оплата в Регистратуре: '
+              '${receptionPaymentLabel(c.receptionPayment)}» — настройка '
+              'начнёт действовать после смены режима на «при регистрации».',
+              style: warn,
+            ),
+          ],
+          if (c.has(kModKkm)) ...[
+            const SizedBox(height: 6),
+            const Text(
+              'У клиники модуль «ККМ»: номер чека ККМ сразу не '
+              'спрашивается — его вводят в окне «Чек» (кнопка в сообщении '
+              'после оплаты) или в реестре ККМ.',
+              style: warn,
+            ),
+          ],
+          if (!c.has(kModPayments)) ...[
+            const SizedBox(height: 6),
+            const Text(
+              'У клиники выключен модуль «Касса»: денег в программе нет, и '
+              'настройка начнёт действовать после его включения.',
+              style: warn,
+            ),
+          ],
+        ],
+      ),
     );
   }
 }

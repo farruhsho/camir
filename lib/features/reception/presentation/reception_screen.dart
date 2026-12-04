@@ -23,6 +23,7 @@ import '../../../core/widgets/pay_method_selector.dart';
 import '../../auth/application/auth_controller.dart';
 import '../../auth/domain/auth_user.dart';
 import '../../clinics/data/clinics_repository.dart';
+import '../../clinics/domain/clinic.dart';
 import '../../lab_refs/domain/lab_workflow_gate.dart'
     show labWorkflowOnProvider;
 import '../../orders/domain/visit_lab_orders.dart';
@@ -35,7 +36,13 @@ import '../../patients/presentation/patient_duplicates_dialog.dart';
 import '../../patients/presentation/birth_date_field.dart';
 import '../../patients/presentation/open_patient_card.dart';
 import '../../payments/application/cash_providers.dart'
-    show CashAvailability, cashAvailabilityProvider;
+    show
+        CashAvailability,
+        CashStatus,
+        cashAvailabilityProvider,
+        staleOpenShiftsProvider;
+import '../../payments/data/cash_register_repository.dart'
+    show cashRegisterRepositoryProvider;
 import '../../payments/data/payments_repository.dart';
 import '../../staff/data/staff_repository.dart';
 import '../../staff/domain/staff_member.dart';
@@ -54,6 +61,7 @@ import '../../referrals/data/referral_kinds_repository.dart';
 import '../../referrals/domain/referral_kind.dart';
 import '../../../core/utils/error_reporter.dart';
 import '../domain/payment_attempts.dart';
+import '../domain/reception_auto_pay.dart';
 import '../domain/reception_cash.dart';
 import '../domain/reception_lines.dart';
 import '../domain/reception_referrals.dart';
@@ -437,6 +445,73 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
     sessionClinicId: ClinicScope.current,
   );
 
+  /// «Оплата без подтверждений» у клиники СЕССИИ (см.
+  /// [receptionAutoPayFor]) с «Кассой». Окно «Чек» она убирает только у
+  /// того, кто сам принимает оплату ([_canPayFor]); остальным — говорит,
+  /// почему смена сама не откроется ([_autoShiftFor]).
+  bool _autoPayClinic({required Clinic? clinic, required bool paymentsOn}) =>
+      paymentsOn &&
+      receptionAutoPayFor(clinic: clinic, sessionClinicId: ClinicScope.current);
+
+  /// Откроется ли закрытая смена сама (см. [receptionAutoShift]).
+  ///
+  /// Незакрытые смены прошлых дней читаются только здесь — то есть только
+  /// у клиники с настройкой и только при закрытой кассе: остальным
+  /// Регистратурам лишняя подписка ни к чему. [watch] — из build.
+  ReceptionAutoShift _autoShiftFor(
+    CashAvailability cash,
+    AuthUser? user, {
+    required bool watch,
+  }) {
+    if (cash.status != CashStatus.closed &&
+        cash.status != CashStatus.closedWithOverride) {
+      return ReceptionAutoShift.notNeeded;
+    }
+    final older = watch
+        ? ref.watch(staleOpenShiftsProvider)
+        : ref.read(staleOpenShiftsProvider);
+    return receptionAutoShift(
+      cash: cash,
+      // Ошибка или ещё не прочитано — «неизвестно», а не «смен нет».
+      olderShifts: older.hasError || !older.hasValue ? null : older.value,
+      // Смену открывает `payments.create` (правило cash_shifts), но сама
+      // она открывается только ради оплаты при регистрации — значит, у
+      // того, кто эту оплату проводит.
+      canOpenShift: _canPayFor(user),
+    );
+  }
+
+  /// Открывает смену кассы с остатком последнего пересчёта [opening] — тем
+  /// же методом, что кнопка «Открыть смену» в Кассе (та же проверка кассы с
+  /// сервера, тот же пакет «смена + замок», та же строка журнала).
+  ///
+  /// Не открылась — запись останавливается, и в форме сказано почему:
+  /// приём без смены правила не примут, а придумывать остаток или уходить
+  /// в исключение «без смены» настройка не вправе.
+  Future<bool> _autoOpenShift(num opening) async {
+    final repo = ref.read(cashRegisterRepositoryProvider);
+    try {
+      await repo.openShift(opening: opening);
+      return true;
+    } on WriteNotConfirmed {
+      if (mounted) {
+        setState(
+          () => _error = autoShiftFailedText(
+            'сервер не подтвердил открытие смены — похоже, пропала связь. '
+            'Открытие уже в очереди и уйдёт само, когда связь вернётся.',
+          ),
+        );
+      }
+    } on PaymentException catch (e) {
+      if (mounted) setState(() => _error = autoShiftFailedText(e.message));
+    } catch (e) {
+      if (mounted) {
+        setState(() => _error = autoShiftFailedText(friendlyError(e)));
+      }
+    }
+    return false;
+  }
+
   /// Выбранная услуга прайса или `null` (не выбрана / пропала из прайса).
   ServiceItem? _selectedService(List<ServiceItem> catalog) {
     final id = _serviceId;
@@ -577,12 +652,32 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
     // «недостаточно прав». Говорим заранее и словами. Состояние берём в
     // момент нажатия: смену могли открыть или закрыть, пока форма
     // заполнялась.
-    final gate = registrationGate(
+    //
+    // «Оплата без подтверждений» (настройка владельца платформы): закрытую
+    // смену с известным остатком последнего пересчёта Регистратура
+    // откроет сама — ДО записи приёма, иначе правила платную запись не
+    // примут. Решается по той же кассе и в тот же момент, что и запрет.
+    final cashNow = ref.read(cashAvailabilityProvider);
+    final me = ref.read(authControllerProvider).user;
+    final autoClinic = _autoPayClinic(
+      clinic: ref.read(currentClinicProvider).valueOrNull,
       paymentsOn: paymentsOn,
-      servicePrice: servicePrice,
-      cash: ref.read(cashAvailabilityProvider),
-      registerPricedWhenCashClosed: _registerPriced(),
     );
+    final autoPay = autoClinic && _canPayFor(me);
+    final autoShift = autoClinic
+        ? _autoShiftFor(cashNow, me, watch: false)
+        : ReceptionAutoShift.notNeeded;
+    final openShiftFirst =
+        autoShift.willOpen &&
+        _paymentModeFor(servicePrice) == RegistrationPayment.payNow;
+    final gate = openShiftFirst
+        ? ReceptionCashGate.allowed
+        : registrationGate(
+            paymentsOn: paymentsOn,
+            servicePrice: servicePrice,
+            cash: cashNow,
+            registerPricedWhenCashClosed: _registerPriced(),
+          );
     if (gate == ReceptionCashGate.blocked) {
       setState(() => _error = kReceptionRegistrationClosed);
       return;
@@ -685,6 +780,11 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
       }
       final Patient patient;
       if (existing != null) {
+        // Смена — до записи приёма: при закрытой кассе правила его не
+        // примут. Не открылась — причина уже в форме.
+        if (openShiftFirst && !await _autoOpenShift(autoShift.opening!)) {
+          return;
+        }
         // Приём для уже зарегистрированного пациента: создание карты и дедуп по
         // телефону пропускаем — идентичность берём из выбранной картотеки.
         patient = existing;
@@ -715,6 +815,13 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
           ),
         );
         if (decision == null || !mounted) return; // отмена — прервать
+
+        // Смена — ПОСЛЕ окна дублей (его закрывают «Отменой», и смена
+        // открылась бы зря) и ДО новой карты: не открылась — карты без
+        // приёма не остаётся.
+        if (openShiftFirst && !await _autoOpenShift(autoShift.opening!)) {
+          return;
+        }
 
         // Новая карта, если не переиспользуем существующую.
         patient =
@@ -806,6 +913,8 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
         payChoice,
         overrideReason: overrideReason,
         ticket: ticket,
+        quiet: autoPay,
+        shiftOpened: openShiftFirst,
       );
     } else if (payMode == RegistrationPayment.byCashier) {
       // Клиника работает «оплата при регистрации», но у этого сотрудника нет
@@ -1112,11 +1221,17 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
   ///
   /// Проверки «нет ли уже оплаты» (приёмы старого потока) здесь нет: приём
   /// создан этим же нажатием, платежей у него быть не может.
+  ///
+  /// [quiet] — «Оплата без подтверждений»: после оплаты окна «Чек» нет (см.
+  /// [_charge]). [shiftOpened] — смену открыли этим же нажатием, и сервер
+  /// это подтвердил.
   Future<void> _payAtRegistration(
     Visit v,
     _PayChoice choice, {
     required String? overrideReason,
     required String ticket,
+    bool quiet = false,
+    bool shiftOpened = false,
   }) async {
     void waiting(String reason) => setState(
       () => _error = registrationPaymentFailedText(
@@ -1141,7 +1256,12 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
       waiting(linesProblem);
       return;
     }
-    final gate = paymentGate(ref.read(cashAvailabilityProvider));
+    // Смену открыли этим же нажатием: подписка на кассу могла ещё не
+    // догнать запись, и её «закрыта» здесь — устаревшая. Если смену уже
+    // успели закрыть, платёж откажет словами (kNoShiftMessage ниже).
+    final gate = shiftOpened
+        ? ReceptionCashGate.allowed
+        : paymentGate(ref.read(cashAvailabilityProvider));
     if (gate == ReceptionCashGate.blocked) {
       waiting('касса закрылась, пока шла запись');
       return;
@@ -1171,6 +1291,7 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
               : null,
         ),
         registeredTicket: ticket,
+        quiet: quiet,
         // Индикатор на кнопке — только пока идёт запись платежа: окно «Чек»
         // поверх крутящейся кнопки выглядело бы как недоделанная оплата.
         onSettled: () {
@@ -1196,11 +1317,17 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
   /// оплаты», а не всплывашкой, которая уедет раньше, чем её прочтут.
   /// [onSettled] — запись платежа закончилась (принята, ушла в очередь или
   /// отклонена), до любых окон.
+  ///
+  /// [quiet] — «Оплата без подтверждений» (только «Зарегистрировать и
+  /// оплатить»): вместо окна «Чек» — снэк «Оплачено: … · талон № …» с
+  /// кнопкой «Чек» ([_autoPaidSnack]). Сбои и «в очереди без связи» — как
+  /// всегда: о них молчать нельзя.
   Future<void> _charge(
     Visit v,
     _PayChoice choice, {
     String? registeredTicket,
     VoidCallback? onSettled,
+    bool quiet = false,
   }) async {
     final price = v.servicePrice ?? 0;
     void failed(String reason) {
@@ -1275,6 +1402,17 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
       // вызывал [_focusLastName], и курсор уходил из «Номера чека ККМ» в
       // «Фамилию» за окном — цифры чека отсекались фильтром ФИО, а Enter
       // уводил дальше по форме.
+      //
+      // «Оплата без подтверждений» — окна нет (просьба владельца: «Чек →
+      // Готово» на каждого пациента у живой очереди). Бумагу, которую
+      // рабочее место просило печатать сразу после оплаты, при этом не
+      // теряем: печать идёт сама, без окна. Чек — кнопкой в снэке или
+      // «Печать чека» у приёма в очереди.
+      if (quiet) {
+        final printed = await autoPrintJustPaid(container, payment);
+        if (mounted) _autoPaidSnack(v, payment, printed: printed);
+        return;
+      }
       if (mounted) {
         await _modal(
           () => showPaymentReceipt(context, payment, afterPayment: true),
@@ -1483,55 +1621,10 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
   /// [registeredTicket] — оплата прошла сразу при регистрации: снэк говорит
   /// и о записи, и об оплате.
   void _paidSnack(Visit v, {String? registeredTicket}) {
-    final route = referralTargetRoute(
-      v.referral,
-      ref.read(allReferralKindsProvider).valueOrNull?.kinds ??
-          ref.read(activeReferralKindsProvider).valueOrNull ??
-          const <ReferralKind>[],
-      routeModules: kRouteModule,
-    );
-    final user = ref.read(authControllerProvider).user;
-    final modules = ref.read(currentClinicProvider).valueOrNull?.modules;
-    final reachable =
-        route != null &&
-        allowedDestinations(user, modules).any((d) => d.route == route);
-    SnackBarAction? action;
-    if (reachable) {
-      // Роутер и намерение берём сейчас: снэк живёт несколько секунд, и к
-      // нажатию экран мог уже смениться — ни context, ни ref этого State
-      // тогда трогать нельзя.
-      final router = GoRouter.of(context);
-      // Принять пациента «по намерению» умеют только эти два экрана; на
-      // любой другой раздел — просто переход, без подстановки.
-      final intent = switch (route) {
-        '/analyses' => ref.read(analysesPrefillProvider.notifier),
-        '/fibroscan' => ref.read(fibroscanPrefillProvider.notifier),
-        _ => null,
-      };
-      final patientId = v.patientId;
-      action = SnackBarAction(
-        label: switch (route) {
-          '/analyses' => 'К анализам',
-          '/fibroscan' => 'К фиброскану',
-          _ => 'В раздел',
-        },
-        onPressed: () {
-          // Этот экран уже открыт: кассир успел перейти по меню, пока снэк
-          // висел. go() на тот же адрес экран не пересоздаёт, и записанное
-          // сюда намерение оставалось несъеденным — а при следующем заходе,
-          // через минуты или часы, молча подставляло этого пациента в пустую
-          // форму, возможно уже для чужой пробы. Поэтому намерение не трогаем;
-          // снэк SnackBarAction закрывает сам.
-          if (router.routerDelegate.currentConfiguration.uri.path == route) {
-            return;
-          }
-          if (intent != null && patientId != null && patientId.isNotEmpty) {
-            intent.state = patientId;
-          }
-          router.go(route);
-        },
-      );
-    }
+    final go = _profileRoute(v);
+    final action = go == null
+        ? null
+        : SnackBarAction(label: go.label, onPressed: go.open);
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
@@ -1544,6 +1637,127 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
         // должен уйти сам и не заслонять очередь.
         persist: false,
         action: action,
+      ),
+    );
+  }
+
+  /// Переход на профильный экран направления приёма [v] (подпись кнопки и
+  /// действие) или `null` — экрана у направления нет или он сотруднику
+  /// недоступен. Общий для обоих снэков оплаты (см. [_paidSnack]).
+  ({String label, VoidCallback open})? _profileRoute(Visit v) {
+    final route = referralTargetRoute(
+      v.referral,
+      ref.read(allReferralKindsProvider).valueOrNull?.kinds ??
+          ref.read(activeReferralKindsProvider).valueOrNull ??
+          const <ReferralKind>[],
+      routeModules: kRouteModule,
+    );
+    final user = ref.read(authControllerProvider).user;
+    final modules = ref.read(currentClinicProvider).valueOrNull?.modules;
+    final reachable =
+        route != null &&
+        allowedDestinations(user, modules).any((d) => d.route == route);
+    if (!reachable) return null;
+    // Роутер и намерение берём сейчас: снэк живёт несколько секунд, и к
+    // нажатию экран мог уже смениться — ни context, ни ref этого State
+    // тогда трогать нельзя.
+    final router = GoRouter.of(context);
+    // Принять пациента «по намерению» умеют только эти два экрана; на
+    // любой другой раздел — просто переход, без подстановки.
+    final intent = switch (route) {
+      '/analyses' => ref.read(analysesPrefillProvider.notifier),
+      '/fibroscan' => ref.read(fibroscanPrefillProvider.notifier),
+      _ => null,
+    };
+    final patientId = v.patientId;
+    return (
+      label: switch (route) {
+        '/analyses' => 'К анализам',
+        '/fibroscan' => 'К фиброскану',
+        _ => 'В раздел',
+      },
+      open: () {
+        // Этот экран уже открыт: кассир успел перейти по меню, пока снэк
+        // висел. go() на тот же адрес экран не пересоздаёт, и записанное
+        // сюда намерение оставалось несъеденным — а при следующем заходе,
+        // через минуты или часы, молча подставляло этого пациента в пустую
+        // форму, возможно уже для чужой пробы. Поэтому намерение не трогаем;
+        // снэк закрывается сам.
+        if (router.routerDelegate.currentConfiguration.uri.path == route) {
+          return;
+        }
+        if (intent != null && patientId != null && patientId.isNotEmpty) {
+          intent.state = patientId;
+        }
+        router.go(route);
+      },
+    );
+  }
+
+  /// Снэк «Оплачено: 800 сом · талон № 7» с кнопкой «Чек» — вместо окна
+  /// «Чек» у клиники с «Оплатой без подтверждений».
+  ///
+  /// «Чек» открывает то же окно, что и после обычной оплаты, но как
+  /// повторное (`afterPayment: false`): автопечать рабочего места уже
+  /// отработала ([printed]), и окно не должно напечатать второй экземпляр
+  /// само; печать из окна перечитывает платёж с сервера, как любая
+  /// повторная. Переход на профильный экран — кнопкой в тексте снэка:
+  /// кнопка действия у снэка одна, и она — «Чек».
+  ///
+  /// [printed] — итог автопечати (`null` — на рабочем месте она
+  /// выключена). Чек не вышел — это сказано в снэке словами: деньги
+  /// проведены, не напечаталась только бумага.
+  void _autoPaidSnack(Visit v, Payment p, {ReceiptPrintResult? printed}) {
+    final messenger = ScaffoldMessenger.of(context);
+    // Корневой навигатор — на случай, если к нажатию «Чек» Регистратуру
+    // уже закрыли (снэк живёт у приложения, а не у экрана).
+    final nav = Navigator.of(context, rootNavigator: true);
+    final go = _profileRoute(v);
+    final text = StringBuffer(
+      autoPaidText(amount: p.total, queueNumber: v.queueNumber),
+    );
+    if (printed != null) {
+      text.write(
+        printed.sent ? ' · чек отправлен на печать' : '. ${printed.message}',
+      );
+    }
+    final failedPrint = printed != null && !printed.sent;
+    void openReceipt() {
+      if (mounted) {
+        unawaited(_modal(() => showPaymentReceipt(context, p)));
+      } else if (nav.mounted) {
+        unawaited(showPaymentReceipt(nav.context, p));
+      }
+    }
+
+    messenger.showSnackBar(
+      SnackBar(
+        key: const Key('reception-auto-paid'),
+        content: Row(
+          children: [
+            Expanded(child: Text(text.toString())),
+            if (go != null)
+              Builder(
+                builder: (context) => TextButton(
+                  style: TextButton.styleFrom(
+                    foregroundColor:
+                        Theme.of(context).snackBarTheme.actionTextColor ??
+                        Theme.of(context).colorScheme.inversePrimary,
+                  ),
+                  onPressed: () {
+                    messenger.hideCurrentSnackBar();
+                    go.open();
+                  },
+                  child: Text(go.label),
+                ),
+              ),
+          ],
+        ),
+        // Снэк с кнопкой по умолчанию висит до закрытия руками — здесь он
+        // уходит сам и не заслоняет очередь; несработавшая печать — дольше.
+        duration: Duration(seconds: failedPrint ? 12 : 8),
+        persist: false,
+        action: SnackBarAction(label: 'Чек', onPressed: openReceipt),
       ),
     );
   }
@@ -2171,19 +2385,31 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
     required CashAvailability cash,
   }) {
     final clinic = ref.watch(currentClinicProvider).valueOrNull;
+    final user = ref.watch(authControllerProvider).user;
     // Клиника разрешила платную запись при закрытой кассе (C6) — тогда
     // закрытая касса даёт «Записать без оплаты», а не запрет.
     final registerPriced = registerPricedWhenCashClosedFor(
       clinic: clinic,
       sessionClinicId: ClinicScope.current,
     );
+    // «Оплата без подтверждений»: закрытая смена с известным остатком
+    // последнего пересчёта откроется сама при нажатии — кнопка тогда не
+    // «Касса закрыта», а обычная (см. [_save]). Не откроется — прежний
+    // запрет, и форма говорит почему ([ReceptionAutoShift.text]).
+    final autoClinic = _autoPayClinic(clinic: clinic, paymentsOn: paymentsOn);
+    final autoPay = autoClinic && _canPayFor(user);
+    final autoShift = autoClinic
+        ? _autoShiftFor(cash, user, watch: true)
+        : ReceptionAutoShift.notNeeded;
     // В клинике с «Кассой» услуга обязательна и в прайсе всегда дороже нуля,
     // поэтому любая запись здесь — платная: состояние кассы касается каждой.
-    final gate = registrationFormGate(
-      paymentsOn: paymentsOn,
-      cash: cash,
-      registerPricedWhenCashClosed: registerPriced,
-    );
+    final gate = autoShift.willOpen
+        ? ReceptionCashGate.allowed
+        : registrationFormGate(
+            paymentsOn: paymentsOn,
+            cash: cash,
+            registerPricedWhenCashClosed: registerPriced,
+          );
     // Форма нескольких услуг — только у клиники с модулем; пока клиника
     // неизвестна — прежняя форма (см. [labReceptionEnabled]).
     final multi = labReceptionEnabled(
@@ -2206,7 +2432,7 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
         : registrationPayment(
             payAtRegistration: ref.watch(payAtRegistrationProvider),
             paymentsOn: paymentsOn,
-            canPay: _canPayFor(ref.watch(authControllerProvider).user),
+            canPay: _canPayFor(user),
             servicePrice: price,
           );
     return _SubmitState(
@@ -2215,6 +2441,8 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
       gate: gate,
       payMode: payMode,
       price: price,
+      autoPay: autoPay,
+      autoShift: autoShift,
     );
   }
 
@@ -2323,6 +2551,14 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
     final price = submit.price;
     final payMode = submit.payMode;
     final payNow = submit.payNow;
+    final autoShift = submit.autoShift;
+    // В форме нескольких услуг при закрытой кассе блока оплаты нет:
+    // «оплата тем же нажатием» обещала бы то, что не случится (кнопка
+    // выключена). В прежней форме — как было.
+    final payBoxShown =
+        payNow &&
+        price != null &&
+        !(multi && gate == ReceptionCashGate.blocked);
     return AppCard(
       child: Form(
         key: _formKey,
@@ -2490,14 +2726,13 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
                 referralsConfigured: selectable.isNotEmpty,
               ),
             ],
-            // В форме нескольких услуг при закрытой кассе блока оплаты нет:
-            // «оплата тем же нажатием» обещала бы то, что не случится
-            // (кнопка выключена). В прежней форме — как было.
-            if (payNow &&
-                price != null &&
-                !(multi && gate == ReceptionCashGate.blocked)) ...[
+            if (payBoxShown) ...[
               const SizedBox(height: 12),
-              _payAtRegistrationBox(price),
+              _payAtRegistrationBox(
+                price,
+                quiet: submit.autoPay,
+                autoShift: submit.autoShift,
+              ),
             ] else if (payMode == RegistrationPayment.byCashier) ...[
               const SizedBox(height: 8),
               const Text(
@@ -2520,19 +2755,33 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
             if (paymentsOn) ...[
               // Плашка — у самой кнопки: регистратор видит причину до
               // нажатия, а не узнаёт её из отказа сервера.
-              ReceptionCashNotice(
-                cash: cash,
-                place: ReceptionCashPlace.registration,
-                onOpenCash: onOpenCash,
-                registerPricedWhenCashClosed: registerPriced,
-                // Кассу перед платной записью заводит сам репозиторий — но
-                // только у того, кто может её завести (payments.create).
-                canSetUpRegister: ref.watch(
-                  authControllerProvider.select(
-                    (s) => s.user?.can('payments.create') ?? false,
+              //
+              // Смена откроется сама («Оплата без подтверждений») — плашка
+              // «касса закрыта, откройте смену в Кассе» соврала бы. Слова об
+              // автоматическом открытии — в блоке оплаты, а пока он не
+              // виден (услуга не выбрана) — здесь.
+              if (!autoShift.willOpen)
+                ReceptionCashNotice(
+                  cash: cash,
+                  place: ReceptionCashPlace.registration,
+                  onOpenCash: onOpenCash,
+                  registerPricedWhenCashClosed: registerPriced,
+                  // Кассу перед платной записью заводит сам репозиторий — но
+                  // только у того, кто может её завести (payments.create).
+                  canSetUpRegister: ref.watch(
+                    authControllerProvider.select(
+                      (s) => s.user?.can('payments.create') ?? false,
+                    ),
                   ),
-                ),
-              ),
+                )
+              else if (!payBoxShown)
+                _autoShiftNote(autoShift),
+              // Касса закрыта, а смена сама не откроется — почему, словами
+              // (плашка выше говорит только «откройте смену в Кассе»).
+              if (autoShift.blocked) ...[
+                const SizedBox(height: 6),
+                _autoShiftNote(autoShift),
+              ],
               if (gate == ReceptionCashGate.needsOverride) ...[
                 const SizedBox(height: 10),
                 TextFormField(
@@ -2992,7 +3241,14 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
   /// здесь, до нажатия: деньги берут тем же нажатием «Зарегистрировать и
   /// оплатить», отдельного подтверждения нет — поэтому сумма, способ и
   /// предупреждение об этом видны заранее.
-  Widget _payAtRegistrationBox(num price) {
+  ///
+  /// [quiet] — «Оплата без подтверждений»: окна «Чек» после оплаты не будет,
+  /// и это сказано здесь же. [autoShift] — смена откроется сама при нажатии.
+  Widget _payAtRegistrationBox(
+    num price, {
+    bool quiet = false,
+    ReceptionAutoShift autoShift = ReceptionAutoShift.notNeeded,
+  }) {
     final last = ref.watch(lastPayMethodProvider);
     final method = _payMethod ?? (kPayMethods.contains(last) ? last : kPayCash);
     final specialistsAsync = ref.watch(specialistsProvider);
@@ -3025,6 +3281,16 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
             'подтверждения.',
             style: TextStyle(fontSize: 12, color: AppColors.sub),
           ),
+          if (quiet)
+            const Text(
+              kAutoPayReceiptNote,
+              key: Key('reception-auto-pay-note'),
+              style: TextStyle(fontSize: 12, color: AppColors.sub),
+            ),
+          if (autoShift.willOpen) ...[
+            const SizedBox(height: 6),
+            _autoShiftNote(autoShift),
+          ],
           const SizedBox(height: 8),
           PayMethodSelector(
             value: method,
@@ -3070,6 +3336,22 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
             ),
           ],
         ],
+      ),
+    );
+  }
+
+  /// Слова об автоматическом открытии смены: «откроется с остатком …» или
+  /// почему не откроется ([ReceptionAutoShift.text]).
+  Widget _autoShiftNote(ReceptionAutoShift auto) {
+    final opens = auto.willOpen;
+    return Text(
+      auto.text ?? '',
+      key: Key(opens ? 'reception-auto-shift' : 'reception-auto-shift-blocked'),
+      style: TextStyle(
+        fontSize: 12.5,
+        height: 1.35,
+        fontWeight: FontWeight.w600,
+        color: opens ? AppColors.tealDark : AppColors.amber,
       ),
     );
   }
@@ -3524,6 +3806,8 @@ class _SubmitState {
     required this.gate,
     required this.payMode,
     required this.price,
+    this.autoPay = false,
+    this.autoShift = ReceptionAutoShift.notNeeded,
   });
 
   /// Форма нескольких услуг (модуль «Несколько услуг в посещении»).
@@ -3536,6 +3820,12 @@ class _SubmitState {
 
   /// Цена записи: выбранной услуги или итог строк; `null` — неизвестна.
   final num? price;
+
+  /// «Оплата без подтверждений» действует для этой записи.
+  final bool autoPay;
+
+  /// Что будет со сменой кассы при нажатии (только при [autoPay]).
+  final ReceptionAutoShift autoShift;
 
   bool get payNow => payMode == RegistrationPayment.payNow;
 }

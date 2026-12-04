@@ -99,8 +99,10 @@ Clinic testClinic({
   Set<String>? modules,
   bool cashOverrideAllowed = true,
   bool registerPricedWhenCashClosed = false,
+  bool receptionAutoPay = false,
+  String id = kClinicId,
 }) => Clinic(
-  id: kClinicId,
+  id: id,
   name: 'Цадмир',
   type: 'hepatology',
   subtitle: 'Гепатология',
@@ -112,6 +114,7 @@ Clinic testClinic({
   receptionPayment: receptionPayment,
   cashOverrideAllowed: cashOverrideAllowed,
   registerPricedWhenCashClosed: registerPricedWhenCashClosed,
+  receptionAutoPay: receptionAutoPay,
 );
 
 const kPatient = Patient(

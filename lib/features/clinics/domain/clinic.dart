@@ -21,6 +21,13 @@ String readReceptionPayment(dynamic raw) => raw == kReceptionPayAtRegistration
 String receptionPaymentLabel(String mode) =>
     mode == kReceptionPayAtRegistration ? 'при регистрации' : 'через кассу';
 
+/// Поле «Оплата без подтверждений» в `clinics/{id}` (ведёт ТОЛЬКО владелец
+/// платформы, см. [Clinic.receptionAutoPay]).
+const String kReceptionAutoPayField = 'reception_auto_pay';
+
+/// «включено» / «выключено» — для экрана и журнала.
+String receptionAutoPayWord(bool on) => on ? 'включено' : 'выключено';
+
 /// Клиника-арендатор (tenant) мульти-клиничной системы «Цадмир» — документ
 /// коллекции Firestore `clinics/{id}`.
 ///
@@ -58,6 +65,7 @@ class Clinic {
     this.receptionPayment = kReceptionPayCashier,
     this.cashOverrideAllowed = true,
     this.registerPricedWhenCashClosed = false,
+    this.receptionAutoPay = false,
   }) : storedModules = storedModules ?? modules;
 
   /// Id документа `clinics/{id}` — он же `clinic_id` в данных этой клиники.
@@ -147,6 +155,24 @@ class Clinic {
   /// отправляла пациента к окну, где оплату принять некому. Разрешает
   /// только явное `true` (так же читают правила, `== true`).
   final bool registerPricedWhenCashClosed;
+
+  /// «Оплата без подтверждений» (`reception_auto_pay`, ведёт ТОЛЬКО
+  /// владелец платформы): после «Зарегистрировать и оплатить» окно «Чек» не
+  /// открывается, а закрытая смена кассы с известным остатком последнего
+  /// пересчёта открывается сама (см.
+  /// `lib/features/reception/domain/reception_auto_pay.dart`).
+  ///
+  /// Просьба владельца «Цадмир (основная)»: регистратор у живой очереди
+  /// нажимал «Чек → Готово» на каждого пациента, а утром ещё и открывал
+  /// смену вручную, вводя ту же сумму, что вчера пересчитал кассир.
+  ///
+  /// Нет поля — ВЫКЛЮЧЕНО, как было у всех клиник. Включает только явное
+  /// `true`: строка «true», вписанная руками в консоли, не должна молча
+  /// убрать окно «Чек» и начать открывать смены. Правила это поле не
+  /// читают (решает клиент — о том, КАК показать оплату, а не МОЖНО ли её
+  /// провести): деньги и смена по-прежнему проходят через те же правила.
+  /// Действует только вместе с [payAtRegistration].
+  final bool receptionAutoPay;
 
   /// Справочный профиль клиники (метка, шаблон модулей и т.п.).
   ClinicType get typeInfo => clinicTypeFor(type);
@@ -239,6 +265,7 @@ class Clinic {
       cashOverrideAllowed: map['cash_override_allowed'] != false,
       registerPricedWhenCashClosed:
           map['register_priced_when_cash_closed'] == true,
+      receptionAutoPay: map[kReceptionAutoPayField] == true,
     );
   }
 }
