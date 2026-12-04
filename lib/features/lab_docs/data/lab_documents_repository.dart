@@ -5,6 +5,7 @@ import '../../../core/auth/clinic_scope.dart';
 import '../../../core/pdf/document_number.dart';
 import '../../../core/utils/date_range.dart';
 import '../../analyses/domain/analysis_record.dart';
+import '../../analyses/domain/result_status.dart' show IssuedBlankFact;
 import '../domain/lab_blank_snapshot.dart' show kLabBlankLayoutVersion;
 import '../domain/lab_issue_plan.dart' show LabBlankIssueStep;
 import '../domain/lab_issue_record.dart';
@@ -157,6 +158,13 @@ class LabDocumentsRepository {
       }
       return issue;
     }
+    return _earliestMarkerlessIssue(analysisId);
+  }
+
+  /// Самая ранняя первичная выдача по результату [analysisId] среди
+  /// записей реестра — для выдач фазы 3, у которых маркера нет и не будет.
+  /// С СЕРВЕРА. Только равенства — составной индекс не нужен.
+  Future<LabIssueRecord?> _earliestMarkerlessIssue(String analysisId) async {
     final snap = await _col
         .where('clinic_id', isEqualTo: ClinicScope.current)
         .where('analysis_id', isEqualTo: analysisId)
@@ -166,6 +174,38 @@ class LabDocumentsRepository {
       for (final d in snap.docs) LabIssueRecord.fromMap(d.id, d.data()),
     ]..sort((a, b) => a.number.compareTo(b.number));
     return found.isEmpty ? null : found.first;
+  }
+
+  /// Выдан ли пациенту номерной бланк по результату [analysisId] — для
+  /// решения «гасить или исправлять редакцией» (решение владельца
+  /// 04.12.2026, D1: выданный утверждённый не гасится).
+  ///
+  /// Маркер — тем же запросом, что [markerFor], но «выдан» — по самому
+  /// документу маркера, а не по его разбору: повреждённый маркер правила
+  /// всё равно видят (`existsAfter`) и гашение отклонят, а «не выдан» по
+  /// нему предложило бы кнопку, которая получит «Недостаточно прав».
+  /// Маркера нет — запись реестра фазы 3 без маркера
+  /// ([IssuedBlankFact.markerless]): правила её не видят, но бланк у
+  /// пациента тот же — клиент гашение не предлагает. С СЕРВЕРА (по кэшу «не
+  /// выдан» — не доказательство); сбой чтения — исключение, вызывающий
+  /// говорит «не удалось проверить».
+  Future<IssuedBlankFact> issuedBlankFact(String analysisId) async {
+    final snap = await _markers
+        .where('clinic_id', isEqualTo: ClinicScope.current)
+        .where('analysis_id', isEqualTo: analysisId)
+        .get(const GetOptions(source: Source.server));
+    for (final d in snap.docs) {
+      if (d.id != labIssueMarkerId(analysisId)) continue;
+      return IssuedBlankFact.issued(
+        number: LabIssueMarker.fromMap(d.id, d.data())?.number,
+      );
+    }
+    final legacy = await _earliestMarkerlessIssue(analysisId);
+    if (legacy == null) return const IssuedBlankFact.notIssued();
+    return IssuedBlankFact.issued(
+      number: legacy.number.trim().isEmpty ? null : legacy.number,
+      markerless: true,
+    );
   }
 
   /// Выдача взамен бланка [issueId] или `null` — новый бланк не выдан.

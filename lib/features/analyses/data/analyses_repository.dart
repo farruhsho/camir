@@ -820,6 +820,13 @@ class AnalysesRepository {
   Future<bool> _issued(String analysisId) async =>
       (await LabDocumentsRepository(_db).markerFor(analysisId)) != null;
 
+  /// Выдан ли пациенту номерной бланк по результату [analysisId] — с
+  /// сервера (маркер выдачи, а без него — запись реестра фазы 3). Нужен
+  /// перед гашением утверждённого: выданный не гасится (решение владельца
+  /// 04.12.2026, D1; [issuedVoidBlock]). Сбой чтения — исключение.
+  Future<IssuedBlankFact> issuedBlankFact(String analysisId) =>
+      LabDocumentsRepository(_db).issuedBlankFact(analysisId);
+
   /// Исправление утверждённого результата [old] НОВОЙ РЕДАКЦИЕЙ (фаза 4,
   /// контракт Q1/Q2): одним пакетом — документ редакции (черновик или
   /// «Готово»), пометка старого «заменён» и замок назначения на редакцию.
@@ -1159,6 +1166,16 @@ class AnalysesRepository {
         'Результат заменён редакцией — гасить его не нужно: в расчётах и '
         'печати он уже не участвует.',
       );
+    }
+    // Утверждённый, по которому бланк уже выдан, не гасится (решение
+    // владельца 04.12.2026, D1): правила откажут по маркеру выдачи, а
+    // человек увидел бы «Недостаточно прав» вместо того, что делать.
+    // Экран проверяет это до окна причины; здесь — ещё раз прямо перед
+    // записью: между открытием карточки и нажатием бланк могли выдать на
+    // другом рабочем месте. Не прочиталось — исключение чтения, гашения нет.
+    if (data?['status'] == kResultApproved) {
+      final fact = await issuedBlankFact(id);
+      if (fact.issued) throw LabResultRefused(issuedVoidText(fact));
     }
     await _col.doc(id).update(<String, dynamic>{
       'voided': true,

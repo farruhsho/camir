@@ -13637,9 +13637,19 @@ describe('Фаза 3 «Ибн Сина»: процесс исследовани�
       const n = (await seqOf(CTR)) + 1;
       await assertSucceeds(issue('p3_lab', 'p3-a-appr-void', { n }));
       const ref = `${CTR}__${n}`;
-      await assertSucceeds(updateDoc(doc(ctx('p3_head'), 'analyses', 'p3-a-appr-void'),
+      // Выданный утверждённый правилами больше не гасится (решение
+      // владельца 04.12.2026, D1 — блок «Решения владельца после 4а»).
+      // Погашенным с выданным бланком бывает только результат, погашенный
+      // до этого решения, — так он здесь и засеивается, в обход правил.
+      await assertFails(updateDoc(doc(ctx('p3_head'), 'analyses', 'p3-a-appr-void'),
         voidPatch('p3_head')));
-      await assertFails(dup('p3_lab', ref, 1, { number: num(n), analysis_id: 'p3-a-appr-void' }));
+      await assertSucceeds(dup('p3_lab', ref, 1, { number: num(n), analysis_id: 'p3-a-appr-void' }));
+      await testEnv.withSecurityRulesDisabled(async (cx) => {
+        await updateDoc(doc(cx.firestore(), 'analyses', 'p3-a-appr-void'), {
+          ...voidPatch('p3_head'), voided_at: Timestamp.now(),
+        });
+      });
+      await assertFails(dup('p3_lab', ref, 2, { number: num(n), analysis_id: 'p3-a-appr-void' }));
     });
 
     it('чужая клиника не печатает дубликат нашей выдачи', async () => {
@@ -14024,6 +14034,11 @@ describe('Фаза 4а «Ибн Сина»: редакции, замок наз�
         80: { res: { created_by: 'p4_lab2', value_editors: ['p4_head2'], ...signed('p4_head', 'performed') } },
         81: {}, 82: {}, 83: {}, 84: {}, 86: {}, 87: {}, 88: {}, 89: {}, 91: {},
         90: { c: OTHER },
+        // Решения владельца после 4а (D1): выданный утверждённый не гасится.
+        92: {}, 93: {}, 94: {}, 95: {}, 96: {}, 97: {}, 98: {}, 99: {},
+        // D1, ревью: редакции ВЫДАННОГО результата (черновик и утверждённая
+        // без бланка) и результат заново после погашенного черновика.
+        100: {}, 101: {},
       };
       for (const [k, { status = 'approved', res = {}, ord = {}, c = LAB }] of Object.entries(chains)) {
         await setDoc(doc(db, 'orders', `p4-o-${k}`), orderK(Number(k), c, ord));
@@ -14069,6 +14084,8 @@ describe('Фаза 4а «Ибн Сина»: редакции, замок наз�
       for (const [coll, id, data] of [
         ...replaced(40), ...replaced(41), ...replaced(44), ...replaced(42, { marker: false }),
         ...replaced(43, { revStatus: 'done' }),
+        // D1: утверждённая редакция, выдаваемая взамен бланка заменённого.
+        ...replaced(45),
       ]) {
         await setDoc(doc(db, coll, id), data);
       }
@@ -14647,9 +14664,11 @@ describe('Фаза 4а «Ибн Сина»: редакции, замок наз�
       const voidOf = (uid, id) => updateDoc(doc(ctx(uid), 'analyses', id), {
         voided: true, void_reason: 'Редакция начата по ошибке', voided_by: uid, voided_at: sv(),
       });
-      // Черновик редакции выданного результата: лаборант погасить не может —
-      // иначе утверждённый результат, который ему гасить нельзя, ушёл бы
-      // из учёта навсегда (заменённый второй раз не исправить).
+      // Черновик редакции утверждённого результата (бланк по нему здесь НЕ
+      // выдавался; редакции ВЫДАННОГО — блок «Решения владельца после 4а:
+      // D1»): лаборант погасить не может — иначе утверждённый результат,
+      // который ему гасить нельзя, ушёл бы из учёта навсегда (заменённый
+      // второй раз не исправить).
       await assertSucceeds(revise('p4_lab', 73));
       await assertFails(voidOf('p4_lab', 'p4-r-73'));
       // «Готово» редакции — тоже.
@@ -14827,7 +14846,15 @@ describe('Фаза 4а «Ибн Сина»: редакции, замок наз�
     it('погашенный выданный и результат заново: новый бланк выходит только «взамен» погашенного', async () => {
       const n = (await seqOf(CTR)) + 1;
       await assertSucceeds(issue('p4_lab', 'p4-a-83', n));
-      await assertSucceeds(updateDoc(doc(ctx('p4_head'), 'analyses', 'p4-a-83'), voidPatch('p4_head')));
+      // С решения владельца 04.12.2026 (D1) выданный утверждённый правилами
+      // не гасится — блок «Решения владельца после 4а». Погашенный выданный
+      // остаётся у данных, погашенных до решения: замок и указатель
+      // предшественника (orderLockOk) для них действуют по-прежнему, поэтому
+      // такое состояние засеивается в обход правил.
+      await assertFails(updateDoc(doc(ctx('p4_head'), 'analyses', 'p4-a-83'), voidPatch('p4_head')));
+      await seed('analyses', 'p4-a-83', {
+        ...(await readDoc('analyses', 'p4-a-83')), ...voidPatch('p4_head'), voided_at: Timestamp.now(),
+      });
       const oid = 'p4-o-83';
       const q = (over) => ({ ...strip(fresh('p4_lab', oid, 83)), ...over });
       // Без предшественника, null и чужой выданный — отказ.
@@ -14935,6 +14962,177 @@ describe('Фаза 4а «Ибн Сина»: редакции, замок наз�
       const n = (await seqOf(CTR)) + 1;
       await assertFails(issue('p4_lab', 'p4-a-91', n, { marker: { over: { analysis_id: 'p4-a-82' } } }));
       await assertSucceeds(issue('p4_lab', 'p4-a-91', n));
+    });
+  });
+
+  // ── Решения владельца после фазы 4а (04.12.2026) ─────────────────────────
+  // D1: утверждённый результат, по которому бланк ВЫДАН пациенту (есть
+  // маркер lab_issue_markers/<id>), не гасится — ни клиентом, ни прямым
+  // запросом; исправляют его только новой редакцией (бланк «взамен №»).
+  // Раньше заведующий гасил его с причиной: у пациента оставался номерной
+  // бланк, который реестр называл «Недействителен», а результат, внесённый
+  // заново, выходил вторым бланком. Не выданный утверждённый — гасится
+  // держателем analyses.approve, как раньше; черновик редакции — тоже.
+  // Каждый «запрещено» — с зеркальным «разрешено» на фикстуре, отличающейся
+  // только маркером. docs/ibn_sina/PHASE4A.md §11.
+  describe('Решения владельца после 4а: D1 — выданный утверждённый не гасится', () => {
+    const voidPatch = (uid) => ({
+      voided: true, void_reason: 'Ошибка ввода значения', voided_by: uid, voided_at: sv(),
+    });
+    const voidOf = (uid, id) => updateDoc(doc(ctx(uid), 'analyses', id), voidPatch(uid));
+    const up = (uid, id, patch) => updateDoc(doc(ctx(uid), 'analyses', id), patch);
+
+    it('выданный утверждённый не гасит никто; такой же, но не выданный, заведующий гасит', async () => {
+      const n = (await seqOf(CTR)) + 1;
+      await assertSucceeds(issue('p4_lab', 'p4-a-92', n));
+      // Держатели analyses.approve — единственные, кто гасил утверждённый.
+      await assertFails(voidOf('p4_head', 'p4-a-92'));
+      await assertFails(voidOf('p4_head2', 'p4-a-92'));
+      // Остальные не гасили и раньше (права) — не гасят и теперь.
+      for (const uid of ['p4_lab', 'p4_super', 'p4_platform']) {
+        await assertFails(voidOf(uid, 'p4-a-92'));
+      }
+      assert.equal((await readDoc('analyses', 'p4-a-92')).voided, false);
+      // Зеркало: результат того же вида и статуса, бланк не выдан.
+      await assertSucceeds(voidOf('p4_head', 'p4-a-93'));
+      // Исправление выданного — редакцией, с ним как выданным предшественником.
+      await assertSucceeds(revise('p4_lab', 92, {
+        data: rev('p4_lab', 92, { issued_ancestor_id: 'p4-a-92' }),
+      }));
+    });
+
+    it('редакция: выданная (обычной выдачей и взамен) не гасится; утверждённая без бланка и черновик — гасятся', async () => {
+      // Редакция 2 результата 94 (его бланк не выдавали) → утверждена →
+      // выдана обычной выдачей.
+      await assertSucceeds(revise('p4_lab', 94));
+      await assertSucceeds(up('p4_lab', 'p4-r-94', performed('p4_lab')));
+      await assertSucceeds(up('p4_head', 'p4-r-94', both('p4_head')));
+      const n = (await seqOf(CTR)) + 1;
+      await assertSucceeds(issue('p4_lab', 'p4-r-94', n, { over: { revision: 2 } }));
+      await assertFails(voidOf('p4_head', 'p4-r-94'));
+      // Утверждённая редакция 2 результата 45, выданная ВЗАМЕН его бланка.
+      const m = (await seqOf(CTR)) + 1;
+      await assertSucceeds(issue('p4_lab', 'p4-r-45', m, {
+        over: {
+          kind: 'replacement', revision: 2, replaces_issue_id: `${CTR}__9045`,
+          replaces_number: num(9045),
+        },
+      }));
+      await assertFails(voidOf('p4_head', 'p4-r-45'));
+      // Зеркало: утверждённая редакция без бланка — заведующий гасит.
+      await assertSucceeds(revise('p4_lab', 95));
+      await assertSucceeds(up('p4_lab', 'p4-r-95', performed('p4_lab')));
+      await assertSucceeds(up('p4_head', 'p4-r-95', both('p4_head')));
+      await assertSucceeds(voidOf('p4_head', 'p4-r-95'));
+      // Черновик редакции — как в интеграции фазы 4а: лаборант не гасит,
+      // заведующий гасит.
+      await assertSucceeds(revise('p4_lab', 96));
+      await assertFails(voidOf('p4_lab', 'p4-r-96'));
+      await assertSucceeds(voidOf('p4_head', 'p4-r-96'));
+    });
+
+    it('выдача и гашение ОДНИМ пакетом — отказ (маркер после пакета); по отдельности каждое проходит', async () => {
+      const n = (await seqOf(CTR)) + 1;
+      const iid = `${CTR}__${n}`;
+      // С exists() вместо existsAfter() такой пакет проходил бы: выдача
+      // видит результат до пакета не погашенным, гашение — маркер до
+      // пакета отсутствующим. У пациента — номерной бланк погашенного.
+      await assertFails(batch('p4_head', [
+        ['set', 'counters', CTR, { seq: n }],
+        ['set', 'document_issues', iid, issueDoc('p4_head', n, 'p4-a-97')],
+        ['set', 'lab_issue_markers', 'p4-a-97', markerDoc('p4_head', 'p4-a-97', iid, num(n))],
+        ['update', 'analyses', 'p4-a-97', voidPatch('p4_head')],
+      ]));
+      // Зеркало: тот же сотрудник гасит другой невыданный; выдаёт этот без
+      // гашения — и после выдачи погасить его уже нельзя.
+      await assertSucceeds(voidOf('p4_head', 'p4-a-98'));
+      await assertSucceeds(issue('p4_head', 'p4-a-97', n));
+      await assertFails(voidOf('p4_head', 'p4-a-97'));
+    });
+
+    // Два теста ниже — из ревью D1 (проверка поломкой на копиях правил).
+    // Выданный не гасится, но из учёта он выходит другим путём, который
+    // владелец оставил: редакция → её черновик погашен заведующим. Тогда
+    // по назначению вносят результат заново, и его бланк обязан выйти
+    // «взамен» бланка выданного — предшественник переходит от погашенного
+    // черновика (reenteredAfter: у черновика маркера нет — берётся ЕГО
+    // issued_ancestor_id). Мутант `? prev : null` (предшественник
+    // погашенного теряется) проходил все 908 тестов: результат заново
+    // рождался без предшественника и выходил ОБЫЧНЫМ вторым номером того
+    // же исследования — ровно путь (б) ревью 4а, который D1 закрывает.
+    // А мутанты «строже» — гашение запрещено и тогда, когда выдан
+    // ПРЕДШЕСТВЕННИК редакции, — тоже проходили: разрешённую сторону D1 у
+    // редакций выданного не держал ни один тест (у цепочки 73 маркера нет),
+    // и заведующий не смог бы отбросить ошибочную редакцию выданного.
+    const replacementOver = (issueN, revision) => ({
+      kind: 'replacement', revision, replaces_issue_id: `${CTR}__${issueN}`,
+      replaces_number: num(issueN),
+    });
+    const keepLock = (id) => ({ result_id: id, updated_by: 'p4_lab', updated_at: sv() });
+
+    it('черновик редакции ВЫДАННОГО заведующий гасит (лаборант — нет); результат заново — только «взамен» выданного и после выдачи не гасится', async () => {
+      const n = (await seqOf(CTR)) + 1;
+      await assertSucceeds(issue('p4_lab', 'p4-a-100', n));
+      await assertFails(voidOf('p4_head', 'p4-a-100'));
+      await assertSucceeds(revise('p4_lab', 100, {
+        data: rev('p4_lab', 100, { issued_ancestor_id: 'p4-a-100' }),
+      }));
+      // Разрешённая сторона D1: черновик редакции выданного — не выдан
+      // (выдаётся только утверждённый), его гасит держатель analyses.approve.
+      await assertFails(voidOf('p4_lab', 'p4-r-100'));
+      await assertSucceeds(voidOf('p4_head', 'p4-r-100'));
+      const a = await readDoc('analyses', 'p4-a-100');
+      assert.equal(a.superseded_by_id, 'p4-r-100');
+      assert.equal(a.voided, false);
+      // Результат заново: предшественник — выданный A, а не «нет» и не
+      // погашенный черновик (бланка по нему нет).
+      const oid = 'p4-o-100';
+      const q = (over) => ({ ...strip(fresh('p4_lab', oid, 100)), ...over });
+      for (const over of [{}, { issued_ancestor_id: null }, { issued_ancestor_id: 'p4-r-100' }]) {
+        await assertFails(createOn('p4_lab', oid, 'p4-q-100', q(over), keepLock('p4-q-100')));
+      }
+      await assertSucceeds(createOn('p4_lab', oid, 'p4-q-100', q({ issued_ancestor_id: 'p4-a-100' }),
+        keepLock('p4-q-100')));
+      await assertSucceeds(up('p4_lab', 'p4-q-100', performed('p4_lab')));
+      await assertSucceeds(up('p4_head', 'p4-q-100', both('p4_head')));
+      // Обычный второй номер того же исследования — отказ; взамен — только
+      // бланка выданного A.
+      const m = (await seqOf(CTR)) + 1;
+      await assertFails(issue('p4_lab', 'p4-q-100', m));
+      await assertSucceeds(issue('p4_lab', 'p4-q-100', m, { over: replacementOver(n, 1) }));
+      // Выданный взамен — тоже выданный: не гасится.
+      await assertFails(voidOf('p4_head', 'p4-q-100'));
+    });
+
+    it('утверждённую, но НЕ выданную редакцию выданного заведующий гасит (лаборант — нет); выданный остаётся «заменён», не погашен', async () => {
+      const n = (await seqOf(CTR)) + 1;
+      await assertSucceeds(issue('p4_lab', 'p4-a-101', n));
+      await assertSucceeds(revise('p4_lab', 101, {
+        data: rev('p4_lab', 101, { issued_ancestor_id: 'p4-a-101' }),
+      }));
+      await assertSucceeds(up('p4_lab', 'p4-r-101', performed('p4_lab')));
+      await assertSucceeds(up('p4_head', 'p4-r-101', both('p4_head')));
+      // Маркер — у A, не у редакции: гашение решает ЕЁ маркер.
+      await assertFails(voidOf('p4_lab', 'p4-r-101'));
+      await assertSucceeds(voidOf('p4_head', 'p4-r-101'));
+      const a = await readDoc('analyses', 'p4-a-101');
+      assert.equal(a.superseded_by_id, 'p4-r-101');
+      assert.equal(a.voided, false);
+      assert.equal((await readDoc('analyses', 'p4-r-101')).voided, true);
+    });
+
+    it('ограничение: выдача фазы 3 без маркера гашение правилами не останавливает (клиент её находит и гашение не предлагает)', async () => {
+      // Выдача до маркеров (фаза 3): запись реестра есть, маркера нет и
+      // не будет — маркер рождается только пакетом выдачи. На проде таких
+      // выдач нет (проверено владельцем 04.12.2026); тест закрепляет, как
+      // такая запись ведёт себя, а не желаемое.
+      await seed('document_issues', `${CTR}__8099`, {
+        clinic_id: LAB, number: num(8099), seq: 8099, year: Y, kind: 'issue',
+        analysis_id: 'p4-a-99', patient_id: 'p4-pat', revision: 1, format: 'pdf',
+        layout_version: 1, snapshot: { values: [{ code: 'PT', value: 12 }] },
+        issued_by: 'p4_lab', issued_by_name: NAME.p4_lab, issued_at: Timestamp.now(),
+      });
+      await assertSucceeds(voidOf('p4_head', 'p4-a-99'));
     });
   });
 });

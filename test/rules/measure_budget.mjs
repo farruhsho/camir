@@ -749,6 +749,17 @@ const PATHS = {
     voided: true, void_reason: 'Ошибка ввода', voided_by: 'gt_head_v1paid',
     voided_at: serverTimestamp(),
   }),
+  // Решения владельца после 4а (D1): гашение утверждённой РЕДАКЦИИ, по
+  // которой бланк не выдан (an-rev-m: маркера нет, пока его не создаст путь
+  // replaceLab). Ветка та же, что у «Гашение утверждённого», но документ
+  // тяжелее (supersedes_id, issued_ancestor_id, причина) — самый тяжёлый
+  // вариант, который эта ветка пропускает. Отказ выданному (маркер есть)
+  // замером не меряется — он и должен отказывать; что отказ — от условия,
+  // а не от предела, показывает мутант M1 (docs/ibn_sina/budget.md).
+  voidApprovedRevision: (db) => updateDoc(doc(db, 'analyses', 'an-rev-m'), {
+    voided: true, void_reason: 'Ошибка ввода редакции', voided_by: 'gt_head_v1paid',
+    voided_at: serverTimestamp(),
+  }),
   // «Цадмир»: правка результата прежней формы.
   analysisUpdateOld: (db) => updateDoc(doc(db, 'analyses', 'an-old-m'), {
     result: '41', updated_by: 'gt_rec_v1paid', updated_at: serverTimestamp(),
@@ -898,6 +909,7 @@ const PATH_UID = {
   analysisVerify: 'gt_head_v1paid',
   voidApproved: 'gt_head_v1paid',
   voidRevision: 'gt_head_v1paid',
+  voidApprovedRevision: 'gt_head_v1paid',
   oldPrintCounter: 'gt_lab_v1paid',
   oldPrintIssue: 'gt_lab_v1paid',
   refundLines: 'gt_cash_v1paid',
@@ -1069,6 +1081,8 @@ const CASES = [
   // Ревью фазы 4а: результат заново после погашенного выданного.
   ['Результат заново после погашенного выданного', 'результат', 'reenterLab', 'analysesCreateLab', 'lab'],
   ['Результат заново после погашенного выданного', 'назначение', 'reenterLab', 'orderUpdateLab', 'lab'],
+  // Решения владельца после 4а (D1): выданный утверждённый не гасится.
+  ['Гашение утверждённой редакции', 'результат', 'voidApprovedRevision', 'analysesVoidApproved', 'lab'],
   // Фаза 4б «Ибн Сина»: касса.
   ['«Цадмир»: возврат платежа приёма целиком', 'возврат', 'refundVisit', 'refundCreate', 'base'],
   ['«Цадмир»: возврат платежа приёма целиком', 'платёж', 'refundVisit', 'paymentRefund', 'base'],

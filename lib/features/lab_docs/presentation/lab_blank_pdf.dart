@@ -46,6 +46,26 @@ const String kLabBlankReplacedMark = 'ЗАМЕНЁН';
 /// Строка выдачи взамен (фаза 4): «Выдан взамен № 2026-000042».
 String labBlankReplacesLine(String number) => 'Выдан взамен № $number';
 
+/// Номер редакции на бланке, когда в снимке его нет (решения владельца
+/// после 4а, D2) — словами, а не «1» или пусто.
+const String kLabBlankRevisionNoMissing = '(номер не записан)';
+
+/// Причина исправления на бланке, когда в снимке её нет.
+const String kLabBlankRevisionReasonMissing = 'не записана';
+
+/// «Редакция N, причина: …» — строка бланка исправленной редакции по ключу
+/// снимка `correction` (`labBlankCorrection`; решения владельца после 4а,
+/// D2). Чего нет в снимке — сказано словами: номер редакции и причина,
+/// которых не знаешь, не придумываются.
+String labBlankRevisionLine(Map<String, dynamic> correction) {
+  final n = correction['revision'];
+  final no = n is num && n >= 1 && n == n.truncate()
+      ? '${n.toInt()}'
+      : kLabBlankRevisionNoMissing;
+  final why = _s(correction['reason']) ?? kLabBlankRevisionReasonMissing;
+  return 'Редакция $no, причина: $why';
+}
+
 /// Отклонение словами — для копии, где цвет и жирный шрифт теряются
 /// (Word-копия, фаза 4); `null` — отклонения нет.
 String? labFlagWords(String? flag) => switch (flag) {
@@ -175,6 +195,7 @@ class LabBlankContent {
     required this.studyLine,
     this.duplicateLine,
     this.replacesLine,
+    this.revisionLine,
     this.replacement,
     required this.patientRows,
     required this.studyRows,
@@ -210,6 +231,10 @@ class LabBlankContent {
 
   /// «Выдан взамен № …» — у выдачи взамен (фаза 4), и у её дубликата.
   final String? replacesLine;
+
+  /// «Редакция N, причина: …» — у бланка исправленной редакции, из снимка
+  /// (D2); у первой записи и у снимков, выданных до D2, — `null`.
+  final String? revisionLine;
 
   /// Бланк заменён бланком исправленной редакции (фаза 4) — только у
   /// дубликата и Word-копии заменённого бланка.
@@ -257,6 +282,7 @@ class LabBlankContent {
     if (duplicate) kLabBlankDuplicateMark,
     ?duplicateLine,
     ?replacesLine,
+    ?revisionLine,
     if (replaced) kLabBlankReplacedMark,
     ?replacement?.blankLine,
     for (final r in [...patientRows, ...studyRows]) ...[r.$1, r.$2],
@@ -352,6 +378,15 @@ LabBlankContent labBlankContent(
   final analysis = _map(snapshot['analysis']);
   final dates = _map(snapshot['dates']);
   final normsApproved = analysis['template_version'] is num;
+  // Строка редакции — только если она в снимке ЕСТЬ (D2): нет ключа (или
+  // null) — первая запись или снимок, выданный до D2, и бланк печатается
+  // ровно как раньше. Есть, но не карта (повреждён) — строка всё равно
+  // есть, с «не записан(а)»: что это редакция, снимок сказал. Так же
+  // решает сверка labSnapshotMismatches — бланк и сверка видят одно.
+  final correction = snapshot['correction'];
+  final revisionLine = correction == null
+      ? null
+      : labBlankRevisionLine(_map(correction));
 
   final brand = PdfBrand(
     title: _s(clinic['title']) ?? PdfBrand.fallback.title,
@@ -455,6 +490,7 @@ LabBlankContent labBlankContent(
               '${issuedDateLabel == null ? '' : ', выданного $issuedDateLabel'}'
         : null,
     replacesLine: replaces == null ? null : labBlankReplacesLine(replaces),
+    revisionLine: revisionLine,
     replacement: replacement,
     patientRows: <(String, String)>[
       ('Пациент:', fullName),
@@ -672,6 +708,17 @@ Future<Uint8List> buildLabBlankPdf(
             child: pw.Text(
               c.replacesLine!,
               style: pw.TextStyle(fontSize: 11, fontWeight: pw.FontWeight.bold),
+            ),
+          ),
+        // Редакция и причина исправления (D2) — под номером исследования и
+        // «взамен №»: исправленный результат виден до таблицы значений.
+        // Причина — до 500 знаков, поэтому с переносом по ширине страницы.
+        if (c.revisionLine != null)
+          pw.Center(
+            child: pw.Text(
+              c.revisionLine!,
+              textAlign: pw.TextAlign.center,
+              style: const pw.TextStyle(fontSize: 10),
             ),
           ),
         if (c.replacement != null) ...[

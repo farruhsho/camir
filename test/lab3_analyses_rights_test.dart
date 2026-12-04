@@ -2,6 +2,7 @@ import 'package:cadmir/core/auth/role_catalog.dart';
 import 'package:cadmir/core/pdf/pdf_brand.dart';
 import 'package:cadmir/features/analyses/data/analyses_repository.dart';
 import 'package:cadmir/features/analyses/domain/analysis_record.dart';
+import 'package:cadmir/features/analyses/domain/result_status.dart';
 import 'package:cadmir/features/analyses/presentation/analyses_screen.dart';
 import 'package:cadmir/features/analyses/presentation/lab_results_providers.dart';
 import 'package:cadmir/features/analysis_types/data/analysis_types_repository.dart';
@@ -77,13 +78,31 @@ AnalysisRecord _r(String id, {String? status, bool lab = true}) =>
       },
     });
 
+/// Репозиторий: бланк по результату не выдавался (решение владельца
+/// 04.12.2026, D1 — карточка утверждённого спрашивает это с сервера, прежде
+/// чем предложить «Погасить»; выданный — test/lab4_owner_decisions_test.dart).
+class _NotIssuedRepo implements AnalysesRepository {
+  var asked = 0;
+
+  @override
+  Future<IssuedBlankFact> issuedBlankFact(String analysisId) async {
+    asked++;
+    return const IssuedBlankFact.notIssued();
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation i) => super.noSuchMethod(i);
+}
+
 Widget _screen({
   required AuthUser user,
   required LabWorkflowState state,
   required List<AnalysisRecord> records,
+  AnalysesRepository? repo,
 }) => ProviderScope(
   key: UniqueKey(),
   overrides: [
+    if (repo != null) analysesRepositoryProvider.overrideWithValue(repo),
     authControllerProvider.overrideWith(() => _FakeAuth(user)),
     labWorkflowStateProvider.overrideWithValue(state),
     labWorkflowOnProvider.overrideWithValue(state == LabWorkflowState.on),
@@ -343,7 +362,10 @@ void main() {
         _screen(user: _head, state: LabWorkflowState.on, records: records),
       );
       await tester.pumpAndSettle();
-      expect(await _menu(tester, 'a'), {'Печать', 'Погасить'});
+      // Утверждённый в меню «⋮» не гасится НИКЕМ (решение владельца
+      // 04.12.2026, D1): выданный не гасится вовсе, а выдан ли, меню не
+      // знает. Гашение невыданного — из карточки (тест ниже).
+      expect(await _menu(tester, 'a'), {'Печать'});
       expect(await _menu(tester, 'v'), {'Печать', 'Погасить'});
 
       // Супер-админ без явного кода: правка живого — да (флаг), гашение
@@ -357,13 +379,17 @@ void main() {
     });
 
     testWidgets('карточка утверждённого: подписи из записи, «Изменить» нет, '
-        'гашение названо исправлением', (tester) async {
+        'не выданный гасит только держатель явного права утверждения', (
+      tester,
+    ) async {
       await _wide(tester);
+      final repo = _NotIssuedRepo();
       await tester.pumpWidget(
         _screen(
           user: _head,
           state: LabWorkflowState.on,
           records: [_r('a', status: 'approved')],
+          repo: repo,
         ),
       );
       await tester.pumpAndSettle();
@@ -376,7 +402,29 @@ void main() {
       );
       expect(find.textContaining('Лаборант Аня'), findsOneWidget);
       expect(find.byKey(const ValueKey('detail_edit')), findsNothing);
-      expect(find.text('Погасить (исправить)'), findsOneWidget);
+      // Раньше — «Погасить (исправить)»: гашение было путём исправления
+      // (фаза 3). С фазы 4 исправляют редакцией; гашение — заведённого по
+      // ошибке и только пока бланк не выдан (D1, выдача — с сервера).
+      expect(repo.asked, 1);
+      expect(find.byKey(const ValueKey('detail_void')), findsOneWidget);
+      expect(find.text('Погасить'), findsOneWidget);
+      expect(find.text('Погасить (исправить)'), findsNothing);
+
+      // Супер-админ без явного кода: кнопки нет, выдача не читается.
+      final superRepo = _NotIssuedRepo();
+      await tester.pumpWidget(
+        _screen(
+          user: _super,
+          state: LabWorkflowState.on,
+          records: [_r('a', status: 'approved')],
+          repo: superRepo,
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Пациент a'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('detail_void')), findsNothing);
+      expect(superRepo.asked, 0);
     });
 
     testWidgets('карточка черновика: «бланк пациенту не выдаётся»', (

@@ -672,7 +672,7 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
     final user = ref.read(authControllerProvider).user;
     final writable = !ClinicScope.isForeign;
     final editable = writable && canEdit(r, user, labWorkflow: labOn);
-    final voidable = writable && canVoid(r, user, labWorkflow: labOn);
+    final voidRight = writable && canVoid(r, user, labWorkflow: labOn);
     // «Исправить (новая редакция)» — у утверждённого результата лаборатории,
     // держателю ввода и назначений (контракт Q1). У «Цадмир» модуля нет —
     // кнопки нет никогда.
@@ -682,6 +682,23 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
       labWorkflow: labOn,
       foreign: ClinicScope.isForeign,
     );
+    // Выданный утверждённый не гасится (решение владельца 04.12.2026, D1):
+    // правила откажут по маркеру выдачи. Выдан ли — с СЕРВЕРА и только у
+    // того, кому гашение доступно правами; пока не доказано «не выдан»,
+    // кнопки «Погасить» нет, а почему — сказано строкой «Гашение».
+    String? voidBlock;
+    if (voidRight && voidNeedsIssueCheck(r)) {
+      IssuedBlankFact? fact;
+      String? readError;
+      try {
+        fact = await ref.read(analysesRepositoryProvider).issuedBlankFact(r.id);
+      } catch (e) {
+        readError = friendlyError(e);
+      }
+      if (!mounted) return;
+      voidBlock = issuedVoidBlock(r, fact, readError: readError);
+    }
+    final voidable = voidRight && voidBlock == null;
     final shortCode = labOn ? ref.read(studyNoShortCodeProvider) : null;
     await showDetailSheet(
       context,
@@ -766,6 +783,7 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
               'не выдаётся, пока результат не утверждён — печатается только '
                   'предварительный, без номера',
             ),
+          if (voidBlock != null) DetailRow('Гашение', voidBlock, strong: true),
         ],
         if (normsMissing && r.hasResult)
           const DetailRow(
@@ -874,8 +892,9 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
         //
         // Кнопки — по правам (фаза 3): «Изменить», «Привязать к карте» и
         // «Погасить» видит только тот, кого пустят правила; у
-        // проверенного и утверждённого правки нет — только гашение с
-        // причиной (исправление).
+        // проверенного и утверждённого правки нет. Исправление
+        // утверждённого — редакцией; гашение утверждённого — только пока
+        // бланк по нему не выдан (решение владельца 04.12.2026, D1).
         if (!r.outOfUse)
           Builder(
             builder: (sheetCtx) => Column(
@@ -939,11 +958,12 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
                               foregroundColor: AppColors.red,
                             ),
                             icon: const Icon(Icons.block_outlined, size: 18),
-                            label: Text(
-                              r.isApproved
-                                  ? 'Погасить (исправить)'
-                                  : 'Погасить',
-                            ),
+                            // Раньше у утверждённого — «Погасить (исправить)»:
+                            // гашение было путём исправления (фаза 3). С
+                            // фазы 4 исправляют редакцией, а выданный не
+                            // гасится вовсе (решение владельца, D1) —
+                            // гасят только заведённое по ошибке.
+                            label: const Text('Погасить'),
                             onPressed: () {
                               Navigator.of(sheetCtx).pop();
                               _confirmVoid(r);
@@ -1409,6 +1429,25 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
   /// опереться при назначении лечения. Он остаётся видимым и перечёркнутым, а
   /// из расчётов (FIB-4, динамика) выбывает.
   Future<void> _confirmVoid(AnalysisRecord r) async {
+    // Выданный утверждённый не гасится (решение владельца 04.12.2026, D1).
+    // Карточка проверила это при открытии, но бланк могли выдать на другом
+    // рабочем месте, пока она была открыта, — перепроверка с сервера ДО окна
+    // причины: иначе человек вписывал бы причину ради отказа.
+    if (voidNeedsIssueCheck(r)) {
+      IssuedBlankFact? fact;
+      String? readError;
+      try {
+        fact = await ref.read(analysesRepositoryProvider).issuedBlankFact(r.id);
+      } catch (e) {
+        readError = friendlyError(e);
+      }
+      if (!mounted) return;
+      final block = issuedVoidBlock(r, fact, readError: readError);
+      if (block != null) {
+        await _explainNoVoid(r, block);
+        return;
+      }
+    }
     // Исправление утверждённого результата с фазы 4 — новой редакцией:
     // история исправления и выданный бланк («взамен») сохраняются. Гашение —
     // для записи, заведённой по ошибке; после него результат вносится
@@ -1424,15 +1463,17 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
               'исправьте её значения («Изменить»), а не гасите.'
         : r.statusTracked && r.orderId != null
         ? (r.isApproved
-              // Ревью фазы 4а: бланк результата, внесённого заново после
-              // погашенного выданного, правила выпускают только «взамен»
-              // его — сказать это заранее.
-              ? ' Если нужно исправить значение — закройте это окно и нажмите '
-                    '«Исправить (новая редакция)»: исправление и выданный '
-                    'бланк останутся связанными. Гасят запись, заведённую по '
+              // Сюда доходит только утверждённый, по которому бланк НЕ
+              // выдан (проверено выше с сервера): выданный не гасится
+              // (решение владельца 04.12.2026, D1). Раньше окно
+              // предупреждало, что после гашения выданного новый бланк
+              // выйдет «взамен» него (ревью фазы 4а), — теперь такого
+              // гашения нет.
+              ? ' Бланк по этой записи пациенту не выдавался. Если нужно '
+                    'исправить значение — закройте это окно и нажмите '
+                    '«Исправить (новая редакция)». Гасят запись, заведённую по '
                     'ошибке; после гашения результат вносится заново по тому '
-                    'же назначению, и если по этой записи бланк уже выдан, '
-                    'новый бланк выйдет «взамен» него.'
+                    'же назначению.'
               : ' Чтобы исправить результат, после гашения внесите его заново '
                     'по тому же назначению — номер исследования сохранится.')
         : '';
@@ -1469,6 +1510,32 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
     } catch (e) {
       if (mounted) _snack(friendlyError(e), error: true);
     }
+  }
+
+  /// Погасить [r] нельзя — по нему выдан бланк (или выдачу не удалось
+  /// проверить): [why] словами и, если можно, сразу «Исправить (новая
+  /// редакция)» — исправление выданного результата (решение владельца
+  /// 04.12.2026, D1).
+  Future<void> _explainNoVoid(AnalysisRecord r, String why) async {
+    final user = ref.read(authControllerProvider).user;
+    final revisable = canStartRevision(
+      r,
+      user,
+      labWorkflow: ref.read(labWorkflowOnProvider),
+      foreign: ClinicScope.isForeign,
+    );
+    if (!revisable) {
+      _snack(why, error: true, duration: const Duration(seconds: 10));
+      return;
+    }
+    final revise = await confirmDialog(
+      context,
+      title: 'Погасить нельзя',
+      message: why,
+      confirmLabel: 'Исправить (новая редакция)',
+      danger: false,
+    );
+    if (revise && mounted) await _startRevision(r);
   }
 
   /// Внести заново по назначению погашенный результат [r] — только у
@@ -2491,15 +2558,23 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
     if (r.outOfUse) return const SizedBox(width: 40);
     // Пункты — по правам, как у правил (result_status.dart): в лаборатории
     // лаборант без ввода, врач и директор видят только «Печать»; у
-    // проверенного и утверждённого результата правки и привязки нет —
-    // только гашение с причиной. У записи «Цадмир» — как до фазы 3
+    // проверенного и утверждённого результата правки и привязки нет. У
+    // записи «Цадмир» — как до фазы 3
     // (actionsByRole): решают правила, которые знают и права, выданные
     // галочкой сверх роли.
     final user = ref.watch(authControllerProvider).user;
     final labOn = ref.watch(labWorkflowStateProvider) == LabWorkflowState.on;
     final writable = !ClinicScope.isForeign;
     final editable = writable && canEdit(r, user, labWorkflow: labOn);
-    final voidable = writable && canVoid(r, user, labWorkflow: labOn);
+    // Утверждённый — без «Погасить» в меню (решение владельца 04.12.2026,
+    // D1): выданный не гасится, а выдан ли, меню не знает — читать маркер
+    // на каждую плитку журнала значило бы чтение на строку. Гашение
+    // утверждённого — из карточки записи: она читает выдачу с сервера и
+    // либо даёт кнопку, либо говорит, почему нельзя и что вместо этого.
+    final voidable =
+        writable &&
+        canVoid(r, user, labWorkflow: labOn) &&
+        !voidNeedsIssueCheck(r);
     final revisable = canStartRevision(
       r,
       user,
