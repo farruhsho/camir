@@ -192,17 +192,27 @@ void main() {
     });
 
     test('новый бланк не выдан / не прочитан — сказано, что именно', () {
-      final none = labIssueValidity(_oldIssue(), _old());
+      final none = labIssueValidity(
+        _oldIssue(),
+        _old(),
+        replacement: const LabBlankReplacement(revision: 2),
+      );
       expect(none.kind, LabIssueValidityKind.replaced);
       expect(none.text, contains('редакция 2'));
       expect(none.text, contains('ещё не выдан'));
-      final failed = labIssueValidity(
-        _oldIssue(),
-        _old(),
-        replacement: const LabBlankReplacement(revision: 2, lookupFailed: true),
-      );
-      expect(failed.text, contains('не прочитан'));
-      expect(failed.text, isNot(contains('не выдан')));
+      // Решение владельца D3: цепочку не прочитать (или ещё не спросили) —
+      // это не «Заменён»: её конец мог быть погашен как «результат не
+      // этого пациента», и тогда бланк недействителен. Раньше незнание
+      // выдавалось за заменённый бланк.
+      for (final rep in <LabBlankReplacement?>[
+        null,
+        const LabBlankReplacement(revision: 2, lookupFailed: true),
+      ]) {
+        final failed = labIssueValidity(_oldIssue(), _old(), replacement: rep);
+        expect(failed.kind, LabIssueValidityKind.unconfirmed);
+        expect(failed.text, contains('не прочитано'));
+        expect(failed.text, isNot(contains('не выдан')));
+      }
     });
 
     test('без замены — действителен (зеркало)', () {
@@ -473,12 +483,12 @@ void main() {
         analyses: {'an1': _old()},
         replacementOf: (id) => throw Exception('offline'),
       );
-      expect(
-        find.textContaining('номер нового бланка не прочитан'),
-        findsOneWidget,
-      );
+      // Решение владельца D3: не «Заменён», а «не подтверждён» — ряд
+      // редакций мог быть погашен как «результат не этого пациента».
+      expect(find.textContaining('не прочитано'), findsOneWidget);
       expect(find.textContaining('ещё не выдан'), findsNothing);
-      expect(find.text('Заменён'), findsOneWidget);
+      expect(find.text('Заменён'), findsNothing);
+      expect(find.text('Не подтверждён'), findsOneWidget);
     });
 
     testWidgets('новый бланк не выдан — так и сказано; дубликат старого '

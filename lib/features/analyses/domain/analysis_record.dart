@@ -36,6 +36,7 @@ class AnalysisRecord {
     required this.date,
     this.voided = false,
     this.voidReason,
+    this.voidKind,
     this.analysisTypeId,
     this.templateTracked = false,
     this.templateVersion,
@@ -107,6 +108,12 @@ class AnalysisRecord {
 
   /// Почему погашена. Обязательна при гашении (проверяют и правила Firestore).
   final String? voidReason;
+
+  /// Категория гашения (`void_kind`) как записана: [kVoidKindWrongPatient]
+  /// или `null` — обычное гашение. Читать — через [wrongPatientVoid]: сырое
+  /// значение у записи, которую правила с категорией не гасят, ничего не
+  /// значит.
+  final String? voidKind;
 
   /// Вид анализа по id справочника (`analysis_types/{id}`).
   ///
@@ -279,6 +286,22 @@ class AnalysisRecord {
   /// Запись — исправление другой (редакция 2, 3, …).
   bool get isRevision => supersedesId != null;
 
+  /// Погашена как «результат не этого пациента / ошибка назначения»
+  /// (решение владельца 04.12.2026, D3): результат принадлежит ДРУГОМУ
+  /// пациенту — перепутаны пробирки, внесён не в то назначение или не тот
+  /// вид. Выданный по ней бланк — «Недействителен», и, если это последняя
+  /// редакция цепочки, — бланки всех прежних редакций этого исследования
+  /// тоже: редакция не меняет ни пациента, ни назначение.
+  ///
+  /// Категорию правила пишут ТОЛЬКО гашением утверждённого результата и
+  /// редакции лаборатории (последняя ветка гашения analyses, labVoidingOk)
+  /// и только этим переходом. Поэтому и читается она только у них: прежняя
+  /// ветка правки «Цадмир» ключ `void_kind` не запрещает (оставлена байт в
+  /// байт), и у записи без статуса он не значит ничего — экран «Цадмир» не
+  /// меняется.
+  bool get wrongPatientVoid =>
+      voided && voidKind == kVoidKindWrongPatient && (isApproved || isRevision);
+
   /// Номер редакции: без ключа `revision` — первая.
   int get revisionNo => revision ?? 1;
 
@@ -368,6 +391,7 @@ class AnalysisRecord {
     String? date,
     bool? voided,
     String? voidReason,
+    String? voidKind,
     String? analysisTypeId,
     AnalysisValue? resultValue,
   }) => AnalysisRecord(
@@ -383,6 +407,7 @@ class AnalysisRecord {
     date: date ?? this.date,
     voided: voided ?? this.voided,
     voidReason: voidReason ?? this.voidReason,
+    voidKind: voidKind ?? this.voidKind,
     analysisTypeId: analysisTypeId ?? this.analysisTypeId,
     // Версия норм записи не переписывается копией: она закреплена правилами
     // и меняется только новой записью.
@@ -508,6 +533,7 @@ class AnalysisRecord {
       voidReason: (json['void_reason'] as String?)?.trim().isEmpty ?? true
           ? null
           : (json['void_reason'] as String).trim(),
+      voidKind: _str(json['void_kind']),
       analysisTypeId: typeId is String && typeId.trim().isNotEmpty
           ? typeId.trim()
           : null,
@@ -599,6 +625,7 @@ class AnalysisRecord {
     'date': date,
     if (voided) 'voided': true,
     if (voidReason != null) 'void_reason': voidReason,
+    if (voidKind != null) 'void_kind': voidKind,
     // Новые ключи — только когда есть что писать: старая запись «Цадмир»
     // сериализуется байт в байт как раньше.
     if (analysisTypeId != null) 'analysis_type_id': analysisTypeId,
@@ -638,6 +665,11 @@ class AnalysisRecord {
     if (issuedAncestorId != null) 'issued_ancestor_id': issuedAncestorId,
   };
 }
+
+/// Категория гашения «результат не этого пациента / ошибка назначения»
+/// (`void_kind`, решение владельца 04.12.2026, D3) — единственная, которую
+/// принимают правила (labVoidingOk); нет ключа — обычное гашение.
+const String kVoidKindWrongPatient = 'wrong_patient';
 
 /// Значения поля `status` результата (контракт P3) — в порядке маршрута.
 ///

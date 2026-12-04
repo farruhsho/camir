@@ -569,11 +569,15 @@ class LabBlankPrinter {
     // заменённый бланк не ошибка реестра, а прежняя редакция.
     final superseded = fresh.isSuperseded;
     // Результат погашен после выдачи — дубликат ошибочного бланка не
-    // выдаётся: по нему могли бы назначить лечение.
+    // выдаётся: по нему могли бы назначить лечение. Погашен как «результат
+    // не этого пациента» (D3) — так и сказано: бланк чужого результата.
     if (fresh.voided) {
       _say(
-        'Результат, по которому выдан бланк № ${issue.number}, погашен — '
-        'дубликат не выдаётся.',
+        fresh.wrongPatientVoid
+            ? 'Бланк № ${issue.number}: '
+                  '${wrongPatientBlankText(reason: fresh.voidReason)}'
+            : 'Результат, по которому выдан бланк № ${issue.number}, погашен '
+                  '— дубликат не выдаётся.',
         error: true,
       );
       return;
@@ -603,6 +607,38 @@ class LabBlankPrinter {
             orderId: fresh.orderId,
           )
         : null;
+    // Решение владельца D3: ряд редакций, погашенный как «результат не
+    // этого пациента», делает недействительными и бланки прежних редакций —
+    // дубликата нет. Что с рядом, не прочитано — дубликат с пометкой
+    // «Заменён» тоже не печатается: он мог бы оказаться бланком чужого
+    // результата, выданным как действующая бумага архива.
+    if (replaced != null && replaced.wrongPatient) {
+      _say(
+        'Бланк № ${issue.number}: ${replaced.wrongPatientLine}',
+        error: true,
+      );
+      return;
+    }
+    if (replaced != null && replaced.lookupFailed) {
+      _say(
+        'Бланк № ${issue.number}: '
+        '${unconfirmedReplacementText(replaced.revision ?? fresh.replacedByRevisionNo)} '
+        'Дубликат не напечатан.',
+        error: true,
+      );
+      return;
+    }
+    // Ряд редакций длиннее, чем его проходят правила (ревью D3): дубликат
+    // правила не подтвердят — словами здесь, до записи, а не «Недостаточно
+    // прав» после.
+    final hops = replaced?.chainHops;
+    if (hops != null && hops > kReprintChainHops) {
+      _say(
+        'Бланк № ${issue.number}: ${reprintChainTooLongText(hops)}',
+        error: true,
+      );
+      return;
+    }
     // PDF собирается ДО записи о дубликате: раньше запись ложилась первой, и
     // при сбое сборки в реестре оставался дубликат, которого никто не
     // печатал (интеграция фазы 3). Снимок уже на руках — номер не нужен.

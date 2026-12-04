@@ -550,9 +550,20 @@ void main() {
         requested: issue(),
         original: issue(),
         analysis: superseded,
+        replacement: const LabBlankReplacement(revision: 2),
       );
       expect(q.replaced!.byNumber, isNull);
       expect(q.replaced!.revision, 2);
+      // Решение владельца D3: что с исследованием, не прочитано — копии с
+      // «ЗАМЕНЁН» нет (ряд редакций мог быть погашен как «результат не
+      // этого пациента»).
+      final u = planLabBlankDocx(
+        requested: issue(),
+        original: issue(),
+        analysis: superseded,
+      );
+      expect(u.issue, isNull);
+      expect(u.refusal, contains('не подтверждено'));
     });
 
     final refusals = <String, LabBlankDocxPlan Function()>{

@@ -8,6 +8,7 @@ import '../../../core/pdf/pdf_header.dart';
 import '../../analysis_types/domain/analysis_type.dart';
 import '../domain/analysis_record.dart';
 import '../domain/analysis_result_view.dart';
+import '../domain/lab_revision.dart' show SupersededChains;
 import '../domain/result_status.dart';
 
 /// Печать / экспорт ЖУРНАЛА анализов за период (в дополнение к бланку одного
@@ -72,6 +73,9 @@ Future<void> printAnalysesJournal({
   final theme = pw.ThemeData.withFont(base: font, bold: font, italic: font);
 
   const headers = <String>['Дата', 'ФИО', 'Г.р.', 'Вид анализа', 'Результат'];
+  // Чем кончается ряд редакций заменённых (ревью D3): «ЗАМЕНЁН» ряда «не
+  // этого пациента» — с этой припиской.
+  final chains = SupersededChains.of(records);
   final data = <List<String>>[];
   for (final r in records) {
     data.add(<String>[
@@ -83,6 +87,7 @@ Future<void> printAnalysesJournal({
         r,
         findAnalysisTypeFor(types, r),
         labWorkflow: labWorkflow,
+        chains: chains,
       ),
     ]);
   }
@@ -151,11 +156,28 @@ Future<void> printAnalysesJournal({
 /// действующее. Значение заменённой в ячейку не идёт (как у погашенной);
 /// выгрузка в Excel, где значение стоит рядом с пометкой, собирает его из
 /// [AnalysisRecord.withoutRetirementMarks].
-String? journalRetiredMark(AnalysisRecord r) {
+///
+/// Погашенная как «результат не этого пациента» (D3) несёт категорию:
+/// выгрузка уходит из системы, и врач, читающий её без экрана, должен
+/// видеть, что значение принадлежит другому пациенту, а не просто
+/// «ошибочно». У записей без категории (все записи «Цадмир») — прежняя
+/// строка байт в байт.
+///
+/// Заменённая, чей ряд редакций кончается гашением «результат не этого
+/// пациента», — с припиской об этом ([chains], ревью D3): иначе прежнее
+/// значение под «ЗАМЕНЁН» читалось бы как значение этого пациента,
+/// исправленное позже. [chains] не передан — пометка прежняя.
+String? journalRetiredMark(
+  AnalysisRecord r, {
+  SupersededChains chains = SupersededChains.none,
+}) {
   if (r.voided) {
-    return 'ПОГАШЕНО${r.voidReason != null ? ': ${r.voidReason}' : ''}';
+    final kind = r.wrongPatientVoid ? ' ($kWrongPatientShort)' : '';
+    return 'ПОГАШЕНО$kind${r.voidReason != null ? ': ${r.voidReason}' : ''}';
   }
-  if (r.isSuperseded) return 'ЗАМЕНЁН РЕДАКЦИЕЙ ${r.replacedByRevisionNo}';
+  if (r.isSuperseded) {
+    return 'ЗАМЕНЁН РЕДАКЦИЕЙ ${r.replacedByRevisionNo}${chains.note(r)}';
+  }
   return null;
 }
 
@@ -173,8 +195,9 @@ String journalResultCell(
   AnalysisRecord r,
   AnalysisType? type, {
   required bool labWorkflow,
+  SupersededChains chains = SupersededChains.none,
 }) {
-  final retired = journalRetiredMark(r);
+  final retired = journalRetiredMark(r, chains: chains);
   if (retired != null) return retired;
   // Без утверждённых норм — без флагов (даже записанных) и с пометкой:
   // одно правило с печатью (analysisNormsUnapproved).

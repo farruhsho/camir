@@ -1705,6 +1705,10 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
             builder: (items) {
               final broken = items is AnalysisRecordList ? items.unreadable : 0;
               if (items.isEmpty && broken == 0) return const _EmptyRow();
+              // Чем кончается ряд редакций заменённых (ревью D3): врач в
+              // карте должен видеть, что прежнее значение ряда «не этого
+              // пациента» — тоже не его пациента.
+              final chains = SupersededChains.of(items);
               return Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
@@ -1721,14 +1725,14 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
                         // Редакция (фаза 4) — номером и причиной: история
                         // исправлений видна прямо в карте, рядом с заменённой.
                         if (!r.outOfUse) ?revisionLine(r),
-                        _analysisSummary(r),
+                        _analysisSummary(r, chains),
                       ].join(' · '),
                       // Заменённая редакцией — перечёркнута, как погашенная.
                       voided: r.outOfUse,
                       voidedLabel: r.voided ? 'погашено' : 'заменён',
                       badgeColor: AppColors.blue,
                       badgeBg: AppColors.blueBg,
-                      onTap: () => _showAnalysisDetail(r),
+                      onTap: () => _showAnalysisDetail(r, chains),
                     ),
                 ],
               );
@@ -1774,14 +1778,16 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
   /// есть флаг «норма». Показатель без флага (правило нормы задано по полу, а
   /// пол в карте не указан) не оценён — и молча записать его в норму значило
   /// бы выдать незнание за здоровый результат.
-  String _analysisSummary(AnalysisRecord r) {
-    if (r.voided) return 'Причина: ${r.voidReason ?? 'не указана'}';
+  String _analysisSummary(AnalysisRecord r, SupersededChains chains) {
+    // Категория «результат не этого пациента» (D3) — рядом с причиной.
+    if (r.voided) return voidReasonLine(r);
     // Заменённая редакцией (фаза 4): когда и кем — вместо значений, как у
     // погашенной причина вместо значений.
     if (r.isSuperseded) {
       final me = ref.watch(authControllerProvider).user;
       return '${labMomentLabel(r.supersededAt)} · '
-          '${revisionWhoLabel(r, meId: me?.id, meName: me?.fullName)}';
+          '${revisionWhoLabel(r, meId: me?.id, meName: me?.fullName)}'
+          '${chains.note(r)}';
     }
     if (!r.hasResult) return 'Результат ожидается';
     // Ни одного внесённого показателя — значит, результат одной строкой
@@ -1817,7 +1823,7 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
   }
 
   /// Детальный просмотр записи анализа — все поля через [showDetailSheet].
-  void _showAnalysisDetail(AnalysisRecord record) {
+  void _showAnalysisDetail(AnalysisRecord record, SupersededChains chains) {
     final lab = ref.read(labWorkflowOnProvider);
     final unapproved = analysisNormsUnapproved(record, labWorkflow: lab);
     // Без утверждённых норм — без норм и флагов у значений, даже если их
@@ -1832,6 +1838,11 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
         // зацепится за цифру.
         if (r.voided) ...[
           const DetailRow.section('Запись погашена'),
+          // Результат ДРУГОГО пациента (D3): врач в этой карте должен
+          // понять, что значение не про его пациента, а не просто
+          // «ошибочное».
+          if (r.wrongPatientVoid)
+            const DetailRow('Категория', kWrongPatientCategory, strong: true),
           DetailRow('Причина', r.voidReason ?? 'не указана', strong: true),
           const DetailRow(
             'Учёт',
@@ -1839,7 +1850,9 @@ class PatientCardPageState extends ConsumerState<PatientCardPage> {
           ),
         ] else if (r.isSuperseded) ...[
           // Заменённая редакцией (фаза 4) — так же первой строкой.
-          DetailRow.section('Заменён редакцией ${r.replacedByRevisionNo}'),
+          DetailRow.section(
+            'Заменён редакцией ${r.replacedByRevisionNo}${chains.note(r)}',
+          ),
           DetailRow(
             'Замена',
             supersededLine(

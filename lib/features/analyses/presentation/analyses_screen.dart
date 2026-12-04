@@ -687,8 +687,8 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
     // того, кому гашение доступно правами; пока не доказано «не выдан»,
     // кнопки «Погасить» нет, а почему — сказано строкой «Гашение».
     String? voidBlock;
+    IssuedBlankFact? fact;
     if (voidRight && voidNeedsIssueCheck(r)) {
-      IssuedBlankFact? fact;
       String? readError;
       try {
         fact = await ref.read(analysesRepositoryProvider).issuedBlankFact(r.id);
@@ -698,7 +698,29 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
       if (!mounted) return;
       voidBlock = issuedVoidBlock(r, fact, readError: readError);
     }
+    // Выдан ли бланк по прежней редакции ЭТОГО ряда (ревью D3): выданный
+    // предшественник редакции (issued_ancestor_id) бывает и вне ряда —
+    // результат, погашенный до ввода заново, его бланк и так
+    // «Недействителен». Ряд прочитан выше (chain); не прочитан — гашения
+    // нет, и это сказано строкой «Гашение»: от ряда зависит, что станет с
+    // выданным бланком, и выбирать вслепую нельзя.
+    final chainIssued = issuedBlankInChain(r, chain);
+    if (voidBlock == null &&
+        voidRight &&
+        chainIssued == null &&
+        canVoidWrongPatient(r, user, labWorkflow: labOn)) {
+      voidBlock = chainUnknownVoidText(chainError);
+    }
     final voidable = voidRight && voidBlock == null;
+    // «Результат не этого пациента…» (решение владельца 04.12.2026, D3) —
+    // единственное гашение выданного: у выданного утверждённого (выдача —
+    // с сервера, выше) и у редакции, у которой выдан бланк прежней
+    // редакции ряда. Вторичное действие: прочие ошибки исправляют
+    // редакцией, и «Исправить (новая редакция)» остаётся первым.
+    final wrongPatient =
+        writable &&
+        canVoidWrongPatient(r, user, labWorkflow: labOn) &&
+        (fact?.issued == true || chainIssued == true);
     final shortCode = labOn ? ref.read(studyNoShortCodeProvider) : null;
     await showDetailSheet(
       context,
@@ -709,11 +731,14 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
         // зацепится за цифру.
         if (r.voided) ...[
           const DetailRow.section('Запись погашена'),
+          // Результат ДРУГОГО пациента (D3) — категорией: значение не
+          // «ошибочное», а чужое, и бланк по нему недействителен.
+          if (r.wrongPatientVoid)
+            const DetailRow('Категория', kWrongPatientCategory, strong: true),
           DetailRow('Причина', r.voidReason ?? 'не указана', strong: true),
-          const DetailRow(
-            'Учёт',
-            'Не участвует в расчётах и графиках динамики',
-          ),
+          DetailRow('Учёт', voidedUseText(r)),
+          if (r.wrongPatientVoid && r.orderId != null)
+            DetailRow('Дальше', wrongPatientNextText(r)),
         ] else if (r.isSuperseded) ...[
           // Заменённый редакцией — так же первым: значение признано
           // ошибочным тем, кто его исправил (фаза 4).
@@ -723,11 +748,10 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
             supersededLine(r, meId: user?.id, meName: user?.fullName) ?? '',
             strong: true,
           ),
-          const DetailRow(
-            'Учёт',
-            'Не участвует в расчётах, графиках, выгрузке и печати. Выданный '
-                'по нему бланк остаётся в реестре как заменённый.',
-          ),
+          // Что с бланком — по цепочке редакций (D3): если последнюю
+          // редакцию погасили как «результат не этого пациента», бланк
+          // заменённого «Недействителен», а не «заменённый».
+          DetailRow('Учёт', supersededUseText(chain)),
         ],
         if (revisionLine(r) != null)
           DetailRow('Редакция', revisionLine(r)!, strong: true),
@@ -917,6 +941,31 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
                     onPressed: () {
                       Navigator.of(sheetCtx).pop();
                       _startRevision(r);
+                    },
+                  ),
+                  const SizedBox(height: 10),
+                ],
+                // Вторичное, ПОСЛЕ «Исправить (новая редакция)»: гашение
+                // выданного — только для результата другого пациента (D3).
+                if (wrongPatient) ...[
+                  TextButton.icon(
+                    key: const ValueKey('detail_wrong_patient'),
+                    style: TextButton.styleFrom(foregroundColor: AppColors.red),
+                    icon: const Icon(Icons.person_off_outlined, size: 18),
+                    label: const Text(kWrongPatientAction),
+                    onPressed: () {
+                      Navigator.of(sheetCtx).pop();
+                      _confirmWrongPatient(
+                        r,
+                        number: fact?.issued == true ? fact?.number : null,
+                        // Ряд не прочитан — null, и окно говорит «и бланки
+                        // прежних редакций, если они есть»: правила и
+                        // реестр гасят весь ряд (окончательная интеграция
+                        // D3; раньше здесь стояло `== true`, и окно молчало
+                        // о прежних бланках).
+                        chain: chainIssued,
+                        markerless: fact?.markerless ?? false,
+                      );
                     },
                   ),
                   const SizedBox(height: 10),
@@ -1352,6 +1401,8 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
           'Результат',
         ];
         final rows = <List<Object?>>[];
+        // Ряд редакций заменённых — по всем записям периода (ревью D3).
+        final chains = SupersededChains.of(filtered);
         for (final r in filtered) {
           final type = findAnalysisTypeFor(types, r);
           // Та же ячейка, что в PDF-журнале (journalResultCell): у панели —
@@ -1364,8 +1415,8 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
             labWorkflow: labOn,
           );
           // Пометка погашенного или заменённого редакцией (фаза 4) — та же,
-          // что в PDF-журнале.
-          final retired = journalRetiredMark(r);
+          // что в PDF-журнале (и с рядом «не этого пациента», D3).
+          final retired = journalRetiredMark(r, chains: chains);
           rows.add(<Object?>[
             _dmyFromIso(r.date),
             r.fullName,
@@ -1448,6 +1499,56 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
         return;
       }
     }
+    // Редакция, у которой пациенту выдан бланк предшественника (D3): как
+    // погасить — решает, что станет с этим бланком. Обычное гашение
+    // оставляет его «Заменён» (дубликат печатается), «результат не этого
+    // пациента» делает недействительными бланки всего ряда редакций.
+    // Выбрать надо сейчас: категорию погашенной записи не дописать.
+    //
+    // Выбор — только если бланк выдан по прежней редакции ЭТОГО ряда (ревью
+    // D3): выданный предшественник бывает и вне ряда (погашенный до ввода
+    // заново — его бланк и так «Недействителен»), и тогда «бланк прежней
+    // редакции останется «Заменён»» было бы неправдой. Ряд читается здесь
+    // (меню «⋮» его не знает); не прочитан — гашения нет, словами.
+    final user = ref.read(authControllerProvider).user;
+    if (chainHasIssuedBlank(r) &&
+        canVoidWrongPatient(
+          r,
+          user,
+          labWorkflow: ref.read(labWorkflowOnProvider),
+        )) {
+      RevisionChain? chain;
+      String? chainError;
+      final oid = r.orderId;
+      if (oid != null) {
+        try {
+          final forOrder = await ref
+              .read(analysesRepositoryProvider)
+              .listForOrder(oid);
+          chain = revisionChain(r, forOrder);
+        } catch (e) {
+          chainError = friendlyError(e);
+        }
+        if (!mounted) return;
+      }
+      final inChain = issuedBlankInChain(r, chain);
+      if (inChain == null) {
+        _snack(
+          chainUnknownVoidText(chainError),
+          error: true,
+          duration: const Duration(seconds: 10),
+        );
+        return;
+      }
+      if (inChain) {
+        final choice = await _askVoidKind(r, chain);
+        if (choice == null || !mounted) return;
+        if (choice == _VoidChoice.wrongPatient) {
+          await _confirmWrongPatient(r, chain: true);
+          return;
+        }
+      }
+    }
     // Исправление утверждённого результата с фазы 4 — новой редакцией:
     // история исправления и выданный бланк («взамен») сохраняются. Гашение —
     // для записи, заведённой по ошибке; после него результат вносится
@@ -1493,7 +1594,6 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
           .voidRecord(r.id, reason: reason);
       _invalidateAfterMutation();
       if (!mounted) return;
-      final user = ref.read(authControllerProvider).user;
       final voided = r.copyWith(voided: true);
       if (r.orderId != null && _canReenter(voided, user)) {
         _snack(
@@ -1506,6 +1606,138 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
         );
       } else {
         _snack('Запись погашена');
+      }
+    } catch (e) {
+      if (mounted) _snack(friendlyError(e), error: true);
+    }
+  }
+
+  /// Как погасить редакцию [r], у которой выдан бланк предшественника:
+  /// обычное гашение или «результат не этого пациента» — с честными
+  /// последствиями каждого (D3). `null` — отказались. [chain] — прочитанный
+  /// ряд [r]: от его длины зависит, будет ли у бланка прежней редакции
+  /// дубликат ([ordinaryChainVoidText]).
+  Future<_VoidChoice?> _askVoidKind(AnalysisRecord r, RevisionChain? chain) =>
+      showDialog<_VoidChoice>(
+        context: context,
+        builder: (ctx) {
+          Widget option(
+            _VoidChoice value,
+            String key,
+            String title,
+            String t,
+          ) => OutlinedButton(
+            key: ValueKey(key),
+            style: OutlinedButton.styleFrom(
+              alignment: Alignment.centerLeft,
+              padding: const EdgeInsets.all(12),
+            ),
+            onPressed: () => Navigator.of(ctx).pop(value),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  title,
+                  style: const TextStyle(fontWeight: FontWeight.w700),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  t,
+                  style: const TextStyle(fontSize: 12.5, color: AppColors.sub),
+                ),
+              ],
+            ),
+          );
+          return AlertDialog(
+            title: Text('Как погасить редакцию ${r.revisionNo}?'),
+            content: SizedBox(
+              width: 460,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const Text(
+                    'По прежней редакции этого исследования пациенту выдан '
+                    'бланк. Что случилось?',
+                    style: TextStyle(fontSize: 13, color: AppColors.sub),
+                  ),
+                  const SizedBox(height: 12),
+                  option(
+                    _VoidChoice.ordinary,
+                    'void_choice_ordinary',
+                    'Обычное гашение',
+                    ordinaryChainVoidText(r, chain),
+                  ),
+                  const SizedBox(height: 8),
+                  option(
+                    _VoidChoice.wrongPatient,
+                    'void_choice_wrong_patient',
+                    kWrongPatientCategory,
+                    kWrongPatientChainChoiceText,
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(),
+                child: const Text('Отмена'),
+              ),
+            ],
+          );
+        },
+      );
+
+  /// Гашение «результат не этого пациента» (решение владельца 04.12.2026,
+  /// D3): когда применять, что будет с бланками, расчётами и назначением —
+  /// в окне причины; причина обязательна. [number] — номер бланка,
+  /// выданного по самой записи (`null` — не выдан или не прочитан);
+  /// [chain] — бланк выдан по прежней редакции этого ряда
+  /// (`issuedBlankInChain`; `null` — ряд не прочитан); [markerless] — бланк
+  /// записи выдан до маркеров выдачи (фаза 3).
+  ///
+  /// Это единственное гашение выданного: правила пропускают его только с
+  /// категорией и только у держателя `analyses.approve`. Запись выбывает
+  /// из учёта так же, как погашенная; реестр называет бланк и бланки
+  /// прежних редакций «Недействителен».
+  Future<void> _confirmWrongPatient(
+    AnalysisRecord r, {
+    String? number,
+    bool? chain = false,
+    bool markerless = false,
+  }) async {
+    final reason = await askReason(
+      context,
+      title: 'Результат не этого пациента',
+      message:
+          'Анализ «${r.analysisType}» — ${r.fullName}.\n'
+          '${wrongPatientVoidText(number: number, chain: chain, markerless: markerless)}',
+      hint: 'чья пробирка, какое назначение перепутано…',
+      confirmText: 'Погасить как «не этого пациента»',
+    );
+    if (reason == null || !mounted) return;
+    try {
+      await ref
+          .read(analysesRepositoryProvider)
+          .voidRecord(r.id, reason: reason, kind: kVoidKindWrongPatient);
+      _invalidateAfterMutation();
+      if (!mounted) return;
+      final user = ref.read(authControllerProvider).user;
+      final voided = r.copyWith(voided: true, voidKind: kVoidKindWrongPatient);
+      const done =
+          'Погашено как «результат не этого пациента» — бланк в '
+          'реестре недействителен';
+      if (r.orderId != null && _canReenter(voided, user)) {
+        _snack(
+          done,
+          action: SnackBarAction(
+            label: 'Внести заново',
+            onPressed: () => _reenterForOrder(voided),
+          ),
+          duration: const Duration(seconds: 8),
+        );
+      } else {
+        _snack(done);
       }
     } catch (e) {
       if (mounted) _snack(friendlyError(e), error: true);
@@ -2191,12 +2423,23 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
                     ),
                   );
                 }
+                // Чем кончается ряд редакций заменённых — по тем же
+                // записям журнала (окончательная интеграция D3). Журнал —
+                // последние записи по created_at, а редакция новее
+                // заменённой: если в журнале заменённый, в нём и конец его
+                // ряда, так что «не прочитана» здесь — только у записи,
+                // которую не удалось прочитать.
+                final chains = SupersededChains.of(items);
                 return Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     ..._journalNotices(items),
                     for (final r in items)
-                      _recordTile(r, findAnalysisTypeFor(allTypes, r)),
+                      _recordTile(
+                        r,
+                        findAnalysisTypeFor(allTypes, r),
+                        chains: chains,
+                      ),
                   ],
                 );
               },
@@ -2309,7 +2552,14 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
     );
   }
 
-  Widget _recordTile(AnalysisRecord r, AnalysisType? type) {
+  /// Плитка журнала. [chains] — чем кончаются ряды редакций заменённых
+  /// среди тех же записей ([SupersededChains.of]); у «Только без карты»
+  /// заменённых нет (там только действующие) — приписки не нужно.
+  Widget _recordTile(
+    AnalysisRecord r,
+    AnalysisType? type, {
+    SupersededChains chains = SupersededChains.none,
+  }) {
     // «Ожидается» — только когда результата действительно нет. Раньше признак
     // считался по пустой строке `result`, а у панели результат хранится в
     // показателях: внесённый ОАК из 18 чисел висел в журнале «ожидается», и
@@ -2324,6 +2574,13 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
         !pending && analysisPrintsAsDraft(r, labWorkflow: labOn);
     // Плашки «вне нормы»/«критические» — по записи без неутверждённых норм.
     final shown = withoutUnapprovedNorms(r, labWorkflow: labOn);
+    // Строка заменённого: когда и кем — и чем кончается его ряд редакций.
+    final me = r.isSuperseded ? ref.watch(authControllerProvider).user : null;
+    final supersededText = r.isSuperseded
+        ? '${supersededLine(r, meId: me?.id, meName: me?.fullName) ?? ''}'
+                  '${chains.note(r)}'
+              .trim()
+        : null;
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
       child: Material(
@@ -2387,8 +2644,10 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
                 if (r.voided)
                   Padding(
                     padding: const EdgeInsets.only(top: 4),
+                    // Категория «результат не этого пациента» (D3) —
+                    // рядом с причиной; без неё строка прежняя.
                     child: Text(
-                      'Причина: ${r.voidReason ?? 'не указана'}',
+                      voidReasonLine(r),
                       style: const TextStyle(
                         fontSize: 11.5,
                         color: AppColors.red,
@@ -2398,16 +2657,17 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
                 else if (r.isSuperseded)
                   Padding(
                     padding: const EdgeInsets.only(top: 4),
+                    // Ряд, погашенный как «результат не этого пациента»
+                    // (D3), — припиской: под одним «Заменён редакцией N»
+                    // прежнее значение на плитке читалось как значение
+                    // ЭТОГО пациента, исправленное позже, — а оно чужое.
+                    // Первая версия D3 несла приписку только в PDF, Excel
+                    // и карте пациента и называла журнал на экране
+                    // ограничением (ревью клиента окончательной
+                    // интеграции: это главный рабочий список лаборатории,
+                    // голова ряда рядом бывает не всегда).
                     child: Text(
-                      supersededLine(
-                            r,
-                            meId: ref.watch(authControllerProvider).user?.id,
-                            meName: ref
-                                .watch(authControllerProvider)
-                                .user
-                                ?.fullName,
-                          ) ??
-                          '',
+                      supersededText ?? '',
                       key: ValueKey('tile_superseded_${r.id}'),
                       style: const TextStyle(
                         fontSize: 11.5,
@@ -3472,4 +3732,14 @@ class _EditAnalysisDialogState extends ConsumerState<_EditAnalysisDialog> {
       ),
     ];
   }
+}
+
+/// Выбор в окне гашения редакции, у которой выдан бланк предшественника
+/// (решение владельца D3).
+enum _VoidChoice {
+  /// Редакция заведена по ошибке — бланк прежней остаётся «Заменён».
+  ordinary,
+
+  /// Результат не этого пациента — бланки ряда «Недействителен».
+  wrongPatient,
 }

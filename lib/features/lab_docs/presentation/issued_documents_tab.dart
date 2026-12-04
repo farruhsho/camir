@@ -263,6 +263,13 @@ class _IssueTile extends ConsumerWidget {
       // …», и дубликат старого с той же плитки печатал другое. Его
       // результат читается тем же провайдером, что и у его плитки (кэш
       // Riverpod); не прочитан, погашен или заменён — общий путь ниже.
+      //
+      // И только если это ПРЯМАЯ редакция результата бланка (решение
+      // владельца D3): тогда она — конец цепочки, и раз она действует,
+      // цепочку никто не гасил как «результат не этого пациента». Бланк
+      // «взамен» результата, внесённого заново после погашенной редакции,
+      // действует сам, но о том, КАК погашена цепочка этого бланка, ничего
+      // не говорит — это решает общий путь по всем результатам назначения.
       final inPeriod = replacedBy;
       final inPeriodAid = inPeriod?.analysisId;
       final inPeriodResult = inPeriodAid == null
@@ -270,6 +277,7 @@ class _IssueTile extends ConsumerWidget {
           : ref.watch(labIssueAnalysisProvider(inPeriodAid)).valueOrNull;
       if (inPeriod != null &&
           inPeriodResult != null &&
+          inPeriodResult.id == analysis.supersededById &&
           !inPeriodResult.outOfUse) {
         replacement = LabBlankReplacement(
           byNumber: inPeriod.number,
@@ -301,11 +309,29 @@ class _IssueTile extends ConsumerWidget {
     );
     final invalid = validity?.invalid ?? false;
     final replaced = validity?.kind == LabIssueValidityKind.replaced;
+    // Цепочка редакций не прочитана (D3): ни «Заменён», ни «Выдан» — не
+    // подтверждено. Кнопки остаются: дубликат и Word-копия перечитывают всё
+    // с сервера и решают сами (не прочиталось и там — отказ словами).
+    final unconfirmed = validity?.kind == LabIssueValidityKind.unconfirmed;
     final source = invalid ? null : r.duplicateSourceId;
+    // Заменённый бланк, ряд редакций за которым длиннее, чем проходят
+    // правила дубликата (kReprintChainHops): дубликат не запишут ни правила,
+    // ни клиент (отказ словами). Кнопки «Печать дубликата» нет, а почему —
+    // строкой (окончательная интеграция D3, ревью клиента: кнопка была, и
+    // отказ приходил только после нажатия). Word-копия остаётся: она в
+    // реестр не пишет, а клиент перечитывает весь ряд сам.
+    final hops = replacement?.chainHops;
+    final chainTooLongText =
+        replaced && hops != null && hops > kReprintChainHops
+        ? reprintChainTooLongText(hops)
+        : null;
+    final chainTooLong = chainTooLongText != null;
     final (badge, kind) = invalid
         ? ('Недействителен', BadgeKind.danger)
         : replaced
         ? ('Заменён', BadgeKind.warning)
+        : unconfirmed
+        ? ('Не подтверждён', BadgeKind.warning)
         : r.isNumberedIssue
         ? ('Выдан', BadgeKind.success)
         : r.isReprint
@@ -318,8 +344,9 @@ class _IssueTile extends ConsumerWidget {
         : checked.hasError
         ? 'Действительность не проверена (результат не прочитан) — '
               'проверьте связь и обновите список.'
-        : replaced && replacementLoading
-        ? 'Заменён: результат исправлен; номер нового бланка уточняется…'
+        : replacementLoading
+        ? 'Результат исправлен редакцией; что с исследованием сейчас, '
+              'уточняется…'
         : validity?.text;
     final when = labDateTimeLabel(r.issuedAt) ?? 'время ещё не подтверждено';
     return AppCard(
@@ -405,9 +432,21 @@ class _IssueTile extends ConsumerWidget {
                             invalid ||
                                 validity?.kind == LabIssueValidityKind.missing
                             ? AppColors.red
-                            : replaced
+                            : replaced || unconfirmed
                             ? AppColors.amber
                             : AppColors.sub,
+                      ),
+                    ),
+                  ),
+                if (chainTooLongText != null)
+                  Padding(
+                    key: ValueKey('issue_chain_too_long_${r.id}'),
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Text(
+                      chainTooLongText,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: AppColors.amber,
                       ),
                     ),
                   ),
@@ -427,16 +466,17 @@ class _IssueTile extends ConsumerWidget {
             Column(
               crossAxisAlignment: CrossAxisAlignment.end,
               children: [
-                TextButton.icon(
-                  icon: const Icon(Icons.print_outlined, size: 18),
-                  label: const Text('Печать дубликата'),
-                  onPressed: () async {
-                    await printLabBlankDuplicate(context, ref, source);
-                    // Дубликат — новая запись реестра: список её покажет.
-                    ref.invalidate(labIssuesForPeriodProvider);
-                    ref.invalidate(labIssuesByNumberProvider);
-                  },
-                ),
+                if (!chainTooLong)
+                  TextButton.icon(
+                    icon: const Icon(Icons.print_outlined, size: 18),
+                    label: const Text('Печать дубликата'),
+                    onPressed: () async {
+                      await printLabBlankDuplicate(context, ref, source);
+                      // Дубликат — новая запись реестра: список её покажет.
+                      ref.invalidate(labIssuesForPeriodProvider);
+                      ref.invalidate(labIssuesByNumberProvider);
+                    },
+                  ),
                 // Редактируемая копия того же бланка — из того же снимка,
                 // что PDF; номер не выдаётся, в реестр не пишется (журнал
                 // доступа — «выгрузил»).

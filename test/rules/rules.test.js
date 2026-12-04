@@ -14039,6 +14039,23 @@ describe('Фаза 4а «Ибн Сина»: редакции, замок наз�
         // D1, ревью: редакции ВЫДАННОГО результата (черновик и утверждённая
         // без бланка) и результат заново после погашенного черновика.
         100: {}, 101: {},
+        // D3: результат не этого пациента. 107 — РОЖДЁН с void_kind
+        // (засеян в обход правил: до запрета ключа при создании — D3,
+        // вопрос 3 — такая запись появлялась прямым запросом, и на проде
+        // она могла остаться): категория, которую при гашении никто не
+        // выбирал, не должна пропускать выданный мимо маркера. 108 — уже
+        // погашен обычным гашением. 114 — другая лаборатория.
+        102: {}, 103: {}, 104: {}, 105: {}, 109: {}, 111: {}, 112: {},
+        113: {}, 115: {}, 116: {}, 117: {},
+        107: { res: { void_kind: 'wrong_patient' } },
+        108: { res: { voided: true, void_reason: 'Ошибка', voided_by: 'p4_head', voided_at: Timestamp.now() } },
+        114: { c: OTHER },
+        // Ревью D3: дубликат бланка ряда, погашенного «не этого пациента»
+        // (120–122), состав и подпись гашения (124, 125), результат,
+        // рождённый с посторонним ключом void_kind до запрета ключа при
+        // создании (126, засеян в обход правил).
+        120: {}, 121: {}, 122: {}, 124: {}, 125: {},
+        126: { res: { void_kind: 'x' } },
       };
       for (const [k, { status = 'approved', res = {}, ord = {}, c = LAB }] of Object.entries(chains)) {
         await setDoc(doc(db, 'orders', `p4-o-${k}`), orderK(Number(k), c, ord));
@@ -14086,6 +14103,8 @@ describe('Фаза 4а «Ибн Сина»: редакции, замок наз�
         ...replaced(43, { revStatus: 'done' }),
         // D1: утверждённая редакция, выдаваемая взамен бланка заменённого.
         ...replaced(45),
+        // D3: заменённый выданный A и его утверждённая, не выданная редакция.
+        ...replaced(110),
       ]) {
         await setDoc(doc(db, coll, id), data);
       }
@@ -14093,6 +14112,15 @@ describe('Фаза 4а «Ибн Сина»: редакции, замок наз�
       await setDoc(doc(db, 'analyses', 'p4-a-live'), {
         clinic_id: LIVE, patient_id: 'p4-pat', full_name: 'Асанова А.', birth_year: 1984,
         analysis_type: 'АЛТ', result: '40', date: T, created_by: 'x',
+      });
+      // D3: запись «Цадмир» прежней формы — только для блока D3 (гашение).
+      await setDoc(doc(db, 'analyses', 'p4-a-live-d3'), {
+        clinic_id: LIVE, patient_id: 'p4-pat', full_name: 'Асанова А.', birth_year: 1984,
+        analysis_type: 'АЛТ', result: '40', date: T, created_by: 'x',
+      });
+      await setDoc(doc(db, 'analyses', 'p4-a-live-d3b'), {
+        clinic_id: LIVE, patient_id: 'p4-pat', full_name: 'Асанова А.', birth_year: 1984,
+        analysis_type: 'АЛТ', result: '41', date: T, created_by: 'x',
       });
       await setDoc(doc(db, 'orders', 'p4-o-live'), {
         clinic_id: LIVE, status: 'in_progress', patient_id: 'p4-pat', patient_name: 'Асанова А.',
@@ -15133,6 +15161,558 @@ describe('Фаза 4а «Ибн Сина»: редакции, замок наз�
         issued_by: 'p4_lab', issued_by_name: NAME.p4_lab, issued_at: Timestamp.now(),
       });
       await assertSucceeds(voidOf('p4_head', 'p4-a-99'));
+    });
+  });
+
+  // D3 (решение владельца 04.12.2026): выданный утверждённый результат
+  // ЧУЖОГО пациента (перепутаны пробирки, не то назначение, не то
+  // исследование). Редакция пациента, назначения и вида не меняет, поэтому
+  // выданный такой результат гасится — но ТОЛЬКО с категорией
+  // void_kind == 'wrong_patient', записанной тем же переходом, и только
+  // держателем analyses.approve своей клиники с «Лабораторным процессом».
+  // Обычное гашение выданного — по-прежнему отказ (D1): прочие ошибки
+  // исправляют редакцией. Без бланка допустимы оба гашения. «Цадмир» —
+  // без категории. Каждое «запрещено» — рядом с зеркальным «разрешено»,
+  // отличающимся ровно проверяемым. docs/ibn_sina/PHASE4A.md §11, D3.
+  describe('Решения владельца после 4а: D3 — результат не этого пациента', () => {
+    const WP = 'wrong_patient';
+    const voidPatch = (uid, over = {}) => ({
+      voided: true, void_reason: 'Пробирка другого пациента', voided_by: uid,
+      voided_at: sv(), ...over,
+    });
+    const voidAs = (uid, id, over = {}) => updateDoc(doc(ctx(uid), 'analyses', id),
+      voidPatch(uid, over));
+    const voidWp = (uid, id, over = {}) => voidAs(uid, id, { void_kind: WP, ...over });
+    const up = (uid, id, patch) => updateDoc(doc(ctx(uid), 'analyses', id), patch);
+    const replacementOver = (issueN, revision) => ({
+      kind: 'replacement', revision, replaces_issue_id: `${CTR}__${issueN}`,
+      replaces_number: num(issueN),
+    });
+    const keepLock = (id) => ({ result_id: id, updated_by: 'p4_lab', updated_at: sv() });
+    // Категории, которых нет: иное слово, пусто, другой регистр, не строка, null.
+    const BAD_KINDS = ['other', '', 'WRONG_PATIENT', true, null];
+
+    it('выданный утверждённый: заведующий гасит как «не этого пациента»; обычное гашение и иная категория — отказ', async () => {
+      const n = (await seqOf(CTR)) + 1;
+      await assertSucceeds(issue('p4_lab', 'p4-a-102', n));
+      // Обычное гашение выданного — отказ (D1 не ослаблен).
+      await assertFails(voidAs('p4_head', 'p4-a-102'));
+      for (const k of BAD_KINDS) {
+        await assertFails(voidAs('p4_head', 'p4-a-102', { void_kind: k }));
+      }
+      // Категория без причины и «половина гашения» — отказ.
+      await assertFails(voidWp('p4_head', 'p4-a-102', { void_reason: '' }));
+      await assertFails(updateDoc(doc(ctx('p4_head'), 'analyses', 'p4-a-102'), {
+        voided: true, void_reason: 'Пробирка другого пациента', void_kind: WP,
+      }));
+      // Категорию ставит только держатель ЯВНОГО analyses.approve:
+      // лаборант, супер-админ клиники, владелец платформы — нет.
+      for (const uid of ['p4_lab', 'p4_super', 'p4_platform', 'p4_reg', 'p4_doc']) {
+        await assertFails(voidWp(uid, 'p4-a-102'));
+      }
+      // Заведующий другой лаборатории — нет (Б→А).
+      await assertFails(voidWp('p4_headOther', 'p4-a-102'));
+      assert.equal((await readDoc('analyses', 'p4-a-102')).voided, false);
+      // Зеркало: тот же переход с категорией — проходит.
+      await assertSucceeds(voidWp('p4_head', 'p4-a-102'));
+      const a = await readDoc('analyses', 'p4-a-102');
+      assert.equal(a.voided, true);
+      assert.equal(a.void_kind, WP);
+      // Второй держатель analyses.approve — тоже (на другом выданном).
+      const m = (await seqOf(CTR)) + 1;
+      await assertSucceeds(issue('p4_lab', 'p4-a-109', m));
+      await assertSucceeds(voidWp('p4_head2', 'p4-a-109'));
+    });
+
+    it('без бланка — и обычное гашение, и «не этого пациента»; иной категории нет', async () => {
+      for (const k of BAD_KINDS) {
+        await assertFails(voidAs('p4_head', 'p4-a-103', { void_kind: k }));
+      }
+      await assertFails(voidWp('p4_lab', 'p4-a-103'));
+      await assertSucceeds(voidWp('p4_head', 'p4-a-103'));
+      assert.equal((await readDoc('analyses', 'p4-a-103')).void_kind, WP);
+      // Обычное гашение невыданного — как раньше.
+      await assertSucceeds(voidAs('p4_head', 'p4-a-104'));
+      assert.equal('void_kind' in (await readDoc('analyses', 'p4-a-104')), false);
+    });
+
+    it('категория — только переходом гашения: без гашения, у погашенного, у заменённого — отказ', async () => {
+      // Без гашения: одна категория (и с подписью правки) — отказ.
+      await assertFails(up('p4_head', 'p4-a-105', { void_kind: WP }));
+      await assertFails(up('p4_head', 'p4-a-105', {
+        void_kind: WP, updated_by: 'p4_head', updated_at: sv(),
+      }));
+      // Погашенный обычным гашением — категорию не дописать, гашение не
+      // повторить с категорией.
+      await assertFails(up('p4_head', 'p4-a-108', { void_kind: WP }));
+      await assertFails(voidWp('p4_head', 'p4-a-108'));
+      // Погашенный как «не этого пациента» (тест выше) — категорию не
+      // сменить и не снять, причину не переписать.
+      await assertFails(up('p4_head', 'p4-a-102', { void_kind: 'other' }));
+      await assertFails(up('p4_head', 'p4-a-102', { void_kind: deleteField() }));
+      await assertFails(up('p4_head', 'p4-a-102', { void_reason: 'Другая причина' }));
+      // Заменённый редакцией (его бланк выдан) — категория не открывает
+      // гашение заменённого: его бланк — «Заменён», историю исправления не
+      // переписать. Зеркало — его действующая редакция (без бланка).
+      await assertFails(voidWp('p4_head', 'p4-a-110'));
+      assert.equal((await readDoc('analyses', 'p4-a-110')).voided, false);
+      await assertSucceeds(voidWp('p4_head', 'p4-r-110'));
+    });
+
+    it('категория, с которой результат РОДИЛСЯ, выданный мимо маркера не гасит', async () => {
+      // p4-a-107 рождён с void_kind: 'wrong_patient' (прямым запросом до
+      // запрета ключа при создании — его держит блок «D3, вопрос 3» ниже;
+      // такие записи остаются) и выдан. Гашение «как обычно»
+      // правило видело бы с категорией после записи и пропускало мимо
+      // маркера — выданный уходил бы без выбора категории.
+      await seed('lab_issue_markers', 'p4-a-107', {
+        clinic_id: LAB, analysis_id: 'p4-a-107', issue_id: `${CTR}__8107`,
+        number: num(8107), created_at: Timestamp.now(), created_by: 'p4_lab',
+      });
+      await assertFails(voidAs('p4_head', 'p4-a-107'));
+      await assertFails(voidWp('p4_head', 'p4-a-107'));
+      // Снять ключ тем же переходом можно — это обычное гашение, и маркер
+      // его останавливает.
+      await assertFails(voidAs('p4_head', 'p4-a-107', { void_kind: deleteField() }));
+      assert.equal((await readDoc('analyses', 'p4-a-107')).voided, false);
+      // Зеркало — выданный без ключа до гашения (p4-a-102 выше) гасится.
+    });
+
+    it('редакция выданного — черновик, утверждённая без бланка, выданная взамен — «не этого пациента» гасит заведующий, лаборант — нет', async () => {
+      // Черновик редакции выданного A.
+      const n1 = (await seqOf(CTR)) + 1;
+      await assertSucceeds(issue('p4_lab', 'p4-a-111', n1));
+      await assertSucceeds(revise('p4_lab', 111, {
+        data: rev('p4_lab', 111, { issued_ancestor_id: 'p4-a-111' }),
+      }));
+      await assertFails(voidWp('p4_lab', 'p4-r-111'));
+      await assertSucceeds(voidWp('p4_head', 'p4-r-111'));
+      assert.equal((await readDoc('analyses', 'p4-r-111')).void_kind, WP);
+      // Утверждённая, не выданная редакция выданного A.
+      const n2 = (await seqOf(CTR)) + 1;
+      await assertSucceeds(issue('p4_lab', 'p4-a-112', n2));
+      await assertSucceeds(revise('p4_lab', 112, {
+        data: rev('p4_lab', 112, { issued_ancestor_id: 'p4-a-112' }),
+      }));
+      await assertSucceeds(up('p4_lab', 'p4-r-112', performed('p4_lab')));
+      await assertSucceeds(up('p4_head', 'p4-r-112', both('p4_head')));
+      await assertFails(voidWp('p4_lab', 'p4-r-112'));
+      await assertSucceeds(voidWp('p4_head', 'p4-r-112'));
+      // Редакция, выданная взамен бланка A: обычное гашение — отказ (у неё
+      // свой маркер), «не этого пациента» — проходит.
+      const n3 = (await seqOf(CTR)) + 1;
+      await assertSucceeds(issue('p4_lab', 'p4-a-113', n3));
+      await assertSucceeds(revise('p4_lab', 113, {
+        data: rev('p4_lab', 113, { issued_ancestor_id: 'p4-a-113' }),
+      }));
+      await assertSucceeds(up('p4_lab', 'p4-r-113', performed('p4_lab')));
+      await assertSucceeds(up('p4_head', 'p4-r-113', both('p4_head')));
+      const m3 = (await seqOf(CTR)) + 1;
+      await assertSucceeds(issue('p4_lab', 'p4-r-113', m3, { over: replacementOver(n3, 2) }));
+      await assertFails(voidAs('p4_head', 'p4-r-113'));
+      await assertFails(voidAs('p4_head', 'p4-r-113', { void_kind: 'other' }));
+      await assertFails(voidWp('p4_lab', 'p4-r-113'));
+      await assertSucceeds(voidWp('p4_head', 'p4-r-113'));
+      // Заменённый A при этом не гасится и остаётся «заменён».
+      const a = await readDoc('analyses', 'p4-a-113');
+      assert.equal(a.superseded_by_id, 'p4-r-113');
+      assert.equal(a.voided, false);
+    });
+
+    it('после «не этого пациента» результат заново — только «взамен» недействительного бланка (и у цепочки — взамен бланка редакции)', async () => {
+      const oid = (k) => `p4-o-${k}`;
+      const q = (k, over) => ({ ...strip(fresh('p4_lab', oid(k), k)), ...over });
+      // Выданный A погашен как «не этого пациента».
+      const n = (await seqOf(CTR)) + 1;
+      await assertSucceeds(issue('p4_lab', 'p4-a-116', n));
+      await assertSucceeds(voidWp('p4_head', 'p4-a-116'));
+      // Предшественник нового — погашенный A (его бланк выдан): без него
+      // или с другим — отказ.
+      for (const over of [{}, { issued_ancestor_id: null }, { issued_ancestor_id: 'p4-a-115' }]) {
+        await assertFails(createOn('p4_lab', oid(116), 'p4-q-116', q(116, over), keepLock('p4-q-116')));
+      }
+      await assertSucceeds(createOn('p4_lab', oid(116), 'p4-q-116',
+        q(116, { issued_ancestor_id: 'p4-a-116' }), keepLock('p4-q-116')));
+      await assertSucceeds(up('p4_lab', 'p4-q-116', performed('p4_lab')));
+      await assertSucceeds(up('p4_head', 'p4-q-116', both('p4_head')));
+      const m = (await seqOf(CTR)) + 1;
+      await assertFails(issue('p4_lab', 'p4-q-116', m));
+      await assertSucceeds(issue('p4_lab', 'p4-q-116', m, { over: replacementOver(n, 1) }));
+      // Цепочка: выданный A → редакция R выдана взамен → R погашена как «не
+      // этого пациента» → результат заново выходит взамен бланка R.
+      const n2 = (await seqOf(CTR)) + 1;
+      await assertSucceeds(issue('p4_lab', 'p4-a-117', n2));
+      await assertSucceeds(revise('p4_lab', 117, {
+        data: rev('p4_lab', 117, { issued_ancestor_id: 'p4-a-117' }),
+      }));
+      await assertSucceeds(up('p4_lab', 'p4-r-117', performed('p4_lab')));
+      await assertSucceeds(up('p4_head', 'p4-r-117', both('p4_head')));
+      const m2 = (await seqOf(CTR)) + 1;
+      await assertSucceeds(issue('p4_lab', 'p4-r-117', m2, { over: replacementOver(n2, 2) }));
+      await assertSucceeds(voidWp('p4_head', 'p4-r-117'));
+      await assertFails(createOn('p4_lab', oid(117), 'p4-q-117',
+        q(117, { issued_ancestor_id: 'p4-a-117' }), keepLock('p4-q-117')));
+      await assertSucceeds(createOn('p4_lab', oid(117), 'p4-q-117',
+        q(117, { issued_ancestor_id: 'p4-r-117' }), keepLock('p4-q-117')));
+      await assertSucceeds(up('p4_lab', 'p4-q-117', performed('p4_lab')));
+      await assertSucceeds(up('p4_head', 'p4-q-117', both('p4_head')));
+      const k2 = (await seqOf(CTR)) + 1;
+      await assertFails(issue('p4_lab', 'p4-q-117', k2, { over: replacementOver(n2, 1) }));
+      await assertSucceeds(issue('p4_lab', 'p4-q-117', k2, { over: replacementOver(m2, 1) }));
+    });
+
+    it('чужая клиника: заведующий не гасит выданный другой лаборатории с категорией (А→Б и Б→А)', async () => {
+      // Выданный другой лаборатории (её счётчик, её маркер).
+      const on = (await seqOf(OCTR)) + 1;
+      await assertSucceeds(issue('p4_labOther', 'p4-a-114', on, { c: OTHER }));
+      await assertFails(voidWp('p4_head', 'p4-a-114'));
+      assert.equal((await readDoc('analyses', 'p4-a-114')).voided, false);
+      await assertSucceeds(voidWp('p4_headOther', 'p4-a-114'));
+      // Наш выданный — заведующий другой лаборатории не гасит, наш гасит.
+      const n = (await seqOf(CTR)) + 1;
+      await assertSucceeds(issue('p4_lab', 'p4-a-115', n));
+      await assertFails(voidWp('p4_headOther', 'p4-a-115'));
+      await assertSucceeds(voidWp('p4_head', 'p4-a-115'));
+    });
+
+    it('«Цадмир»: гашение прежней формы с категорией — отказ, без неё — как раньше', async () => {
+      await assertFails(voidWp('p4_labLive', 'p4-a-live-d3'));
+      await assertFails(voidAs('p4_labLive', 'p4-a-live-d3', { void_kind: 'other' }));
+      // Заведующий лаборатории — не своя клиника, лаборант «Цадмир» без
+      // analyses.approve: последняя ветка «Цадмир» не касается вовсе.
+      await assertFails(voidWp('p4_head', 'p4-a-live-d3'));
+      assert.equal((await readDoc('analyses', 'p4-a-live-d3')).voided ?? false, false);
+      await assertSucceeds(voidAs('p4_labLive', 'p4-a-live-d3'));
+    });
+
+    it('ограничение: обычная правка «Цадмир» ключ void_kind не запрещает (ветка прежней формы — байт в байт); клиент категорию у записи без статуса не читает', async () => {
+      // Закрепляет НАСТОЯЩЕЕ поведение правил, а не желаемое: прежняя ветка
+      // правки «Цадмир» оставлена без изменений (решение D3 — не трогать
+      // живую клинику), и ключ, который у неё ничего не решает, она
+      // пропускает. Последствий нет: гашение «Цадмир» идёт прежней веткой
+      // (категорию не пишет), выданного по нему лабораторного бланка не
+      // бывает, а клиент (AnalysisRecord.wrongPatientVoid) читает
+      // категорию только у утверждённого результата и редакции лаборатории
+      // — test/lab4_wrong_patient_test.dart.
+      await assertSucceeds(up('p4_labLive', 'p4-a-live-d3b', {
+        void_kind: WP, updated_by: 'p4_labLive', updated_at: sv(),
+      }));
+      await assertSucceeds(voidAs('p4_labLive', 'p4-a-live-d3b'));
+    });
+  });
+
+  // ── Ревью D3: что нашли проверка и ревью после интеграции ─────────────
+  // Каждый тест — находка проверки или ревью D3 (PHASE4A.md §11, «Ревью
+  // D3»), у каждого «запрещено» рядом зеркальное «разрешено», отличающееся
+  // ровно проверяемым; каждый проверен поломкой (мутант на копии правил
+  // краснит именно его).
+  describe('Ревью D3: дубликат ряда «не этого пациента», состав и подпись гашения, модуль', () => {
+    const WP = 'wrong_patient';
+    const voidPatch = (uid, over = {}) => ({
+      voided: true, void_reason: 'Пробирка другого пациента', voided_by: uid,
+      voided_at: sv(), ...over,
+    });
+    const voidAs = (uid, id, over = {}) => updateDoc(doc(ctx(uid), 'analyses', id),
+      voidPatch(uid, over));
+    const voidWp = (uid, id, over = {}) => voidAs(uid, id, { void_kind: WP, ...over });
+    const up = (uid, id, patch) => updateDoc(doc(ctx(uid), 'analyses', id), patch);
+    const replacementOver = (issueN, revision) => ({
+      kind: 'replacement', revision, replaces_issue_id: `${CTR}__${issueN}`,
+      replaces_number: num(issueN),
+    });
+    const PAST = () => Timestamp.fromMillis(Date.now() - 3600e3);
+
+    it('ряд редакций погашен как «не этого пациента» — дубликат бланка прежней редакции не записывается; после обычного гашения — записывается', async () => {
+      // Выданный A → черновик редакции R. До гашения бланк A «Заменён», его
+      // дубликат законен.
+      const n = (await seqOf(CTR)) + 1;
+      await assertSucceeds(issue('p4_lab', 'p4-a-120', n));
+      await assertSucceeds(revise('p4_lab', 120, {
+        data: rev('p4_lab', 120, { issued_ancestor_id: 'p4-a-120' }),
+      }));
+      await assertSucceeds(dup('p4_lab', `${CTR}__${n}`, 1, num(n), 'p4-a-120'));
+      // R погашена как «не этого пациента»: весь ряд чужой — дубликата
+      // бланка A нет ни у лаборанта, ни у заведующего (раньше правило
+      // смотрело только на A: утверждён, не погашен — и пропускало).
+      await assertSucceeds(voidWp('p4_head', 'p4-r-120'));
+      await assertFails(dup('p4_lab', `${CTR}__${n}`, 2, num(n), 'p4-a-120'));
+      await assertFails(dup('p4_head', `${CTR}__${n}`, 2, num(n), 'p4-a-120'));
+      // Зеркало: тот же ряд, R погашена ОБЫЧНЫМ гашением (редакция
+      // заведена по ошибке) — бланк A «Заменён», дубликат записывается.
+      const n1 = (await seqOf(CTR)) + 1;
+      await assertSucceeds(issue('p4_lab', 'p4-a-121', n1));
+      await assertSucceeds(revise('p4_lab', 121, {
+        data: rev('p4_lab', 121, { issued_ancestor_id: 'p4-a-121' }),
+      }));
+      await assertSucceeds(voidAs('p4_head', 'p4-r-121'));
+      await assertSucceeds(dup('p4_lab', `${CTR}__${n1}`, 1, num(n1), 'p4-a-121'));
+      // Редакция выдана взамен бланка A и погашена «не этого пациента»:
+      // ни дубликата бланка R, ни дубликата бланка A (до гашения — были).
+      const n2 = (await seqOf(CTR)) + 1;
+      await assertSucceeds(issue('p4_lab', 'p4-a-122', n2));
+      await assertSucceeds(revise('p4_lab', 122, {
+        data: rev('p4_lab', 122, { issued_ancestor_id: 'p4-a-122' }),
+      }));
+      await assertSucceeds(up('p4_lab', 'p4-r-122', performed('p4_lab')));
+      await assertSucceeds(up('p4_head', 'p4-r-122', both('p4_head')));
+      const m2 = (await seqOf(CTR)) + 1;
+      await assertSucceeds(issue('p4_lab', 'p4-r-122', m2, { over: replacementOver(n2, 2) }));
+      await assertSucceeds(dup('p4_lab', `${CTR}__${n2}`, 1, num(n2), 'p4-a-122'));
+      await assertSucceeds(dup('p4_lab', `${CTR}__${m2}`, 1, num(m2), 'p4-r-122'));
+      await assertSucceeds(voidWp('p4_head', 'p4-r-122'));
+      await assertFails(dup('p4_lab', `${CTR}__${m2}`, 2, num(m2), 'p4-r-122'));
+      await assertFails(dup('p4_lab', `${CTR}__${n2}`, 2, num(n2), 'p4-a-122'));
+    });
+
+    it('ряд редакций проверяется на три редакции после бланка; длиннее — дубликата нет (правило не подтвердило ряд)', async () => {
+      // Ряд засевается в обход правил: каждый шаг правилами уже проверен
+      // (редакция, утверждение), здесь важна только его длина и конец.
+      // tag — свой ряд; len — сколько редакций после результата бланка.
+      const seedChain = async (tag, len, headOver = {}) => {
+        const id = (i) => `p4-ch-${tag}-${i}`;
+        for (let i = 0; i <= len; i += 1) {
+          await seed('analyses', id(i), resultK(130, 'approved', LAB, {
+            ...(i > 0 ? {
+              supersedes_id: id(i - 1), revision: i + 1, correction_reason: 'Правка значения',
+              issued_ancestor_id: id(0),
+            } : {}),
+            ...(i < len ? {
+              superseded_by_id: id(i + 1), superseded_at: Timestamp.now(), superseded_by: 'p4_lab',
+            } : headOver),
+          }));
+        }
+        const n = 9300 + tag;
+        const ref = `${CTR}__${n}`;
+        await seed('document_issues', ref, { ...issueDoc('p4_lab', n, id(0)), issued_at: Timestamp.now() });
+        return () => dup('p4_lab', ref, 1, num(n), id(0));
+      };
+      const gone = { voided: true, void_reason: 'Пробирка другого пациента', voided_by: 'p4_head',
+        voided_at: Timestamp.now() };
+      // Три редакции после бланка, конец действует — дубликат «Заменён».
+      await assertSucceeds((await seedChain(1, 3))());
+      // Четыре — правило ряд до конца не прошло: дубликата нет.
+      await assertFails((await seedChain(2, 4))());
+      // Конец ряда погашен «не этого пациента» на третьем, втором, первом
+      // шаге — отказ; на третьем же шаге ОБЫЧНОЕ гашение — дубликат есть.
+      await assertFails((await seedChain(3, 3, { ...gone, void_kind: WP }))());
+      await assertFails((await seedChain(4, 2, { ...gone, void_kind: WP }))());
+      await assertFails((await seedChain(5, 1, { ...gone, void_kind: WP }))());
+      await assertSucceeds((await seedChain(6, 3, gone))());
+      // Конец ряда действует, но РОДИЛСЯ с ключом void_kind (прямым
+      // запросом до запрета ключа при создании): категория без гашения —
+      // не гашение, дубликат есть.
+      await assertSucceeds((await seedChain(7, 1, { void_kind: WP }))());
+    });
+
+    it('ряд из одной, двух и трёх редакций с действующим или обычно погашенным концом: дубликаты №1, №2 и №3 записываются (и транзакцией, как клиент) — №2 и дальше у ряда из трёх делает ровно предел 10 обращений к документам', async () => {
+      // Окончательная интеграция D3 (ревью правил). Два пробела, которые
+      // прежние тесты не держали:
+      // (1) Дубликат №2 и дальше бланка, за которым ТРИ редакции, делает
+      //     ровно 10 обращений к документам — предел на одну запись; он
+      //     действует и внутри транзакции клиента
+      //     (LabDocumentsRepository.reprint): профиль (exists и get),
+      //     клиника (exists и get), прежний дубликат (dupInOrder), выдача,
+      //     результат бланка и три редакции ряда. Ещё одно чтение на этом
+      //     пути (в проверке прав, в issuable, в ряду — например,
+      //     reprintChain4) — и №2 получает отказ с сообщением о «1000
+      //     выражений», а №1 по-прежнему проходит. Замер набивкой
+      //     (measure_budget.mjs) обращений не считает и мерил только №1;
+      //     весь набор писал только №1 — мутант «одно лишнее чтение»
+      //     проходил все 927 тестов.
+      // (2) Положительного случая ряда из ДВУХ редакций не было: мутант
+      //     «второй шаг читает дальше всегда» отказывал каждому дубликату
+      //     такого ряда и тоже проходил весь набор, а клиент (hops ≤ 3)
+      //     обещал бы дубликат, который правила не пишут.
+      // Ряд засевается в обход правил, как в тесте выше; свои id и номера.
+      const seedRun = async (tag, len, headOver = {}) => {
+        const id = (i) => `p4-chd-${tag}-${i}`;
+        for (let i = 0; i <= len; i += 1) {
+          await seed('analyses', id(i), resultK(130, 'approved', LAB, {
+            ...(i > 0 ? {
+              supersedes_id: id(i - 1), revision: i + 1, correction_reason: 'Правка значения',
+              issued_ancestor_id: id(0),
+            } : {}),
+            ...(i < len ? {
+              superseded_by_id: id(i + 1), superseded_at: Timestamp.now(), superseded_by: 'p4_lab',
+            } : headOver),
+          }));
+        }
+        const n = 9400 + tag;
+        const ref = `${CTR}__${n}`;
+        await seed('document_issues', ref, { ...issueDoc('p4_lab', n, id(0)), issued_at: Timestamp.now() });
+        return { ref, n, a0: id(0) };
+      };
+      const gone = { voided: true, void_reason: 'Редакция заведена по ошибке', voided_by: 'p4_head',
+        voided_at: Timestamp.now() };
+      for (const [tag, len, headOver] of [
+        [1, 1, {}], [2, 2, {}], [3, 3, {}], [4, 2, gone], [5, 3, gone],
+      ]) {
+        const { ref, n, a0 } = await seedRun(tag, len, headOver);
+        for (const k of [1, 2, 3]) {
+          await assertSucceeds(dup('p4_lab', ref, k, num(n), a0));
+        }
+      }
+      // Как пишет клиент: транзакция читает выдачу и профиль и записывает
+      // дубликат. Чтения транзакции в предел правил не входят, предел
+      // записи — тот же: №2 ряда из трёх проходит.
+      const { ref, n, a0 } = await seedRun(6, 3);
+      await assertSucceeds(dup('p4_lab', ref, 1, num(n), a0));
+      const db = ctx('p4_lab');
+      await assertSucceeds(runTransaction(db, async (tx) => {
+        await tx.get(doc(db, 'document_issues', ref));
+        await tx.get(doc(db, 'staff', 'p4_lab'));
+        tx.set(doc(db, 'document_issues', `${ref}__dup2`), {
+          clinic_id: LAB, number: num(n), kind: 'reprint', ref_issue_id: ref, analysis_id: a0,
+          patient_id: 'p4-pat', format: 'pdf', layout_version: 1, issued_by: 'p4_lab',
+          issued_by_name: NAME.p4_lab, issued_at: sv(),
+        });
+      }));
+    });
+
+    it('гашение «не этого пациента» не несёт ничего, кроме пяти ключей; погасил — вошедший, когда — сервер', async () => {
+      const n = (await seqOf(CTR)) + 1;
+      await assertSucceeds(issue('p4_lab', 'p4-a-124', n));
+      // Под видом гашения выданного — сменить пациента, значения, статус,
+      // назначение или дописать подпись правки — отказ.
+      for (const over of [
+        { patient_id: 'p4-pat-x' }, { results: [{ code: 'PT', value: 99 }] },
+        { updated_by: 'p4_head', updated_at: sv() }, { status: 'verified' },
+        { order_id: 'p4-o-125' }, { issued_ancestor_id: 'p4-a-125' },
+      ]) {
+        await assertFails(voidWp('p4_head', 'p4-a-124', over));
+      }
+      // Половина гашения: без времени, без автора — отказ.
+      await assertFails(up('p4_head', 'p4-a-124', {
+        voided: true, void_reason: 'Пробирка другого пациента', voided_by: 'p4_head', void_kind: WP,
+      }));
+      await assertFails(up('p4_head', 'p4-a-124', {
+        voided: true, void_reason: 'Пробирка другого пациента', voided_at: sv(), void_kind: WP,
+      }));
+      // Чужим именем и задним числом — отказ (раньше проходило: voided_by и
+      // voided_at писались любыми).
+      await assertFails(voidWp('p4_head', 'p4-a-124', { voided_by: 'p4_lab' }));
+      await assertFails(voidWp('p4_head', 'p4-a-124', { voided_at: PAST() }));
+      assert.equal((await readDoc('analyses', 'p4-a-124')).voided, false);
+      // То же у обычного гашения не выданного утверждённого (та же ветка).
+      await assertFails(voidAs('p4_head', 'p4-a-125', { voided_by: 'p4_head2' }));
+      await assertFails(voidAs('p4_head', 'p4-a-125', { voided_at: PAST() }));
+      await assertFails(voidAs('p4_head', 'p4-a-125', { patient_id: 'p4-pat-x' }));
+      // Зеркала: ровно пять ключей, подпись вошедшего, время сервера.
+      await assertSucceeds(voidAs('p4_head', 'p4-a-125'));
+      await assertSucceeds(voidWp('p4_head', 'p4-a-124'));
+      const a = await readDoc('analyses', 'p4-a-124');
+      assert.equal(a.patient_id, 'p4-pat');
+      assert.equal(a.voided_by, 'p4_head');
+      assert.equal(a.void_kind, WP);
+    });
+
+    it('клиника, у которой «Лабораторный процесс» снят: выданный не гасится и как «не этого пациента»; модуль вернули — гасится', async () => {
+      const NL = 'p4-nolab';
+      const clinic = (modules) => ({ name: 'Клиника без процесса', active: true, modules_v: 2, modules });
+      await seed('clinics', NL, clinic(NON_LAB_MODULE_KEYS));
+      await seed('staff', 'p4_headNolab', head(NL, { full_name: 'Заведующий НЛ' }));
+      await seed('orders', 'p4-o-127', orderK(127, NL, { analysis_type_id: 'p4-at' }));
+      await seed('analyses', 'p4-a-127', resultK(127, 'approved', NL, { analysis_type_id: 'p4-at' }));
+      await seed('lab_issue_markers', 'p4-a-127', {
+        clinic_id: NL, analysis_id: 'p4-a-127', issue_id: `${NL}__docs-${Y}__1`,
+        number: num(1), created_at: Timestamp.now(), created_by: 'p4_lab',
+      });
+      await assertFails(voidWp('p4_headNolab', 'p4-a-127'));
+      assert.equal((await readDoc('analyses', 'p4-a-127')).voided, false);
+      // Зеркало — тот же документ клиники с модулем.
+      await seed('clinics', NL, clinic(ALL_MODULE_KEYS));
+      await assertSucceeds(voidWp('p4_headNolab', 'p4-a-127'));
+    });
+
+    it('результат, рождённый с посторонним ключом void_kind: обычное гашение — только со снятием ключа тем же переходом (так гасит клиент); с категорией — нет', async () => {
+      // p4-a-126 рождён с void_kind: 'x' (прямым запросом до запрета ключа
+      // при создании — блок «D3, вопрос 3» ниже; такие записи остаются, и
+      // клиент гасит их так же, strayVoidKind). Гашение четырьмя ключами
+      // (сборка до ревью D3) — отказ: категория в итоговом документе не
+      // 'wrong_patient'. С категорией — отказ: ключ был до гашения.
+      await assertFails(voidAs('p4_head', 'p4-a-126'));
+      await assertFails(voidWp('p4_head', 'p4-a-126'));
+      // Снять ключ — тем же переходом, держателем analyses.approve.
+      await assertFails(voidAs('p4_lab', 'p4-a-126', { void_kind: deleteField() }));
+      await assertSucceeds(voidAs('p4_head', 'p4-a-126', { void_kind: deleteField() }));
+      const a = await readDoc('analyses', 'p4-a-126');
+      assert.equal(a.voided, true);
+      assert.equal('void_kind' in a, false);
+    });
+  });
+
+  // D3, вопрос 3 (решено 05.12.2026, PHASE4A.md §11): результат лаборатории
+  // не РОЖДАЕТСЯ с ключом void_kind. Раньше ветка создания (labResultBornOk)
+  // его не запрещала: ключ, записанный прямым запросом держателя
+  // analyses.write, сам ничего не открывал (категорию правила принимают
+  // только от гашения, labVoidingOk), но запись с ним нельзя было погасить
+  // как «не этого пациента», а обычное гашение проходило только со снятием
+  // ключа тем же переходом (strayVoidKind на клиенте). Теперь ключ стоит в
+  // списке запрещённых при создании рядом с ключами гашения. Записи,
+  // рождённые с ключом ДО запрета (p4-a-107, p4-a-126 — засеяны в обход
+  // правил), гасятся как прежде — тесты выше. Каждый отказ — рядом с тем же
+  // документом без ключа, который проходит. Назначения 140–147 — только
+  // этого блока.
+  describe('D3, вопрос 3: результат лаборатории не рождается с void_kind', () => {
+    // Любое значение ключа: категория, посторонняя строка, null — ключ
+    // запрещён сам по себе, а не значение.
+    const KINDS = ['wrong_patient', 'x', null];
+
+    it('новый результат — черновиком и «готово», лаборант и заведующий: с void_kind — отказ; тот же документ без ключа — проходит', async () => {
+      for (const [k, uid, done] of [
+        [140, 'p4_lab', false], [141, 'p4_lab', true],
+        [142, 'p4_head', false], [143, 'p4_head', true],
+      ]) {
+        const oid = `p4-o-${k}`;
+        await seed('orders', oid, freeOrder(k));
+        const id = `p4-vk-${k}`;
+        const data = strip(fresh(uid, oid, k, done ? performed(uid) : {}));
+        const lock = { status: done ? 'resulted' : 'in_progress', result_id: id };
+        for (const v of KINDS) {
+          await assertFails(createOn(uid, oid, id, { ...data, void_kind: v }, lock));
+        }
+        assert.equal(await readDoc('analyses', id), null);
+        assert.equal((await readDoc('orders', oid)).result_id, null);
+        // Зеркало: тот же пакет без ключа.
+        await assertSucceeds(createOn(uid, oid, id, data, lock));
+        assert.equal((await readDoc('analyses', id)).status, done ? 'done' : 'draft');
+      }
+    });
+
+    it('редакция утверждённого — черновиком и «готово», лаборант и заведующий: с void_kind — отказ; та же редакция без ключа — проходит', async () => {
+      for (const [k, uid, done] of [
+        [144, 'p4_lab', false], [145, 'p4_lab', true],
+        [146, 'p4_head', false], [147, 'p4_head', true],
+      ]) {
+        await seed('orders', `p4-o-${k}`, orderK(k));
+        await seed('analyses', `p4-a-${k}`, resultK(k));
+        const data = rev(uid, k, done ? performed(uid) : {});
+        for (const v of KINDS) {
+          await assertFails(revise(uid, k, { data: { ...data, void_kind: v } }));
+        }
+        assert.equal(await readDoc('analyses', `p4-r-${k}`), null);
+        assert.equal((await readDoc('analyses', `p4-a-${k}`)).superseded_by_id, undefined);
+        // Зеркало: тот же пакет редакции без ключа.
+        await assertSucceeds(revise(uid, k, { data }));
+        assert.equal((await readDoc('analyses', `p4-a-${k}`)).superseded_by_id, `p4-r-${k}`);
+      }
+    });
+
+    it('ограничение: прежняя ветка создания «Цадмир» не тронута — запись прежней формы с ключом создаётся, как раньше', async () => {
+      // Закрепляет НАСТОЯЩЕЕ поведение, а не желаемое: ветка создания
+      // прежней формы («Цадмир (основная)», без «Лабораторного процесса»)
+      // оставлена байт в байт — живую клинику не трогаем. Ключ у записи без
+      // статуса ничего не решает: гашение «Цадмир» идёт прежней веткой без
+      // категории (тест «Цадмир» блока D3), а клиент категорию у такой
+      // записи не читает (AnalysisRecord.wrongPatientVoid). То же —
+      // «ограничение» прежней правки в блоке D3.
+      const live = (id, over = {}) => setDoc(doc(ctx('p4_labLive'), 'analyses', id), {
+        clinic_id: LIVE, patient_id: 'p4-pat', full_name: 'Асанова А.', birth_year: 1984,
+        analysis_type: 'АЛТ', result: '40', date: T, created_by: 'p4_labLive',
+        created_at: sv(), ...over,
+      });
+      await assertSucceeds(live('p4-vk-live-1', { void_kind: 'wrong_patient' }));
+      await assertSucceeds(live('p4-vk-live-2'));
     });
   });
 });

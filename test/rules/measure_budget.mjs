@@ -374,6 +374,75 @@ async function seed(db, variant = 'base') {
     clinic_id: C, analysis_id: 'an-old-iss-m', issue_id: `${C}__docs-${YEAR}__900`,
     number: `${YEAR}-000900`, created_by: 'gt_rec_v1paid', created_at: Timestamp.now(),
   });
+  // Решение владельца D3: ВЫДАННЫЕ (маркер есть) утверждённый результат и
+  // утверждённая редакция — гасятся только как «результат не этого
+  // пациента». Свои назначения правило гашения не читает; маркеры — свои,
+  // чтобы пути выдачи (issueLab, replaceLab) мерились на прежних фикстурах.
+  await setDoc(doc(db, 'analyses', 'an-iss-m'), labRes('approved', {
+    order_id: 'ord-iss-m', study_no: 11, ...approvedSigns, voided: false,
+    value_editors: ['gt_rec_v1paid'],
+  }));
+  await setDoc(doc(db, 'analyses', 'an-revi-m'), labRes('approved', {
+    order_id: 'ord-revi-m', study_no: 12, ...approvedSigns, voided: false,
+    supersedes_id: 'an-x2-m', revision: 2, correction_reason: 'Ошибка ввода значения',
+    issued_ancestor_id: 'an-x2-m', value_editors: ['gt_rec_v1paid', 'gt_head_v1paid'],
+  }));
+  for (const [aid, n] of [['an-iss-m', 911], ['an-revi-m', 912]]) {
+    await setDoc(doc(db, 'lab_issue_markers', aid), {
+      clinic_id: C, analysis_id: aid, issue_id: `${C}__docs-${YEAR}__${n}`,
+      number: `${YEAR}-000${n}`, created_by: 'gt_rec_v1paid', created_at: Timestamp.now(),
+    });
+  }
+  // Ревью D3: дубликат заменённого бланка проходит ряд редакций за его
+  // результатом (reprintResultOk) — самый длинный ряд, который правило
+  // пропускает: три редакции после результата бланка, конец действует.
+  const chainId = (i) => `an-ch${i}-m`;
+  for (let i = 0; i <= 3; i += 1) {
+    await setDoc(doc(db, 'analyses', chainId(i)), labRes('approved', {
+      order_id: 'ord-ch-m', study_no: 13, ...approvedSigns, voided: false,
+      ...(i > 0 ? {
+        supersedes_id: chainId(i - 1), revision: i + 1,
+        correction_reason: 'Ошибка ввода значения', issued_ancestor_id: chainId(0),
+      } : {}),
+      ...(i < 3 ? {
+        superseded_by_id: chainId(i + 1), superseded_at: Timestamp.now(),
+        superseded_by: 'gt_rec_v1paid',
+      } : {}),
+    }));
+  }
+  await setDoc(doc(db, 'document_issues', `${C}__docs-${YEAR}__913`), {
+    ...issueDoc(913), analysis_id: chainId(0), issued_at: Timestamp.now(),
+  });
+  // Окончательная интеграция D3 (ревью правил): САМЫЙ ТЯЖЁЛЫЙ разрешённый
+  // вариант того же пути — дубликат №2 (лишнее exists прежнего дубликата в
+  // dupInOrder) ряда из трёх редакций, у каждой из которых ключ void_kind без
+  // гашения (рождены с ним до запрета ключа при создании): wrongPatientVoided
+  // тогда вычисляет и вторую половину. Первая версия мерила только №1 ряда
+  // без ключа (38) и называла его самым тяжёлым — этот вариант 30.
+  const heavyId = (i) => `an-cx${i}-m`;
+  for (let i = 0; i <= 3; i += 1) {
+    await setDoc(doc(db, 'analyses', heavyId(i)), labRes('approved', {
+      order_id: 'ord-cx-m', study_no: 14, ...approvedSigns, voided: false,
+      void_kind: 'wrong_patient',
+      ...(i > 0 ? {
+        supersedes_id: heavyId(i - 1), revision: i + 1,
+        correction_reason: 'Ошибка ввода значения', issued_ancestor_id: heavyId(0),
+      } : {}),
+      ...(i < 3 ? {
+        superseded_by_id: heavyId(i + 1), superseded_at: Timestamp.now(),
+        superseded_by: 'gt_rec_v1paid',
+      } : {}),
+    }));
+  }
+  await setDoc(doc(db, 'document_issues', `${C}__docs-${YEAR}__914`), {
+    ...issueDoc(914), analysis_id: heavyId(0), issued_at: Timestamp.now(),
+  });
+  await setDoc(doc(db, 'document_issues', `${C}__docs-${YEAR}__914__dup1`), {
+    clinic_id: C, number: `${YEAR}-000914`, kind: 'reprint',
+    ref_issue_id: `${C}__docs-${YEAR}__914`, analysis_id: heavyId(0), patient_id: 'pat-m',
+    format: 'pdf', layout_version: 1, issued_by: 'gt_rec_v1paid',
+    issued_by_name: 'Ресепшен', issued_at: Timestamp.now(),
+  });
   // Фаза 4б: кассир; оплаченный приём «Цадмир» со смешанным чеком на три
   // способа (возврат целиком); посещение из двух строк, оплаченное
   // смешанным чеком, и два назначения второй строки (возврат строки);
@@ -760,6 +829,19 @@ const PATHS = {
     voided: true, void_reason: 'Ошибка ввода редакции', voided_by: 'gt_head_v1paid',
     voided_at: serverTimestamp(),
   }),
+  // Решение владельца D3: гашение ВЫДАННОГО как «результат не этого
+  // пациента» — категория тем же переходом (labVoidingOk), маркер есть, и
+  // правило его не читает (категория — первой в «ИЛИ»). Утверждённый и
+  // утверждённая редакция (тяжелее: supersedes_id, issued_ancestor_id,
+  // причина). На правилах до D3 путь отказывает — «без набивки отказ».
+  voidWrongPatient: (db) => updateDoc(doc(db, 'analyses', 'an-iss-m'), {
+    voided: true, void_reason: 'Пробирка другого пациента', voided_by: 'gt_head_v1paid',
+    voided_at: serverTimestamp(), void_kind: 'wrong_patient',
+  }),
+  voidWrongPatientRevision: (db) => updateDoc(doc(db, 'analyses', 'an-revi-m'), {
+    voided: true, void_reason: 'Пробирка другого пациента', voided_by: 'gt_head_v1paid',
+    voided_at: serverTimestamp(), void_kind: 'wrong_patient',
+  }),
   // «Цадмир»: правка результата прежней формы.
   analysisUpdateOld: (db) => updateDoc(doc(db, 'analyses', 'an-old-m'), {
     result: '41', updated_by: 'gt_rec_v1paid', updated_at: serverTimestamp(),
@@ -793,6 +875,21 @@ const PATHS = {
   reprintLab: (db) => setDoc(doc(db, 'document_issues', `${C}__docs-${YEAR}__1__dup1`), {
     clinic_id: C, number: `${YEAR}-000001`, kind: 'reprint',
     ref_issue_id: `${C}__docs-${YEAR}__1`, analysis_id: 'an-appr-m', patient_id: 'pat-m',
+    format: 'pdf', layout_version: 1, issued_by: 'gt_rec_v1paid',
+    issued_by_name: 'Ресепшен', issued_at: serverTimestamp(),
+  }),
+  // Ревью D3: дубликат бланка, результат которого заменён рядом из трёх
+  // редакций (правило читает каждую — reprintChain1…3).
+  // Самый тяжёлый вариант того же пути — см. фикстуру an-cx*-m выше.
+  reprintChainLab2: (db) => setDoc(doc(db, 'document_issues', `${C}__docs-${YEAR}__914__dup2`), {
+    clinic_id: C, number: `${YEAR}-000914`, kind: 'reprint',
+    ref_issue_id: `${C}__docs-${YEAR}__914`, analysis_id: 'an-cx0-m', patient_id: 'pat-m',
+    format: 'pdf', layout_version: 1, issued_by: 'gt_rec_v1paid',
+    issued_by_name: 'Ресепшен', issued_at: serverTimestamp(),
+  }),
+  reprintChainLab: (db) => setDoc(doc(db, 'document_issues', `${C}__docs-${YEAR}__913__dup1`), {
+    clinic_id: C, number: `${YEAR}-000913`, kind: 'reprint',
+    ref_issue_id: `${C}__docs-${YEAR}__913`, analysis_id: 'an-ch0-m', patient_id: 'pat-m',
     format: 'pdf', layout_version: 1, issued_by: 'gt_rec_v1paid',
     issued_by_name: 'Ресепшен', issued_at: serverTimestamp(),
   }),
@@ -910,6 +1007,8 @@ const PATH_UID = {
   voidApproved: 'gt_head_v1paid',
   voidRevision: 'gt_head_v1paid',
   voidApprovedRevision: 'gt_head_v1paid',
+  voidWrongPatient: 'gt_head_v1paid',
+  voidWrongPatientRevision: 'gt_head_v1paid',
   oldPrintCounter: 'gt_lab_v1paid',
   oldPrintIssue: 'gt_lab_v1paid',
   refundLines: 'gt_cash_v1paid',
@@ -1083,6 +1182,13 @@ const CASES = [
   ['Результат заново после погашенного выданного', 'назначение', 'reenterLab', 'orderUpdateLab', 'lab'],
   // Решения владельца после 4а (D1): выданный утверждённый не гасится.
   ['Гашение утверждённой редакции', 'результат', 'voidApprovedRevision', 'analysesVoidApproved', 'lab'],
+  // Решение владельца D3: выданный — только как «результат не этого пациента».
+  ['Гашение выданного: не этого пациента', 'результат', 'voidWrongPatient', 'analysesVoidApproved', 'lab'],
+  ['Гашение выданной редакции: не этого пациента', 'результат', 'voidWrongPatientRevision', 'analysesVoidApproved', 'lab'],
+  // Ревью D3: дубликат заменённого бланка — ряд из трёх редакций.
+  ['Дубликат заменённого бланка (ряд из 3 редакций)', 'запись выдачи', 'reprintChainLab', 'reprintCreate', 'lab'],
+  // Окончательная интеграция D3: его самый тяжёлый разрешённый вариант.
+  ['Дубликат №2 заменённого бланка (ряд из 3, ключ без гашения)', 'запись выдачи', 'reprintChainLab2', 'reprintCreate', 'lab'],
   // Фаза 4б «Ибн Сина»: касса.
   ['«Цадмир»: возврат платежа приёма целиком', 'возврат', 'refundVisit', 'refundCreate', 'base'],
   ['«Цадмир»: возврат платежа приёма целиком', 'платёж', 'refundVisit', 'paymentRefund', 'base'],

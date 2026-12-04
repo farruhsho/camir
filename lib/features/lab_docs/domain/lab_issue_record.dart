@@ -238,6 +238,19 @@ enum LabIssueValidityKind {
   /// подделка и не ошибка реестра — его дубликат печатается (бумага бывает
   /// нужна архиву), но с пометкой «Заменён» и номером нового бланка.
   replaced,
+
+  /// Результат не этого пациента (решение владельца 04.12.2026, D3):
+  /// погашен с категорией сам результат бланка или последняя редакция его
+  /// цепочки. Редакция не меняет ни пациента, ни назначение, поэтому весь
+  /// ряд редакций — не этого пациента, и бланк недействителен (а не
+  /// «Заменён»): ни дубликата, ни Word-копии.
+  wrongPatient,
+
+  /// Результат бланка исправлен редакцией, но что с исследованием сейчас,
+  /// не прочитано (D3): «Заменён» сказать нельзя — ряд редакций мог быть
+  /// погашен как «результат не этого пациента». Дубликат и Word-копию
+  /// решают перечитанные данные, а не догадка.
+  unconfirmed,
 }
 
 class LabIssueValidity {
@@ -250,11 +263,28 @@ class LabIssueValidity {
 
   bool get valid => kind == LabIssueValidityKind.valid;
 
-  /// Бланк недействителен: результат погашен или снимок не сходится — ни
-  /// дубликата, ни Word-копии. Заменённый редакцией бланк сюда НЕ входит.
+  /// Бланк недействителен: результат погашен (в том числе как «результат
+  /// не этого пациента», и тогда — весь ряд редакций), или снимок не
+  /// сходится — ни дубликата, ни Word-копии. Заменённый редакцией бланк сюда
+  /// НЕ входит.
   bool get invalid =>
       kind == LabIssueValidityKind.voided ||
-      kind == LabIssueValidityKind.mismatch;
+      kind == LabIssueValidityKind.mismatch ||
+      kind == LabIssueValidityKind.wrongPatient;
+}
+
+/// Плитка реестра, дубликат и Word-копия бланка, чей результат погашен как
+/// «результат не этого пациента» (D3), — одна строка на всех.
+String wrongPatientBlankText({String? reason, int? voidedRevision}) {
+  final why = (reason ?? '').trim().isEmpty
+      ? ''
+      : ' (причина: ${reason!.trim()})';
+  final what = voidedRevision == null
+      ? 'результат погашен'
+      : 'редакция $voidedRevision этого исследования погашена';
+  return 'Результат не этого пациента: $what как «результат не этого '
+      'пациента / ошибка назначения»$why — бланк недействителен, дубликат и '
+      'Word-копия не выдаются.';
 }
 
 /// Чем заменён выданный бланк: его результат исправлен новой редакцией
@@ -289,6 +319,8 @@ class LabBlankReplacement {
     this.currentReentered = false,
     this.voidedRevision,
     this.voidReason,
+    this.wrongPatient = false,
+    this.chainHops,
   });
 
   /// Номер бланка «взамен» этого; `null` — такого нет или не прочитан
@@ -317,6 +349,34 @@ class LabBlankReplacement {
   /// Редакция цепочки, которая погашена, — действующего результата нет.
   final int? voidedRevision;
   final String? voidReason;
+
+  /// Погашенная редакция конца цепочки погашена как «результат не этого
+  /// пациента» (D3, [voidedRevision], [voidReason]): бланк этого результата
+  /// недействителен, а не «Заменён» — ряд редакций одного назначения
+  /// относится к другому пациенту. Действующий результат, внесённый заново
+  /// по назначению, если он есть, — [currentRevision]/[currentNumber].
+  final bool wrongPatient;
+
+  /// Сколько редакций прочитано в ряду ПОСЛЕ результата бланка (1 — его
+  /// заменила одна редакция, она же конец ряда); `null` — ряд не прочитан
+  /// ([lookupFailed]) или замена известна не по ряду (плитка нашла бланк
+  /// «взамен» среди прочитанных за период). Дубликат по ряду длиннее
+  /// [kReprintChainHops] не записывается (правила его не подтверждают).
+  final int? chainHops;
+
+  /// Строка недействительного бланка ([wrongPatient]) — плитка, отказ
+  /// дубликата и Word-копии; что с исследованием сейчас — если известно.
+  String get wrongPatientLine {
+    final cur = currentNumber;
+    final now = cur != null
+        ? ' Действующий бланк исследования — № $cur (результат этого '
+              'пациента внесён заново).'
+        : currentRevision != null
+        ? ' Результат этого пациента внесён заново, бланк по нему ещё не '
+              'выдан.'
+        : ' Действующего результата по исследованию нет.';
+    return '${wrongPatientBlankText(reason: voidReason, voidedRevision: voidedRevision)}$now';
+  }
 
   String get _rev => revision == null ? '' : ' (редакция $revision)';
 
@@ -423,6 +483,20 @@ Future<LabBlankReplacement> resolveBlankReplacement({
     end = next;
     id = next.supersededById;
   }
+  // Конец цепочки погашен как «результат не этого пациента» (решение
+  // владельца D3): весь ряд редакций — не этого пациента, бланк
+  // недействителен. Решается ДО действующего результата: результат,
+  // внесённый заново, «Заменён» старому бланку не возвращает.
+  if (end != null && end.wrongPatientVoid) {
+    return _wrongPatientChain(
+      results,
+      end,
+      by,
+      revision,
+      issuedNumberOf,
+      chain.length,
+    );
+  }
   final live = results.where((r) => !r.outOfUse).toList();
   if (live.length > 1) return failed();
   if (live.length == 1) {
@@ -433,6 +507,7 @@ Future<LabBlankReplacement> resolveBlankReplacement({
       currentNumber: await issuedNumberOf(cur.id),
       currentRevision: cur.revisionNo,
       currentReentered: !chain.contains(cur.id),
+      chainHops: chain.length,
     );
   }
   if (end == null || !end.voided) return failed();
@@ -441,8 +516,68 @@ Future<LabBlankReplacement> resolveBlankReplacement({
     revision: revision,
     voidedRevision: end.revisionNo,
     voidReason: end.voidReason,
+    chainHops: chain.length,
   );
 }
+
+/// Бланк, у которого конец цепочки редакций [end] погашен как «результат
+/// не этого пациента» (D3): недействителен, а что с исследованием сейчас
+/// — по всем результатам назначения [results] (редакция не меняет ни
+/// пациента, ни назначение, поэтому действующий, если он есть, — результат
+/// этого пациента, внесённый заново). Два действующих — «не прочитан».
+Future<LabBlankReplacement> _wrongPatientChain(
+  List<AnalysisRecord> results,
+  AnalysisRecord end,
+  String? by,
+  int revision,
+  Future<String?> Function(String analysisId) issuedNumberOf,
+  int hops,
+) async {
+  final live = results.where((r) => !r.outOfUse).toList();
+  if (live.length > 1) {
+    return LabBlankReplacement(
+      byNumber: by,
+      revision: revision,
+      lookupFailed: true,
+    );
+  }
+  final cur = live.isEmpty ? null : live.single;
+  return LabBlankReplacement(
+    byNumber: by,
+    revision: revision,
+    wrongPatient: true,
+    voidedRevision: end.revisionNo,
+    voidReason: end.voidReason,
+    currentNumber: cur == null ? null : await issuedNumberOf(cur.id),
+    currentRevision: cur?.revisionNo,
+    currentReentered: cur != null,
+    chainHops: hops,
+  );
+}
+
+/// Сколько редакций ПОСЛЕ результата бланка проходят правила, решая, можно
+/// ли записать дубликат заменённого бланка (firestore.rules,
+/// `reprintChain1`…`reprintChain3`; согласие держит
+/// test/lab4_wrong_patient_test.dart).
+///
+/// ЗАЧЕМ (ревью D3). Решение владельца D3: ряд редакций, погашенный как
+/// «результат не этого пациента», делает недействительными бланки всех его
+/// редакций — дубликатов нет. Первая версия держала это только клиентом, и
+/// дубликат бланка прежней редакции записывался прямым запросом или
+/// сборкой до D3. Теперь правило проходит ряд, но циклов в правилах нет —
+/// не дальше этих шагов, а ряд длиннее не подтверждён, и дубликата нет.
+/// Клиент говорит это словами ДО записи, а не «Недостаточно прав» после.
+const int kReprintChainHops = 3;
+
+/// Отказ в дубликате заменённого бланка, ряд редакций за которым длиннее
+/// [kReprintChainHops] ([hops] — сколько прочитано).
+String reprintChainTooLongText(int hops) =>
+    'Ряд редакций за результатом бланка длиннее $kReprintChainHops '
+    '(прочитано: $hops) — база подтверждает действительность заменённого '
+    'бланка (что ряд его редакций не погашен как «результат не этого '
+    'пациента») не дальше $kReprintChainHops редакций, поэтому дубликат '
+    'такого бланка не записывается. Действующий бланк исследования — в '
+    'реестре «Выданные бланки».';
 
 /// Действительность выдачи (или дубликата) [r] по результату [a].
 ///
@@ -473,6 +608,14 @@ LabIssueValidity labIssueValidity(
   // погашенный и подменённый бланки недействительны, даже если результат
   // ещё и исправляли.
   final superseded = a.isSuperseded;
+  // Погашен как «результат не этого пациента» (D3) — категория словами:
+  // бланк чужого результата, а не просто ошибочного.
+  if (a.wrongPatientVoid) {
+    return LabIssueValidity(
+      LabIssueValidityKind.wrongPatient,
+      wrongPatientBlankText(reason: a.voidReason),
+    );
+  }
   if (a.voided) {
     final why = a.voidReason == null ? '' : ' (причина: ${a.voidReason})';
     return LabIssueValidity(
@@ -496,15 +639,39 @@ LabIssueValidity labIssueValidity(
   // держат неизменным (меняются только пометки замены), и подменённый
   // снимок старого бланка обязан остаться «Недействителен», а не стать
   // законным «Заменён».
+  //
+  // С решения владельца D3 «Заменён» — только по ПРОЧИТАННОЙ цепочке
+  // редакций: её конец мог быть погашен как «результат не этого пациента»,
+  // и тогда бланк недействителен. Цепочка не прочитана ([replacement] нет
+  // или lookupFailed) — «действительность не подтверждена», а не
+  // «Заменён» по умолчанию (раньше так и было: незнание выдавалось за
+  // заменённый бланк с дубликатом).
   if (superseded) {
-    return LabIssueValidity(
-      LabIssueValidityKind.replaced,
-      (replacement ?? LabBlankReplacement(revision: a.replacedByRevisionNo))
-          .registerLine,
-    );
+    final rep = replacement;
+    if (rep != null && rep.wrongPatient) {
+      return LabIssueValidity(
+        LabIssueValidityKind.wrongPatient,
+        rep.wrongPatientLine,
+      );
+    }
+    if (rep == null || rep.lookupFailed) {
+      return LabIssueValidity(
+        LabIssueValidityKind.unconfirmed,
+        unconfirmedReplacementText(rep?.revision ?? a.replacedByRevisionNo),
+      );
+    }
+    return LabIssueValidity(LabIssueValidityKind.replaced, rep.registerLine);
   }
   return const LabIssueValidity(LabIssueValidityKind.valid);
 }
+
+/// Результат бланка исправлен редакцией [revision], а что с исследованием
+/// сейчас, не прочитано (D3): ни «Заменён», ни «Недействителен» — словами.
+String unconfirmedReplacementText(int revision) =>
+    'Результат бланка исправлен (редакция $revision), но что с исследованием '
+    'сейчас, не прочитано — действителен ли бланк как заменённый, не '
+    'подтверждено (ряд редакций мог быть погашен как «результат не этого '
+    'пациента»). Проверьте связь и обновите список.';
 
 /// Похоже ли на номер бланка «ГГГГ-NNNNNN» — тогда реестр ищет его
 /// запросом во ВСЁМ реестре, а не только среди загруженных за период.

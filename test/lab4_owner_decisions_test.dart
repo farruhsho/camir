@@ -75,7 +75,11 @@ class _FakeRepo implements AnalysesRepository {
   }
 
   @override
-  Future<void> voidRecord(String id, {required String reason}) async {
+  Future<void> voidRecord(
+    String id, {
+    required String reason,
+    String? kind,
+  }) async {
     voided.add(id);
   }
 

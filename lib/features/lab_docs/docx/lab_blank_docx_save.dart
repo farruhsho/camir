@@ -118,6 +118,13 @@ LabBlankDocxPlan planLabBlankDocx({
       '${validity.text} Word-копия не формируется.',
     );
   }
+  // Цепочка редакций не прочитана (решение владельца D3): копия с пометкой
+  // «ЗАМЕНЁН» могла бы оказаться копией бланка чужого результата.
+  if (validity.kind == LabIssueValidityKind.unconfirmed) {
+    return LabBlankDocxPlan.refused(
+      '${validity.text} Word-копия не сформирована.',
+    );
+  }
   return LabBlankDocxPlan.ready(
     issue: src,
     duplicate: requested.isReprint,

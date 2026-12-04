@@ -1148,10 +1148,24 @@ class AnalysesRepository {
   ///
   /// Удаление закрыто и правилами Firestore (`allow delete: if false`), так
   /// что обойти это мимо репозитория нельзя.
-  Future<void> voidRecord(String id, {required String reason}) async {
+  ///
+  /// [kind] — категория гашения: `null` — обычное,
+  /// [kVoidKindWrongPatient] — «результат не этого пациента» (решение
+  /// владельца 04.12.2026, D3). Категорию правила принимают только у
+  /// утверждённого результата и редакции лаборатории и только этим
+  /// переходом; с ней гасится и выданный (единственный способ), без неё
+  /// выданный не гасится (D1).
+  Future<void> voidRecord(
+    String id, {
+    required String reason,
+    String? kind,
+  }) async {
     final text = reason.trim();
     if (text.isEmpty) {
       throw ArgumentError('Причина гашения обязательна.');
+    }
+    if (kind != null && kind != kVoidKindWrongPatient) {
+      throw ArgumentError.value(kind, 'kind', 'Неизвестная категория гашения');
     }
     final snap = await _col.doc(id).get();
     final data = snap.data();
@@ -1173,7 +1187,32 @@ class AnalysesRepository {
     // Экран проверяет это до окна причины; здесь — ещё раз прямо перед
     // записью: между открытием карточки и нажатием бланк могли выдать на
     // другом рабочем месте. Не прочиталось — исключение чтения, гашения нет.
-    if (data?['status'] == kResultApproved) {
+    //
+    // «Результат не этого пациента» (D3) — единственное гашение выданного:
+    // правила пропускают его мимо маркера, и проверка выдачи ему не нужна.
+    // Только у утверждённого и редакции лаборатории (как в правилах): у
+    // записи «Цадмир» и черновика без редакции категории нет, правила
+    // отклонили бы её «Недостаточно прав».
+    if (kind != null &&
+        data?['status'] != kResultApproved &&
+        data?['supersedes_id'] == null) {
+      throw const LabResultRefused(
+        'Категория «результат не этого пациента» — только у утверждённого '
+        'результата лаборатории и у редакции. Эту запись гасят обычным '
+        'гашением.',
+      );
+    }
+    // Посторонний void_kind, записанный при создании в обход приложения
+    // (ревью D3): обычное гашение снимает его тем же переходом (иначе
+    // правила отклонили бы его «Недостаточно прав» — до D3 оно проходило),
+    // с категорией — отказ словами. Создавать такие записи правила с
+    // 05.12.2026 не дают (labResultBornOk), но созданные до запрета
+    // остаются — проверка нужна им.
+    final stray = strayVoidKind(data, kind: kind);
+    if (stray == StrayVoidKind.refuse) {
+      throw const LabResultRefused(kStrayVoidKindText);
+    }
+    if (data?['status'] == kResultApproved && kind != kVoidKindWrongPatient) {
       final fact = await issuedBlankFact(id);
       if (fact.issued) throw LabResultRefused(issuedVoidText(fact));
     }
@@ -1182,19 +1221,27 @@ class AnalysesRepository {
       'void_reason': text,
       'voided_by': FirebaseAuth.instance.currentUser?.uid,
       'voided_at': FieldValue.serverTimestamp(),
+      // Тем же переходом, что четыре ключа гашения: правила принимают
+      // категорию только так (labVoidingOk). Посторонний ключ обычное
+      // гашение снимает тем же переходом.
+      'void_kind': ?(stray == StrayVoidKind.clear ? FieldValue.delete() : kind),
     });
     final type = data?['analysis_type']?.toString() ?? '';
     final name = data?['full_name']?.toString() ?? '';
     final label = [type, name].where((s) => s.isNotEmpty).join(' — ');
+    // Журнал называет категорию: «погашен как результат не этого
+    // пациента» — не то же, что «погашен как ошибочный», и разбор
+    // перепутанных пробирок начинается с этой строки.
+    final how = kind == null ? '' : ' как «$kWrongPatientShort»';
     await logAudit(
       module: 'analyses',
       entity: 'analysis',
       entityId: id,
       action: 'void',
       summary: label.isEmpty
-          ? 'Погашена запись анализа: $text'
-          : 'Погашен анализ «$label»: $text',
-      changes: <String, dynamic>{'void_reason': text},
+          ? 'Погашена запись анализа$how: $text'
+          : 'Погашен анализ «$label»$how: $text',
+      changes: <String, dynamic>{'void_reason': text, 'void_kind': ?kind},
     );
   }
 

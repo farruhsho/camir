@@ -20,6 +20,7 @@
 library;
 
 import '../../auth/domain/auth_user.dart';
+import '../../lab_docs/domain/lab_issue_record.dart' show kReprintChainHops;
 import 'analysis_record.dart';
 import 'analysis_value.dart';
 import 'result_status.dart';
@@ -497,11 +498,168 @@ RevisionChain revisionChain(
   ], broken: broken);
 }
 
+/// Строка «Учёт» у заменённого результата: из учёта он выбыл — и что с
+/// выданным по нему бланком.
+///
+/// До решения владельца D3 строка всегда говорила «бланк остаётся в
+/// реестре как заменённый». С D3 последнюю редакцию цепочки гасят и как
+/// «результат не этого пациента» — тогда бланк заменённого в реестре
+/// «Недействителен», и «заменённый» в карточке был бы неправдой. Цепочка не
+/// прочитана или оборвана — так и сказано: «заменённый» по незнанию был бы
+/// догадкой.
+String supersededUseText(RevisionChain? chain) {
+  const base = 'Не участвует в расчётах, графиках, выгрузке и печати.';
+  if (chain == null || chain.broken) {
+    return '$base Что с выданным по нему бланком — смотрите реестр '
+        '«Выданные бланки»: история редакций прочитана не полностью.';
+  }
+  final end = chain.items.last;
+  if (end.wrongPatientVoid) {
+    return '$base Редакция ${end.revisionNo} погашена как '
+        '«$kWrongPatientShort» — выданный по нему бланк в реестре '
+        '«Недействителен», дубликат не печатается.';
+  }
+  return '$base Выданный по нему бланк остаётся в реестре как заменённый.';
+}
+
+/// Выдан ли пациенту бланк по ПРЕЖНЕЙ редакции ряда [chain], который
+/// возглавляет [r] (решение владельца D3): от этого зависит, что сделает с
+/// бланками гашение [r]. Только тогда окно гашения предлагает выбор
+/// «обычное / не этого пациента», а карточка — «Результат не этого
+/// пациента…».
+///
+/// [chainHasIssuedBlank] (`issued_ancestor_id`) для этого мало: у
+/// результата, внесённого заново после погашенного выданного, и у его
+/// редакций выданным предшественником назван тот ПОГАШЕННЫЙ результат — он
+/// вне ряда редакций, и его бланк и так «Недействителен». Первая версия D3
+/// предлагала там выбор и обещала «бланк прежней редакции останется
+/// «Заменён»» про бланк, которого у ряда нет (медицинское ревью D3).
+///
+/// `true` — выданный предшественник [r] — прежняя редакция этого ряда;
+/// `false` — выданного предшественника нет или он вне ряда; `null` — ряд
+/// не прочитан или оборван раньше, чем нашёлся предшественник: не
+/// прочитано — не «нет».
+bool? issuedBlankInChain(AnalysisRecord r, RevisionChain? chain) {
+  final ancestor = r.issuedAncestorId;
+  if (!chainHasIssuedBlank(r) || ancestor == null) return false;
+  if (chain == null) return null;
+  for (final x in chain.items) {
+    if (x.id == r.id) break;
+    if (x.id == ancestor) return true;
+  }
+  return chain.broken ? null : false;
+}
+
+/// Сколько редакций прочитанного ряда [chain] стоит после выданного
+/// предшественника [r] (`issued_ancestor_id`) — до самой [r] включительно.
+/// После гашения [r] ровно столько шагов пройдут правила, решая, можно ли
+/// записать дубликат его бланка (`reprintChain1…3`). `null` —
+/// предшественника нет или он не найден в прочитанном ряду перед [r].
+int? issuedAncestorHops(AnalysisRecord r, RevisionChain? chain) {
+  final ancestor = r.issuedAncestorId;
+  if (ancestor == null || chain == null) return null;
+  final items = chain.items;
+  final a = items.indexWhere((x) => x.id == ancestor);
+  final self = items.indexWhere((x) => x.id == r.id);
+  if (a < 0 || self <= a) return null;
+  return self - a;
+}
+
+/// «Обычное гашение» в окне выбора у редакции [r], чей ряд [chain] несёт
+/// выданный бланк прежней редакции: что станет с этим бланком.
+///
+/// ЗАЧЕМ (окончательная интеграция D3, ревью клиента). Окно обещало
+/// всегда: «его дубликат печатается с этой пометкой». Но правила проходят
+/// не больше [kReprintChainHops] редакций после результата бланка, и при
+/// ряде длиннее дубликат не пишут ни правила, ни клиент
+/// (`reprintChainTooLongText`) — заведующий выбирал гашение по обещанию,
+/// которое после него не исполнялось. Ряд не длиннее предела (или не
+/// прочитан — тогда окна выбора нет вовсе) — прежний текст.
+String ordinaryChainVoidText(AnalysisRecord r, RevisionChain? chain) {
+  final hops = issuedAncestorHops(r, chain);
+  if (hops == null || hops <= kReprintChainHops) return kOrdinaryChainVoidText;
+  return 'Редакция заведена по ошибке, а результат этого пациента. Выданный '
+      'бланк прежней редакции останется в реестре «Заменён», но его '
+      'дубликат печататься не будет: редакций после него — $hops, а база '
+      'подтверждает действительность заменённого бланка не дальше '
+      '$kReprintChainHops редакций. Действующего результата по исследованию '
+      'не будет, пока его не внесут заново по назначению — бланк выйдет '
+      '«взамен».';
+}
+
+/// Чем кончается ряд редакций каждой заменённой записи из прочитанных —
+/// для пометки «Заменён редакцией N» в журнале, его выгрузке и в карте
+/// пациента (медицинское ревью D3).
+///
+/// Ряд, последняя редакция которого погашена как «результат не этого
+/// пациента», — весь чужой: редакция не меняет ни пациента, ни назначение.
+/// Под одной пометкой «ЗАМЕНЁН РЕДАКЦИЕЙ 2» прежнее значение в выгрузке
+/// читалось бы как значение ЭТОГО пациента, исправленное позже, — а оно
+/// другого пациента. Конец ряда ищется среди тех же прочитанных записей
+/// (журнал, период и карта читают редакции вместе с заменёнными: у
+/// редакции та же дата, тот же пациент, и она новее); не нашёлся — так и
+/// сказано, а не молчанием «просто заменён».
+class SupersededChains {
+  const SupersededChains._(this._wrongPatient, this._unread);
+
+  /// Ничего не известно о рядах — пометка прежняя (вызовы без журнала).
+  static const SupersededChains none = SupersededChains._(
+    <String>{},
+    <String>{},
+  );
+
+  factory SupersededChains.of(Iterable<AnalysisRecord> records) {
+    final byId = <String, AnalysisRecord>{for (final r in records) r.id: r};
+    final wrong = <String>{};
+    final unread = <String>{};
+    for (final r in byId.values) {
+      if (!r.isSuperseded || r.voided) continue;
+      final seen = <String>{r.id};
+      AnalysisRecord? end;
+      var lost = false;
+      for (String? id = r.supersededById; id != null;) {
+        final next = byId[id];
+        if (next == null || !seen.add(id)) {
+          lost = true;
+          break;
+        }
+        end = next;
+        id = next.supersededById;
+      }
+      if (lost || end == null) {
+        unread.add(r.id);
+      } else if (end.wrongPatientVoid) {
+        wrong.add(r.id);
+      }
+    }
+    return SupersededChains._(wrong, unread);
+  }
+
+  final Set<String> _wrongPatient;
+  final Set<String> _unread;
+
+  /// Ряд редакций [r] кончается гашением «результат не этого пациента».
+  bool wrongPatient(AnalysisRecord r) => _wrongPatient.contains(r.id);
+
+  /// Приписка к «Заменён редакцией N»: ряд «не этого пациента» или конец
+  /// ряда не прочитан; `''` — ряд кончается иначе (пометка прежняя).
+  String note(AnalysisRecord r) => _wrongPatient.contains(r.id)
+      ? ' (ряд редакций погашен как «$kWrongPatientShort»)'
+      : _unread.contains(r.id)
+      ? ' (последняя редакция ряда не прочитана)'
+      : '';
+}
+
 /// Строка цепочки редакций для детального листа: «Редакция 2 · Черновик ·
 /// исправление: …» / «Редакция 1 · Утверждено · заменена 04.12.2026 10:15».
 String revisionChainRow(AnalysisRecord r) => [
   'Редакция ${r.revisionNo}',
-  if (r.voided) 'погашена' else resultStatusLabel(r),
+  if (r.wrongPatientVoid)
+    'погашена ($kWrongPatientShort)'
+  else if (r.voided)
+    'погашена'
+  else
+    resultStatusLabel(r),
   if (r.isRevision)
     'исправление: ${r.correctionReason ?? 'причина не указана'}',
   if (r.isSuperseded) 'заменена ${labMomentLabel(r.supersededAt)}',
