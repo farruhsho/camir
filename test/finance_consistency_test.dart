@@ -9,11 +9,14 @@ import 'package:cadmir/features/finance/data/finance_load.dart';
 import 'package:cadmir/features/finance/domain/cash_adjustment.dart';
 import 'package:cadmir/features/finance/domain/finance_ledger.dart';
 import 'package:cadmir/features/finance/domain/payment_refund.dart';
+import 'package:cadmir/features/finance/domain/service_contribution.dart'
+    show KpiSourceState;
 import 'package:cadmir/features/finance/domain/shift_report.dart';
 import 'package:cadmir/features/finance/reports/report_context.dart';
 import 'package:cadmir/features/finance/reports/report_definitions.dart';
 import 'package:cadmir/features/finance/reports/report_engine.dart';
 import 'package:cadmir/features/finance/reports/report_export.dart';
+import 'package:cadmir/features/finance/reports/report_income_direction.dart';
 import 'package:cadmir/features/payments/domain/cash_expense.dart';
 import 'package:cadmir/features/payments/domain/cash_shift.dart';
 import 'package:cadmir/features/payments/domain/cash_summary.dart';
@@ -464,6 +467,19 @@ ReportContext _ctx() {
     periodLabel: '01.12.2026 – 07.12.2026',
     today: _today,
     clinicLabel: 'Цадмир',
+    // Прайс с направлениями: сверки «сумма строк = итог» и выгрузка ниже
+    // проходят и по разрезу «Доходы → По направлениям» с настоящими
+    // строками. «uzi» в прайсе нет — строка «Услуга не найдена».
+    directions: const DirectionSources(
+      catalog: KpiSourceState.loaded,
+      serviceReferrals: <String, String?>{
+        'fib': 'fibroscan',
+        'cons': 'consultation',
+        'oak': 'analyses',
+        'pack': null,
+      },
+      kindsState: KpiSourceState.loaded,
+    ),
     audit: AuditPage(
       entries: <AuditEntry>[
         AuditEntry(
@@ -654,6 +670,14 @@ void main() {
     }
     test('по услугам: начислено и возвраты сходятся с итогом', () {
       final r = _table(kReportIncome, <String, String?>{'view': 'service'});
+      expect(_total(r, 'accrued'), t.accrued);
+      expect(_total(r, 'refunds'), t.refundsTotal);
+    });
+    test('по направлениям: начислено и возвраты сходятся с итогом', () {
+      final r = _table(kReportIncome, <String, String?>{
+        'view': kIncomeViewDirection,
+      });
+      expect(r.rows, isNotEmpty);
       expect(_total(r, 'accrued'), t.accrued);
       expect(_total(r, 'refunds'), t.refundsTotal);
     });

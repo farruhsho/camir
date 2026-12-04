@@ -11,6 +11,7 @@ import '../domain/finance_ledger.dart';
 import '../domain/ledger_operation.dart';
 import 'report_context.dart';
 import 'report_engine.dart';
+import 'report_income_direction.dart';
 import 'report_price_deviation.dart';
 import 'report_service_change.dart';
 import 'report_service_kpi.dart';
@@ -654,8 +655,8 @@ final ReportDefinition kReportIncome = ReportDefinition(
   number: 1,
   title: 'Доходы',
   description:
-      'Начислено и поступило по дням, неделям, месяцам или услугам; '
-      'возвраты и чистые поступления.',
+      'Начислено и поступило по дням, неделям, месяцам, услугам или '
+      'направлениям; возвраты и чистые поступления.',
   group: kReportGroupMoney,
   sections: _incomeSections,
   filtersOf: (ctx) => <ReportFilter>[
@@ -668,6 +669,7 @@ final ReportDefinition kReportIncome = ReportDefinition(
         ReportFilterOption('week', 'По неделям'),
         ReportFilterOption('month', 'По месяцам'),
         ReportFilterOption('service', 'По услугам'),
+        ReportFilterOption(kIncomeViewDirection, 'По направлениям'),
       ],
     ),
     _staffFilter(
@@ -701,8 +703,23 @@ ReportData _buildIncome(ReportContext ctx, Map<String, String?> f) {
         'начисление.',
     'Возвраты — по дню возврата, а не по дню платежа.',
   ];
+  // Разрез «По направлениям» говорит своими словами, почему он пуст
+  // (направления не загрузились — это не «за период ничего не было»).
+  var emptyText = 'За период начислений, поступлений и возвратов нет';
+  final viewWarnings = <String>[];
 
-  if (view == 'service') {
+  if (view == kIncomeViewDirection) {
+    final r = _buildIncomeByDirection(
+      ctx,
+      staff: staff,
+      rows: rows,
+      notes: notes,
+      warnings: viewWarnings,
+      derived: derived,
+    );
+    cols = r.columns;
+    emptyText = r.emptyText;
+  } else if (view == 'service') {
     cols = const <ReportColumn>[
       ReportColumn('name', 'Услуга', primary: true),
       ReportColumn(
@@ -927,6 +944,7 @@ ReportData _buildIncome(ReportContext ctx, Map<String, String?> f) {
     rows: rows,
     warnings: <String>[
       ..._warningsFor(ctx, _incomeSections),
+      ...viewWarnings,
       if (derived.isNotEmpty) _derivedPartialWarning(derived.join(', ')),
     ],
     failedSections: _failedLabels(c, _incomeSections),
@@ -962,7 +980,7 @@ ReportData _buildIncome(ReportContext ctx, Map<String, String?> f) {
           partial: l.isPartial(LedgerMetric.received),
         ),
     ],
-    emptyText: 'За период начислений, поступлений и возвратов нет',
+    emptyText: emptyText,
     partialColumns: _partialCols(c, const <String, List<String>>{
       'received': <String>[kSecPayments],
       'debt': <String>[kSecPayments],
@@ -973,6 +991,168 @@ ReportData _buildIncome(ReportContext ctx, Map<String, String?> f) {
       'refunds': <String>[kSecRefunds],
     }),
   );
+}
+
+/// Разрез «Доходы → По направлениям»: те же продажи, счета и возвраты, что
+/// у «По услугам», сложенные по направлению услуги ([DirectionResolver]).
+/// Заполняет [rows], [notes], [warnings] и [derived]; возвращает колонки
+/// и текст пустого отчёта.
+///
+/// Правила неполных данных — те же, что у «По услугам» (`_foundOr`, «—» у
+/// долей, разности и групп ABC по части операций): строки разреза — те же
+/// деньги, только сгруппированные иначе.
+({List<ReportColumn> columns, String emptyText}) _buildIncomeByDirection(
+  ReportContext ctx, {
+  required String? staff,
+  required List<ReportRow> rows,
+  required List<String> notes,
+  required List<String> warnings,
+  required List<String> derived,
+}) {
+  final l = ctx.ledger;
+  final c = ctx.completeness;
+  final accF = c.isFailed(kSecPayments) || c.isFailed(kSecInvoices);
+  final refF = c.isFailed(kSecRefunds);
+  final accP = _anyPartial(c, const <String>[kSecPayments, kSecInvoices]);
+  final refP = _anyPartial(c, const <String>[kSecRefunds]);
+  final why = directionsUnavailableReason(ctx.directions);
+  final columns = <ReportColumn>[
+    const ReportColumn('name', 'Направление', primary: true),
+    const ReportColumn(
+      'qty',
+      'Количество услуг',
+      type: ReportValueType.number,
+      summable: true,
+    ),
+    const ReportColumn(
+      'accrued',
+      'Начислено, сом',
+      type: ReportValueType.money,
+      summable: true,
+    ),
+    const ReportColumn(
+      'share',
+      'Доля начисленного',
+      type: ReportValueType.percent,
+    ),
+    const ReportColumn(
+      'refunds',
+      'Возвраты, сом',
+      type: ReportValueType.money,
+      summable: true,
+    ),
+    const ReportColumn(
+      'net',
+      'Начислено за вычетом возвратов, сом',
+      type: ReportValueType.money,
+      summable: true,
+      width: 18,
+    ),
+    // Без разбивки строк нет — и группировать нечего: колонка группы над
+    // пустой таблицей обещала бы группы, которых нет.
+    if (why == null) _abcCol,
+  ];
+  if (why != null) {
+    warnings.add(why);
+    return (columns: columns, emptyText: why);
+  }
+
+  final dir = DirectionResolver.of(ctx);
+  warnings.addAll(directionSourceWarnings(dir.sources));
+  if (c.isFailed(kSecVisits)) {
+    warnings.add(
+      'Приёмы периода не загрузились: направление строк взято по текущему '
+      'прайсу, а не по снимку приёма — услуга, которую перенесли в другое '
+      'направление, посчитана в новом.',
+    );
+  } else if (c.isPartial(kSecVisits)) {
+    warnings.add(
+      'Приёмы периода прочитаны не все: у части строк направление взято по '
+      'текущему прайсу, а не по снимку приёма.',
+    );
+  }
+
+  // Доли операций — от новых к старым, как в расшифровке остальных
+  // разрезов; строка разреза — в порядке первого появления.
+  final groups = <String, List<LedgerOperation>>{};
+  for (final o in l.operations) {
+    if (!_incomeTypes.contains(o.type) || !_byStaff(o, staff)) continue;
+    for (final p in dir.portions(o)) {
+      (groups[p.key] ??= <LedgerOperation>[]).add(p.op);
+    }
+  }
+  final sums = <String, OpSums>{
+    for (final e in groups.entries) e.key: OpSums.of(e.value),
+  };
+  // База долей — всё начисленное разреза, вместе с остатками («Без
+  // направления», «Не разложено»): та же база, что у «Итого» и у полос
+  // графика.
+  final totalAccrued = sums.values.fold<num>(0, (s, x) => s + x.accrued);
+  final abc = (accF || accP)
+      ? const <String, ReportText>{}
+      : abcClasses(<String, num>{
+          for (final e in sums.entries)
+            if (isDirectionKey(e.key)) e.key: e.value.accrued,
+        });
+  final order = orderDirectionKeys(
+    groups.keys,
+    accrued: (k) => sums[k]!.accrued,
+    label: dir.labelOf,
+  );
+  for (final key in order) {
+    final s = sums[key]!;
+    // «Возвраты без разбивки» — остаток возвратов: начислений в нём не
+    // бывает по устройству разреза (см. «По услугам»).
+    final rest = key == kDirRefundsKey;
+    final accrued = _foundOr(accF, accP && !rest, s.accrued, s.accrualOps);
+    final refunds = _foundOr(refF, refP, s.refunds, s.refundOps);
+    final label = dir.labelOf(key);
+    rows.add(
+      ReportRow(
+        id: key,
+        values: <String, Object?>{
+          'name': label,
+          'qty': accrued == null ? null : s.qty,
+          'accrued': accrued,
+          // Доля по части операций не ограничена ни в какую сторону.
+          'share': (accrued == null || accP || totalAccrued == 0)
+              ? null
+              : accrued / totalAccrued * 100,
+          'refunds': refunds,
+          'net': (accrued == null || refunds == null || accP || refP)
+              ? null
+              : accrued - refunds,
+          'abc': abc[key],
+        },
+        drill: _drillOf(label, groups[key]!),
+      ),
+    );
+  }
+  if (accP) derived.addAll(const <String>['доли начисленного', 'группы ABC']);
+  if (accP || refP) derived.add('«за вычетом возвратов»');
+  notes.addAll(<String>[
+    'Направление строки — снимок, записанный в приёме при регистрации (у '
+        'посещения из нескольких услуг — у каждой услуги свой); где снимка '
+        'нет (оплата в кассе без приёма, приём за другой период), — '
+        'направление услуги в текущем прайсе «Направления и услуги».',
+    'Строки, которые не направление, не прячутся: «$kDirNoneLabel» — '
+        'услуги прайса, которым направление не назначено (назначьте его в '
+        '«Направления и услуги»); «$kDirCustomLabel» — строки со своей '
+        'ценой, не из прайса; «$kDirMissingLabel» — ссылка на услугу, '
+        'которой нет в прайсе клиники; «Не разложено» — сумма чека не '
+        'равна сумме его строк.',
+    'Поступления по направлениям не раскладываются: оплата долга не '
+        'привязана к строкам прайса. Возврат части чека, все строки '
+        'которого из одного направления, отнесён к нему; остальные '
+        'частичные возвраты и возвраты оплат долга — строкой '
+        '«$kDirRefundsLabel».',
+    'Итоги «Начислено» и «Возвраты» равны итогам разреза «По дням»: каждая '
+        'строка чека — ровно в одной строке разреза.',
+    'Группа ABC — вклад направления в начисленное нарастающим итогом от '
+        'крупных к мелким: A — первые 80 %, B — следующие 15 %, C — '
+        'остальное. Строки, которые не направление, класса не получают.',
+  ]);
+  return (columns: columns, emptyText: 'За период начислений и возвратов нет');
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

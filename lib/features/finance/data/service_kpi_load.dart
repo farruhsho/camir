@@ -235,7 +235,18 @@ Future<ServiceKpiSources> loadServiceKpiSources(
     serviceActive: <String, bool>{
       for (final d in serviceDocs) d.id: d.data['active'] != false,
     },
+    serviceReferrals: <String, String?>{
+      for (final d in serviceDocs) d.id: _referralOf(d.data['referral']),
+    },
   );
+}
+
+/// Ключ направления услуги: непустая строка или `null` («без
+/// направления»). Не строка — тоже `null`: правила пишут сюда только
+/// строку, а число из ручной правки в консоли ключом направления не станет.
+String? _referralOf(Object? raw) {
+  final s = raw is String ? raw.trim() : '';
+  return s.isEmpty ? null : s;
 }
 
 ServiceMaterial _material(KpiDoc d) => ServiceMaterial(

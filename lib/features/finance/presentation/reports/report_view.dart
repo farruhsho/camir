@@ -21,14 +21,22 @@ import '../../../audit/data/audit_repository.dart';
 import '../../../auth/application/auth_controller.dart';
 import '../../application/finance_providers.dart' show refreshFinance;
 import '../../data/finance_load.dart' show FinanceUnavailable;
+import '../../../referrals/data/referral_kinds_repository.dart'
+    show allReferralKindsProvider;
+import '../../../referrals/domain/referral_kind.dart'
+    show ReferralKind, ReferralKindsLoad;
+import '../../../reception/domain/reception_referrals.dart'
+    show referralsUnverified;
 import '../../data/service_kpi_load.dart';
-import '../../domain/service_contribution.dart' show ServiceKpiSources;
+import '../../domain/service_contribution.dart'
+    show KpiSourceState, ServiceKpiSources;
 import '../../domain/finance_ledger.dart'
     show FinanceLedger, LedgerCompleteness;
 import '../../reports/report_context.dart';
 import '../../reports/report_definitions.dart';
 import '../../reports/report_engine.dart';
 import '../../reports/report_export.dart';
+import '../../reports/report_income_direction.dart';
 import '../../reports/report_price_deviation.dart' show kReportPriceDeviation;
 import '../../reports/report_service_kpi.dart' show kReportServiceKpi;
 import '../../reports/report_visuals.dart';
@@ -50,6 +58,7 @@ ReportContext reportContextOf(
   FinanceView v, {
   AuditPage? audit,
   ServiceKpiSources? serviceKpi,
+  DirectionSources? directions,
 }) {
   final load = v.load;
   final clinicLabel = load.isMultiClinic
@@ -83,6 +92,7 @@ ReportContext reportContextOf(
         cashOnHandApplies: false,
         kkm: v.kkm,
         serviceKpi: serviceKpi,
+        directions: directions,
       ),
     );
   } else if (p.isLoading) {
@@ -119,6 +129,7 @@ ReportContext reportContextOf(
     kkm: v.kkm,
     previous: previous,
     serviceKpi: serviceKpi,
+    directions: directions,
   );
 }
 
@@ -139,6 +150,48 @@ ServiceKpiQuery serviceKpiQueryOf(FinanceView v) {
   return ServiceKpiQuery(
     clinicId: session,
     allClinics: v.load.isMultiClinic || foreign,
+  );
+}
+
+/// Ключ ленивой загрузки прайса для разреза «Доходы → По направлениям»:
+/// только прайс клиники сессии.
+///
+/// «Все клиники» — и при одной клинике, которая НЕ клиника сессии (как у
+/// [serviceKpiQueryOf]): иначе к чекам клиники X приложились бы прайс и
+/// направления клиники сессии, и выручка X разошлась бы по «Услуга не
+/// найдена» и чужим направлениям.
+ServiceKpiQuery directionCatalogQueryOf(FinanceView v) {
+  final session = ClinicScope.current ?? '';
+  final foreign = v.load.clinics.any((c) => c.clinicId != session);
+  return ServiceKpiQuery(
+    clinicId: session,
+    allClinics: v.load.isMultiClinic || foreign,
+    catalogOnly: true,
+  );
+}
+
+/// Источники разреза «По направлениям» из состояний двух загрузок: прайса
+/// ([serviceKpiSourcesProvider], только прайс) и справочника направлений
+/// ([allReferralKindsProvider]). Пока любая грузится — «загружается», а не
+/// «не загрузилось».
+///
+/// Стандартный список из пустого кэша без связи ([referralsUnverified]) —
+/// не справочник клиники: его названия подписали бы переименованное
+/// направление стандартным именем. Такой список считается незагруженным —
+/// подписи берутся из снимков приёмов, и отчёт это говорит.
+DirectionSources directionSourcesOf(
+  AsyncValue<ServiceKpiSources> catalog,
+  AsyncValue<ReferralKindsLoad> kinds,
+) {
+  final k = catalog.valueOrNull;
+  final r = kinds.valueOrNull;
+  final known = r != null && !referralsUnverified(r);
+  return DirectionSources(
+    loading: (k == null && !catalog.hasError) || (r == null && !kinds.hasError),
+    catalog: k?.catalog ?? KpiSourceState.failed,
+    serviceReferrals: k?.serviceReferrals ?? const <String, String?>{},
+    kinds: known ? r.kinds : const <ReferralKind>[],
+    kindsState: known ? KpiSourceState.loaded : KpiSourceState.failed,
   );
 }
 
@@ -221,11 +274,14 @@ class _ReportViewState extends ConsumerState<ReportView> {
   ReportPreviousState? _memoPreviousState;
   // Нормы, цены и ставки отчёта 15: пришли — отчёт строится заново.
   Object? _memoKpi;
+  // Прайс и направления разреза «По направлениям» — то же.
+  DirectionSources? _memoDirections;
 
   // Отчёт прошлого периода — тем же определением с теми же фильтрами; только
   // для отчётов, чей график сравнивает с прошлым.
   FinanceLedger? _memoPrevLedger;
   String? _memoPrevKey;
+  DirectionSources? _memoPrevDirections;
   ReportComparison? _memoPrev;
 
   ReportVisualPrefs _visualPrefs = const ReportVisualPrefs();
@@ -257,6 +313,7 @@ class _ReportViewState extends ConsumerState<ReportView> {
         identical(_memoPrevious, prevLedger) &&
         _memoPreviousState == ctx.previous.state &&
         identical(_memoKpi, ctx.serviceKpi) &&
+        _memoDirections == ctx.directions &&
         _memoKey == key) {
       return cached;
     }
@@ -266,6 +323,7 @@ class _ReportViewState extends ConsumerState<ReportView> {
     _memoPrevious = prevLedger;
     _memoPreviousState = ctx.previous.state;
     _memoKpi = ctx.serviceKpi;
+    _memoDirections = ctx.directions;
     _memoKey = key;
     _memoData = data;
     return data;
@@ -295,7 +353,14 @@ class _ReportViewState extends ConsumerState<ReportView> {
     if (pctx == null) return null;
     final prev = pctx.ledger;
     final key = values.entries.map((e) => '${e.key}=${e.value}').join('&');
-    if (identical(_memoPrevLedger, prev) && _memoPrevKey == key) {
+    // Прайс и направления входят в ключ: разрез «По направлениям» не ждёт
+    // их (см. build), и сравнение, посчитанное на первом кадре без них,
+    // осталось бы закэшированным — прошлый период с нулём «Начислено», и
+    // изменение на главной цифре мерилось бы от нуля («↑ +2 500» вместо
+    // «+1 500»).
+    if (identical(_memoPrevLedger, prev) &&
+        _memoPrevKey == key &&
+        _memoPrevDirections == pctx.directions) {
       return _memoPrev;
     }
     final data = widget.def.build(pctx, values);
@@ -314,6 +379,7 @@ class _ReportViewState extends ConsumerState<ReportView> {
           );
     _memoPrevLedger = prev;
     _memoPrevKey = key;
+    _memoPrevDirections = pctx.directions;
     _memoPrev = cmp;
     return cmp;
   }
@@ -351,6 +417,18 @@ class _ReportViewState extends ConsumerState<ReportView> {
       // Отчёт 16 сверяет строки с прайсом — прайс читается, только когда
       // он открыт, и только прайс.
       kpi = ref.watch(serviceKpiSourcesProvider(priceCatalogQueryOf(v)));
+    }
+    DirectionSources? directions;
+    if (def.id == kReportIncome.id &&
+        _state.filters['view'] == kIncomeViewDirection) {
+      // Прайс и направления — только когда выбран этот разрез. Экран не
+      // ждёт их отдельной заглушкой (как отчёты 15 и 16): отбор «Разрез»
+      // должен оставаться под рукой, а пока они грузятся или если не
+      // загрузились, разрез говорит это словами.
+      directions = directionSourcesOf(
+        ref.watch(serviceKpiSourcesProvider(directionCatalogQueryOf(v))),
+        ref.watch(allReferralKindsProvider),
+      );
     }
     return LayoutBuilder(
       builder: (context, box) {
@@ -404,6 +482,7 @@ class _ReportViewState extends ConsumerState<ReportView> {
           v,
           audit: audit?.valueOrNull,
           serviceKpi: kpi?.valueOrNull,
+          directions: directions,
         );
         final filters = def.filtersOf(ctx);
         final values = effectiveFilterValues(filters, _state.filters);
