@@ -9,16 +9,31 @@ import '../../../core/theme/app_colors.dart';
 import '../../../core/theme/app_typography.dart';
 import '../../../core/utils/date_range.dart';
 import '../../../core/utils/formatters.dart';
+import '../../../core/utils/period_presets.dart'
+    show PeriodPreset, PeriodSelection;
 import '../../../core/widgets/app_shell.dart' show allowedDestinations;
 import '../../../core/widgets/async_value_widget.dart';
 import '../../../core/widgets/koz_widgets.dart';
 import '../../auth/application/auth_controller.dart';
 import '../../clinics/data/clinics_repository.dart';
+import '../../finance/application/finance_providers.dart'
+    show financePeriodProvider;
+import '../../finance/data/service_kpi_load.dart'
+    show serviceKpiSourcesProvider;
 import '../../finance/domain/finance_ledger.dart';
+import '../../finance/presentation/finance_screen.dart'
+    show financeReportLocation;
 import '../../finance/presentation/finance_states.dart' show financeMoney;
+import '../../finance/reports/report_definitions.dart' show kReportIncome;
+import '../../finance/reports/report_income_direction.dart'
+    show kIncomeViewDirection;
 import '../../payments/domain/payment.dart';
+import '../../referrals/data/referral_kinds_repository.dart'
+    show allReferralKindsProvider;
 import '../../visits/domain/visit.dart';
 import '../data/dashboard_repository.dart';
+import '../domain/dashboard_directions.dart' show DashboardDirPeriod;
+import 'dashboard_directions_card.dart';
 
 /// Сумма для экрана — до тыйына ([financeMoney]). Раньше здесь стоял
 /// `formatMoney(v.toString())`, и дробная сумма печаталась с тремя знаками
@@ -63,11 +78,17 @@ class DashboardScreen extends ConsumerWidget {
 
     final data = ref.watch(dashboardProvider);
     // «Подробнее» ведёт в «Финансы» — только если раздел виден в меню.
-    final modules = ref.watch(currentClinicProvider).valueOrNull?.modules;
+    final clinic = ref.watch(currentClinicProvider).valueOrNull;
+    final modules = clinic?.modules;
+    final clinicName = clinic?.name;
     final financeReachable = allowedDestinations(
       user,
       modules,
     ).any((d) => d.route == '/finance');
+    // Вкладка «Отчёты» — по `finance.view`; «Финансы» в меню бывают и по
+    // одному `kkm.manage` (только ККМ), и тогда открывать нечего.
+    final reportsReachable =
+        financeReachable && (user?.can('finance.view') ?? false);
 
     return Scaffold(
       backgroundColor: AppColors.bg,
@@ -77,7 +98,14 @@ class DashboardScreen extends ConsumerWidget {
           IconButton(
             tooltip: 'Обновить',
             icon: const Icon(Icons.refresh, size: 20),
-            onPressed: () => ref.invalidate(dashboardProvider),
+            onPressed: () {
+              ref.invalidate(dashboardProvider);
+              // Прайс и направления карточки «Выручка по направлениям» —
+              // тоже: иначе «прайс не загрузился» оставалось бы до
+              // перезахода на экран, сколько ни нажимай «Обновить».
+              ref.invalidate(serviceKpiSourcesProvider);
+              ref.invalidate(allReferralKindsProvider);
+            },
           ),
         ],
       ),
@@ -122,6 +150,22 @@ class DashboardScreen extends ConsumerWidget {
                                 : null,
                           ),
                           const SizedBox(height: 16),
+                          // Выручка по направлениям — сразу под
+                          // поступлениями: та же сумма, разложенная по
+                          // «Фиброскан», «Приём», «Анализы»… (просьба
+                          // владельца). Тем же, кто видит деньги выше.
+                          DashboardDirectionsCard(
+                            money: money,
+                            clinicLabel: clinicName ?? '',
+                            onOpenReport: reportsReachable
+                                ? (period) => _openIncomeByDirection(
+                                    context,
+                                    ref,
+                                    period,
+                                  )
+                                : null,
+                          ),
+                          const SizedBox(height: 16),
                           _MethodsCard(money: money),
                         ],
                         if (!d.off(kModReception)) ...[
@@ -148,6 +192,27 @@ class DashboardScreen extends ConsumerWidget {
       ),
     );
   }
+}
+
+/// «Подробнее в «Доходах»» карточки направлений: «Финансы» за тот же
+/// период, сразу отчёт «Доходы» в разрезе «По направлениям».
+///
+/// Период «Финансов» общий для всех вкладок ([financePeriodProvider]):
+/// без его смены отчёт открылся бы за «Этот месяц», и цифры не совпали бы
+/// с карточкой, с которой пришли.
+void _openIncomeByDirection(
+  BuildContext context,
+  WidgetRef ref,
+  DashboardDirPeriod period,
+) {
+  ref.read(financePeriodProvider.notifier).state = PeriodSelection.of(
+    period == DashboardDirPeriod.today
+        ? PeriodPreset.today
+        : PeriodPreset.last7,
+  );
+  context.go(
+    financeReportLocation(kReportIncome.id, view: kIncomeViewDirection),
+  );
 }
 
 /// Подпись вместо данных раздела, который не прочитался.

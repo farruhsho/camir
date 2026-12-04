@@ -27,7 +27,18 @@ import 'report_visual_view.dart' show ReportVisualPrefs;
 /// отчёт ничего не читает сам, кроме журнала изменений для «Аудита
 /// действий», и тот — только когда этот отчёт открыт.
 class FinanceReportsTab extends ConsumerStatefulWidget {
-  const FinanceReportsTab({super.key});
+  const FinanceReportsTab({
+    super.key,
+    this.initialReport,
+    this.initialFilters = const <String, String?>{},
+  });
+
+  /// Отчёт, открытый сразу (переход с дашборда по адресу
+  /// `/finance?report=…`).
+  final String? initialReport;
+
+  /// Его отбор с самого начала — например, `view: direction`.
+  final Map<String, String?> initialFilters;
 
   @override
   ConsumerState<FinanceReportsTab> createState() => _FinanceReportsTabState();
@@ -54,6 +65,20 @@ class _FinanceReportsTabState extends ConsumerState<FinanceReportsTab>
 
   @override
   bool get wantKeepAlive => true;
+
+  @override
+  void initState() {
+    super.initState();
+    final r = widget.initialReport;
+    if (r != null) {
+      // Недоступный отчёт build не откроет: _open сверяется со списком
+      // доступных, как и при нажатии на карточку.
+      _open = r;
+      if (widget.initialFilters.isNotEmpty) {
+        _views[r] = ReportViewState(filters: widget.initialFilters);
+      }
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
