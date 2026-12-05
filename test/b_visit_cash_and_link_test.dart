@@ -100,8 +100,14 @@ void main() {
       final tx = src.indexOf('_db.runTransaction', create);
       expect(check, greaterThan(create));
       expect(check, lessThan(tx), reason: 'касса заводится до записи');
+      // Причину отказа читают с кассой, которую эта же запись только что
+      // завела (05.12.2026: иначе отставшая подписка отвечала «кассы нет»,
+      // см. test/cash_first_open_test.dart).
       expect(
-        src.indexOf('throw visitCashRefusal(await _cashAfterRefusal())', tx),
+        src.indexOf(
+          'throw visitCashRefusal(await _cashAfterRefusal(ensured))',
+          tx,
+        ),
         greaterThan(tx),
       );
       expect(src, contains('await _registers.ensureRegister()'));

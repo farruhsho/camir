@@ -53,11 +53,20 @@ class OpenCash {
 /// записи, которое нельзя исправить повтором (открытие и закрытие смены).
 /// Для денежной записи достаточно обычного чтения: при отсутствии связи она
 /// встанет в очередь, а правила проверят смену, когда запись дойдёт.
+///
+/// [known] — касса, которую ЭТА ЖЕ операция уже прочитала в транзакции или
+/// записала сама (`ensureRegister`). Касса не удаляется (`allow delete: if
+/// false`), поэтому ответ «кассы нет» после этого — не факт, а устаревший
+/// вид: на web чтение «с сервера» при живой подписке на документ отдаёт вид
+/// подписки, а транзакция его не обновляет (05.12.2026, «Ибн Сина»). Тогда
+/// касса берётся из [known], а её смена читается по замку. Без [known]
+/// «кассы нет» остаётся ответом, как и было.
 Future<OpenCash> readOpenCash(
   FirebaseFirestore db, {
   required String clinicId,
   bool fromServer = false,
   String? todayIso,
+  CashRegister? known,
 }) async {
   final options = fromServer ? const GetOptions(source: Source.server) : null;
   final rid = cashRegisterId(clinicId);
@@ -69,22 +78,10 @@ Future<OpenCash> readOpenCash(
       ...regData,
       'id': regSnap.id,
     });
-    final sid = reg.openShiftId;
-    if (sid == null) {
-      return OpenCash(registerId: rid, register: reg, fromCache: fromCache);
-    }
-    final s = await db.collection('cash_shifts').doc(sid).get(options);
-    fromCache = fromCache || s.metadata.isFromCache;
-    final data = s.data();
-    final shift = data == null
-        ? null
-        : CashShift.fromMap(<String, dynamic>{...data, 'id': s.id});
-    return OpenCash(
-      registerId: rid,
-      register: reg,
-      shift: (shift != null && shift.isOpen) ? shift : null,
-      fromCache: fromCache,
-    );
+    return openCashOf(db, reg, fromServer: fromServer, fromCache: fromCache);
+  }
+  if (known != null && known.id == rid) {
+    return openCashOf(db, known, fromServer: fromServer, fromCache: fromCache);
   }
   // Кассы ещё нет: клиника выкатилась без миграции. Открытая смена старой
   // схемы за сегодня — кандидат на «усыновление» (правило кассы это
@@ -111,6 +108,38 @@ Future<OpenCash> readOpenCash(
     }
   }
   return OpenCash(registerId: rid, shift: open, fromCache: fromCache);
+}
+
+/// Касса [reg] — уже прочитанная или только что записанная — и её открытая
+/// смена: смена читается по замку (`open_shift_id`); закрытая или
+/// отсутствующая смена — «смены нет» (так считают и правила).
+///
+/// Сам документ кассы здесь НЕ перечитывается: после транзакции, которая
+/// его завела, чтение «с сервера» при живой подписке вернуло бы «кассы нет»
+/// (см. [readOpenCash], параметр `known`). [fromCache] — признак ответа,
+/// которым [reg] получена.
+Future<OpenCash> openCashOf(
+  FirebaseFirestore db,
+  CashRegister reg, {
+  bool fromServer = false,
+  bool fromCache = false,
+}) async {
+  final sid = reg.openShiftId;
+  if (sid == null) {
+    return OpenCash(registerId: reg.id, register: reg, fromCache: fromCache);
+  }
+  final options = fromServer ? const GetOptions(source: Source.server) : null;
+  final s = await db.collection('cash_shifts').doc(sid).get(options);
+  final data = s.data();
+  final shift = data == null
+      ? null
+      : CashShift.fromMap(<String, dynamic>{...data, 'id': s.id});
+  return OpenCash(
+    registerId: reg.id,
+    register: reg,
+    shift: (shift != null && shift.isOpen) ? shift : null,
+    fromCache: fromCache || s.metadata.isFromCache,
+  );
 }
 
 /// Идентификатор ОТКРЫТОЙ смены кассы клиники (или `null`).

@@ -425,13 +425,15 @@ class VisitRepository {
     );
     // Кассы ещё нет, а смена старой схемы открыта — заводим кассу ДО
     // записи (см. visitShouldSetUpRegister), иначе правило записи отказало
-    // бы при открытой смене.
+    // бы при открытой смене. Заведённая касса нужна и при отказе: см.
+    // _cashAfterRefusal.
+    CashRegister? ensured;
     if (cash.containsKey('register_id') &&
         visitShouldSetUpRegister(
           registerMissing: _registerMissing(),
           canCreatePayments: _can('payments.create'),
         )) {
-      await _setUpRegister();
+      ensured = await _setUpRegister();
     }
     var queueNumber = 0;
     try {
@@ -490,12 +492,12 @@ class VisitRepository {
           // «Назначения» выключен, правило назначений не приняло) — по
           // ответу сервера не узнать, какой документ отклонён. Называем обе
           // причины, а не уверенно «касса закрыта».
-          final refusal = visitCashRefusal(await _cashAfterRefusal());
+          final refusal = visitCashRefusal(await _cashAfterRefusal(ensured));
           throw VisitException(
             '${refusal.message} $kVisitLabOrdersRefusalTail',
           );
         }
-        throw visitCashRefusal(await _cashAfterRefusal());
+        throw visitCashRefusal(await _cashAfterRefusal(ensured));
       }
       if (denied && orders.isNotEmpty) {
         throw const VisitException(kVisitLabOrdersRefusedMessage);
@@ -537,15 +539,18 @@ class VisitRepository {
   ///
   /// Не получилось (нет связи, смену только что закрыли) — запись всё равно
   /// уходит: решают правила, а отказ назовёт причину
-  /// ([_cashAfterRefusal]).
-  Future<void> _setUpRegister() async {
+  /// ([_cashAfterRefusal]). Ответ — касса, какой её отдал ensureRegister
+  /// (`null` — не получилось).
+  Future<CashRegister?> _setUpRegister() async {
     try {
-      await _registers.ensureRegister();
+      return await _registers.ensureRegister();
     } on FirebaseException {
       // см. выше
+      return null;
     } on PaymentException {
       // ensureRegister без связи: запись приёма (транзакция) без связи тоже
       // не пройдёт и скажет это своей ошибкой.
+      return null;
     }
   }
 
@@ -555,10 +560,17 @@ class VisitRepository {
   /// Читается только на отказе, с сервера: в обычной работе запроса нет.
   /// `null` — кассу сотрудник не видит (нет `payments.read`: регистратор) или
   /// прочитать её не удалось; тогда текст называет обе причины.
-  Future<OpenCash?> _cashAfterRefusal() async {
+  ///
+  /// [known] — касса, которую эта же запись только что завела
+  /// ([_setUpRegister]). Без неё чтение «с сервера» при живой подписке
+  /// стойки на кассу отвечало «кассы нет» (вид подписки транзакцию ещё не
+  /// видел, см. `readOpenCash`), и регистратор читал «Касса ещё не заведена
+  /// … попросите кассира провести её» про кассу, которую только что завёл
+  /// сам.
+  Future<OpenCash?> _cashAfterRefusal(CashRegister? known) async {
     if (!_can('payments.read')) return null;
     try {
-      return await _registers.openCash(fromServer: true);
+      return await _registers.openCash(fromServer: true, known: known);
     } on FirebaseException {
       return null;
     } on PaymentException {

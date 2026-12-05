@@ -38,6 +38,22 @@ final cashRegisterRepositoryProvider = Provider<CashRegisterRepository>(
   ),
 );
 
+/// Касса после `ensureRegister`: такой, какой её прочитала или записала
+/// транзакция, и записала ли её именно эта операция ([created]).
+typedef _Ensured = ({CashRegister register, bool created});
+
+/// Запись в журнал изменений — сигнатура [logAudit].
+typedef CashAuditWriter =
+    Future<void> Function({
+      required String module,
+      required String entity,
+      String? entityId,
+      required String action,
+      String? summary,
+      Map<String, dynamic>? changes,
+      String? clinicId,
+    });
+
 /// Состояние документа кассы в подписке: сам документ, есть ли он, и не из
 /// кэша ли ответ.
 ///
@@ -201,8 +217,12 @@ class CashRegisterRepository {
     this._db, {
     bool Function()? debtsOn,
     bool Function()? kkmOn,
+    String? Function()? uid,
+    CashAuditWriter? audit,
   }) : _debtsOn = debtsOn ?? _always,
-       _kkmOn = kkmOn ?? _always;
+       _kkmOn = kkmOn ?? _always,
+       _uidOf = uid ?? _authUid,
+       _audit = audit ?? logAudit;
 
   final FirebaseFirestore _db;
   final bool Function() _debtsOn;
@@ -210,7 +230,19 @@ class CashRegisterRepository {
   /// Модуль «ККМ» клиники — для отчёта и снимка закрытия смены.
   final bool Function() _kkmOn;
 
+  /// Кто пишет (`updated_by`, `opened_by`). По умолчанию — вошедший в
+  /// Firebase Auth; тест подставляет своего, потому что без приложения
+  /// Firebase `FirebaseAuth.instance` бросает.
+  final String? Function() _uidOf;
+
+  /// Журнал изменений. По умолчанию [logAudit]; тест подставляет свой,
+  /// чтобы проверить, КОГДА журнал пишется: «Заведена касса» — только если
+  /// кассу завела именно эта операция (раньше строка писалась и тогда, когда
+  /// кассу в ту же секунду завело другое рабочее место).
+  final CashAuditWriter _audit;
+
   static bool _always() => true;
+  static String? _authUid() => FirebaseAuth.instance.currentUser?.uid;
 
   CollectionReference<Map<String, dynamic>> get _registers =>
       _db.collection('cash_registers');
@@ -227,7 +259,7 @@ class CashRegisterRepository {
     return c;
   }
 
-  static String? get _uid => FirebaseAuth.instance.currentUser?.uid;
+  String? get _uid => _uidOf();
 
   /// Основная касса клиники текущей сессии.
   String get registerId => cashRegisterId(_clinic());
@@ -254,8 +286,17 @@ class CashRegisterRepository {
   }
 
   /// Касса и её открытая смена (см. [readOpenCash]).
-  Future<OpenCash> openCash({bool fromServer = false}) =>
-      readOpenCash(_db, clinicId: _clinic(), fromServer: fromServer);
+  ///
+  /// [known] — касса, которую вызывающий только что получил от
+  /// [ensureRegister]: её «нет» в ответе — устаревший вид подписки, а не
+  /// факт (см. [readOpenCash]).
+  Future<OpenCash> openCash({bool fromServer = false, CashRegister? known}) =>
+      readOpenCash(
+        _db,
+        clinicId: _clinic(),
+        fromServer: fromServer,
+        known: known,
+      );
 
   /// Живая подписка на одну смену; `null` — документа нет.
   Stream<CashShift?> watchShift(String id) =>
@@ -697,6 +738,22 @@ class CashRegisterRepository {
   ///
   /// Транзакция — потому что кассу могут заводить два устройства сразу: без
   /// неё второе получило бы отказ правил на «правке» уже созданной кассы.
+  ///
+  /// Ответ — касса такой, какой её ПРОЧИТАЛА транзакция (завело другое
+  /// место) или какой её ЗАПИСАЛА эта операция, — без повторного чтения.
+  /// Раньше здесь после транзакции стояло `ref.get(_server)`, и 05.12.2026 у
+  /// «Ибн Сина» первое «Открыть смену» кончилось «Кассу завести не удалось»
+  /// при кассе, заведённой этой же транзакцией: на web (Firebase JS SDK)
+  /// чтение «с сервера» при живой подписке на тот же документ (экран кассы,
+  /// [watchRegister]) отдаёт вид подписки, а транзакция его не обновляет —
+  /// вид узнаёт о записи только по watch-потоку, позже. «Документа нет» из
+  /// такого чтения — не факт. Смена при этом не открылась, а журнал уже
+  /// сказал «Заведена касса».
+  ///
+  /// Журнал «Заведена касса» — только если кассу записала ЭТА операция:
+  /// раньше строка уходила и тогда, когда транзакция нашла кассу,
+  /// заведённую другим местом, и «принята кассой» — даже когда правила
+  /// отказали в усыновлении и касса завелась пустой.
   Future<CashRegister> ensureRegister() async {
     final clinic = _clinic();
     final ref = _registers.doc(cashRegisterId(clinic));
@@ -718,45 +775,59 @@ class CashRegisterRepository {
           adopt = s;
         }
       }
-      Future<void> create(String? shiftId) => _db.runTransaction((tx) async {
-        final snap = await tx.get(ref);
-        if (snap.exists) return;
-        tx.set(
-          ref,
-          buildRegisterCreateDoc(
-            clinicId: clinic,
-            openShiftId: shiftId,
-            by: _uid,
-            serverTime: FieldValue.serverTimestamp(),
-          ),
-        );
-      });
+      // «Кассы нет» выше могло быть и тем же устаревшим видом подписки —
+      // решает чтение В транзакции: оно идёт на сервер мимо подписок.
+      Future<_Ensured> create(String? shiftId) =>
+          _db.runTransaction<_Ensured>((tx) async {
+            final snap = await tx.get(ref);
+            final now = snap.data();
+            if (snap.exists && now != null) {
+              return (
+                register: CashRegister.fromMap(<String, dynamic>{
+                  ...now,
+                  'id': ref.id,
+                }),
+                created: false,
+              );
+            }
+            final st = FieldValue.serverTimestamp();
+            final doc = buildRegisterCreateDoc(
+              clinicId: clinic,
+              openShiftId: shiftId,
+              by: _uid,
+              serverTime: st,
+            );
+            tx.set(ref, doc);
+            return (
+              register: registerAsWritten(ref.id, doc, serverTime: st),
+              created: true,
+            );
+          });
+      _Ensured made;
       try {
-        await create(adopt?.id);
+        made = await create(adopt?.id);
       } on FirebaseException catch (e) {
         if (e.code != 'permission-denied' || adopt == null) rethrow;
         // Смену, которую собирались усыновить, успели закрыть — касса
         // заводится пустой, а закрытая смена остаётся в истории.
-        await create(null);
+        made = await create(null);
       }
-      unawaited(
-        logAudit(
-          module: 'payments',
-          entity: 'cash_register',
-          entityId: ref.id,
-          action: 'create',
-          summary: adopt == null
-              ? 'Заведена касса «$kMainRegisterName»'
-              : 'Заведена касса «$kMainRegisterName» · открытая смена '
-                    'принята кассой',
-        ),
-      );
-      final snap = await ref.get(_server);
-      final created = snap.data();
-      if (created == null) {
-        throw const PaymentException('Кассу завести не удалось.');
+      final reg = made.register;
+      if (made.created) {
+        unawaited(
+          _audit(
+            module: 'payments',
+            entity: 'cash_register',
+            entityId: ref.id,
+            action: 'create',
+            summary: reg.openShiftId == null
+                ? 'Заведена касса «$kMainRegisterName»'
+                : 'Заведена касса «$kMainRegisterName» · открытая смена '
+                      'принята кассой',
+          ),
+        );
       }
-      return CashRegister.fromMap(<String, dynamic>{...created, 'id': ref.id});
+      return reg;
     } on FirebaseException catch (e) {
       if (e.code == 'unavailable') {
         throw const PaymentException(
@@ -785,8 +856,15 @@ class CashRegisterRepository {
       fromServer: fromServer,
     );
     if (cash.needsAdoption) {
-      await ensureRegister();
-      cash = await readOpenCash(_db, clinicId: clinic, fromServer: true);
+      // Смена — по кассе, какой её отдал ensureRegister (записал или
+      // прочитал в транзакции), а не по новому чтению кассы «с сервера»:
+      // при живой подписке экрана такое чтение сразу после транзакции
+      // отвечало «кассы нет», и деньги при ОТКРЫТОЙ усыновлённой смене
+      // получали «Смена не открыта» — а с причиной исключения уходили «без
+      // смены». Сама смена читается с сервера по замку: закрыта — значит
+      // смены нет, как и у правил.
+      final reg = await ensureRegister();
+      cash = await openCashOf(_db, reg, fromServer: true);
     }
     return cashLockFor(
       clinicId: clinic,
@@ -913,7 +991,7 @@ class CashRegisterRepository {
     }
     final r = reason?.trim() ?? '';
     unawaited(
-      logAudit(
+      _audit(
         module: 'payments',
         entity: 'cash_shift',
         entityId: sref.id,
@@ -1023,7 +1101,7 @@ class CashRegisterRepository {
       final r = (update['difference_reason'] as String?) ?? '';
       final gaps = saved.fiscalGapCount;
       unawaited(
-        logAudit(
+        _audit(
           module: 'payments',
           entity: 'cash_shift',
           entityId: shiftId,
