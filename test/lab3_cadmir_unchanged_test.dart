@@ -263,7 +263,7 @@ void main() {
   });
 
   group(
-    'Права на запись без статуса — «Цадмир» как раньше, лаборатория по роли',
+    'Права на запись без статуса — по правам в любой клинике (фаза 5а)',
     () {
       final legacy = AnalysisRecord.fromJson(<String, dynamic>{
         'id': 'c1',
@@ -284,15 +284,16 @@ void main() {
             permissions: permissionsForRole(role),
           );
           final writes = u.can('analyses.write');
-          // «Цадмир» (модуль выключен): как до фазы 3 — действия у каждого,
-          // решают правила, которые знают и права, выданные галочкой сверх
-          // роли (ревью фазы 3: врач с «Анализы: ввод результатов» по
-          // галочке иначе терял форму и «Изменить»).
-          expect(canEdit(legacy, u, labWorkflow: false), isTrue, reason: role);
-          expect(canVoid(legacy, u, labWorkflow: false), isTrue, reason: role);
+          // «Цадмир» (модуль выключен): с фазы 5а — по правам, как и
+          // лаборатория. До 5а здесь действия были у каждого: права
+          // клиента шли из РОЛИ, и врач с «Анализы: ввод результатов» по
+          // галочке иначе терял форму (ревью фазы 3). Теперь права клиента
+          // — сохранённые в профиле, и галочку клиент видит сам.
+          expect(canEdit(legacy, u, labWorkflow: false), writes, reason: role);
+          expect(canVoid(legacy, u, labWorkflow: false), writes, reason: role);
           expect(
             canLinkToCard(legacy, u, labWorkflow: false),
-            isTrue,
+            writes,
             reason: role,
           );
           // В лаборатории — по роли, как пускают правила.

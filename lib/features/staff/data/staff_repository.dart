@@ -94,65 +94,13 @@ class StaffRepository {
     return out;
   }
 
-  /// Сотрудники, у которых СОХРАНЁННЫЕ права расходятся с их ролью.
-  ///
-  /// ЗАЧЕМ ЭТО ВИДЕТЬ. `firestore.rules` гейтят по массиву `permissions` в
-  /// документе сотрудника, а клиент считает права свежими из
-  /// `permissionsForRole(role)`. Когда в каталог ролей добавляют право (так
-  /// было с `inventory.write_off` для лаборанта), клиент его сразу видит, а
-  /// база — нет: кнопка на экране есть, запись отклоняется правилами.
-  ///
-  /// Досинхронизация при входе существует, но под прод-правилами writes в
-  /// `staff` доступны только супер-админу — у обычного сотрудника она молча
-  /// падает, и расхождение живёт вечно. Поэтому его показывают тому, кто может
-  /// починить.
-  ///
-  /// ВЛАДЕЛЕЦ ПЛАТФОРМЫ СЮДА НЕ ПОПАДАЕТ. Его права каталог ролей не задаёт:
-  /// `clinics.manage` ему выдаётся при входе, роли у него может не быть вовсе,
-  /// а супер-флаг ставят в консоли. «Привести к роли» записало бы ему
-  /// `is_superuser: isSuperRole(role)`, то есть при пустой роли сняло бы
-  /// супер-флаг. Клиническому супер-админу правила его профиль не отдают
-  /// вообще: отказ на нём в последовательном цикле [resyncPermissions]
-  /// обрывал бы синхронизацию всех, кто шёл в списке после него.
-  List<StaffMember> withStalePermissions(List<StaffMember> all) => [
-    for (final m in all)
-      if (!m.isPlatformAdmin && !_permsMatchRole(m)) m,
-  ];
-
-  bool _permsMatchRole(StaffMember m) {
-    final want = permissionsForRole(m.role).toSet();
-    final have = m.permissions.toSet();
-    return want.length == have.length && have.containsAll(want);
-  }
-
-  /// Приводит права сотрудника к его роли. Доступно супер-админу.
-  ///
-  /// Никакой свободы: записывается РОВНО `permissionsForRole(role)`, то есть
-  /// то, что каталог ролей и так обещает. Это не выдача прав, а устранение
-  /// расхождения между тем, что показывает интерфейс, и тем, что проверяют
-  /// правила.
-  Future<int> resyncPermissions(List<StaffMember> all) async {
-    final stale = withStalePermissions(all);
-    for (final m in stale) {
-      await _staff.doc(m.uid).update(<String, dynamic>{
-        'permissions': permissionsForRole(m.role),
-        // Супер-флаг здесь только СТАВИТСЯ, но не снимается: это приведение
-        // прав, а не смена роли. Супер-админ, заведённый в консоли без роли,
-        // иначе снял бы флаг сам с себя — он тоже в списке расхождений.
-        'is_superuser': isSuperRole(m.role) || m.isSuperuser,
-        'updated_by': _auth.currentUser?.uid,
-        'updated_at': FieldValue.serverTimestamp(),
-      });
-      await logAudit(
-        module: 'staff',
-        entity: 'staff',
-        entityId: m.uid,
-        action: 'update',
-        summary: 'Права приведены к роли «${m.role}» (расходились с каталогом)',
-      );
-    }
-    return stale.length;
-  }
+  // Здесь до фазы 5а были `withStalePermissions` и `resyncPermissions` —
+  // плашка «права расходятся с ролью» и массовое «Привести права к ролям».
+  // Они исходили из того, что кнопки считаются по роли, а база — по списку,
+  // и расхождение — ошибка. С 5а кнопки и правила читают один и тот же
+  // сохранённый список, а отличие от роли — осознанная настройка (решение
+  // владельца 1, ТЗ раздел 9): массово её не стирают. Отличие видно на
+  // плитке сотрудника — «индивидуальные права: +X / −Y к роли».
 
   Future<List<StaffMember>> list() async {
     Query<Map<String, dynamic>> query = _staff;
@@ -450,8 +398,10 @@ class StaffRepository {
   }
 
   /// Отзывает/возвращает доступ сотруднику (флаг `disabled`). Auth-аккаунт при
-  /// этом не удаляется (для этого нужен Admin SDK); вход блокируется клиентом
-  /// (`AuthRepository._userFromUid`) и может блокироваться правилами.
+  /// этом не удаляется (для этого нужен Admin SDK). Граница — правила
+  /// (`staffOk`): отключённому они отказывают на каждом запросе. Клиент
+  /// вторит: вход не пускает (`signInRefusal`), а открытая вкладка выходит
+  /// сама за секунды — по подписке на свой профиль (`ownStaffProvider`).
   Future<void> setDisabled(String uid, bool disabled) async {
     await _staff.doc(uid).update(<String, dynamic>{
       'disabled': disabled,

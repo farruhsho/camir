@@ -629,6 +629,27 @@ ClinicAccessNotice? withForeignClinicNotice(
   );
 }
 
+/// Полоса после того, как смена прав закрыла открытый раздел и гард увёл
+/// домой (ТЗ фазы 5, 5.2; `redirectAfterRightsChange` в router.dart).
+const String kRightsChangedNoticeText =
+    'Ваши права изменены администратором: раздел, который был открыт, вам '
+    'больше не доступен.';
+
+/// [other] (оплата, чужая клиника) плюс полоса о смене прав — одной
+/// строкой, чтобы ни одна не заслонила другую. Тон — не мягче прежнего.
+ClinicAccessNotice? withRightsChangedNotice(
+  ClinicAccessNotice? other, {
+  required bool changed,
+}) {
+  if (!changed) return other;
+  return ClinicAccessNotice(
+    other == null
+        ? kRightsChangedNoticeText
+        : '$kRightsChangedNoticeText ${other.text}',
+    other?.kind == BadgeKind.danger ? BadgeKind.danger : BadgeKind.warning,
+  );
+}
+
 String _initialsOf(String name) {
   final parts = name.trim().split(RegExp(r'\s+'));
   if (parts.isEmpty || parts.first.isEmpty) return '—';
@@ -653,10 +674,18 @@ const double _kNavBreakpoint = 840;
 /// body-level Scaffold here only hosts the bottom bar, so there are no nested
 /// AppBars.
 class AppShell extends ConsumerStatefulWidget {
-  const AppShell({super.key, required this.location, required this.child});
+  const AppShell({
+    super.key,
+    required this.location,
+    required this.child,
+    this.rightsChanged = false,
+  });
 
   final String location;
   final Widget child;
+
+  /// Сюда увёл гард, потому что смена прав закрыла открытый раздел.
+  final bool rightsChanged;
 
   @override
   ConsumerState<AppShell> createState() => _AppShellState();
@@ -724,10 +753,13 @@ class _AppShellState extends ConsumerState<AppShell> {
     // макетах. Табло висит в зале ожидания: пациентам она ни к чему.
     final notice = location == '/board'
         ? null
-        : withForeignClinicNotice(
-            clinicAccessNotice(access, platformAdmin: platformAdmin),
-            foreign: platformAdmin && ClinicScope.isForeign,
-            clinicName: clinic?.name,
+        : withRightsChangedNotice(
+            withForeignClinicNotice(
+              clinicAccessNotice(access, platformAdmin: platformAdmin),
+              foreign: platformAdmin && ClinicScope.isForeign,
+              clinicName: clinic?.name,
+            ),
+            changed: widget.rightsChanged,
           );
     // Структура дерева одна и та же с полосой и без: иначе экран раздела
     // пересоздавался бы, когда полоса появляется (в полночь срок сменился) —

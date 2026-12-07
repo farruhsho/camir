@@ -13,6 +13,7 @@ import '../../features/service_costing/data/service_materials_repository.dart';
 import '../../features/therapy/data/courses_repository.dart';
 import '../../features/analysis_types/data/analysis_types_repository.dart';
 import '../../features/audit/data/audit_repository.dart';
+import '../../features/auth/data/auth_repository.dart';
 import '../../features/clinic_settings/data/clinic_settings_repository.dart';
 import '../../features/clinics/data/clinics_repository.dart';
 import '../../features/dashboard/data/dashboard_repository.dart';
@@ -180,6 +181,12 @@ final List<ProviderOrFamily> kClinicScopedProviders = <ProviderOrFamily>[
   // подписки — вкладка, открытая на ночь, весь день показывала бы вчерашний
   // список и не видела сегодняшних записей. Семейство — сбрасываются все.
   awaitingVisitsProvider,
+  // Подписка на СВОЙ профиль (ТЗ фазы 5, 5.2): uid берётся при подписке,
+  // и после выхода и входа другого сотрудника на том же компьютере она
+  // иначе продолжала бы слушать профиль прежнего. Пересоздание сразу
+  // присылает снимок; одинаковый профиль состояние сессии не меняет, а
+  // клинику сессии пересборка не трогает (владелец остаётся в выбранной).
+  ownStaffProvider,
 ];
 
 /// Сбрасывает все привязанные к клинике провайдеры.

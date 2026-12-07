@@ -6,6 +6,8 @@ import '../../../core/utils/error_messages.dart';
 import '../../../core/widgets/facsimile_picker.dart';
 import '../../../core/widgets/koz_widgets.dart';
 import '../../auth/application/auth_controller.dart';
+import '../../auth/data/auth_repository.dart';
+import '../../auth/domain/staff_profile.dart';
 import '../data/staff_repository.dart';
 
 /// «Моя подпись» — реквизиты СОБСТВЕННОГО профиля для печатных бланков.
@@ -27,10 +29,64 @@ class _MySignatureScreenState extends ConsumerState<MySignatureScreen> {
   bool _loaded = false;
   bool _saving = false;
 
+  // Сведения о текущем входе (ТЗ фазы 5, 5.2, проверка V1).
+  bool _signInLoading = true;
+  int? _signInSec;
+  String? _signInError;
+
   @override
   void initState() {
     super.initState();
     _position = TextEditingController();
+    _loadSignIn(refresh: false);
+  }
+
+  /// Время текущего входа из токена; [refresh] — сначала обновить токен.
+  ///
+  /// ЗАЧЕМ НА ЭТОМ ЭКРАНЕ. «Завершить все сеансы» (подэтап 5г) опирается на
+  /// время входа, которое видят правила. Меняется ли оно у старого сеанса,
+  /// когда тот же человек входит на другом компьютере, эмулятор не
+  /// показывает — это проверяет владелец на проде (проверка V1, ТЗ раздел
+  /// 6): строка здесь, вход на втором компьютере, «Обновить сведения о
+  /// входе» здесь же. Экран открыт любому вошедшему и ничего не пишет.
+  Future<void> _loadSignIn({required bool refresh}) async {
+    // Из initState состояние уже «читаю» (setState там нельзя); кнопка
+    // обновления во время чтения выключена.
+    if (!_signInLoading) {
+      setState(() {
+        _signInLoading = true;
+        _signInError = null;
+      });
+    }
+    try {
+      final sec = await ref
+          .read(authRepositoryProvider)
+          .currentAuthTimeSec(refresh: refresh);
+      if (!mounted) return;
+      setState(() {
+        _signInSec = sec;
+        _signInLoading = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _signInSec = null;
+        _signInError = friendlyError(e);
+        _signInLoading = false;
+      });
+    }
+  }
+
+  /// Строка «Текущий вход: …». Нет времени — так и сказано, без даты-заглушки.
+  String _signInLine() {
+    if (_signInLoading) return 'Текущий вход: читаю сведения о входе…';
+    final err = _signInError;
+    if (err != null) return 'Текущий вход: не удалось прочитать ($err)';
+    final sec = _signInSec;
+    if (sec == null) {
+      return 'Текущий вход: время неизвестно — в сведениях о входе его нет';
+    }
+    return 'Текущий вход: ${formatAuthTime(sec)}';
   }
 
   @override
@@ -111,6 +167,44 @@ class _MySignatureScreenState extends ConsumerState<MySignatureScreen> {
                         label: _saving ? 'Сохранение…' : 'Сохранить',
                         icon: Icons.check,
                         onPressed: _saving ? null : _save,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 16),
+            Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 620),
+                child: AppCard(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Text(
+                        _signInLine(),
+                        key: const Key('sign-in-line'),
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w600,
+                          color: AppColors.ink,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      const Text(
+                        'Время входа в этом браузере по данным сервера входа. '
+                        'Ничего не меняет и никуда не записывается.',
+                        style: TextStyle(fontSize: 12, color: AppColors.sub),
+                      ),
+                      const SizedBox(height: 8),
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: OutlinedButton.icon(
+                          onPressed: _signInLoading
+                              ? null
+                              : () => _loadSignIn(refresh: true),
+                          icon: const Icon(Icons.refresh, size: 18),
+                          label: const Text('Обновить сведения о входе'),
+                        ),
                       ),
                     ],
                   ),

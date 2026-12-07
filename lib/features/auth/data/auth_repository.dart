@@ -5,18 +5,38 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/auth/clinic_scope.dart';
-import '../../../core/auth/role_catalog.dart';
 import '../domain/auth_user.dart';
 import '../domain/password_reset.dart';
+import '../domain/staff_profile.dart';
 
 final authRepositoryProvider = Provider<AuthRepository>(
   (ref) => AuthRepository(FirebaseAuth.instance, FirebaseFirestore.instance),
 );
 
+/// Живая подписка на СВОЙ профиль `staff/{uid}` (ТЗ фазы 5, 5.2) — по
+/// образцу `currentClinicProvider`.
+///
+/// ЗАЧЕМ. Раньше профиль читался один раз при входе: смена прав и
+/// отключение доходили до открытой вкладки только после перезапуска, а до
+/// того кнопки говорили одно, а правила — другое. Чтение своего профиля
+/// правила разрешают всегда (`request.auth.uid == uid`), поэтому подписка
+/// работает и у отключённого — через неё клиент узнаёт причину и выходит
+/// сам. Слушает её `AuthController`.
+///
+/// Вход Firebase здесь же (`authStateChanges`): выход в другой вкладке
+/// того же браузера приходит событием [OwnProfileSignedOut].
+///
+/// keep-alive и в `kClinicScopedProviders`: вход, выход и смена клиники
+/// пересоздают подписку под нового сотрудника. Пересоздание тут же
+/// присылает снимок; одинаковый профиль состояние сессии не меняет.
+final ownStaffProvider = StreamProvider<OwnProfileEvent>(
+  (ref) => ref.watch(authRepositoryProvider).watchOwnProfile(),
+);
+
 /// Аутентификация на **Firebase** (email/пароль) + профиль сотрудника в
 /// Firestore (коллекция `staff`, документ по uid). Без бэкенда и JWT: клиент
-/// логинится напрямую, а роль читает из `staff/{uid}.role` и раскрывает в
-/// permission-коды через [permissionsForRole].
+/// логинится напрямую, а права берёт из СОХРАНЁННОГО `staff/{uid}.permissions`
+/// — тем же списком, что проверяют правила ([profilePermissions]).
 class AuthRepository {
   AuthRepository(
     this._auth,
@@ -33,22 +53,25 @@ class AuthRepository {
 
   /// Вход по email/паролю. После успешной аутентификации собирает [AuthUser]
   /// из профиля staff/{uid}. Кидает [AuthException] с RU-текстом при ошибке.
+  ///
+  /// В `staff` вход НЕ пишет ничего. Раньше здесь стоял `_ensureStaffFields`:
+  /// при расхождении он переписывал `role`, `permissions` и `is_superuser`
+  /// «по роли». Правила пропускали это только суперу и владельцу — и именно
+  /// у них вход молча стирал права, выданные сверх роли (у «Супер-админа»
+  /// шаблон пуст, так что явные коды утверждения исчезали при каждом
+  /// входе). С фазы 5а права — только из профиля, а запись своих ключей прав
+  /// правила запрещают всем.
   Future<AuthUser> login(String email, String password) async {
+    final UserCredential cred;
     try {
-      final cred = await _auth.signInWithEmailAndPassword(
+      cred = await _auth.signInWithEmailAndPassword(
         email: email.trim(),
         password: password,
       );
-      final user = await _userFromUid(cred.user!.uid, cred.user!.email);
-      // Best-effort: досоздать поля прав в staff/{uid}, чтобы firestore.rules
-      // могли гейтить по is_superuser/permissions. Пишется, только если поля
-      // отличаются; под прод-правилами разрешено лишь супер-админам (иначе
-      // отказ проглатывается, права уже проставлены при повышении через консоль).
-      await _ensureStaffFields(cred.user!.uid, user);
-      return user;
     } on FirebaseAuthException catch (e) {
       throw _mapAuthError(e);
     }
+    return _startSession(cred.user!.uid, cred.user!.email);
   }
 
   /// Текущий вошедший сотрудник по сохранённой Firebase-сессии, либо `null`,
@@ -56,12 +79,93 @@ class AuthRepository {
   Future<AuthUser?> currentUser() async {
     final u = _auth.currentUser;
     if (u == null) return null;
-    return _userFromUid(u.uid, u.email);
+    return _startSession(u.uid, u.email);
+  }
+
+  /// Свой профиль одним чтением — БЕЗ установки сессии (`ClinicScope` не
+  /// трогается). `null` — никто не вошёл.
+  Future<OwnProfileSnapshot?> readOwnProfile() async {
+    final u = _auth.currentUser;
+    if (u == null) return null;
+    final doc = await _staff.doc(u.uid).get();
+    return OwnProfileSnapshot(
+      uid: u.uid,
+      data: doc.data(),
+      fromCache: doc.metadata.isFromCache,
+      authEmail: u.email,
+    );
+  }
+
+  /// Поток событий своего профиля для [ownStaffProvider].
+  Stream<OwnProfileEvent> watchOwnProfile() => ownProfileEvents(
+    _auth.authStateChanges().map(
+      (u) => u == null ? null : (uid: u.uid, email: u.email),
+    ),
+    // includeMetadataChanges: подтверждение сервером ТОГО ЖЕ документа, что
+    // лежит в кэше, иначе не приходит вовсе (QueryListener.shouldRaiseEvent,
+    // @firebase/firestore 4.8.0: смена одного «из кэша → с сервера» без
+    // метаданных не поднимается). А отключение из кэша AuthController
+    // нарочно не исполняет и ждёт сервер: без метаданных отключение,
+    // пришедшее, пока сессия восстанавливалась, пересозданная подписка
+    // отдавала только из кэша — и сотрудник оставался в сессии (ревью 5а).
+    // Лишние события метаданных дают равный AuthUser и состояние не меняют.
+    (uid, email) => _staff
+        .doc(uid)
+        .snapshots(includeMetadataChanges: true)
+        .map(
+          (d) => OwnProfileSnapshot(
+            uid: uid,
+            data: d.data(),
+            fromCache: d.metadata.isFromCache,
+            authEmail: email,
+          ),
+        ),
+  );
+
+  /// Время текущего входа (`auth_time` токена, целые секунды Unix) или
+  /// `null`, если никто не вошёл или клейма нет.
+  ///
+  /// [refresh] — сначала принудительно обновить токен (`getIdToken(true)`).
+  /// Это проверка V1 (ТЗ, раздел 6): владелец входит тем же аккаунтом на
+  /// втором компьютере и на первом жмёт «Обновить сведения о входе» —
+  /// изменилось ли время входа старого сеанса, решает, как будет работать
+  /// «Завершить все сеансы» (5г).
+  Future<int?> currentAuthTimeSec({bool refresh = false}) async {
+    final u = _auth.currentUser;
+    if (u == null) return null;
+    if (refresh) await u.getIdToken(true);
+    final token = await u.getIdTokenResult();
+    return authTimeSecFromClaims(token.claims);
   }
 
   Future<void> logout() async {
     ClinicScope.clear();
     await _auth.signOut();
+  }
+
+  /// Конец сессии ЭТОЙ вкладки без выхода из Firebase.
+  ///
+  /// Вход Firebase у вкладок одного браузера общий: когда в другой вкладке
+  /// вошёл другой сотрудник, эта вкладка закрывает свою сессию, но
+  /// `signOut` выкинул бы и его (`AuthController`, `kOtherUserSignedInText`).
+  Future<void> endLocalSession() async {
+    ClinicScope.clear();
+  }
+
+  /// Ограниченно ждёт, пока очередь записей Firestore текущего входа уйдёт
+  /// на сервер (подтверждена или отвергнута). `true` — ушла; `false` — не
+  /// ушла за [timeout] или ожидание сорвалось (смена входа его отменяет).
+  ///
+  /// Для выхода по вердикту (отключён): пока вход ещё наш, открытые окна
+  /// получают ответ сервера на свои записи, а экран выхода узнаёт, всё ли
+  /// дошло (ТЗ 5.12).
+  Future<bool> settlePendingWrites(Duration timeout) async {
+    try {
+      await _db.waitForPendingWrites().timeout(timeout);
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   /// «Забыли пароль?»: письмо со ссылкой для нового пароля на [rawEmail].
@@ -104,117 +208,40 @@ class AuthRepository {
     }
   }
 
-  /// Собирает [AuthUser] из документа staff/{uid}. Понятная ошибка, если
-  /// профиль/роль не заведены. Супер-флаг берётся ИСКЛЮЧИТЕЛЬНО из серверного
-  /// поля `is_superuser` (его выставляет супер-админ через консоль) — НЕ из
-  /// имени роли: иначе самостоятельно записанная роль `Супер-админ` подняла бы
-  /// клиентскую сессию до супера (см. защиту self-create в firestore.rules).
-  /// Супер входит даже без заполненного `role` (bootstrap первого админа).
-  Future<AuthUser> _userFromUid(String uid, String? email) async {
+  /// Начало сессии по профилю: прочитать `staff/{uid}`, решить, пускать ли
+  /// ([signInRefusal]), собрать [AuthUser] ([authUserFromProfile]) и
+  /// поставить клинику сессии.
+  ///
+  /// `ClinicScope` ставится ЗДЕСЬ и только здесь (вход и восстановление):
+  /// пересборка из подписки и `AuthController.refresh` его не трогают —
+  /// иначе владелец, переключённый в другую клинику, возвращался бы в
+  /// домашнюю на каждом событии своего профиля.
+  ///
+  /// Отказ закрывает и вход Firebase. Раньше отключённый сотрудник получал
+  /// «Учётная запись отключена», а сессия Firebase оставалась в браузере и
+  /// на следующем старте снова упиралась в тот же отказ.
+  Future<AuthUser> _startSession(String uid, String? email) async {
     final doc = await _staff.doc(uid).get();
     final data = doc.data();
-    if (data == null) {
-      throw const AuthException(
-        'Профиль сотрудника не найден. Обратитесь к администратору для '
-        'создания учётной записи и назначения роли.',
-      );
+    final refusal = signInRefusal(data);
+    if (refusal != null) {
+      try {
+        await _auth.signOut();
+      } catch (_) {
+        // Отказ уже решён профилем; выход — уборка, его сбой не меняет
+        // ответа человеку.
+      }
+      throw AuthException(refusal);
     }
-    if (data['disabled'] == true) {
-      throw const AuthException(
-        'Учётная запись отключена. Обратитесь к администратору.',
-      );
-    }
-    final role = (data['role'] as String?)?.trim() ?? '';
-    final isSuper = data['is_superuser'] == true;
-    // Платформенный админ — ТОЛЬКО по явному флагу.
-    //
-    // Раньше здесь стояло «|| isSuper», и комментарий уверял, что изоляция
-    // данных пациентов сохраняется. Это было неправдой: правила читают
-    // операционные коллекции как `sameClinic() || isPlatform()`, поэтому флаг
-    // снимал изоляцию ЧТЕНИЯ, а не только открывал реестр клиник. Супер-админ
-    // клиники-арендатора видел картотеку соседней клиники.
-    //
-    // Разграничение: is_superuser — полная власть ВНУТРИ своей клиники,
-    // is_platform_admin — власть НАД клиниками (реестр, заведение админов
-    // арендаторам). Арендатору второй флаг не выдаётся никогда.
-    final isPlatformAdmin = data['is_platform_admin'] == true;
-    final clinicId = (data['clinic_id'] as String?)?.trim() ?? '';
-    // Мульти-клиничность: без назначенной клиники нет доступа к данным. Супер и
-    // платформенный админ входят и без клиники (bootstrap / управление
-    // клиниками); их операционные запросы всё равно ограничены ClinicScope.
-    if (clinicId.isEmpty && !isSuper && !isPlatformAdmin) {
-      throw const AuthException(
-        'Сотруднику не назначена клиника. Обратитесь к администратору.',
-      );
-    }
-    // Роль обязательна для обычных сотрудников. Супер и платформенный админ
-    // входят и без роли (bootstrap первого админа / управление клиниками).
-    if (role.isEmpty && !isSuper && !isPlatformAdmin) {
-      throw const AuthException(
-        'Сотруднику не назначена роль. Обратитесь к администратору.',
-      );
-    }
-    // Платформенному админу динамически выдаём право на управление клиниками —
-    // в каталоге ролей оно НЕ прописано (см. role_catalog.dart).
-    final basePerms = permissionsForRole(role);
-    final permissions = isPlatformAdmin && !basePerms.contains('clinics.manage')
-        ? <String>[...basePerms, 'clinics.manage']
-        : basePerms;
-    // Проставляем активную клинику сессии ПЕРЕД возвратом: репозитории берут её
-    // из ClinicScope для фильтрации/штампа clinic_id.
-    ClinicScope.current = clinicId.isEmpty ? null : clinicId;
-    ClinicScope.isPlatformAdmin = isPlatformAdmin;
+    final user = authUserFromProfile(uid, data!, fallbackEmail: email);
+    // Проставляем активную клинику сессии ПЕРЕД возвратом: репозитории берут
+    // её из ClinicScope для фильтрации/штампа clinic_id.
+    ClinicScope.current = user.clinicId;
+    ClinicScope.isPlatformAdmin = user.isPlatformAdmin;
     // Домашняя клиника — по ней ClinicScope.isForeign узнаёт, что владелец
     // платформы смотрит чужую клинику (там запись правила не примут).
-    ClinicScope.homeClinic = clinicId.isEmpty ? null : clinicId;
-    return AuthUser(
-      id: uid,
-      email: (data['email'] as String?) ?? email ?? '',
-      fullName: (data['full_name'] as String?) ?? '',
-      roles: role.isEmpty ? const <String>[] : <String>[role],
-      permissions: permissions,
-      isSuperuser: isSuper,
-      clinicId: clinicId.isEmpty ? null : clinicId,
-      isPlatformAdmin: isPlatformAdmin,
-      position: _trimmedOrNull(data['position']),
-      signaturePng: _trimmedOrNull(data['signature_png']),
-    );
-  }
-
-  /// Непустая обрезанная строка либо `null` (поля профиля необязательны).
-  static String? _trimmedOrNull(dynamic v) {
-    final s = v?.toString().trim();
-    return (s == null || s.isEmpty) ? null : s;
-  }
-
-  /// Best-effort синхронизация полей прав в staff/{uid} (role, permissions,
-  /// is_superuser), чтобы firestore.rules могли гейтить по ним. Пишет только при
-  /// расхождении и НЕ роняет вход при отказе (под прод-правилами обновлять чужой/
-  /// свой staff-док может лишь супер-админ; обычным сотрудникам права уже
-  /// проставил супер-админ при повышении через консоль). Штампует
-  /// updated_by/updated_at по контракту.
-  Future<void> _ensureStaffFields(String uid, AuthUser user) async {
-    try {
-      final snap = await _staff.doc(uid).get();
-      final data = snap.data() ?? const <String, dynamic>{};
-      final storedPerms = (data['permissions'] as List?)?.cast<Object?>();
-      final storedSuper = data['is_superuser'] == true;
-      final wantPerms = user.permissions;
-      final samePerms =
-          storedPerms != null &&
-          storedPerms.length == wantPerms.length &&
-          storedPerms.map((e) => '$e').toSet().containsAll(wantPerms);
-      if (samePerms && storedSuper == user.isSuperuser) return; // уже синхронно
-      await _staff.doc(uid).set(<String, dynamic>{
-        'role': user.roles.isEmpty ? '' : user.roles.first,
-        'permissions': wantPerms,
-        'is_superuser': user.isSuperuser,
-        'updated_by': uid,
-        'updated_at': FieldValue.serverTimestamp(),
-      }, SetOptions(merge: true));
-    } catch (_) {
-      // Отказ правил/офлайн — вход не блокируем.
-    }
+    ClinicScope.homeClinic = user.clinicId;
+    return user;
   }
 
   /// Оборачивает [FirebaseAuthException] в понятное пользователю RU-сообщение.

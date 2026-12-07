@@ -307,21 +307,33 @@ void main() {
       expect(canVoid(legacy, _reception, labWorkflow: true), isTrue);
     });
 
-    // Ревью фазы 3: права клиента — из РОЛИ, а правила читают сохранённые
-    // staff.permissions. У «Цадмир» (модуль выключен) запись без статуса —
-    // как до фазы 3: кнопки у каждого, решают правила; врач, которому
-    // «Анализы: ввод результатов» выдали галочкой, их не теряет.
-    test('«Цадмир»: запись без статуса — действия у каждого (решают '
-        'правила); запись процесса и лаборатория — по роли', () {
-      for (final u in [_doctor, _director, _tech]) {
-        expect(canEdit(legacy, u, labWorkflow: false), isTrue, reason: u.id);
-        expect(canVoid(legacy, u, labWorkflow: false), isTrue, reason: u.id);
+    // Фаза 5а: права клиента — сохранённые staff.permissions, те же, что
+    // у правил, поэтому и у «Цадмир» (модуль выключен) запись без статуса —
+    // по правам. До 5а здесь кнопки были у каждого: права клиента шли из
+    // РОЛИ, и врач с «Анализы: ввод результатов» по галочке иначе терял их
+    // (ревью фазы 3); теперь эту галочку клиент видит сам.
+    test('«Цадмир»: запись без статуса — по правам (фаза 5а); запись '
+        'процесса и лаборатория — тоже', () {
+      for (final u in [_doctor, _director]) {
+        expect(canEdit(legacy, u, labWorkflow: false), isFalse, reason: u.id);
+        expect(canVoid(legacy, u, labWorkflow: false), isFalse, reason: u.id);
         expect(
           canLinkToCard(legacy, u, labWorkflow: false),
-          isTrue,
+          isFalse,
           reason: u.id,
         );
       }
+      // Лаборант — с вводом по роли.
+      expect(canEdit(legacy, _tech, labWorkflow: false), isTrue);
+      expect(canVoid(legacy, _tech, labWorkflow: false), isTrue);
+      expect(canLinkToCard(legacy, _tech, labWorkflow: false), isTrue);
+      // Врач с «Анализы: ввод результатов» галочкой сверх роли.
+      final doctorWithWrite = _user('doc2', [
+        ...permissionsForRole(roleDoctor),
+        'analyses.write',
+      ]);
+      expect(canEdit(legacy, doctorWithWrite, labWorkflow: false), isTrue);
+      expect(canVoid(legacy, doctorWithWrite, labWorkflow: false), isTrue);
       // Запись со статусом — по роли при любых воротах.
       expect(canEdit(draft, _doctor, labWorkflow: false), isFalse);
       expect(canVoid(done, _doctor, labWorkflow: false), isFalse);

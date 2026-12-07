@@ -6,37 +6,31 @@ import 'package:cadmir/core/utils/date_range.dart';
 import 'package:cadmir/features/auth/application/auth_controller.dart';
 import 'package:cadmir/features/auth/data/auth_repository.dart';
 import 'package:cadmir/features/auth/domain/auth_user.dart';
+import 'package:cadmir/features/auth/domain/staff_profile.dart';
 import 'package:cadmir/core/auth/clinic_types.dart'
     show kModAnalyses, kModFibroscan;
 import 'package:cadmir/features/patients/domain/patient.dart';
 import 'package:cadmir/features/reception/domain/reception_referrals.dart';
 import 'package:cadmir/features/referrals/domain/referral_kind.dart';
 import 'package:cadmir/features/reports/domain/period_report.dart';
-import 'package:cadmir/features/staff/data/staff_repository.dart';
 import 'package:cadmir/features/staff/domain/staff_member.dart';
 import 'package:cadmir/features/staff/presentation/staff_tile.dart'
     show staffActionsAllowed;
 import 'package:cadmir/features/visits/domain/visit.dart';
-import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-// Репозиторию сотрудников экземпляры Firebase нужны только для записи;
-// проверяемые здесь методы их не трогают.
-class _NoDb extends Fake implements FirebaseFirestore {}
-
-class _NoAuth extends Fake implements FirebaseAuth {}
-
 /// Подмена AuthRepository: `currentUser()` ведёт себя как настоящий
-/// `_userFromUid` — ставит `ClinicScope.current` в клинику ПРОФИЛЯ.
+/// `_startSession` — ставит `ClinicScope.current` в клинику ПРОФИЛЯ.
+/// `readOwnProfile()` (через него с фазы 5а идёт `refresh`) скоуп не
+/// трогает — как и настоящий: отдаёт снимок профиля.
 class _FakeAuthRepo extends Fake implements AuthRepository {
   _FakeAuthRepo(this.user);
 
   AuthUser user;
 
-  /// Если задан — `currentUser()` ждёт его, имитируя чтение профиля по сети.
+  /// Если задан — чтение профиля ждёт его, имитируя чтение по сети.
   Completer<void>? gate;
 
   @override
@@ -46,6 +40,25 @@ class _FakeAuthRepo extends Fake implements AuthRepository {
     ClinicScope.current = user.clinicId;
     ClinicScope.isPlatformAdmin = user.isPlatformAdmin;
     return user;
+  }
+
+  @override
+  Future<OwnProfileSnapshot?> readOwnProfile() async {
+    final g = gate;
+    if (g != null) await g.future;
+    return OwnProfileSnapshot(
+      uid: user.id,
+      fromCache: false,
+      data: <String, dynamic>{
+        'email': user.email,
+        'full_name': user.fullName,
+        'is_superuser': user.isSuperuser,
+        'is_platform_admin': user.isPlatformAdmin,
+        'clinic_id': ?user.clinicId,
+        'position': ?user.position,
+        'permissions': user.permissions,
+      },
+    );
   }
 
   @override
@@ -136,30 +149,12 @@ void main() {
       );
     });
 
-    test('расхождение прав с ролью у владельца не ищут и не «чинят»', () {
-      final repo = StaffRepository(_NoDb(), _NoAuth());
-      // Владелец без роли, но с правами: «привести к роли» сняло бы ему
-      // супер-флаг (isSuperRole('') == false).
-      const ownerStale = StaffMember(
-        uid: 'owner',
-        email: '',
-        fullName: 'Владелец',
-        role: '',
-        isSuperuser: true,
-        isPlatformAdmin: true,
-        permissions: <String>['patients.read'],
-      );
-      // Тот же расклад у обычного сотрудника — расхождение есть.
-      const nurseStale = StaffMember(
-        uid: 'n1',
-        email: '',
-        fullName: 'Медсестра',
-        role: roleNurse,
-        permissions: <String>['clinics.manage'],
-      );
-      final stale = repo.withStalePermissions(const [ownerStale, nurseStale]);
-      expect(stale.map((m) => m.uid), <String>['n1']);
-    });
+    // Здесь до фазы 5а был тест «расхождение прав с ролью у владельца не
+    // ищут и не „чинят“» — на `withStalePermissions` массового «Привести
+    // права к ролям». Метод убран вместе с кнопкой: права — список в
+    // профиле, отличие от роли не ошибка (решение владельца 1). Что
+    // `clinics.manage` владельца не считается «индивидуальным» —
+    // test/p5a_rights_ui_test.dart.
   });
 
   group('AuthController.refresh не меняет клинику сессии', () {

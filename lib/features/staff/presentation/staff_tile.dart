@@ -14,6 +14,7 @@ import '../../auth/application/auth_controller.dart';
 import '../../lab_refs/domain/lab_workflow_gate.dart';
 import '../data/staff_repository.dart';
 import '../domain/staff_member.dart';
+import '../domain/staff_rights.dart';
 import 'staff_password_reset.dart';
 
 /// Значение роли в выпадашках → человеко-читаемая подпись. Пустая строка —
@@ -112,7 +113,9 @@ const Map<String, String> kPermissionLabels = <String, String>{
 /// поэтому обоим экранам достаточно передать [staff]/[isSelf]/[clinicLabel].
 ///
 /// Защита от самоблокировки: у СВОЕГО аккаунта ([isSelf]) меню действий не
-/// показывается — владелец не может понизить/отключить/урезать себя.
+/// показывается — владелец не может понизить/отключить/урезать себя. С
+/// фазы 5а это граница правил, а не только клиента: свои ключи прав не
+/// пишет никто ([kOwnProfileRightsNote]).
 ///
 /// Профиль владельца платформы ([StaffMember.isPlatformAdmin]) меню тоже не
 /// получает, если смотрит не владелец платформы (см. [staffActionsAllowed]).
@@ -149,6 +152,7 @@ class StaffTile extends ConsumerWidget {
     );
     final viewerIsPlatform =
         ref.watch(authControllerProvider).user?.isPlatformAdmin ?? false;
+    final rightsLine = individualRightsLine(staff, hidden: hidden);
     final showActions = staffActionsAllowed(
       staff,
       isSelf: isSelf,
@@ -229,6 +233,21 @@ class StaffTile extends ConsumerWidget {
                         Pill(label: clinicLabel!),
                     ],
                   ),
+                  // Отличие прав от шаблона роли (фаза 5а). Права — список
+                  // в профиле; роль — шаблон и подпись. Отличие — не ошибка,
+                  // но видно здесь, у человека, а не общей плашкой.
+                  if (rightsLine != null) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      rightsLine,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: staff.permissionsRecorded
+                            ? AppColors.sub
+                            : AppColors.amber,
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -287,7 +306,9 @@ class StaffTile extends ConsumerWidget {
 /// Показывать ли меню действий над сотрудником [staff].
 ///
 /// Меню скрыто у своего аккаунта: понизить, отключить или урезать себя —
-/// верный способ остаться без доступа. И у владельца платформы, если смотрит
+/// верный способ остаться без доступа, а с фазы 5а правила такую запись и
+/// не примут — ни у супера, ни у владельца платформы: роль, права, ставка
+/// и `disabled` — ключи прав. И у владельца платформы, если смотрит
 /// не владелец. Его профиль лежит в домашней клинике (обычно `default`), и
 /// супер-админ этой клиники видит его в списке. Раньше меню предлагало ему
 /// «Отключить» владельца. Правила это теперь отклоняют: стоит отключить
@@ -404,6 +425,12 @@ Future<void> editSalaryPercent(
 }
 
 /// «Сменить роль» — роль пересчитывает права по шаблону (см. `updateRole`).
+///
+/// Перед записью — окно «+X / −Y» (фаза 5а, ТЗ 5.3): смена роли
+/// перезаписывает список прав шаблоном, и права, выданные галочками сверх
+/// роли, уходят вместе со старой ролью. Раньше это происходило молча — а с
+/// 5а права из профиля и есть кнопки человека, так что «молча» значило бы
+/// «молча отнять у него работу».
 Future<void> changeStaffRole(
   BuildContext context,
   WidgetRef ref,
@@ -445,7 +472,18 @@ Future<void> changeStaffRole(
       ],
     ),
   );
-  if (ok != true) return;
+  if (ok != true || !context.mounted) return;
+  final confirmed = await confirmRoleChange(
+    context,
+    s,
+    role,
+    hidden: hiddenStaffPermissions(
+      s,
+      kkmOn: ref.read(kkmEnabledProvider),
+      labWorkflowOn: ref.read(labWorkflowOnProvider),
+    ),
+  );
+  if (!confirmed || !context.mounted) return;
   try {
     await ref.read(staffRepositoryProvider).updateRole(s.uid, role);
     if (context.mounted) ref.invalidate(staffListProvider);
@@ -459,6 +497,98 @@ Future<void> changeStaffRole(
       );
     }
   }
+}
+
+/// Окно подтверждения смены роли: что добавится и что снимется, и
+/// отдельной строкой — супер-флаг. `true` — подтвердили.
+Future<bool> confirmRoleChange(
+  BuildContext context,
+  StaffMember s,
+  String newRole, {
+  Set<String> hidden = const <String>{},
+}) async {
+  final p = roleChangePreview(s, newRole, hidden: hidden);
+  String roleName(String r) => r.trim().isEmpty ? 'без роли' : r;
+  String labels(List<String> codes) =>
+      codes.map((c) => kPermissionLabels[c] ?? c).join(', ');
+  final who = s.fullName.isEmpty ? s.email : s.fullName;
+  final superLine = p.superLine;
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: Text('Смена роли: $who'),
+      content: SizedBox(
+        width: 440,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                '«${roleName(s.role)}» → «${roleName(newRole)}». Права станут '
+                'правами роли: ${p.diff.full} к нынешним.',
+              ),
+              if (p.diff.added.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Text(
+                  'Добавится (${p.diff.added.length}): '
+                  '${labels(p.diff.added)}.',
+                  style: const TextStyle(fontSize: 12.5),
+                ),
+              ],
+              if (p.diff.removed.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Text(
+                  'Снимется (${p.diff.removed.length}): '
+                  '${labels(p.diff.removed)}.',
+                  style: const TextStyle(fontSize: 12.5, color: AppColors.red),
+                ),
+              ],
+              if (p.droppedForeign.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Text(
+                  'Снимутся и коды вне списка прав '
+                  '(${p.droppedForeign.length}): '
+                  '${p.droppedForeign.join(', ')}.',
+                  style: const TextStyle(fontSize: 12.5, color: AppColors.red),
+                ),
+              ],
+              if (superLine != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  superLine,
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w700,
+                    color: AppColors.amber,
+                  ),
+                ),
+              ],
+              if (p.diff.isEmpty &&
+                  p.droppedForeign.isEmpty &&
+                  superLine == null) ...[
+                const SizedBox(height: 8),
+                const Text(
+                  'Права не изменятся.',
+                  style: TextStyle(fontSize: 12.5, color: AppColors.sub),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(ctx, false),
+          child: const Text('Отмена'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(ctx, true),
+          child: const Text('Сменить роль'),
+        ),
+      ],
+    ),
+  );
+  return ok == true;
 }
 
 /// Права модулей, выключенных у клиники сотрудника: на экране их не
@@ -510,6 +640,12 @@ const Set<String> kLabWorkflowPermissions = <String>{
 /// супер-админа не даётся ни в правилах, ни в клиенте — фраза обещала бы то,
 /// чего нет. У клиники без «Лабораторного процесса» право скрыто, и фраза
 /// прежняя.
+///
+/// До фазы 5а хвостом шла подсказка «галочка у сотрудника другой роли экран
+/// пока не откроет — назначьте роль», а у супер-админа вход ещё и стирал
+/// эту галочку, пересчитывая права из роли. С 5а галочка действует сразу и
+/// при входе не снимается; верно осталось другое — себе её не ставит никто
+/// (правила, ТЗ 4.0 п. 8).
 String superuserPermissionsNote({Set<String> hidden = const <String>{}}) {
   final explicit = kExplicitOnlyPermissions
       .where((c) => !hidden.contains(c))
@@ -518,25 +654,29 @@ String superuserPermissionsNote({Set<String> hidden = const <String>{}}) {
   if (explicit.isEmpty) {
     return 'Супер-админ имеет полный доступ независимо от этих прав.';
   }
+  final one = explicit.length == 1;
   return 'Супер-админ имеет полный доступ независимо от этих прав, КРОМЕ '
       '${explicit.join(', ')}: '
-      '${explicit.length == 1 ? 'оно не даётся' : 'они не даются'} флагом '
-      'супер-админа. $kExplicitPermissionHint';
+      '${one ? 'оно не даётся' : 'они не даются'} флагом супер-админа и '
+      '${one ? 'действует' : 'действуют'} только по галочке (роль «Заведующий '
+      'лабораторией» включает ${one ? 'его' : 'их'} сразу). Себе галочку не '
+      'ставит никто — её ставит другой супер-админ или владелец платформы.';
 }
 
 /// Подсказка под явным правом в редакторе.
 ///
-/// Клиент берёт права сотрудника из его РОЛИ (`permissionsForRole`), а не из
-/// сохранённого списка, — так до фазы 5 (docs/ibn_sina/PLAN.md §2.7 п. 1).
-/// Галочка у сотрудника другой роли записывается и действует в правилах,
-/// но экран «Утверждение норм» ему не откроется; у супер-админа при входе
-/// список прав пересчитывается из роли и галочка снимается. Сказать это
-/// словами честнее, чем дать галочку, которая молча ничего не меняет.
+/// До фазы 5а здесь было «галочка у сотрудника другой роли экран пока не
+/// откроет — назначьте роль»: клиент брал права из РОЛИ, а у супер-админа
+/// вход ещё и пересчитывал список из роли и снимал галочку. С 5а права
+/// клиента — сохранённый список, тот же, что у правил: галочка открывает
+/// экран сразу и при входе не стирается. Осталось сказать то, что
+/// по-прежнему верно: флаг супер-админа этих прав не даёт, а себе их не
+/// выдаёт никто (правила, ТЗ 4.0 п. 8).
 const String kExplicitPermissionHint =
-    'Утверждение норм, проверка и утверждение результатов анализов на '
-    'экранах открываются сотрудникам с ролью «Заведующий лабораторией». '
-    'Галочка у сотрудника другой роли экран пока не откроет — назначьте '
-    'роль.';
+    'Действует только по этой галочке: флаг супер-админа его не даёт. Роль '
+    '«Заведующий лабораторией» включает его сразу, другому сотруднику его '
+    'выдают здесь. Себе галочку не ставит никто — её ставит другой '
+    'супер-админ или владелец платформы.';
 
 /// «Права» — тонкая настройка гранулярных прав поверх роли. Смена роли позже
 /// перезапишет их шаблоном роли (сообщаем это в диалоге).
@@ -608,6 +748,19 @@ Future<void> toggleStaffDisabled(
   }
 }
 
+/// Строка «Это вы» в карточке своего профиля: почему у своей плитки нет
+/// меню.
+///
+/// До фазы 5а меню у себя прятал только клиент («защита от
+/// самоблокировки»), а правила пропускали суперу и владельцу запись своих
+/// прав, супер-флага и `disabled`. С 5а свои ключи прав не пишет никто —
+/// ни супер, ни владелец платформы (правила, ТЗ 4.0 п. 8): пункт меню у
+/// себя был бы кнопкой, которой база откажет. Карточка говорит, к кому
+/// идти, — иначе владелец искал бы, куда пропало меню на его плитке.
+const String kOwnProfileRightsNote =
+    'Да. Свои роль, права, доступ и ставку процента вы не меняете — это '
+    'делает другой супер-админ или владелец платформы.';
+
 /// Единый детальный просмотр «список → деталь» со ВСЕМИ полями сотрудника.
 /// Открывается тапом по плитке; трёхточечное меню действий сохранено.
 void showStaffDetail(
@@ -634,7 +787,7 @@ void showStaffDetail(
         ),
       DetailRow('Доступ', s.disabled ? 'Отключён' : 'Активен'),
       DetailRow('Права', _permissionsSummary(s, hidden: hiddenPermissions)),
-      if (isSelf) DetailRow('Это вы', 'Да'),
+      if (isSelf) const DetailRow('Это вы', kOwnProfileRightsNote),
       DetailRow.section('Служебное'),
       DetailRow('Создан', _fmtStaffTs(s.createdAt)),
       DetailRow('UID', s.uid),
@@ -687,7 +840,8 @@ String _fmtStaffTs(DateTime? d) {
 /// Редактор гранулярных прав: чек-бокс на каждый назначаемый код
 /// ([kAssignablePermissions]) с русской подписью. Предзаполняется из
 /// `staff.permissions`. Возвращает выбранный список в каноническом порядке
-/// мастер-списка, либо `null` при отмене.
+/// мастер-списка плюс коды вне мастер-списка как были, либо `null` при
+/// отмене.
 class _PermissionEditorDialog extends StatefulWidget {
   const _PermissionEditorDialog({
     required this.staff,
@@ -707,7 +861,9 @@ class _PermissionEditorDialog extends StatefulWidget {
 }
 
 class _PermissionEditorDialogState extends State<_PermissionEditorDialog> {
-  // Предвыбор: только коды из мастер-списка (устаревшие/чужие коды игнорируем).
+  // Предвыбор: коды из мастер-списка. Коды вне его (`clinics.manage` у
+  // владельца, устаревшие) галочек не имеют, но при сохранении остаются
+  // как были — см. [permissionsToSave].
   late final Set<String> _selected = {
     ...widget.staff.permissions.where(kAssignablePermissions.contains),
   };
@@ -788,8 +944,9 @@ class _PermissionEditorDialogState extends State<_PermissionEditorDialog> {
         FilledButton(
           onPressed: () => Navigator.pop(
             context,
-            // Канонический порядок мастер-списка (стабильный вид в Firestore).
-            kAssignablePermissions.where(_selected.contains).toList(),
+            // Канонический порядок мастер-списка (стабильный вид в
+            // Firestore), коды вне его — нетронутыми в конце.
+            permissionsToSave(widget.staff.permissions, _selected),
           ),
           child: const Text('Сохранить'),
         ),

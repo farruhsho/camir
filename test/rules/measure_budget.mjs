@@ -32,6 +32,10 @@
 // В npm test НЕ входит: замер долгий (десятки перезагрузок правил), а
 // проверку «пути проходят» и так делают тесты «Пределы правил» в
 // rules.test.js.
+//
+// С фазы 5а здесь же пути staff («Сотрудники: …», вариант клиники
+// 'staff'; порог ТЗ 4.8 — не ниже 20): MEASURE_ONLY='^Сотрудники: '. На
+// правилах до 5а их якорей нет — «пути нет в этих правилах».
 
 import { readFileSync } from 'node:fs';
 import { initializeTestEnvironment } from '@firebase/rules-unit-testing';
@@ -107,6 +111,53 @@ const ROLE_CASHIER = [
 ];
 const COLLECTED = Timestamp.fromDate(new Date(Date.now() - 3600e3));
 
+// Фаза 5а «Ибн Сина»: пути staff (ТЗ 4.8, 4.9 «Замер»). До 5а путей staff
+// здесь не было, и их мерил скрипт сборщика правил из scratch — а scratch не
+// хранилище: следующий перемер (5б) остался бы без инструмента и без
+// возможности повторить цифры budget.md «Фаза 5а: перемер». Профили — те
+// же, что в том скрипте: супер и владелец платформы в оплаченной клинике
+// (gt-v1paid — её документ и есть «самый дорогой»), Ресепшен, «тяжёлый
+// профиль» со ВСЕМИ кодами мастер-списка, супер и Ресепшен клиники с
+// истёкшей оплатой (ветка «только просмотр»), Ресепшен другой клиники.
+// Мастер-список читается из role_catalog.dart, как в rules.test.js: зашитый
+// здесь список отстал бы от каталога молча.
+const ALL_CODES = (() => {
+  const src = readFileSync('../../lib/core/auth/role_catalog.dart', 'utf8')
+    .replace(/\r\n/g, '\n');
+  const at = src.indexOf('const List<String> kAssignablePermissions');
+  const body = src.slice(at, src.indexOf('];', at));
+  const codes = [...body.matchAll(/'([^']+)'/g)].map((m) => m[1]);
+  if (at < 0 || codes.length < 30) throw new Error('мастер-список role_catalog.dart не разобран');
+  return codes;
+})();
+const LATE = 'gt-late';
+const OTHER = 'gt-other';
+const staffProfile = (clinic, role, permissions, extra = {}) => ({
+  clinic_id: clinic, role, full_name: `${role} ${clinic}`, email: 'x@clinic.kg',
+  permissions, is_superuser: role === 'Супер-админ', disabled: false,
+  created_at: Timestamp.now(), created_by: 'seed', ...extra,
+});
+const STAFF_5A = {
+  st_super: staffProfile(C, 'Супер-админ', [], { is_platform_admin: false }),
+  st_owner: staffProfile(C, 'Супер-админ', ['clinics.manage'], { is_platform_admin: true }),
+  st_rec: staffProfile(C, 'Ресепшен', ROLE_RECEPTION),
+  st_heavy: staffProfile(C, 'Ресепшен', ALL_CODES),
+  st_lateSuper: staffProfile(LATE, 'Супер-админ', [], { is_platform_admin: false }),
+  st_lateRec: staffProfile(LATE, 'Ресепшен', ROLE_RECEPTION),
+  st_otherRec: staffProfile(OTHER, 'Ресепшен', ROLE_RECEPTION),
+};
+async function seedStaff(db) {
+  await setDoc(doc(db, 'clinics', LATE), {
+    name: 'Просрочена', active: true, modules: V1_MODULES, paid_until: tsIn(-10),
+  });
+  await setDoc(doc(db, 'clinics', OTHER), {
+    name: 'Другая', active: true, modules: V1_MODULES, paid_until: tsIn(30),
+  });
+  for (const [u, d] of Object.entries(STAFF_5A)) await setDoc(doc(db, 'staff', u), d);
+}
+const staffStamp = (who) => ({ updated_by: who, updated_at: serverTimestamp() });
+const staffUpd = (db, id, data) => updateDoc(doc(db, 'staff', id), data);
+
 const REG = `${C}__main`;
 const SH = `${C}-sh`;
 const inShift = { register_id: REG, shift_id: SH };
@@ -136,6 +187,9 @@ const payLines = (n) => visitItems(n).map((it) => ({
 // Поля, которые вариант добавляет к документу клиники.
 const VARIANTS = {
   base: {},
+  // Фаза 5а: пути staff. Документ клиники — как base; профили и ещё две
+  // клиники (просроченная, другая) заводит seedStaff.
+  staff: {},
   // Модуль «Несколько услуг в посещении» в том же старом списке: правило
   // записи посещения со строками спрашивает его у клиники.
   items: { modules: [...V1_MODULES, 'lab_reception'] },
@@ -483,6 +537,7 @@ async function seed(db, variant = 'base') {
   await setDoc(doc(db, 'patients', 'pat-p'), {
     clinic_id: C, full_name: 'Петров', mrn: '77', created_by: 'x',
   });
+  if (variant === 'staff') await seedStaff(db);
 }
 
 // Правила фазы 4а и дальше: выдача бланка пишет ещё и маркер результата
@@ -992,6 +1047,44 @@ const PATHS = {
     });
     return b.commit();
   },
+  // Фаза 5а «Ибн Сина»: пути staff — ровно записи клиента (StaffRepository,
+  // ClinicsRepository.createClinicAdmin, setOwnSignature).
+  staffSuperRole: (db) => staffUpd(db, 'st_rec', {
+    role: 'Кассир', permissions: ROLE_CASHIER, is_superuser: false, ...staffStamp('st_super'),
+  }),
+  staffSuperHeavy: (db) => staffUpd(db, 'st_heavy', {
+    permissions: ALL_CODES.slice(1), ...staffStamp('st_super'),
+  }),
+  staffSuperPercent: (db) => staffUpd(db, 'st_rec', { salary_percent: 12, ...staffStamp('st_super') }),
+  staffSuperDisable: (db) => staffUpd(db, 'st_rec', { disabled: true, ...staffStamp('st_super') }),
+  staffSuperSelfName: (db) => staffUpd(db, 'st_super', {
+    full_name: 'Новое имя', ...staffStamp('st_super'),
+  }),
+  staffOwnerOther: (db) => staffUpd(db, 'st_otherRec', {
+    role: 'Кассир', permissions: ROLE_CASHIER, is_superuser: false, ...staffStamp('st_owner'),
+  }),
+  staffOwnerSelf: (db) => staffUpd(db, 'st_owner', {
+    full_name: 'Владелец', position: 'Владелец платформы', ...staffStamp('st_owner'),
+  }),
+  staffReadOnlyDisable: (db) => staffUpd(db, 'st_lateRec', {
+    disabled: true, ...staffStamp('st_lateSuper'),
+  }),
+  staffOwnSignatureRec: (db) => staffUpd(db, 'st_rec', {
+    signature_png: 'iVBORw0KGgo=', position: 'администратор', ...staffStamp('st_rec'),
+  }),
+  staffOwnSignatureSuper: (db) => staffUpd(db, 'st_super', {
+    signature_png: 'iVBORw0KGgo=', ...staffStamp('st_super'),
+  }),
+  staffSuperCreate: (db) => setDoc(doc(db, 'staff', 'st_new1'), {
+    full_name: 'Новый', email: 'n@clinic.kg', role: 'Кассир', permissions: ROLE_CASHIER,
+    is_superuser: false, disabled: false, clinic_id: C, created_at: serverTimestamp(),
+    created_by: 'st_super',
+  }),
+  staffOwnerCreate: (db) => setDoc(doc(db, 'staff', 'st_new2'), {
+    full_name: 'Админ', email: 'a@other.kg', role: 'Супер-админ', is_superuser: true,
+    disabled: false, clinic_id: OTHER, is_platform_admin: false, permissions: [],
+    created_at: serverTimestamp(), created_by: 'st_owner',
+  }),
 };
 
 // Кто делает запрос пути (по умолчанию — Ресепшен, gt_rec_v1paid).
@@ -1012,6 +1105,19 @@ const PATH_UID = {
   oldPrintCounter: 'gt_lab_v1paid',
   oldPrintIssue: 'gt_lab_v1paid',
   refundLines: 'gt_cash_v1paid',
+  // Фаза 5а: пути staff.
+  staffSuperRole: 'st_super',
+  staffSuperHeavy: 'st_super',
+  staffSuperPercent: 'st_super',
+  staffSuperDisable: 'st_super',
+  staffSuperSelfName: 'st_super',
+  staffOwnerOther: 'st_owner',
+  staffOwnerSelf: 'st_owner',
+  staffReadOnlyDisable: 'st_lateSuper',
+  staffOwnSignatureRec: 'st_rec',
+  staffOwnSignatureSuper: 'st_super',
+  staffSuperCreate: 'st_super',
+  staffOwnerCreate: 'st_owner',
 };
 
 // Куда вставляется набивка: начало оператора allow, который пропускает
@@ -1099,6 +1205,13 @@ const ANCHORS = {
   // возвращённой строки держателем payments.refund (ветки до фазы 4б нет).
   invoiceCreate: 'allow create: if request.resource.data.keys().hasOnly(invoiceKeys())',
   orderRefundCancel: "allow update: if resource.data.get('status', '') == 'ordered'\n        && request.resource.data.get('status', '') == 'cancelled'",
+  // Фаза 5а: ветки staff — владелец и супер; своя подпись; «только
+  // просмотр»; создание. В правилах до 5а правка staff — одно условие через
+  // ||, этих операторов нет: замер напишет «пути нет в этих правилах».
+  staffMain: 'allow update: if (isPlatform()\n        || (isSuper()\n            && resource.data.clinic_id == myClinic()',
+  staffOwn: 'allow update: if request.auth.uid == uid\n        && isActive()',
+  staffReadOnly: 'allow update: if request.auth.uid != uid\n        && staffOk()',
+  staffCreate: 'allow create: if (isPlatform()\n        || (isSuper()\n            && request.resource.data.clinic_id == myClinic()',
 };
 
 // [путь, документ, пакет, якорь, вариант клиники]. Первые семь — ровно
@@ -1207,6 +1320,21 @@ const CASES = [
   ['Оплата K5: 40 строк, скидка, 3 способа', 'платёж', 'visitPayK5', 'paymentCreate', 'items'],
   ['Оплата K5: 40 строк, скидка, 3 способа', 'приём', 'visitPayK5', 'visitStatus', 'items'],
   ['Оплата K5, клиника v2', 'платёж', 'visitPayK5', 'paymentCreate', 'labItemsV2'],
+  // Фаза 5а «Ибн Сина»: пути staff (порог ТЗ 4.8 — не ниже 20). Набивка —
+  // в ветке, которая ПРОПУСКАЕТ запись; правка своего профиля супером и
+  // владельцем идёт главной веткой, своя подпись — своей.
+  ['Сотрудники: супер, роль и права чужому', 'профиль', 'staffSuperRole', 'staffMain', 'staff'],
+  ['Сотрудники: супер, тяжёлый профиль −1 код', 'профиль', 'staffSuperHeavy', 'staffMain', 'staff'],
+  ['Сотрудники: супер, ставка чужому', 'профиль', 'staffSuperPercent', 'staffMain', 'staff'],
+  ['Сотрудники: супер отключает чужого', 'профиль', 'staffSuperDisable', 'staffMain', 'staff'],
+  ['Сотрудники: супер себе ФИО', 'профиль', 'staffSuperSelfName', 'staffMain', 'staff'],
+  ['Сотрудники: владелец, чужая клиника', 'профиль', 'staffOwnerOther', 'staffMain', 'staff'],
+  ['Сотрудники: владелец себе ФИО и должность', 'профиль', 'staffOwnerSelf', 'staffMain', 'staff'],
+  ['Сотрудники: «только просмотр», отключить другого', 'профиль', 'staffReadOnlyDisable', 'staffReadOnly', 'staff'],
+  ['Сотрудники: своя подпись и должность (Ресепшен)', 'профиль', 'staffOwnSignatureRec', 'staffOwn', 'staff'],
+  ['Сотрудники: своя подпись (супер)', 'профиль', 'staffOwnSignatureSuper', 'staffOwn', 'staff'],
+  ['Сотрудники: супер заводит (createStaff)', 'профиль', 'staffSuperCreate', 'staffCreate', 'staff'],
+  ['Сотрудники: владелец заводит в чужой (createClinicAdmin)', 'профиль', 'staffOwnerCreate', 'staffCreate', 'staff'],
 ];
 
 function pad(n) {

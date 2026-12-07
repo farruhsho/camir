@@ -1,0 +1,145 @@
+{
+  "_about": [
+    "Общая таблица формулы прав клиента ПОСЛЕ фазы 5а (docs/ibn_sina/PHASE5_TZ.md 5.1, 3.6).",
+    "Её читают ДВА теста: test/p5a_rights_formula_parity_test.dart (клиент: signInRefusal, authUserFromProfile, AuthUser.can, hasExplicitPermission) и tool/staff_rights_dry_run_test.js (сухой прогон: clientAfter5a, visibleCodes).",
+    "Зачем: сухой прогон обещает владельцу «после 5а кнопки не меняются», пересчитывая формулу клиента на JavaScript. Пока совпадение держалось только на комментарии «зеркало staff_profile.dart», правка одной стороны молча делала ответ прогона ложным: код 0 при кнопках, которые на деле пропадут.",
+    "Профили — синтетические формы и формы прода из ТЗ 1.6 (только роль, флаги и права). login — пустит ли вход; permissions — AuthUser.permissions по алфавиту; visible — какие коды из universe откроют кнопку (явные коды — только по списку, clinics.manage — только по списку, остальное — супер-флаг или список)."
+  ],
+  "universe": [
+    "patients.read",
+    "analyses.write",
+    "analyses.approve",
+    "lab.refs.approve",
+    "clinics.manage",
+    "staff.manage",
+    "reports.view"
+  ],
+  "cases": [
+    {
+      "name": "владелец платформы и супер «Цадмир» (4EjN6S, SQOkmA)",
+      "profile": {"clinic_id": "default", "role": "Супер-админ", "is_superuser": true, "is_platform_admin": true, "disabled": false, "permissions": ["clinics.manage"]},
+      "login": true,
+      "isSuper": true,
+      "permissions": ["clinics.manage"],
+      "visible": ["analyses.write", "clinics.manage", "patients.read", "reports.view", "staff.manage"]
+    },
+    {
+      "name": "супер клиники без прав в списке (ofT5Vf)",
+      "profile": {"clinic_id": "ibn", "role": "Супер-админ", "is_superuser": true, "is_platform_admin": false, "disabled": false, "permissions": []},
+      "login": true,
+      "isSuper": true,
+      "permissions": [],
+      "visible": ["analyses.write", "patients.read", "reports.view", "staff.manage"]
+    },
+    {
+      "name": "супер с явным кодом утверждения — код только по списку",
+      "profile": {"clinic_id": "ibn", "role": "Супер-админ", "is_superuser": true, "permissions": ["analyses.approve"]},
+      "login": true,
+      "isSuper": true,
+      "permissions": ["analyses.approve"],
+      "visible": ["analyses.approve", "analyses.write", "patients.read", "reports.view", "staff.manage"]
+    },
+    {
+      "name": "не-строки, повторы, clinics.manage у не-владельца, код с пробелом",
+      "profile": {"clinic_id": "c1", "role": "Кассир", "permissions": ["patients.read", 7, "patients.read", "clinics.manage", ["x"], null, " reports.view"]},
+      "login": true,
+      "isSuper": false,
+      "permissions": [" reports.view", "patients.read"],
+      "visible": ["patients.read"]
+    },
+    {
+      "name": "без роли, с правами — входит (ТЗ 5.1)",
+      "profile": {"clinic_id": "c1", "permissions": ["patients.read", "analyses.write"]},
+      "login": true,
+      "isSuper": false,
+      "permissions": ["analyses.write", "patients.read"],
+      "visible": ["analyses.write", "patients.read"]
+    },
+    {
+      "name": "без роли и без поля permissions — не входит",
+      "profile": {"clinic_id": "c1"},
+      "login": false
+    },
+    {
+      "name": "роль не строкой, список прав есть — входит по списку",
+      "profile": {"clinic_id": "c1", "role": 5, "permissions": ["patients.read"]},
+      "login": true,
+      "isSuper": false,
+      "permissions": ["patients.read"],
+      "visible": ["patients.read"]
+    },
+    {
+      "name": "роль из пробелов и пустой список — не входит",
+      "profile": {"clinic_id": "c1", "role": "   ", "permissions": []},
+      "login": false
+    },
+    {
+      "name": "у не-владельца без роли только clinics.manage — не входит",
+      "profile": {"clinic_id": "c1", "permissions": ["clinics.manage"]},
+      "login": false
+    },
+    {
+      "name": "отключён — не входит",
+      "profile": {"clinic_id": "c1", "role": "Кассир", "permissions": ["patients.read"], "disabled": true},
+      "login": false
+    },
+    {
+      "name": "disabled строкой — правила не считают отключённым, клиент тоже",
+      "profile": {"clinic_id": "c1", "role": "Кассир", "permissions": ["patients.read"], "disabled": "true"},
+      "login": true,
+      "isSuper": false,
+      "permissions": ["patients.read"],
+      "visible": ["patients.read"]
+    },
+    {
+      "name": "нет клиники, не супер — не входит",
+      "profile": {"role": "Кассир", "permissions": ["patients.read"]},
+      "login": false
+    },
+    {
+      "name": "clinic_id не строкой — как пустая клиника",
+      "profile": {"clinic_id": 123, "role": "Кассир", "permissions": ["patients.read"]},
+      "login": false
+    },
+    {
+      "name": "супер без клиники и без списка — входит",
+      "profile": {"is_superuser": true, "role": "Супер-админ"},
+      "login": true,
+      "isSuper": true,
+      "permissions": [],
+      "visible": ["analyses.write", "patients.read", "reports.view", "staff.manage"]
+    },
+    {
+      "name": "владелец без поля permissions и без клиники — clinics.manage по флагу",
+      "profile": {"is_platform_admin": true},
+      "login": true,
+      "isSuper": false,
+      "permissions": ["clinics.manage"],
+      "visible": ["clinics.manage"]
+    },
+    {
+      "name": "флаги не bool и permissions строкой — флагов нет, список пуст",
+      "profile": {"clinic_id": "c1", "role": "Кассир", "is_superuser": "true", "is_platform_admin": 1, "permissions": "patients.read"},
+      "login": true,
+      "isSuper": false,
+      "permissions": [],
+      "visible": []
+    },
+    {
+      "name": "staff.manage и явный код в списке не-супера — по списку",
+      "profile": {"clinic_id": "c1", "role": "Кассир", "permissions": ["staff.manage", "lab.refs.approve"]},
+      "login": true,
+      "isSuper": false,
+      "permissions": ["lab.refs.approve", "staff.manage"],
+      "visible": ["lab.refs.approve", "staff.manage"]
+    },
+    {
+      "name": "permissions: null — пустой список, вход по роли",
+      "profile": {"clinic_id": "c1", "role": "Кассир", "permissions": null},
+      "login": true,
+      "isSuper": false,
+      "permissions": [],
+      "visible": []
+    }
+  ]
+}

@@ -14,6 +14,7 @@ import '../features/analysis_types/presentation/analysis_types_screen.dart';
 import '../features/audit/presentation/audit_log_screen.dart';
 import '../features/auth/application/auth_controller.dart';
 import '../features/auth/domain/auth_user.dart';
+import '../features/auth/domain/staff_profile.dart';
 import '../features/auth/presentation/login_screen.dart';
 import '../features/clinic_settings/presentation/clinic_settings_screen.dart';
 import '../features/clinics/data/clinics_repository.dart';
@@ -49,22 +50,12 @@ import '../features/payments/presentation/cash_history_screen.dart';
 import '../features/visit_journal/presentation/visit_journal_screen.dart';
 
 final routerProvider = Provider<GoRouter>((ref) {
-  final notifier = _RouterNotifier(ref);
+  final notifier = RouterGuardNotifier(ref);
 
-  // Уход со страницы раздела (меню, «назад» браузера, переход из кода):
-  // сначала спросить экраны с несохранённым вводом — см. [LeaveGuards].
-  // Если сессии уже нет (выход, истёкший вход), спрашивать «остаться?»
-  // бессмысленно: остаться без пользователя некуда.
-  FutureOr<bool> confirmLeave(BuildContext _, GoRouterState _) {
-    final user = ref.read(authControllerProvider).user;
-    if (user == null) return true;
-    // Клиника приостановлена — уход на экран приостановки принудительный:
-    // «остаться» значило бы работать в разделе, данные которого правила уже
-    // закрыли.
-    final clinic = sessionClinicOf(ref.read(currentClinicProvider));
-    if (clinicSuspendedFor(user, clinic)) return true;
-    return LeaveGuards.confirmLeave();
-  }
+  // Уход со страницы раздела (меню, «назад» браузера, переход из кода,
+  // редирект гарда) — [confirmShellLeave].
+  FutureOr<bool> confirmLeave(BuildContext _, GoRouterState state) =>
+      confirmShellLeave(ref, state.matchedLocation);
 
   return GoRouter(
     initialLocation: '/splash',
@@ -80,8 +71,15 @@ final routerProvider = Provider<GoRouter>((ref) {
         builder: (_, _) => const ClinicSuspendedScreen(),
       ),
       ShellRoute(
-        builder: (context, state, child) =>
-            AppShell(location: state.matchedLocation, child: child),
+        builder: (context, state, child) => AppShell(
+          location: state.matchedLocation,
+          // Гард увёл сюда с раздела, который закрыла смена прав
+          // ([redirectAfterRightsChange]) — оболочка говорит это полосой.
+          rightsChanged:
+              state.uri.queryParameters[kRightsChangedParam] ==
+              kRightsChangedValue,
+          child: child,
+        ),
         routes: [
           GoRoute(
             onExit: confirmLeave,
@@ -391,13 +389,87 @@ String? authenticatedRedirect(String loc, AuthUser? user, Clinic? clinic) {
   return home == loc ? null : home;
 }
 
+/// `onExit` разделов оболочки: уйти с [loc] без вопроса или спросить
+/// экраны с несохранённым вводом ([LeaveGuards]).
+FutureOr<bool> confirmShellLeave(Ref ref, String loc) {
+  final user = ref.read(authControllerProvider).user;
+  final clinic = user == null
+      ? null
+      : sessionClinicOf(ref.read(currentClinicProvider));
+  if (leaveWithoutAsking(loc, user, clinic)) return true;
+  return LeaveGuards.confirmLeave();
+}
+
+/// Уйти с раздела [loc], не спрашивая «Уйти без сохранения?».
+///
+/// * Сессии уже нет (выход, истёкший вход) — остаться без пользователя
+///   некуда.
+/// * Клиника приостановлена — уход на экран приостановки принудительный:
+///   «остаться» значило бы работать в разделе, данные которого правила уже
+///   закрыли.
+/// * Раздел [loc] больше не разрешён (права сменились — подписка на свой
+///   профиль, ТЗ 5.2). go_router зовёт `onExit` и при уходе по редиректу
+///   гарда; раньше «Уйти без сохранения?» → «Отмена» оставляло человека в
+///   закрытом разделе без полосы «Ваши права изменены» (её отметку сняла та
+///   же проверка гарда), а «Сохранить» отвечало «Недостаточно прав» (ревью
+///   5а). Введённое теряется — сохранить его правила всё равно не дадут.
+bool leaveWithoutAsking(String loc, AuthUser? user, Clinic? clinic) {
+  if (user == null) return true;
+  if (clinicSuspendedFor(user, clinic)) return true;
+  if (shellRouteAllowed(loc, user, clinic?.modules) == false) return true;
+  return false;
+}
+
+/// Отметка в адресе домашнего экрана: туда увёл гард, потому что смена прав
+/// закрыла открытый раздел (`?rights=changed`). Оболочка по ней показывает
+/// полосу; первый же переход по меню её убирает.
+const String kRightsChangedParam = 'rights';
+const String kRightsChangedValue = 'changed';
+
+/// [authenticatedRedirect] плюс полоса «Ваши права изменены
+/// администратором» (ТЗ фазы 5, 5.2).
+///
+/// ЗАЧЕМ. С фазы 5а права приходят живой подпиской на свой профиль: снятое
+/// администратором право убирает раздел из меню у человека, который в нём
+/// сидит. Гард и раньше увёл бы его домой — но молча, и человек не понял
+/// бы, куда делся экран. [rightsChanged] — состояние сессии только что
+/// сменилось на тот же профиль с другими правами ([rightsChangedBetween]);
+/// прямая ссылка на чужой раздел полосы не получает.
+String? redirectAfterRightsChange(
+  String loc,
+  AuthUser? user,
+  Clinic? clinic, {
+  required bool rightsChanged,
+}) {
+  final target = authenticatedRedirect(loc, user, clinic);
+  if (target == null || !rightsChanged) return target;
+  // Приостановка — своя причина и свой экран.
+  if (clinicSuspendedFor(user, clinic)) return target;
+  // Полоса — только если увели С РАЗДЕЛА, который стал закрыт.
+  if (shellRouteAllowed(loc, user, clinic?.modules) != false) return target;
+  return Uri(
+    path: target,
+    queryParameters: <String, String>{kRightsChangedParam: kRightsChangedValue},
+  ).toString();
+}
+
 /// Bridges Riverpod auth state into GoRouter: re-evaluates redirects whenever
 /// the auth status changes OR the active clinic doc (name/modules/active)
 /// resolves — so a user sitting on a module-disabled route is bounced as soon
 /// as the clinic loads, not only on the next manual navigation.
-class _RouterNotifier extends ChangeNotifier {
-  _RouterNotifier(this._ref) {
-    _ref.listen(authControllerProvider, (_, _) => notifyListeners());
+///
+/// Открыт (а не `_RouterNotifier`) ради теста проводки полосы «Ваши права
+/// изменены администратором» (test/p5a_router_rights_test.dart): кто
+/// взводит отметку смены прав и кто её снимает, видно только на живом
+/// слушателе сессии — чистая [redirectAfterRightsChange] этого не покажет.
+class RouterGuardNotifier extends ChangeNotifier {
+  RouterGuardNotifier(this._ref) {
+    _ref.listen<AuthState>(authControllerProvider, (prev, next) {
+      // Права того же сотрудника сменились (подписка на свой профиль):
+      // ближайшая проверка гарда, если уведёт с раздела, — с полосой.
+      if (rightsChangedBetween(prev?.user, next.user)) _rightsChanged = true;
+      notifyListeners();
+    });
     _ref.listen<AsyncValue<Clinic?>>(currentClinicProvider, (prev, next) {
       final user = _ref.read(authControllerProvider).user;
       final was =
@@ -417,6 +489,9 @@ class _RouterNotifier extends ChangeNotifier {
 
   final Ref _ref;
 
+  /// Смена прав ждёт ближайшей проверки гарда ([redirectAfterRightsChange]).
+  bool _rightsChanged = false;
+
   void _resetClinicData() {
     for (final p in kClinicScopedProviders) {
       if (identical(p, currentClinicProvider)) continue;
@@ -424,9 +499,12 @@ class _RouterNotifier extends ChangeNotifier {
     }
   }
 
-  String? redirect(BuildContext context, GoRouterState state) {
+  String? redirect(BuildContext context, GoRouterState state) =>
+      redirectFor(state.matchedLocation);
+
+  /// Куда вести с пути [loc] по текущей сессии; `null` — оставить.
+  String? redirectFor(String loc) {
     final auth = _ref.read(authControllerProvider);
-    final loc = state.matchedLocation;
 
     switch (auth.status) {
       case AuthStatus.unknown:
@@ -438,7 +516,14 @@ class _RouterNotifier extends ChangeNotifier {
         // тогда модульный гард не применяется (только права, как раньше),
         // а приостановка не проверяется.
         final clinic = sessionClinicOf(_ref.read(currentClinicProvider));
-        return authenticatedRedirect(loc, auth.user, clinic);
+        final rightsChanged = _rightsChanged;
+        _rightsChanged = false;
+        return redirectAfterRightsChange(
+          loc,
+          auth.user,
+          clinic,
+          rightsChanged: rightsChanged,
+        );
     }
   }
 }

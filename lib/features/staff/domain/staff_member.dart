@@ -17,6 +17,7 @@ class StaffMember {
     this.isPlatformAdmin = false,
     this.disabled = false,
     this.permissions = const <String>[],
+    this.permissionsRecorded = true,
     this.signaturePng,
     this.position,
     this.createdAt,
@@ -51,15 +52,25 @@ class StaffMember {
   /// этому полю не предлагает действий, которые правила отклонят.
   final bool isPlatformAdmin;
 
-  /// Доступ отозван: такой сотрудник не пускается в приложение (проверка при
-  /// входе в `AuthRepository._userFromUid`).
+  /// Доступ отозван: правила отказывают такому сотруднику на каждом запросе,
+  /// вход его не пускает (`signInRefusal`), а открытая вкладка выходит по
+  /// подписке на свой профиль.
   final bool disabled;
 
   /// Гранулярные permission-коды сотрудника (`patients.read`, `payments.refund`
-  /// …). Обычно вычисляются из роли ([permissionsForRole]), но платформенный
-  /// владелец может точечно переопределить их (редактор «Права»). У супер-админа
-  /// полный доступ идёт через [isSuperuser] — этот список для него не важен.
+  /// …) — ЕДИНСТВЕННЫЙ источник его прав (фаза 5а): их проверяют правила, по
+  /// ним же строятся кнопки. Роль задаёт шаблон при заведении и смене роли,
+  /// редактор «Права» правит список точечно. У супер-админа полный доступ
+  /// идёт через [isSuperuser]; из списка для него важны только явные коды
+  /// утверждения (`kExplicitOnlyPermissions`).
   final List<String> permissions;
+
+  /// Есть ли в документе поле `permissions` списком.
+  ///
+  /// Для правил «поля нет» = пустой список, а для администратора разница
+  /// есть: отсутствие значит, что права никто не назначал (ТЗ фазы 5, 3.6) —
+  /// плитка говорит «права не записаны — назначьте роль», а не молчит.
+  final bool permissionsRecorded;
 
   /// Факсимиле подписи специалиста: PNG в base64. Печатается на бланках,
   /// которые пациент уносит с собой. НЕ является электронной подписью — это
@@ -123,6 +134,7 @@ class StaffMember {
       permissions: rawPerms is List
           ? rawPerms.map((e) => e.toString()).toList()
           : const <String>[],
+      permissionsRecorded: rawPerms is List,
       signaturePng: (map['signature_png']?.toString().trim().isEmpty ?? true)
           ? null
           : map['signature_png'].toString(),

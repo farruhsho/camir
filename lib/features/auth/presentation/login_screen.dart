@@ -84,6 +84,13 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
+    // Почему сессия закрылась не по кнопке «Выйти» (ТЗ фазы 5, 5.2, 5.12):
+    // доступ закрыт администратором, вход закончился в другой вкладке,
+    // профиль не пускает. Раньше человека молча возвращало на вход, и он
+    // шёл выяснять, что сломалось. Пока идёт новая попытка — не мешает.
+    final exitReason = ref.watch(
+      authControllerProvider.select((s) => s.exitReason),
+    );
     return Scaffold(
       body: Center(
         child: SingleChildScrollView(
@@ -116,6 +123,21 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                         style: textTheme.bodySmall,
                       ),
                       const SizedBox(height: 28),
+                      if (exitReason != null && _error == null) ...[
+                        Container(
+                          key: const Key('login-exit-reason'),
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: scheme.errorContainer,
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Text(
+                            exitReason,
+                            style: TextStyle(color: scheme.onErrorContainer),
+                          ),
+                        ),
+                        const SizedBox(height: 16),
+                      ],
                       TextFormField(
                         controller: _email,
                         focusNode: _emailFocus,

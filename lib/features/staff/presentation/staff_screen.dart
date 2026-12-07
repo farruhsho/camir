@@ -96,87 +96,14 @@ class StaffScreen extends ConsumerWidget {
                     constraints: const BoxConstraints(maxWidth: 720),
                     child: Column(
                       children: [
-                        // РАСХОЖДЕНИЕ ПРАВ С РОЛЬЮ. Правила Firestore гейтят по
-                        // массиву `permissions` в документе сотрудника, а
-                        // интерфейс считает права свежими из каталога ролей.
-                        // Когда в каталог добавляют право, кнопка на экране
-                        // появляется сразу, а запись отклоняется правилами —
-                        // сотрудник видит «нет прав» там, где по роли они есть.
-                        // Досинхронизация при входе под прод-правилами
-                        // доступна только супер-админу, поэтому чинит это тот,
-                        // кто здесь.
-                        Builder(
-                          builder: (ctx) {
-                            final stale = ref
-                                .read(staffRepositoryProvider)
-                                .withStalePermissions(items);
-                            if (stale.isEmpty) return const SizedBox.shrink();
-                            return Padding(
-                              padding: const EdgeInsets.only(bottom: 12),
-                              child: Container(
-                                padding: const EdgeInsets.all(12),
-                                decoration: BoxDecoration(
-                                  color: AppColors.amberBg,
-                                  borderRadius: BorderRadius.circular(
-                                    AppColors.rField,
-                                  ),
-                                ),
-                                child: Column(
-                                  crossAxisAlignment:
-                                      CrossAxisAlignment.stretch,
-                                  children: [
-                                    Text(
-                                      'У ${stale.length} сотрудников права в '
-                                      'базе расходятся с ролью: '
-                                      '${stale.map((m) => m.fullName).join(', ')}. '
-                                      'Правила проверяют именно базу, поэтому '
-                                      'часть действий им откажет, хотя кнопки '
-                                      'видны.',
-                                      style: const TextStyle(
-                                        fontSize: 12.5,
-                                        color: AppColors.amber,
-                                      ),
-                                    ),
-                                    const SizedBox(height: 8),
-                                    Align(
-                                      alignment: Alignment.centerRight,
-                                      child: FilledButton(
-                                        onPressed: () async {
-                                          final messenger =
-                                              ScaffoldMessenger.of(ctx);
-                                          try {
-                                            final n = await ref
-                                                .read(staffRepositoryProvider)
-                                                .resyncPermissions(items);
-                                            ref.invalidate(staffListProvider);
-                                            messenger.showSnackBar(
-                                              SnackBar(
-                                                content: Text(
-                                                  'Права приведены к ролям: '
-                                                  '$n сотрудников',
-                                                ),
-                                              ),
-                                            );
-                                          } catch (e) {
-                                            messenger.showSnackBar(
-                                              SnackBar(
-                                                content: Text(friendlyError(e)),
-                                                backgroundColor: AppColors.red,
-                                              ),
-                                            );
-                                          }
-                                        },
-                                        child: const Text(
-                                          'Привести права к ролям',
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            );
-                          },
-                        ),
+                        // Здесь до фазы 5а стояла плашка «у N сотрудников
+                        // права в базе расходятся с ролью» с кнопкой
+                        // «Привести права к ролям». Её довод — «правила
+                        // откажут, хотя кнопки видны» — с 5а неверен: кнопки
+                        // и правила читают один сохранённый список. Отличие
+                        // от роли — осознанная настройка (решение владельца
+                        // 1) и видно на плитке каждого: «индивидуальные
+                        // права: +X / −Y к роли».
                         for (final s in items)
                           StaffTile(
                             staff: s,

@@ -16,9 +16,9 @@ import 'package:flutter_test/flutter_test.dart';
 
 /// Экран «Анализы» прячет действия, которые правила отклонят, — и только
 /// их (фаза 3, PLAN «экран анализов прячет действия по правам»). Обе
-/// клиники: «Цадмир» (без статусов — всё как раньше по `analyses.write`) и
-/// лаборатория (статусы: утверждённое не правится, гасит его только
-/// держатель явного права утверждения).
+/// клиники: «Цадмир» (без статусов — по `analyses.write`, с фазы 5а и
+/// форма, и действия) и лаборатория (статусы: утверждённое не правится,
+/// гасит его только держатель явного права утверждения).
 
 class _FakeAuth extends AuthController {
   _FakeAuth(this.user);
@@ -140,7 +140,7 @@ Future<Set<String>> _menu(WidgetTester tester, String id) async {
 }
 
 void main() {
-  group('«Цадмир» (без «Лабораторного процесса») — как раньше по правам', () {
+  group('«Цадмир» (без «Лабораторного процесса») — по правам', () {
     testWidgets('лаборант с вводом: форма и все действия; статусов нет', (
       tester,
     ) async {
@@ -167,42 +167,58 @@ void main() {
       });
     });
 
-    // Ревью фазы 3: права клиента — из РОЛИ, а правила читают
-    // сохранённые staff.permissions. Врач или директор «Цадмир», которым
-    // супер-админ галочкой выдал «Анализы: ввод результатов», правилами
-    // пропускаются — и экран обязан остаться прежним: форма и все
-    // действия у каждого, кто открыл экран (как до фазы 3), решают правила.
-    // И пока ворота неизвестны — тоже прежний экран.
+    // Фаза 5а (ТЗ 5.1): права клиента — сохранённые staff.permissions, те
+    // же, что у правил. До 5а здесь форма и все действия были у каждого,
+    // кто открыл экран: права клиента шли из РОЛИ, и врач с «Анализы: ввод
+    // результатов» по галочке иначе потерял бы форму (ревью фазы 3).
+    // Теперь кнопка без права — та, которой правила откажут.
     for (final state in [LabWorkflowState.off, LabWorkflowState.unknown]) {
       for (final (label, user) in [
         ('врач', _doctor),
         ('директор', _director),
-        ('лаборант без права ввода по роли', _readOnlyTech),
+        ('лаборант без права ввода', _readOnlyTech),
       ]) {
-        testWidgets('$label (${state.name}): форма и все действия, как до '
-            'фазы 3 — право по галочке клиент не видит, решают правила', (
-          tester,
-        ) async {
+        testWidgets('$label (${state.name}): без права ввода — просмотр и '
+            'печать, как у лаборатории', (tester) async {
           await _wide(tester);
           await tester.pumpWidget(
             _screen(user: user, state: state, records: [_r('c', lab: false)]),
           );
           await tester.pumpAndSettle();
-          expect(find.text('Новая запись'), findsOneWidget);
-          expect(find.text('Сохранить'), findsOneWidget);
-          expect(find.text(kAnalysesReadOnlyText), findsNothing);
-          expect(await _menu(tester, 'c'), {
-            'Привязать к карте',
-            'Изменить',
-            'Печать',
-            'Погасить',
-          });
+          expect(find.text('Новая запись'), findsNothing);
+          expect(find.text(kAnalysesReadOnlyText), findsOneWidget);
+          expect(await _menu(tester, 'c'), {'Печать'});
         });
       }
     }
 
-    testWidgets('карточка записи «Цадмир» у врача: «Изменить», «Погасить», '
-        '«Привязать к карте» — как раньше', (tester) async {
+    testWidgets('врач с «Анализы: ввод результатов» галочкой: форма и все '
+        'действия — клиент видит галочку сам', (tester) async {
+      await _wide(tester);
+      final doctorWithWrite = _user('doc2', [
+        ...permissionsForRole(roleDoctor),
+        'analyses.write',
+      ]);
+      await tester.pumpWidget(
+        _screen(
+          user: doctorWithWrite,
+          state: LabWorkflowState.off,
+          records: [_r('c', lab: false)],
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Новая запись'), findsOneWidget);
+      expect(find.text('Сохранить'), findsOneWidget);
+      expect(await _menu(tester, 'c'), {
+        'Привязать к карте',
+        'Изменить',
+        'Печать',
+        'Погасить',
+      });
+    });
+
+    testWidgets('карточка записи «Цадмир» у врача без права ввода: ни '
+        '«Изменить», ни «Погасить», ни «Привязать к карте»', (tester) async {
       await _wide(tester);
       await tester.pumpWidget(
         _screen(
@@ -214,15 +230,17 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('Пациент c'));
       await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('detail_edit')), findsOneWidget);
-      expect(find.byKey(const ValueKey('detail_void')), findsOneWidget);
-      expect(find.text('Привязать к карте'), findsOneWidget);
+      expect(find.byKey(const ValueKey('detail_edit')), findsNothing);
+      expect(find.byKey(const ValueKey('detail_void')), findsNothing);
+      expect(find.text('Привязать к карте'), findsNothing);
     });
   });
 
-  group('Лаборатория: права по роли', () {
+  group('Лаборатория: по правам', () {
     testWidgets('врач в клинике с «Лабораторным процессом»: формы нет, '
-        'сказано «по вашей роли»; в меню — только «Печать»', (tester) async {
+        '«здесь у вас — просмотр и печать»; в меню — только «Печать»', (
+      tester,
+    ) async {
       await _wide(tester);
       await tester.pumpWidget(
         _screen(
@@ -237,8 +255,14 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Новая запись'), findsNothing);
       expect(find.text(kAnalysesReadOnlyText), findsOneWidget);
-      // Текст не утверждает, что права у человека нет: клиент знает роль.
-      expect(kAnalysesReadOnlyText, contains('По вашей роли'));
+      // С фазы 5а клиент знает права из профиля, а не роль: «по вашей
+      // роли» стало бы неправдой о галочках сверх роли. «Здесь у вас» —
+      // верно и для владельца в чужой клинике, у которого право есть.
+      expect(kAnalysesReadOnlyText, isNot(contains('роли')));
+      expect(
+        kAnalysesReadOnlyText,
+        contains('Здесь у вас — просмотр и печать'),
+      );
       expect(await _menu(tester, 'd'), {'Печать'});
       expect(await _menu(tester, 'n'), {'Печать'});
     });

@@ -70,13 +70,31 @@ void main() {
       // Сторож источника: AuthRepository выставляет current и homeClinic
       // одним местом — иначе после входа isForeign считал бы по прошлой
       // сессии.
+      //
+      // С фазы 5а сессию ставит `_startSession` (вход и восстановление),
+      // обе клиники — из одного `user.clinicId`. Пересборка профиля из
+      // подписки (`staff_profile.dart`) и контроллер клинику сессии не
+      // трогают вовсе: иначе владелец, переключённый в другую клинику,
+      // возвращался бы в домашнюю на каждом событии своего профиля.
       final src = File(
         'lib/features/auth/data/auth_repository.dart',
       ).readAsStringSync();
-      final at = src.indexOf('ClinicScope.current = clinicId.isEmpty');
+      final at = src.indexOf('ClinicScope.current = user.clinicId');
       expect(at, greaterThan(0));
-      final home = src.indexOf('ClinicScope.homeClinic = clinicId.isEmpty');
+      final home = src.indexOf('ClinicScope.homeClinic = user.clinicId');
       expect(home, greaterThan(at));
+      for (final f in [
+        'lib/features/auth/domain/staff_profile.dart',
+        'lib/features/auth/application/auth_controller.dart',
+      ]) {
+        expect(
+          RegExp(
+            r'ClinicScope\.(current|homeClinic|isPlatformAdmin)\s*=[^=]',
+          ).hasMatch(File(f).readAsStringSync()),
+          isFalse,
+          reason: f,
+        );
+      }
       // Переключение клиники домашнюю не трогает.
       final session = File(
         'lib/core/auth/clinic_session.dart',

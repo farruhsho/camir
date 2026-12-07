@@ -2,6 +2,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 
 import '../auth/clinic_scope.dart';
 import '../auth/clinic_types.dart';
+import '../auth/session_verdict.dart';
 import 'server_ack.dart';
 
 /// Переводит технические исключения (Firebase Auth / Firestore и пр.) в понятное
@@ -43,7 +44,8 @@ String friendlyError(Object? error) {
   if (error is FirebaseException) {
     return switch (error.code) {
       'permission-denied' =>
-        _foreignClinicMessage() ??
+        SessionEnd.reason ??
+            _foreignClinicMessage() ??
             _clinicLockMessage() ??
             'Недостаточно прав для этого действия.',
       'unavailable' || 'network-request-failed' =>
@@ -75,7 +77,11 @@ String friendlyError(Object? error) {
   final lower = raw.toLowerCase();
   if (lower.contains('permission-denied') ||
       lower.contains('insufficient permission')) {
-    return _foreignClinicMessage() ??
+    // Сеанс закрыт вердиктом (доступ закрыт, вход закончился) — причина, а
+    // не «Недостаточно прав»: открытые экраны успевают получить отказ правил
+    // за мгновение до выхода (ТЗ фазы 5, 5.2).
+    return SessionEnd.reason ??
+        _foreignClinicMessage() ??
         _clinicLockMessage() ??
         'Недостаточно прав. Проверьте роль сотрудника и правила доступа '
             'Firestore (см. README → Bootstrap).';

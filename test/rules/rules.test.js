@@ -16596,3 +16596,444 @@ describe('Фаза 4б «Ибн Сина»: возврат строк, част�
     });
   });
 });
+
+// ---------------------------------------------------------------------------
+// Фаза 5а «Ибн Сина»: никто не меняет себе права; чужой профиль — без
+// служебных ключей (docs/ibn_sina/PHASE5_TZ.md, 4.0 п. 8, 4.1, 4.9 «5а»).
+//
+// Что было до 5а. Ветка «владелец или супер» правки staff не спрашивала, ЧЕЙ
+// это профиль: супер-админ клиники писал себе permissions (в том числе явные
+// коды утверждения analyses.approve / lab.refs.approve, которые через
+// hasPerm ему не положены), снимал с себя супер-флаг (у «Ибн Сина» супер
+// один) и отключал себя; владелец платформы переводил СЕБЯ в чужую клинику,
+// чтобы читать её как «свою». Ветка «только просмотр» отключала самого
+// автора даже у оплаченной клиники. Факсимиле чужого врача писали супер и
+// владелец, хотя подпись на бланке — только его. Создание профиля принимало
+// любые ключи: профиль, рождённый с sessions_valid_after: null, после 5г
+// запирал бы сотрудника навсегда (int > null — ошибка вычисления).
+//
+// Каждый «запрещено» — с зеркалом, отличающимся ровно проверяемым: тот же
+// ключ ДРУГОМУ сотруднику, тот же пакет без служебного ключа. Что отказ идёт
+// от условия, а не от предела выражений, доказывают мутанты (budget.md,
+// «Фаза 5а: перемер»).
+describe('Фаза 5а «Ибн Сина»: никто не меняет себе права, чужому — без служебных ключей', () => {
+  const PAID = 'p5a-paid';
+  const LATE = 'p5a-late';
+  const OTHER = 'p5a-other';
+  const sv = serverTimestamp;
+  const PNG = 'iVBORw0KGgo=';
+  const PNG2 = 'iVBORw0KGgoAAAANSUhEUg==';
+
+  // Профили — формы живых сотрудников прода (снимок 05.12.2026, 1.6 ТЗ):
+  // супер клиники без прав в списке (ofT5Vf), владелец платформы с
+  // ['clinics.manage'] (4EjN6S, SQOkmA), Ресепшен ровно по каталогу (Rr71jv).
+  const PROFILES = {
+    p5a_super: catalogStaff(PAID, 'Супер-админ', {
+      is_platform_admin: false, full_name: 'Супер-админ 5а',
+    }),
+    // Второй супер той же клиники — с явным кодом утверждения, выданным
+    // владельцем: его «перезапишет ролью» старый клиент (_ensureStaffFields).
+    p5a_super2: catalogStaff(PAID, 'Супер-админ', {
+      is_platform_admin: false, permissions: ['analyses.approve'],
+      full_name: 'Супер-админ 5а №2',
+    }),
+    p5a_owner: catalogStaff(PAID, 'Супер-админ', {
+      is_platform_admin: true, permissions: ['clinics.manage'],
+      full_name: 'Владелец платформы 5а',
+    }),
+    p5a_rec: catalogStaff(PAID, 'Ресепшен'),
+    // Врач с факсимиле — цель записей «чужой подписи».
+    p5a_doc: catalogStaff(PAID, 'Врач', { position: 'врач-гепатолог', signature_png: PNG }),
+    p5a_lateSuper: catalogStaff(LATE, 'Супер-админ', { is_platform_admin: false }),
+    p5a_lateRec: catalogStaff(LATE, 'Ресепшен'),
+    p5a_otherRec: catalogStaff(OTHER, 'Ресепшен'),
+    // Своя подпись — только у работающего (isActive() своей ветки):
+    // отключённый врач и врач клиники в режиме «только просмотр».
+    p5a_docOff: catalogStaff(PAID, 'Врач', {
+      disabled: true, position: 'врач-гепатолог', signature_png: PNG,
+    }),
+    p5a_lateDoc: catalogStaff(LATE, 'Врач', { position: 'врач-гепатолог', signature_png: PNG }),
+  };
+
+  const reset = (...uids) => testEnv.withSecurityRulesDisabled(async (c) => {
+    for (const u of uids) await setDoc(doc(c.firestore(), 'staff', u), PROFILES[u]);
+  });
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      await setDoc(doc(db, 'clinics', PAID), {
+        name: 'Оплачена (5а)', active: true, paid_until: tsIn(30),
+      });
+      // Просрочена дальше льготного окна: запись закрыта, кроме узких
+      // исключений режима «только просмотр» (отключить сотрудника).
+      await setDoc(doc(db, 'clinics', LATE), { name: 'Просрочена (5а)', paid_until: tsIn(-10) });
+      await setDoc(doc(db, 'clinics', OTHER), {
+        name: 'Другая клиника (5а)', active: true, paid_until: tsIn(30),
+      });
+    });
+    await reset(...Object.keys(PROFILES));
+  });
+
+  const upd = (who, target, data) => updateDoc(doc(ctx(who), 'staff', target), data);
+  const stamp = (who) => ({ updated_by: who, updated_at: sv() });
+
+  // Ключи прав — ровно staffRightsKeys() из firestore.rules (4.1 ТЗ).
+  // Сверку списка с правилами держит отдельный тест ниже.
+  const RIGHTS_KEYS = [
+    'permissions', 'is_superuser', 'is_platform_admin', 'role', 'role_ids',
+    'temp_until', 'disabled', 'disabled_kind', 'blocked_reason', 'blocked_at',
+    'blocked_by', 'blocked_by_name', 'blocked_by_super', 'clinic_id', 'salary_percent',
+  ];
+  // Значение, ОТЛИЧНОЕ от того, что в профиле: значение, совпавшее с
+  // прежним, выпадает из affectedKeys(), и тест проверял бы не ключ, а
+  // ничего (references/firestore-rules.md, фаза 4а).
+  const changeOf = (key, profile, who) => {
+    switch (key) {
+      // Самоэскалация до явного кода утверждения — ради неё запрет и нужен.
+      case 'permissions': return [...(profile.permissions ?? []), 'lab.refs.approve'];
+      case 'is_superuser': return profile.is_superuser !== true;
+      case 'is_platform_admin': return profile.is_platform_admin !== true;
+      case 'role': return profile.role === 'Кассир' ? 'Врач' : 'Кассир';
+      case 'role_ids': return ['catalog:Кассир'];
+      case 'temp_until': return { 'payments.refund': tsIn(1) };
+      case 'disabled': return profile.disabled !== true;
+      case 'disabled_kind': return 'blocked';
+      case 'blocked_reason': return 'проверка фазы 5а';
+      case 'blocked_at': return sv();
+      case 'blocked_by': return who;
+      case 'blocked_by_name': return 'Кто-то';
+      case 'blocked_by_super': return true;
+      case 'clinic_id': return profile.clinic_id === OTHER ? PAID : OTHER;
+      case 'salary_percent': return 15;
+      default: throw new Error(`нет значения для ключа ${key}`);
+    }
+  };
+  it('фикстура: каждое значение отличается от прежнего (иначе ключ выпал бы из affectedKeys)', () => {
+    for (const uid of ['p5a_super', 'p5a_owner', 'p5a_rec', 'p5a_otherRec']) {
+      for (const k of RIGHTS_KEYS) {
+        const v = changeOf(k, PROFILES[uid], uid);
+        if (k === 'blocked_at') continue; // serverTimestamp — нового ключа и так нет
+        assert.notDeepEqual(PROFILES[uid][k], v, `${uid}.${k}`);
+      }
+    }
+  });
+
+  it('список ключей прав в тесте — ровно staffRightsKeys() правил', () => {
+    const t = RULES_SRC.replace(/\r\n/g, '\n');
+    const m = t.match(/function staffRightsKeys\(\)\s*\{\s*return\s*\[([\s\S]*?)\];/);
+    assert.ok(m, 'в firestore.rules нет function staffRightsKeys()');
+    const inRules = [...m[1].matchAll(/'([^']+)'/g)].map((x) => x[1]);
+    assert.deepEqual([...inRules].sort(), [...RIGHTS_KEYS].sort());
+  });
+
+  describe('себе — ни одного ключа прав', () => {
+    // Каждый тест заводит своих участников заново и В НАЧАЛЕ: на правилах
+    // до 5а «запрещено» проходит, и тест, упавший посередине, оставлял бы
+    // автора отключённым или без супер-флага — следующий тест падал бы уже
+    // по чужой причине.
+    it('супер-админ клиники не меняет себе ни один ключ прав (каждый — отдельно)', async () => {
+      for (const k of RIGHTS_KEYS) {
+        await reset('p5a_super');
+        await assertFails(upd('p5a_super', 'p5a_super', {
+          [k]: changeOf(k, PROFILES.p5a_super, 'p5a_super'), ...stamp('p5a_super'),
+        }));
+      }
+    });
+
+    it('…а ДРУГОМУ сотруднику своей клиники — меняет (каждый ключ, кроме закрытых чужому)', async () => {
+      // temp_until чужому закрыт (тест ниже); is_platform_admin и clinic_id
+      // супер не меняет никому — это ветка супера, не фаза 5а.
+      for (const k of RIGHTS_KEYS.filter(
+        (x) => !['temp_until', 'is_platform_admin', 'clinic_id'].includes(x))) {
+        await reset('p5a_super', 'p5a_rec');
+        await assertSucceeds(upd('p5a_super', 'p5a_rec', {
+          [k]: changeOf(k, PROFILES.p5a_rec, 'p5a_super'), ...stamp('p5a_super'),
+        }));
+      }
+      await reset('p5a_rec');
+    });
+
+    it('себе — не ключи прав: ФИО главной веткой супер меняет', async () => {
+      await reset('p5a_super');
+      await assertSucceeds(upd('p5a_super', 'p5a_super', {
+        full_name: 'Супер-админ 5а (переименован)', ...stamp('p5a_super'),
+      }));
+      await reset('p5a_super');
+    });
+
+    it('снять супер-флаг с ДРУГОГО супера может только другой супер — да; с себя — нет', async () => {
+      await reset('p5a_super', 'p5a_super2');
+      await assertFails(upd('p5a_super2', 'p5a_super2', {
+        is_superuser: false, ...stamp('p5a_super2'),
+      }));
+      await reset('p5a_super', 'p5a_super2');
+      await assertSucceeds(upd('p5a_super', 'p5a_super2', {
+        is_superuser: false, ...stamp('p5a_super'),
+      }));
+      await reset('p5a_super2');
+    });
+
+    it('владелец платформы не меняет себе ни один ключ прав (каждый — отдельно)', async () => {
+      // permissions — эскалация до явного кода, is_platform_admin — снять с
+      // себя флаг, clinic_id — «переехать» в чужую клинику (PLAN §1 п. 7).
+      for (const k of RIGHTS_KEYS) {
+        await reset('p5a_owner');
+        await assertFails(upd('p5a_owner', 'p5a_owner', {
+          [k]: changeOf(k, PROFILES.p5a_owner, 'p5a_owner'), ...stamp('p5a_owner'),
+        }));
+      }
+    });
+
+    it('…а сотруднику чужой клиники — меняет (каждый ключ, кроме temp_until)', async () => {
+      for (const k of RIGHTS_KEYS.filter((x) => x !== 'temp_until')) {
+        await reset('p5a_owner', 'p5a_otherRec');
+        await assertSucceeds(upd('p5a_owner', 'p5a_otherRec', {
+          [k]: changeOf(k, PROFILES.p5a_otherRec, 'p5a_owner'), ...stamp('p5a_owner'),
+        }));
+      }
+      await reset('p5a_otherRec');
+    });
+
+    it('владелец себе — не ключи прав: ФИО и должность — да', async () => {
+      await reset('p5a_owner');
+      await assertSucceeds(upd('p5a_owner', 'p5a_owner', {
+        full_name: 'Владелец (переименован)', position: 'Владелец платформы',
+        ...stamp('p5a_owner'),
+      }));
+      await reset('p5a_owner');
+    });
+
+    it('старый клиент: _ensureStaffFields в СВОЙ профиль супера — отказ; тот же пакет другому — да', async () => {
+      // Ровно запись auth_repository.dart до 5а: при входе права «по роли»
+      // («Супер-админ» — пустой список) поверх явного кода, выданного
+      // владельцем. Откат клиента 5а назад без этого запрета стирал бы коды.
+      const ensure = (who) => ({
+        role: 'Супер-админ', permissions: [], is_superuser: true, ...stamp(who),
+      });
+      await reset('p5a_super', 'p5a_super2');
+      await assertFails(setDoc(doc(ctx('p5a_super2'), 'staff', 'p5a_super2'),
+        ensure('p5a_super2'), { merge: true }));
+      await reset('p5a_super', 'p5a_super2');
+      await assertSucceeds(setDoc(doc(ctx('p5a_super'), 'staff', 'p5a_super2'),
+        ensure('p5a_super'), { merge: true }));
+      await reset('p5a_super2');
+    });
+  });
+
+  describe('«только просмотр»: отключить можно другого, себя — нет', () => {
+    it('супер просроченной клиники не отключает СЕБЯ; другого — отключает', async () => {
+      await reset('p5a_lateSuper', 'p5a_lateRec');
+      await assertFails(upd('p5a_lateSuper', 'p5a_lateSuper', {
+        disabled: true, ...stamp('p5a_lateSuper'),
+      }));
+      await reset('p5a_lateSuper', 'p5a_lateRec');
+      await assertSucceeds(upd('p5a_lateSuper', 'p5a_lateRec', {
+        disabled: true, ...stamp('p5a_lateSuper'),
+      }));
+      await reset('p5a_lateSuper', 'p5a_lateRec');
+    });
+
+    it('и у оплаченной клиники себя не отключить ни одной веткой; другого — да', async () => {
+      // Этот пакет проходит по форме И главную ветку, И «только просмотр»
+      // (clinicEnabled() не требует оплаты): отказ держат оба запрета.
+      await reset('p5a_super', 'p5a_rec');
+      await assertFails(upd('p5a_super', 'p5a_super', {
+        disabled: true, ...stamp('p5a_super'),
+      }));
+      await reset('p5a_super', 'p5a_rec');
+      await assertSucceeds(upd('p5a_super', 'p5a_rec', {
+        disabled: true, ...stamp('p5a_super'),
+      }));
+      await reset('p5a_super', 'p5a_rec');
+    });
+  });
+
+  describe('чужой профиль: temp_until, signature_png, last_login_at — никому', () => {
+    const FOREIGN_ONLY = {
+      // Временные права приходят своей веткой в 5е; до неё карта, заложенная
+      // главной веткой (код любой, срок 2100), начала бы действовать в день
+      // выкатки 5е.
+      temp_until: () => ({ 'payments.refund': tsIn(1) }),
+      // Факсимиле — подпись врача на бланке; подменить её может только он.
+      signature_png: () => PNG2,
+      // Последний вход пишет сам сотрудник своей веткой (5в).
+      last_login_at: () => sv(),
+    };
+    for (const who of ['p5a_super', 'p5a_owner']) {
+      it(`${who}: чужому врачу ни один из трёх ключей; должность — да`, async () => {
+        for (const [k, v] of Object.entries(FOREIGN_ONLY)) {
+          await reset(who, 'p5a_doc');
+          await assertFails(upd(who, 'p5a_doc', { [k]: v(), ...stamp(who) }));
+        }
+        // Стереть чужую подпись — та же правка ключа.
+        await reset(who, 'p5a_doc');
+        await assertFails(upd(who, 'p5a_doc', { signature_png: null, ...stamp(who) }));
+        await reset(who, 'p5a_doc');
+        await assertFails(upd(who, 'p5a_doc', { signature_png: deleteField(), ...stamp(who) }));
+        // Зеркало: тот же автор, тот же профиль, ключ — не служебный.
+        await reset(who, 'p5a_doc');
+        await assertSucceeds(upd(who, 'p5a_doc', {
+          position: 'заведующий отделением', ...stamp(who),
+        }));
+        await reset('p5a_doc');
+      });
+    }
+  });
+
+  // Метка сеансов (5г) до 5г не пишется НИ ОДНОЙ веткой — ни чужому, ни
+  // себе (ревью безопасности 5а, 07.12.2026). До этого главная ветка
+  // закрывала её только при создании (createServiceKeysFree): супер или
+  // владелец ставили ДРУГОМУ sessions_valid_after = 2100 правкой. Сегодня
+  // правила метку не читают, но с 5г метка «только растёт» (sessMarkOk:
+  // `v >= прежнего`, и удалить ключ нельзя) — заложенная 2100 запирала бы
+  // сотрудника навсегда: новую метку не поставить (она не может быть позже
+  // «сейчас»), стереть нельзя, исправить — только консолью Firebase. Тот же
+  // класс дыры ТЗ закрыло для temp_until «с 5а».
+  describe('метка сеансов: sessions_valid_after и _by до 5г не пишет никто', () => {
+    const FAR = 4102444800; // 01.01.2100 00:00 UTC, целые секунды
+    const MARKS = [
+      ['sessions_valid_after', () => FAR],
+      ['sessions_valid_after', () => null],
+      ['sessions_valid_after', () => '2100-01-01'],
+      // И «правдоподобная» — минуту назад: до 5г её ставить незачем, а
+      // после 5г её ставит только ветка со своей проверкой (sessMarkOk).
+      ['sessions_valid_after', () => Math.floor(Date.now() / 1000) - 60],
+      ['sessions_valid_after_by', (who) => who],
+    ];
+    for (const who of ['p5a_super', 'p5a_owner']) {
+      it(`${who}: чужому врачу метку — нет (2100, null, строка, минуту назад, автор); должность — да`, async () => {
+        for (const [k, v] of MARKS) {
+          await reset(who, 'p5a_doc');
+          await assertFails(upd(who, 'p5a_doc', { [k]: v(who), ...stamp(who) }));
+        }
+        // Зеркало: тот же автор, тот же профиль, ключ — не служебный.
+        await reset(who, 'p5a_doc');
+        await assertSucceeds(upd(who, 'p5a_doc', {
+          position: 'заведующий отделением', ...stamp(who),
+        }));
+        await reset('p5a_doc');
+      });
+
+      it(`${who}: себе метку — нет; себе ФИО — да`, async () => {
+        for (const [k, v] of MARKS) {
+          await reset(who);
+          await assertFails(upd(who, who, { [k]: v(who), ...stamp(who) }));
+        }
+        await reset(who);
+        await assertSucceeds(upd(who, who, { full_name: `${who} (переименован)`, ...stamp(who) }));
+        await reset(who);
+      });
+    }
+
+    it('список «чужому — никогда» в тесте — ровно первый конъюнкт staffUpdCommon', () => {
+      const t = RULES_SRC.replace(/\r\n/g, '\n');
+      const m = t.match(/function staffUpdCommon\(uid\)\s*\{[\s\S]*?return\s*!t\.hasAny\(\[([\s\S]*?)\]\)/);
+      assert.ok(m, 'в firestore.rules нет function staffUpdCommon(uid) с первым конъюнктом');
+      const inRules = [...m[1].matchAll(/'([^']+)'/g)].map((x) => x[1]);
+      assert.deepEqual([...new Set(inRules)].sort(), [
+        'last_login_at', 'sessions_valid_after', 'sessions_valid_after_by',
+        'signature_png', 'temp_until',
+      ]);
+    });
+  });
+
+  describe('свои подпись и должность — как раньше', () => {
+    for (const who of ['p5a_super', 'p5a_owner', 'p5a_rec', 'p5a_doc']) {
+      it(`${who}: своё факсимиле и должность ставит и стирает`, async () => {
+        await reset(who);
+        await assertSucceeds(upd(who, who, {
+          signature_png: PNG2, position: 'должность для бланка', ...stamp(who),
+        }));
+        await assertSucceeds(upd(who, who, { signature_png: null, ...stamp(who) }));
+        await reset(who);
+      });
+    }
+
+    // isActive() своей ветки (ревью безопасности 5а): мутант «без
+    // isActive()» проходил весь набор (949 из 949) — уволенный (disabled) и
+    // врач клиники в «только просмотр» меняли факсимиле, которое печатается
+    // на бланке. Зеркало — работающий врач оплаченной клиники тем же пакетом.
+    it('отключённый врач своё факсимиле и должность не меняет; работающий — меняет', async () => {
+      await reset('p5a_docOff', 'p5a_doc');
+      await assertFails(upd('p5a_docOff', 'p5a_docOff', {
+        signature_png: PNG2, ...stamp('p5a_docOff'),
+      }));
+      await assertFails(upd('p5a_docOff', 'p5a_docOff', {
+        position: 'другая должность', ...stamp('p5a_docOff'),
+      }));
+      await assertSucceeds(upd('p5a_doc', 'p5a_doc', {
+        signature_png: PNG2, ...stamp('p5a_doc'),
+      }));
+      await reset('p5a_docOff', 'p5a_doc');
+    });
+
+    it('врач клиники с истёкшей оплатой («только просмотр») своё факсимиле не меняет; врач оплаченной — меняет', async () => {
+      await reset('p5a_lateDoc', 'p5a_doc');
+      await assertFails(upd('p5a_lateDoc', 'p5a_lateDoc', {
+        signature_png: PNG2, ...stamp('p5a_lateDoc'),
+      }));
+      await assertFails(upd('p5a_lateDoc', 'p5a_lateDoc', {
+        position: 'другая должность', ...stamp('p5a_lateDoc'),
+      }));
+      await assertSucceeds(upd('p5a_doc', 'p5a_doc', {
+        position: 'другая должность', ...stamp('p5a_doc'),
+      }));
+      await reset('p5a_lateDoc', 'p5a_doc');
+    });
+  });
+
+  describe('создание профиля — без служебных ключей', () => {
+    // Ровно пакеты клиента: StaffRepository.createStaff (супер, своя
+    // клиника) и ClinicsRepository.createClinicAdmin (владелец, чужая).
+    const byStaffScreen = (who) => ({
+      full_name: 'Новый кассир', email: 'new@clinic.kg', role: 'Кассир',
+      permissions: CATALOG_ROLES['Кассир'], is_superuser: false, disabled: false,
+      clinic_id: PAID, created_at: sv(), created_by: who,
+    });
+    const byClinicsScreen = (who) => ({
+      full_name: 'Новый администратор', email: 'admin@other.kg', role: 'Супер-админ',
+      is_superuser: true, disabled: false, clinic_id: OTHER, is_platform_admin: false,
+      permissions: [], created_at: sv(), created_by: who,
+    });
+    // Ключи createServiceKeysFree(); у метки сеансов — и null: профиль,
+    // рождённый с ней, после 5г не пускал бы сотрудника никогда, а починить
+    // метку из приложения было бы нельзя (ревью ТЗ, проверено на копии).
+    const SERVICE = [
+      ['sessions_valid_after', () => Math.floor(Date.now() / 1000)],
+      ['sessions_valid_after', () => null],
+      ['sessions_valid_after_by', (who) => who],
+      ['temp_until', () => ({ 'payments.refund': tsIn(1) })],
+      ['last_login_at', () => sv()],
+      ['blocked_at', () => sv()],
+      ['blocked_by', (who) => who],
+      ['blocked_by_name', () => 'Кто-то'],
+      ['blocked_by_super', () => true],
+      ['disabled_kind', () => 'blocked'],
+      ['blocked_reason', () => 'проверка'],
+      ['signature_png', () => PNG],
+    ];
+    for (const [who, payload] of [['p5a_super', byStaffScreen], ['p5a_owner', byClinicsScreen]]) {
+      it(`${who}: создание с любым служебным ключом — отказ (каждый отдельно); без них — да`, async () => {
+        await reset(who);
+        let i = 0;
+        for (const [k, v] of SERVICE) {
+          i += 1;
+          await assertFails(setDoc(doc(ctx(who), 'staff', `p5a_new_${who}_${i}`), {
+            ...payload(who), [k]: v(who),
+          }));
+        }
+        await assertSucceeds(setDoc(doc(ctx(who), 'staff', `p5a_new_${who}_ok`), payload(who)));
+      });
+    }
+
+    it('список служебных ключей в тесте — ровно createServiceKeysFree() правил', () => {
+      const t = RULES_SRC.replace(/\r\n/g, '\n');
+      const m = t.match(/function createServiceKeysFree\(d\)\s*\{\s*return\s*!d\.keys\(\)\.hasAny\(\[([\s\S]*?)\]\);/);
+      assert.ok(m, 'в firestore.rules нет function createServiceKeysFree(d)');
+      const inRules = [...m[1].matchAll(/'([^']+)'/g)].map((x) => x[1]);
+      assert.deepEqual([...new Set(inRules)].sort(),
+        [...new Set(SERVICE.map(([k]) => k))].sort());
+    });
+  });
+});
