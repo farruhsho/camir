@@ -43,9 +43,22 @@ class FakeStaffDb extends Fake implements FirebaseFirestore {
   /// Что ответит `waitForPendingWrites` (очередь записей); `null` — сразу.
   Future<void> Function()? pendingWrites;
 
+  /// Сколько раз ждали очередь записей (`waitForPendingWrites`).
+  int pendingWaits = 0;
+
+  /// Сколько раз стирали локальный кэш (`clearPersistence`).
+  int clears = 0;
+
   @override
-  Future<void> waitForPendingWrites() =>
-      pendingWrites?.call() ?? Future<void>.value();
+  Future<void> waitForPendingWrites() {
+    pendingWaits++;
+    return pendingWrites?.call() ?? Future<void>.value();
+  }
+
+  @override
+  Future<void> clearPersistence() async {
+    clears++;
+  }
 
   @override
   CollectionReference<Map<String, dynamic>> collection(String path) =>

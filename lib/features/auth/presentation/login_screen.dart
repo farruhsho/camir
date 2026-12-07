@@ -91,6 +91,13 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
     final exitReason = ref.watch(
       authControllerProvider.select((s) => s.exitReason),
     );
+    // Неотправленные записи на этом компьютере (решение владельца
+    // 07.12.2026): «Выйти» без связи их больше не стирает, а запоминает uid
+    // — и этот экран говорит, что записи остались, что войти нужно снова при
+    // связи и что вводить их повторно нельзя. Из запомненного на компьютере,
+    // поэтому и после перезапуска; пропадает, когда очередь ушла. Видна и
+    // во время ошибки входа: это не про попытку входа, а про данные.
+    final unsentNote = ref.watch(unsentWritesNoteProvider).valueOrNull;
     return Scaffold(
       body: Center(
         child: SingleChildScrollView(
@@ -134,6 +141,21 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                           child: Text(
                             exitReason,
                             style: TextStyle(color: scheme.onErrorContainer),
+                          ),
+                        ),
+                        const SizedBox(height: 16),
+                      ],
+                      if (unsentNote != null) ...[
+                        Container(
+                          key: const Key('login-unsent-writes'),
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: scheme.tertiaryContainer,
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Text(
+                            unsentNote,
+                            style: TextStyle(color: scheme.onTertiaryContainer),
                           ),
                         ),
                         const SizedBox(height: 16),

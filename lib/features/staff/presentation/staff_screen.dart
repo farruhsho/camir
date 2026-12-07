@@ -165,6 +165,13 @@ class _AddStaffDialogState extends ConsumerState<_AddStaffDialog> {
   bool _saving = false;
   bool _obscure = true;
 
+  /// Может ли заводящий завести супер-админа: только владелец платформы
+  /// (решение владельца 07.12.2026; правила `staff`, `allow create`). Раньше
+  /// роль была в выпадашке и у супер-админа клиники — он заводил супера на
+  /// свой второй адрес и тем выдавал себе явные коды утверждения.
+  bool get _superOk =>
+      ref.watch(authControllerProvider).user?.isPlatformAdmin ?? false;
+
   @override
   void dispose() {
     _fullName.dispose();
@@ -351,11 +358,25 @@ class _AddStaffDialogState extends ConsumerState<_AddStaffDialog> {
                   for (final e in roleChoicesFor(
                     labWorkflowOn: _targetLabWorkflowOn(),
                     current: _role,
+                    superadminAllowed: _superOk,
                   ).entries)
                     DropdownMenuItem(value: e.key, child: Text(e.value)),
                 ],
                 onChanged: (v) => setState(() => _role = v ?? ''),
               ),
+              // Супер-админа заводит только владелец платформы (решение
+              // 07.12.2026): у супера клиники этой роли в списке нет —
+              // говорим почему, иначе её искали бы.
+              if (!_superOk) ...[
+                const SizedBox(height: 6),
+                const Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    kSuperadminByOwnerNote,
+                    style: TextStyle(fontSize: 12, color: AppColors.sub),
+                  ),
+                ),
+              ],
             ],
           ),
         ),

@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
 import '../../../core/widgets/cadmir_logo.dart';
+import '../../../core/widgets/logout_progress.dart';
 import '../../auth/application/auth_controller.dart';
 import '../data/clinics_repository.dart';
 
@@ -121,8 +122,12 @@ class ClinicSuspendedScreen extends ConsumerWidget {
                         label: const Text('Проверить снова'),
                       ),
                       FilledButton.icon(
-                        onPressed: () =>
-                            ref.read(authControllerProvider.notifier).logout(),
+                        // Выход ждёт очередь записей до 5 с — окно
+                        // «Выходим…» на это время (logout_progress.dart).
+                        onPressed: () => runLogoutWithProgress(
+                          context,
+                          ref.read(authControllerProvider.notifier).logout,
+                        ),
                         icon: const Icon(Icons.logout, size: 18),
                         label: const Text('Выйти'),
                       ),

@@ -40,8 +40,16 @@ class _Repo extends Fake implements AuthRepository {
   /// Если задан — `readOwnProfile()` ждёт его (чтение по сети).
   Completer<void>? gate;
 
+  /// Вошёл ли кто-то в Firebase (сеанс восстановлен или вход, до выхода).
+  bool signedIn = false;
+
+  /// Выход сверяет вход Firebase прямо перед `signOut`.
+  @override
+  String? get currentUid => signedIn ? uid : null;
+
   @override
   Future<AuthUser?> currentUser() async {
+    signedIn = true;
     final u = authUserFromProfile(uid, profile);
     ClinicScope.current = u.clinicId;
     ClinicScope.isPlatformAdmin = u.isPlatformAdmin;
@@ -92,6 +100,7 @@ class _Repo extends Fake implements AuthRepository {
       throw StateError('выход по кругу: $logouts выходов подряд');
     }
     ClinicScope.clear();
+    signedIn = false;
     // Настоящий signOut присылает «никто не вошёл» в ту же подписку — и
     // событие может дойти раньше, чем signOut вернёт управление: здесь оно
     // доходит, пока выход ещё идёт.
@@ -375,11 +384,12 @@ void main() {
       await pumpEventQueue();
       final s = c.read(authControllerProvider);
       expect(s.isAuthenticated, isFalse);
-      // Вход уже не наш: очередь записей не дождаться — сказано, что могло
-      // не дойти (ТЗ 5.12).
+      // Вход уже не наш: очередь X не проверить (ТЗ 5.12) — про записи
+      // говорит заметка экрана входа («могли остаться»), причина — своя.
+      expect(s.exitReason, kSignedOutElsewhereText);
       expect(
-        s.exitReason,
-        '$kSignedOutElsewhereText\n\n$kUnsentWritesUnknownText',
+        await c.read(unsentWritesNoteProvider.future),
+        kUnsentWritesMaybeKeptText,
       );
       // Вход Firebase уже ничей — signOut не нужен (и мог бы закрыть вход
       // того, кто успел войти в другой вкладке).

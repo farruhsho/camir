@@ -141,6 +141,9 @@ class _LiveRepo extends Fake implements AuthRepository {
       ownProfileEvents(auth.changes(), docs.snapshots);
 
   @override
+  String? get currentUid => auth.current?.uid;
+
+  @override
   Future<bool> settlePendingWrites(Duration timeout) async {
     order.add('settle');
     final g = settleGate;
@@ -226,9 +229,14 @@ void main() {
         expect(repo.logouts, 0);
         expect(repo.localEnds, 1);
         expect(ClinicScope.current, isNull);
-        // Тот же путь выхода: отметка «стереть кэш» на следующем старте.
+        // Очередь X уже не проверить (вход не наш): кэш к очистке НЕ
+        // помечен, uid X запомнен «неизвестно» — старт не сотрёт его
+        // неотправленные записи (решение владельца 07.12.2026). Раньше
+        // здесь ставилась отметка очистки.
         final prefs = await SharedPreferences.getInstance();
-        expect(prefs.getBool('cadmir_cache_clear_pending'), isTrue);
+        await prefs.reload();
+        expect(prefs.getBool('cadmir_cache_clear_pending'), isNull);
+        expect(prefs.getString('cadmir_unsent_writes__X'), 'unknown');
       },
     );
 
@@ -314,40 +322,55 @@ void main() {
       await pumpEventQueue();
       final s = c.read(authControllerProvider);
       expect(s.isAuthenticated, isFalse);
-      expect(repo.order, <String>['settle', 'logout']);
+      // Две проверки очереди (вторая — записи, сделанные во время первой),
+      // потом signOut.
+      expect(repo.order, <String>['settle', 'settle', 'logout']);
       expect(s.exitReason, startsWith('Доступ закрыт администратором'));
-      // Очередь ушла — лишних слов нет.
-      expect(s.exitReason, isNot(contains(kUnsentWritesText)));
-      // Для friendlyError — сама причина, без хвоста про записи.
+      // Про записи — не хвостом причины, а заметкой экрана входа.
+      expect(s.exitReason, isNot(contains('\n')));
+      // Для friendlyError — сама причина.
       expect(SessionEnd.reason, startsWith('Доступ закрыт администратором'));
-      expect(SessionEnd.reason, isNot(contains(kUnsentWritesText)));
+      expect(SessionEnd.reason, isNot(contains('\n')));
+      // Очередь ушла — кэш помечен к очистке, как раньше.
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.reload();
+      expect(prefs.getBool('cadmir_cache_clear_pending'), isTrue);
     });
 
-    test('очередь не ушла за отведённое время — экран выхода говорит про '
-        'записи', () async {
+    test('очередь не ушла за отведённое время — кэш не помечен, uid '
+        'запомнен, экран входа говорит про записи', () async {
       final (c, repo) = await _restoredAs('X');
       repo.settleResult = false;
       repo.docs.put('X', null); // профиль удалён — тот же путь вердикта
       await pumpEventQueue();
       final s = c.read(authControllerProvider);
       expect(s.isAuthenticated, isFalse);
+      expect(repo.logouts, 1);
       expect(
         s.exitReason,
-        'Профиль сотрудника не найден. Обратитесь к администратору.\n\n'
-        '$kUnsentWritesText',
+        'Профиль сотрудника не найден. Обратитесь к администратору.',
+      );
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.reload();
+      expect(prefs.getBool('cadmir_cache_clear_pending'), isNull);
+      expect(prefs.getString('cadmir_unsent_writes__X'), 'pending');
+      expect(
+        await c.read(unsentWritesNoteProvider.future),
+        kUnsentWritesKeptText,
       );
     });
 
     test('вход уже не наш (выход в другой вкладке) — очередь не ждём, но '
-        'говорим, что могло не дойти', () async {
+        'говорим, что записи могли остаться', () async {
       final (c, repo) = await _restoredAs('X');
       repo.auth.set(null);
       await pumpEventQueue();
       final s = c.read(authControllerProvider);
       expect(repo.order, <String>['local']);
+      expect(s.exitReason, kSignedOutElsewhereText);
       expect(
-        s.exitReason,
-        '$kSignedOutElsewhereText\n\n$kUnsentWritesUnknownText',
+        await c.read(unsentWritesNoteProvider.future),
+        kUnsentWritesMaybeKeptText,
       );
     });
 
@@ -380,28 +403,31 @@ void main() {
       },
     );
 
-    test(
-      'пока ждали очередь, вошёл ДРУГОЙ сотрудник — его не выкидываем',
-      () async {
-        final (c, repo) = await _restoredAs('X');
-        final gate = repo.settleGate = Completer<void>();
-        repo.docs.put('X', <String, dynamic>{
-          ...repo.docs.data['X']!,
-          'disabled': true,
-        });
-        await pumpEventQueue();
-        final n = c.read(authControllerProvider.notifier);
-        await n.logout(); // «Выйти» по кнопке, пока идёт ожидание
-        await pumpEventQueue();
-        await n.login('Y@k.kg', 'p');
-        await pumpEventQueue();
-        gate.complete();
-        await pumpEventQueue();
-        final s = c.read(authControllerProvider);
-        expect(s.isAuthenticated, isTrue, reason: s.exitReason);
-        expect(s.user!.id, 'Y');
-      },
-    );
+    // «Выйти» по кнопке, пока выход по вердикту ждёт очередь, — тот же
+    // выход, а не второй. Раньше кнопка выходила сразу, и в этой же вкладке
+    // мог войти Y до конца ожидания; теперь экран на месте, пока выход не
+    // кончится. Вход Y в ДРУГОЙ вкладке за это время —
+    // test/p5a_logout_queue_test.dart («signOut не того сотрудника»).
+    test('«Выйти» во время ожидания — тот же выход: один signOut, причина '
+        'вердикта', () async {
+      final (c, repo) = await _restoredAs('X');
+      final gate = repo.settleGate = Completer<void>();
+      repo.docs.put('X', <String, dynamic>{
+        ...repo.docs.data['X']!,
+        'disabled': true,
+      });
+      await pumpEventQueue();
+      final out = c.read(authControllerProvider.notifier).logout();
+      await pumpEventQueue();
+      expect(c.read(authControllerProvider).isAuthenticated, isTrue);
+      gate.complete();
+      await out;
+      await pumpEventQueue();
+      final s = c.read(authControllerProvider);
+      expect(s.isAuthenticated, isFalse);
+      expect(repo.logouts, 1);
+      expect(s.exitReason, startsWith('Доступ закрыт администратором'));
+    });
   });
 
   group('поток профиля: отмена без утечки подписки', () {

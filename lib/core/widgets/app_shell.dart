@@ -20,6 +20,7 @@ import 'cadmir_logo.dart';
 import 'confirm_dialog.dart';
 import 'koz_icons.dart';
 import 'koz_widgets.dart';
+import 'logout_progress.dart';
 
 /// Maps a shell route to the prototype line-icon key (KozIcons). Unmapped
 /// routes fall back to the destination's Material icon.
@@ -884,7 +885,9 @@ Future<void> _confirmLogout(BuildContext context, WidgetRef ref) async {
     danger: false,
   );
   if (!ok || !context.mounted) return;
-  await ref.read(authControllerProvider.notifier).logout();
+  // Выход ждёт очередь записей до 5 с — на это время окно «Выходим…».
+  final auth = ref.read(authControllerProvider.notifier);
+  await runLogoutWithProgress(context, auth.logout);
 }
 
 /// Сколько разделов стоит в нижней полосе; остальные — в листе «Ещё».

@@ -104,9 +104,38 @@ String? individualRightsLine(
   return 'индивидуальные права: ${d.compact} к роли „$role“';
 }
 
+/// Что сотрудник МОЖЕТ по набору [list] и супер-флагу [superuser] — коды
+/// мастер-списка, которые у него действуют (правила `permAs` и
+/// `hasExplicitPerm`, клиент `can` и `hasExplicitPermission`).
+///
+/// У супер-админа действуют все коды, кроме явных кодов утверждения
+/// ([kExplicitOnlyPermissions]): эти — только если стоят в его списке. У
+/// остальных — ровно список. Сравнивать по сохранённым спискам без флага
+/// нельзя: Rr71jv («Ресепшен», 29 кодов) при повышении до супер-админа
+/// получает полный доступ, а список его станет пустым — окно смены роли
+/// говорило «+0 / −28» и перечисляло 28 кодов в «Снимется».
+Set<String> effectivePermissions(
+  Iterable<String> list, {
+  required bool superuser,
+}) {
+  final l = list.toSet();
+  if (!superuser) return l;
+  return <String>{
+    for (final c in kAssignablePermissions)
+      if (!kExplicitOnlyPermissions.contains(c) || l.contains(c)) c,
+  };
+}
+
 /// Что сделает смена роли [s] на [newRole]: запись идёт ШАБЛОНОМ роли
 /// (`StaffRepository.updateRole`), поэтому и отличия, выданные галочками,
 /// и коды вне мастер-списка уйдут.
+///
+/// [diff] — разница того, что сотрудник МОЖЕТ ([effectivePermissions]) до
+/// и после записи, а не сохранённых списков. Раньше окно сравнивало списки
+/// и не видело супер-флага (ревью 5а): повышение Rr71jv до супер-админа
+/// показывало «+0 / −28» и 28 кодов «Снимется», хотя он получает полный
+/// доступ; понижение ofT5Vf (супер, список пуст) до «Регистратора» —
+/// «+11 / −0», хотя он теряет всё, кроме 11 кодов регистратора.
 class RoleChangePreview {
   const RoleChangePreview({
     required this.diff,
@@ -114,7 +143,8 @@ class RoleChangePreview {
     required this.superChange,
   });
 
-  /// [RightsDiff.added] — добавится, [RightsDiff.removed] — снимется.
+  /// [RightsDiff.added] — начнёт действовать, [RightsDiff.removed] —
+  /// перестанет (с учётом супер-флага до и после).
   final RightsDiff diff;
 
   /// Коды вне мастер-списка, которые снимет запись шаблона (без
@@ -141,8 +171,8 @@ RoleChangePreview roleChangePreview(
   final willBeSuper = isSuperRole(newRole);
   return RoleChangePreview(
     diff: rightsDiff(
-      permissionsForRole(newRole),
-      s.permissions,
+      effectivePermissions(permissionsForRole(newRole), superuser: willBeSuper),
+      effectivePermissions(s.permissions, superuser: s.isSuperuser),
       hidden: hidden,
     ),
     droppedForeign: <String>[

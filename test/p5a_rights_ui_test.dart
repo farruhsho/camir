@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:cadmir/core/auth/clinic_scope.dart';
 import 'package:cadmir/core/auth/clinic_types.dart';
 import 'package:cadmir/core/auth/role_catalog.dart';
@@ -128,6 +130,15 @@ void _tallView(WidgetTester tester) {
 AuthUser _user(String id, List<String> perms) =>
     AuthUser(id: id, email: '$id@c.kg', fullName: id, permissions: perms);
 
+/// Код [src] без строк-комментариев (`//`, `///`), где соседние строковые
+/// литералы `'…' '…'` (и через перевод строки) склеены в одну фразу — как
+/// её увидит человек на экране.
+String _uiStrings(String src) => src
+    .split('\n')
+    .where((l) => !l.trimLeft().startsWith('//'))
+    .join('\n')
+    .replaceAll(RegExp(r"'\s+'"), '');
+
 void main() {
   setUp(() => ClinicScope.current = 'c1');
   tearDown(ClinicScope.clear);
@@ -197,6 +208,43 @@ void main() {
       );
       expect(note, contains('они не даются флагом супер-админа'));
       expect(note, contains('действуют только по галочке'));
+    });
+
+    test('ни один текст в lib не отправляет к убранной кнопке «Привести '
+        'права к ролям»', () {
+      // Кнопку убрали (5.3), а отказ правил в проверке/утверждении анализа
+      // (`resultStepDeniedText`) ещё отправлял к ней супер-админа. На
+      // вкладке, которую после выкатки не перезагрузили, кнопка есть, и
+      // её нажатие стирает у всех сотрудников клиники права сверх роли —
+      // ровно то, что «Что сделать ПОСЛЕ выкатки», шаг 2, запрещает.
+      // Сторож, а не внимательность: текст на экране, который стал ложью,
+      // ищется сам. Комментарии кнопку называют намеренно — как историю.
+      const phrase = 'Привести права к ролям';
+      // Сам сторож: литерал, разбитый на два, находится; комментарий — нет.
+      expect(
+        _uiStrings(
+          "  // «$phrase» — так было до 5а\n"
+          "  const t = 'нажмёт «Привести права '\n"
+          "      'к ролям» в разделе';\n",
+        ),
+        contains(phrase),
+      );
+      expect(
+        _uiStrings('  /// «$phrase»\n  // «$phrase»\n'),
+        isNot(contains(phrase)),
+      );
+
+      final files = Directory('lib')
+          .listSync(recursive: true)
+          .whereType<File>()
+          .where((f) => f.path.endsWith('.dart'))
+          .toList();
+      expect(files.length, greaterThan(100), reason: 'lib не прочитан');
+      final offenders = [
+        for (final f in files)
+          if (_uiStrings(f.readAsStringSync()).contains(phrase)) f.path,
+      ];
+      expect(offenders, isEmpty);
     });
   });
 
@@ -481,5 +529,134 @@ void main() {
         findsOneWidget,
       );
     });
+
+    // Ревью 5а: окно сравнивало СОХРАНЁННЫЕ списки и не видело супер-флага.
+    // Rr71jv («Ресепшен», 29 кодов) → «Супер-админ» показывал «+0 / −28» и
+    // 28 кодов «Снимется», хотя получает полный доступ; ofT5Vf (супер,
+    // список пуст) → «Регистратор» — «+11 / −0», хотя теряет полный доступ.
+    // Числа — что сотрудник СМОЖЕТ делать до и после (effectivePermissions).
+    testWidgets('Rr71jv: Ресепшен → Супер-админ — строка супера первой, '
+        '«+7 / −0», ничего не «снимется»', (tester) async {
+      final repo = _FakeStaffRepo();
+      await tester.pumpWidget(
+        _app(repo, _member(roleReception, permissionsForRole(roleReception))),
+      );
+      await tester.pumpAndSettle();
+      await pickRole(tester, roleSuperadmin);
+      final superLine = find.text(
+        'Смена роли даст полный доступ супер-админа.',
+      );
+      final summary = find.textContaining('«Ресепшен» → «Супер-админ»');
+      expect(superLine, findsOneWidget);
+      expect(summary, findsOneWidget);
+      expect(
+        tester.getTopLeft(superLine).dy,
+        lessThan(tester.getTopLeft(summary).dy),
+        reason: 'строка о супер-флаге — первой',
+      );
+      expect(find.textContaining('+7 / −0'), findsOneWidget);
+      expect(find.textContaining('Добавится (7)'), findsOneWidget);
+      expect(find.textContaining('Снимется'), findsNothing);
+    });
+
+    testWidgets('ofT5Vf: Супер-админ (список пуст) → Регистратор — строка '
+        'супера первой, «+0 / −25»', (tester) async {
+      final repo = _FakeStaffRepo();
+      await tester.pumpWidget(
+        _app(repo, _member(roleSuperadmin, const <String>[], superuser: true)),
+      );
+      await tester.pumpAndSettle();
+      await pickRole(tester, roleRegistrar);
+      final superLine = find.text(
+        'Смена роли снимет полный доступ супер-админа.',
+      );
+      final summary = find.textContaining('«Супер-админ» → «Регистратор»');
+      expect(superLine, findsOneWidget);
+      expect(
+        tester.getTopLeft(superLine).dy,
+        lessThan(tester.getTopLeft(summary).dy),
+      );
+      expect(find.textContaining('+0 / −25'), findsOneWidget);
+      expect(find.textContaining('Снимется (25)'), findsOneWidget);
+      expect(find.textContaining('Добавится'), findsNothing);
+      // Смотрит владелец платформы: вернуть роль он может сам — строки «вернуть
+      // сможет только владелец» у него нет (у супера клиники она есть —
+      // test/p5a_super_by_owner_test.dart).
+      expect(find.textContaining('Вернуть роль'), findsNothing);
+      await tester.tap(find.text('Сменить роль').last);
+      await tester.pumpAndSettle();
+      expect(repo.savedRoles, <String>[roleRegistrar]);
+    });
   });
+
+  group(
+    'roleChangePreview: что сотрудник сможет делать, с учётом супер-флага',
+    () {
+      // Числа считаются по мастер-списку (39 кодов): у супер-админа действуют
+      // все, кроме трёх явных кодов утверждения (36); у Ресепшен — 29 по
+      // каталогу, у Регистратора — 11.
+      test(
+        'фикстура каталога: 39 / 3 явных / Ресепшен 29 / Регистратор 11',
+        () {
+          expect(kAssignablePermissions, hasLength(39));
+          expect(kExplicitOnlyPermissions, hasLength(3));
+          expect(permissionsForRole(roleReception), hasLength(29));
+          expect(permissionsForRole(roleRegistrar), hasLength(11));
+          expect(
+            effectivePermissions(const <String>[], superuser: true),
+            hasLength(36),
+          );
+        },
+      );
+
+      test('Rr71jv → Супер-админ: +7 / −0 (у «Цадмир» без ККМ и '
+          '«Лабораторного процесса» — тоже +7 / −0)', () {
+        final rr = _member(roleReception, permissionsForRole(roleReception));
+        final p = roleChangePreview(rr, roleSuperadmin);
+        expect(p.superChange, isTrue);
+        expect(p.diff.full, '+7 / −0');
+        expect(p.diff.added.toSet(), <String>{
+          'dashboard.view',
+          'encounters.write',
+          'finance.view',
+          'finance.export',
+          'cash.adjust',
+          'cash.override',
+          'payroll.manage',
+        });
+        // «Цадмир (основная)»: ККМ и «Лабораторный процесс» выключены —
+        // их коды скрыты (hiddenStaffPermissions).
+        final tsadmir = roleChangePreview(
+          rr,
+          roleSuperadmin,
+          hidden: <String>{'kkm.manage', ...kLabWorkflowPermissions},
+        );
+        expect(tsadmir.diff.full, '+7 / −0');
+      });
+
+      test('ofT5Vf (супер, список пуст) → Регистратор: +0 / −25', () {
+        final of = _member(roleSuperadmin, const <String>[], superuser: true);
+        final p = roleChangePreview(of, roleRegistrar);
+        expect(p.superChange, isFalse);
+        expect(p.diff.full, '+0 / −25');
+        expect(p.diff.removed, isNot(contains('patients.read')));
+        expect(p.diff.removed, contains('payments.create'));
+        expect(p.diff.removed, isNot(contains(kAnalysesApprovePermission)));
+      });
+
+      test('супер с явным кодом → супер (пересохранение): снимется только '
+          'явный код; обычные роли — как раньше', () {
+        final s = _member(roleSuperadmin, const <String>[
+          kAnalysesApprovePermission,
+        ], superuser: true);
+        final p = roleChangePreview(s, roleSuperadmin);
+        expect(p.superChange, isNull);
+        expect(p.diff.full, '+0 / −1');
+        expect(p.diff.removed, <String>[kAnalysesApprovePermission]);
+        // Без супер-флага с обеих сторон — прежнее сравнение списков.
+        final rec = _member(roleReception, permissionsForRole(roleReception));
+        expect(roleChangePreview(rec, roleCashier).diff.full, '+0 / −20');
+      });
+    },
+  );
 }

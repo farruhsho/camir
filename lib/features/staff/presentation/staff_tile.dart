@@ -45,14 +45,50 @@ const Map<String, String> kRoleChoices = <String, String>{
 /// раньше. [labWorkflowOn] — модуль у клиники СОТРУДНИКА (закрыт, пока она
 /// не загружена). Уже назначенная роль [current] остаётся в списке: иначе
 /// выпадашка не показала бы текущее значение.
+///
+/// «Супер-админ» — только если [superadminAllowed]: супер-админа заводит и
+/// повышает ТОЛЬКО владелец платформы (решение владельца 07.12.2026; правила
+/// `staff`, ветки супера в `allow create` и `allow update`). Раньше роль была
+/// в выпадашке у супер-админа клиники, и он обычным «Добавить сотрудника»
+/// заводил супер-админа на свой второй адрес, а тем — выдавал себе явные
+/// коды утверждения. Пункт, которому правила откажут, хуже его отсутствия.
+/// Уже назначенная роль «Супер-админ» в списке остаётся (текущее значение
+/// чужого супера), но выбрать её нельзя — [roleChoiceEnabled].
+///
+/// По умолчанию `true` — прежнее поведение для старых тестов; каждый вызов
+/// в `lib` передаёт значение явно (сторож `test/p5a_super_by_owner_test.dart`).
 Map<String, String> roleChoicesFor({
   required bool labWorkflowOn,
   String current = '',
+  bool superadminAllowed = true,
 }) => <String, String>{
   for (final e in kRoleChoices.entries)
-    if (e.key != roleLabHead || labWorkflowOn || current == roleLabHead)
+    if ((e.key != roleLabHead || labWorkflowOn || current == roleLabHead) &&
+        (e.key != roleSuperadmin ||
+            superadminAllowed ||
+            current == roleSuperadmin))
       e.key: e.value,
 };
+
+/// Можно ли выбрать роль [role] в выпадашке: «Супер-админ» — только
+/// владельцу платформы ([roleChoicesFor]). Текущая роль чужого супера видна,
+/// но выбрать её заново супер клиники не может.
+bool roleChoiceEnabled(String role, {required bool superadminAllowed}) =>
+    role != roleSuperadmin || superadminAllowed;
+
+/// Подпись под выбором роли у того, кому «Супер-админ» не положен.
+const String kSuperadminByOwnerNote =
+    'Супер-админа назначает только владелец платформы.';
+
+/// Строка окна смены роли, когда супер клиники понижает ДРУГОГО супера
+/// (ревью 07.12.2026). С решения владельца 07.12.2026 вернуть флаг и роль
+/// «Супер-админ» правила супер клиники не дают никому — понижение для него
+/// дверь в одну сторону. Окно говорило только «снимет полный доступ», и
+/// понижение «поправить права» оставляло человека без «Сотрудников» и всего,
+/// что требует супер-флага, до владельца платформы. Владельцу строка не
+/// нужна: вернуть он может сам.
+const String kSuperDemoteByOwnerOnlyNote =
+    'Вернуть роль «Супер-админ» сможет только владелец платформы.';
 
 /// Код права → русская подпись для редактора «Права». Покрывает ВСЕ коды из
 /// `kAssignablePermissions` (lib/core/auth/role_catalog.dart); неизвестный код
@@ -437,39 +473,71 @@ Future<void> changeStaffRole(
   StaffMember s,
 ) async {
   var role = kRoleChoices.containsKey(s.role) ? s.role : '';
+  // «Супер-админ» назначает только владелец платформы (решение 07.12.2026).
+  // Супер клиники видит текущую роль чужого супера, может сменить её на
+  // обычную (понизить — как раньше), но не выбрать «Супер-админ» ни для
+  // кого: правила откажут.
+  final superOk =
+      ref.read(authControllerProvider).user?.isPlatformAdmin ?? false;
   // Сотрудник ЧУЖОЙ клиники (владелец платформы) — список полный: модули
   // той клиники здесь не загружены, а владельца они не ограничивают.
   final choices = roleChoicesFor(
     labWorkflowOn:
         s.clinicId != ClinicScope.current || ref.read(labWorkflowOnProvider),
     current: role,
+    superadminAllowed: superOk,
   );
   final ok = await showDialog<bool>(
     context: context,
-    builder: (ctx) => AlertDialog(
-      title: Text('Роль: ${s.fullName.isEmpty ? s.email : s.fullName}'),
-      content: StatefulBuilder(
-        builder: (ctx, setLocal) => DropdownButtonFormField<String>(
-          initialValue: role,
-          isExpanded: true,
-          decoration: const InputDecoration(labelText: 'Роль'),
-          items: [
-            for (final e in choices.entries)
-              DropdownMenuItem(value: e.key, child: Text(e.value)),
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setLocal) {
+        // Пока выбрана роль, которую правила этому человеку не дадут
+        // записать, «Сохранить» нечего: кнопка была бы отказом.
+        final canSave = roleChoiceEnabled(role, superadminAllowed: superOk);
+        return AlertDialog(
+          title: Text('Роль: ${s.fullName.isEmpty ? s.email : s.fullName}'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              DropdownButtonFormField<String>(
+                initialValue: role,
+                isExpanded: true,
+                decoration: const InputDecoration(labelText: 'Роль'),
+                items: [
+                  for (final e in choices.entries)
+                    DropdownMenuItem(
+                      value: e.key,
+                      enabled: roleChoiceEnabled(
+                        e.key,
+                        superadminAllowed: superOk,
+                      ),
+                      child: Text(e.value),
+                    ),
+                ],
+                onChanged: (v) => setLocal(() => role = v ?? ''),
+              ),
+              if (!superOk) ...[
+                const SizedBox(height: 8),
+                const Text(
+                  kSuperadminByOwnerNote,
+                  style: TextStyle(fontSize: 12, color: AppColors.sub),
+                ),
+              ],
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Отмена'),
+            ),
+            FilledButton(
+              onPressed: canSave ? () => Navigator.pop(ctx, true) : null,
+              child: const Text('Сохранить'),
+            ),
           ],
-          onChanged: (v) => setLocal(() => role = v ?? ''),
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(ctx, false),
-          child: const Text('Отмена'),
-        ),
-        FilledButton(
-          onPressed: () => Navigator.pop(ctx, true),
-          child: const Text('Сохранить'),
-        ),
-      ],
+        );
+      },
     ),
   );
   if (ok != true || !context.mounted) return;
@@ -477,6 +545,7 @@ Future<void> changeStaffRole(
     context,
     s,
     role,
+    superadminAllowed: superOk,
     hidden: hiddenStaffPermissions(
       s,
       kkmOn: ref.read(kkmEnabledProvider),
@@ -499,12 +568,19 @@ Future<void> changeStaffRole(
   }
 }
 
-/// Окно подтверждения смены роли: что добавится и что снимется, и
-/// отдельной строкой — супер-флаг. `true` — подтвердили.
+/// Окно подтверждения смены роли: первой строкой — супер-флаг, если он
+/// меняется; затем что начнёт и что перестанет действовать
+/// ([roleChangePreview], с учётом супер-флага до и после). `true` —
+/// подтвердили.
+///
+/// [superadminAllowed] — смотрящий может назначить «Супер-админ» (владелец
+/// платформы). Нет — при снятии супер-флага окно говорит, что вернуть его
+/// сможет только владелец ([kSuperDemoteByOwnerOnlyNote]).
 Future<bool> confirmRoleChange(
   BuildContext context,
   StaffMember s,
   String newRole, {
+  required bool superadminAllowed,
   Set<String> hidden = const <String>{},
 }) async {
   final p = roleChangePreview(s, newRole, hidden: hidden);
@@ -524,9 +600,33 @@ Future<bool> confirmRoleChange(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              // Супер-флаг — первой строкой: он меняет доступ целиком, и
+              // числа ниже без него читались бы неверно (ревью 5а).
+              if (superLine != null) ...[
+                Text(
+                  superLine,
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w700,
+                    color: AppColors.amber,
+                  ),
+                ),
+                if (p.superChange == false && !superadminAllowed) ...[
+                  const SizedBox(height: 4),
+                  const Text(
+                    kSuperDemoteByOwnerOnlyNote,
+                    style: TextStyle(
+                      fontWeight: FontWeight.w700,
+                      color: AppColors.amber,
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 8),
+              ],
+              // Числа и списки — что сотрудник СМОЖЕТ делать до и после
+              // (effectivePermissions), а не разница сохранённых списков.
               Text(
                 '«${roleName(s.role)}» → «${roleName(newRole)}». Права станут '
-                'правами роли: ${p.diff.full} к нынешним.',
+                'правами роли: ${p.diff.full} к действующим сейчас.',
               ),
               if (p.diff.added.isNotEmpty) ...[
                 const SizedBox(height: 8),
@@ -551,16 +651,6 @@ Future<bool> confirmRoleChange(
                   '(${p.droppedForeign.length}): '
                   '${p.droppedForeign.join(', ')}.',
                   style: const TextStyle(fontSize: 12.5, color: AppColors.red),
-                ),
-              ],
-              if (superLine != null) ...[
-                const SizedBox(height: 8),
-                Text(
-                  superLine,
-                  style: const TextStyle(
-                    fontWeight: FontWeight.w700,
-                    color: AppColors.amber,
-                  ),
                 ),
               ],
               if (p.diff.isEmpty &&

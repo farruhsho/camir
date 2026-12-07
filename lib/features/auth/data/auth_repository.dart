@@ -5,6 +5,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/auth/clinic_scope.dart';
+import '../../../core/utils/cache_reset.dart';
 import '../domain/auth_user.dart';
 import '../domain/password_reset.dart';
 import '../domain/staff_profile.dart';
@@ -138,6 +139,13 @@ class AuthRepository {
     return authTimeSecFromClaims(token.claims);
   }
 
+  /// uid текущего входа Firebase в этом браузере (`null` — никто не вошёл).
+  ///
+  /// Вход у вкладок одного браузера общий: пока эта вкладка ждала очередь
+  /// записей, в другой могли выйти или войти другим сотрудником. Выход
+  /// сверяет этот uid прямо перед `signOut` (`AuthController`).
+  String? get currentUid => _auth.currentUser?.uid;
+
   Future<void> logout() async {
     ClinicScope.clear();
     await _auth.signOut();
@@ -156,9 +164,14 @@ class AuthRepository {
   /// на сервер (подтверждена или отвергнута). `true` — ушла; `false` — не
   /// ушла за [timeout] или ожидание сорвалось (смена входа его отменяет).
   ///
-  /// Для выхода по вердикту (отключён): пока вход ещё наш, открытые окна
-  /// получают ответ сервера на свои записи, а экран выхода узнаёт, всё ли
-  /// дошло (ТЗ 5.12).
+  /// Для выхода — по кнопке, по вердикту (отключён) и по отказу во входе:
+  /// пока вход ещё наш, открытые окна получают ответ сервера на свои
+  /// записи, а выход узнаёт, можно ли помечать кэш к очистке (ТЗ 5.12,
+  /// решение владельца 07.12.2026). И после повторного входа — чтобы забыть
+  /// uid, чья очередь была оставлена на этом компьютере.
+  ///
+  /// Видит очередь только ТЕКУЩЕГО входа (у Firestore она своя на каждый
+  /// uid) и не ждёт записей, сделанных после вызова.
   Future<bool> settlePendingWrites(Duration timeout) async {
     try {
       await _db.waitForPendingWrites().timeout(timeout);
@@ -220,16 +233,28 @@ class AuthRepository {
   /// Отказ закрывает и вход Firebase. Раньше отключённый сотрудник получал
   /// «Учётная запись отключена», а сессия Firebase оставалась в браузере и
   /// на следующем старте снова упиралась в тот же отказ.
+  ///
+  /// Перед этим `signOut` — очередь записей ([_settleBeforeRefusal]): сеанс,
+  /// восстановленный на старте, мог оставить в ней записи прошлой смены
+  /// (браузер закрыли без связи), а после выхода их не проверить.
   Future<AuthUser> _startSession(String uid, String? email) async {
     final doc = await _staff.doc(uid).get();
     final data = doc.data();
     final refusal = signInRefusal(data);
     if (refusal != null) {
-      try {
-        await _auth.signOut();
-      } catch (_) {
-        // Отказ уже решён профилем; выход — уборка, его сбой не меняет
-        // ответа человеку.
+      await _settleBeforeRefusal(uid);
+      // Вход сверяется прямо перед `signOut`, как у «Выйти» (ревью
+      // 07.12.2026). Ожидание очереди выше длится до 5 с, а вход у вкладок
+      // одного браузера общий: вошёл за эти секунды Y в другой вкладке —
+      // `signOut` после отказа X выкидывал бы Y. Вход уже не X — его и не
+      // закрываем: X в нём нет.
+      if (_auth.currentUser?.uid == uid) {
+        try {
+          await _auth.signOut();
+        } catch (_) {
+          // Отказ уже решён профилем; выход — уборка, его сбой не меняет
+          // ответа человеку.
+        }
       }
       throw AuthException(refusal);
     }
@@ -242,6 +267,23 @@ class AuthRepository {
     // платформы смотрит чужую клинику (там запись правила не примут).
     ClinicScope.homeClinic = user.clinicId;
     return user;
+  }
+
+  /// Очередь записей [uid] перед выходом по отказу во входе — то же правило,
+  /// что у «Выйти» (`AuthController`, решение владельца 07.12.2026): пока
+  /// вход ещё его, ограниченно ждём; ушла — uid забыт, не ушла — запомнен, и
+  /// старт не сотрёт кэш вместе с этой очередью (`clearCacheIfPending`).
+  /// Сначала запоминаем «неизвестно»: прервись всё посреди ожидания — uid
+  /// уже записан.
+  Future<void> _settleBeforeRefusal(String uid) async {
+    await rememberUnsentWrites(uid);
+    final drained = await settlePendingWrites(kPendingWritesWait);
+    if (_auth.currentUser?.uid != uid) return; // вход сменился — «неизвестно»
+    if (drained) {
+      await forgetUnsentWrites(uid);
+    } else {
+      await rememberUnsentWrites(uid, confirmedPending: true);
+    }
   }
 
   /// Оборачивает [FirebaseAuthException] в понятное пользователю RU-сообщение.

@@ -139,6 +139,9 @@ const staffProfile = (clinic, role, permissions, extra = {}) => ({
 });
 const STAFF_5A = {
   st_super: staffProfile(C, 'Супер-админ', [], { is_platform_admin: false }),
+  // Второй супер той же клиники (решение владельца 07.12.2026: правка
+  // ДРУГОГО супера идёт обеими половинами новых «или» ветки супера).
+  st_super2: staffProfile(C, 'Супер-админ', [], { is_platform_admin: false }),
   st_owner: staffProfile(C, 'Супер-админ', ['clinics.manage'], { is_platform_admin: true }),
   st_rec: staffProfile(C, 'Ресепшен', ROLE_RECEPTION),
   st_heavy: staffProfile(C, 'Ресепшен', ALL_CODES),
@@ -1075,6 +1078,16 @@ const PATHS = {
   staffOwnSignatureSuper: (db) => staffUpd(db, 'st_super', {
     signature_png: 'iVBORw0KGgo=', ...staffStamp('st_super'),
   }),
+  // Решение владельца 07.12.2026: самый тяжёлый вариант ветки супера после
+  // новых условий — правка ДРУГОГО супера (флаг и роль «Супер-админ» и после
+  // записи, вычисляются обе половины каждого «или»); и повышение владельцем
+  // (ровно updateRole на «Супер-админ»).
+  staffSuperOtherSuper: (db) => staffUpd(db, 'st_super2', {
+    full_name: 'Супер №2', position: 'директор', ...staffStamp('st_super'),
+  }),
+  staffOwnerPromote: (db) => staffUpd(db, 'st_otherRec', {
+    role: 'Супер-админ', permissions: [], is_superuser: true, ...staffStamp('st_owner'),
+  }),
   staffSuperCreate: (db) => setDoc(doc(db, 'staff', 'st_new1'), {
     full_name: 'Новый', email: 'n@clinic.kg', role: 'Кассир', permissions: ROLE_CASHIER,
     is_superuser: false, disabled: false, clinic_id: C, created_at: serverTimestamp(),
@@ -1118,6 +1131,8 @@ const PATH_UID = {
   staffOwnSignatureSuper: 'st_super',
   staffSuperCreate: 'st_super',
   staffOwnerCreate: 'st_owner',
+  staffSuperOtherSuper: 'st_super',
+  staffOwnerPromote: 'st_owner',
 };
 
 // Куда вставляется набивка: начало оператора allow, который пропускает
@@ -1335,6 +1350,9 @@ const CASES = [
   ['Сотрудники: своя подпись (супер)', 'профиль', 'staffOwnSignatureSuper', 'staffOwn', 'staff'],
   ['Сотрудники: супер заводит (createStaff)', 'профиль', 'staffSuperCreate', 'staffCreate', 'staff'],
   ['Сотрудники: владелец заводит в чужой (createClinicAdmin)', 'профиль', 'staffOwnerCreate', 'staffCreate', 'staff'],
+  // Решение владельца 07.12.2026: супер-админа ставит только владелец.
+  ['Сотрудники: супер, ФИО другому суперу', 'профиль', 'staffSuperOtherSuper', 'staffMain', 'staff'],
+  ['Сотрудники: владелец повышает до супера', 'профиль', 'staffOwnerPromote', 'staffMain', 'staff'],
 ];
 
 function pad(n) {

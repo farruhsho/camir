@@ -13,6 +13,8 @@ import 'package:cadmir/features/orders/domain/lab_order.dart';
 import 'package:cadmir/features/orders/domain/order_collection.dart';
 import 'package:cadmir/features/orders/domain/study_number.dart';
 import 'package:cadmir/features/referrals/domain/service_lab_link.dart';
+import 'package:cadmir/features/staff/presentation/staff_tile.dart'
+    show kPermissionLabels;
 import 'package:cadmir/features/visits/domain/visit.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -188,23 +190,45 @@ void main() {
   });
 
   group('Отказ правил в проверке/утверждении — что делать', () {
-    test(
-      'названа кнопка «Привести права к ролям» и что ничего не записано',
-      () {
-        // Права клиента — из роли, правил — из базы: у заведующего,
-        // заведённого до фазы 3, кодов в базе нет.
-        for (final step in ResultStep.values) {
-          final t = resultStepDeniedText(step);
-          expect(t, contains('«Привести права к ролям»'));
-          expect(t, contains('Ничего не записано'));
-        }
-        expect(resultStepDeniedText(ResultStep.verify), contains('проверке'));
+    test('названо право, где его выдают, и что ничего не записано — без '
+        'убранной в 5а кнопки «Привести права к ролям»', () {
+      // До 5а права клиента шли из роли, а правил — из базы, и текст
+      // отправлял супер-админа к массовому «Привести права к ролям». В 5а
+      // кнопку убрали (5.3), а кнопки клиента читают тот же список, что
+      // правила. На ещё не перезагруженной вкладке супера старая кнопка
+      // есть и стёрла бы у всех сотрудников клиники права сверх роли —
+      // в том числе выданные коды утверждения.
+      for (final step in ResultStep.values) {
+        final t = resultStepDeniedText(step);
+        expect(t, isNot(contains('Привести права')), reason: '$step');
+        expect(t, isNot(contains('отстали от роли')), reason: '$step');
         expect(
-          resultStepDeniedText(ResultStep.approve),
-          contains('утверждении'),
+          t,
+          contains('«Сотрудники» → меню ⋮ у сотрудника → «Права»'),
+          reason: '$step',
         );
-      },
-    );
+        expect(t, contains('себе права не меняет никто'), reason: '$step');
+        expect(t, contains('«только просмотр»'), reason: '$step');
+        expect(t, contains('Ничего не записано'), reason: '$step');
+      }
+      final verifyLabel = '«${kPermissionLabels['analyses.verify']}»';
+      final approveLabel = '«${kPermissionLabels['analyses.approve']}»';
+      final verify = resultStepDeniedText(ResultStep.verify);
+      expect(verify, contains('проверке'));
+      expect(verify, contains(verifyLabel));
+      expect(verify, isNot(contains(approveLabel)));
+      final approve = resultStepDeniedText(ResultStep.approve);
+      expect(approve, contains('утверждении'));
+      expect(approve, contains(approveLabel));
+      expect(approve, isNot(contains(verifyLabel)));
+      // «Проверить и утвердить» одним шагом правила пускают только с
+      // обоими кодами.
+      final both = resultStepDeniedText(ResultStep.verifyAndApprove);
+      expect(both, contains('утверждении'));
+      expect(both, contains(verifyLabel));
+      expect(both, contains(approveLabel));
+      expect(both, contains('нужны оба'));
+    });
 
     test('applyResultStep переводит отказ правил в эти слова', () {
       final src = File(

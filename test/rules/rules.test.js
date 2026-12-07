@@ -16743,9 +16743,13 @@ describe('Фаза 5а «Ибн Сина»: никто не меняет себ�
 
     it('…а ДРУГОМУ сотруднику своей клиники — меняет (каждый ключ, кроме закрытых чужому)', async () => {
       // temp_until чужому закрыт (тест ниже); is_platform_admin и clinic_id
-      // супер не меняет никому — это ветка супера, не фаза 5а.
+      // супер не меняет никому — это ветка супера, не фаза 5а. is_superuser
+      // false → true — повышение до супера: с решения владельца 07.12.2026
+      // его делает только владелец платформы (блок «Решение владельца
+      // 07.12.2026» ниже); снять флаг с другого супера — по-прежнему да
+      // (тест «снять супер-флаг с ДРУГОГО супера»).
       for (const k of RIGHTS_KEYS.filter(
-        (x) => !['temp_until', 'is_platform_admin', 'clinic_id'].includes(x))) {
+        (x) => !['temp_until', 'is_platform_admin', 'clinic_id', 'is_superuser'].includes(x))) {
         await reset('p5a_super', 'p5a_rec');
         await assertSucceeds(upd('p5a_super', 'p5a_rec', {
           [k]: changeOf(k, PROFILES.p5a_rec, 'p5a_super'), ...stamp('p5a_super'),
@@ -17034,6 +17038,153 @@ describe('Фаза 5а «Ибн Сина»: никто не меняет себ�
       const inRules = [...m[1].matchAll(/'([^']+)'/g)].map((x) => x[1]);
       assert.deepEqual([...new Set(inRules)].sort(),
         [...new Set(SERVICE.map(([k]) => k))].sort());
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Решение владельца 07.12.2026: супер-админа заводит и повышает ТОЛЬКО
+  // владелец платформы (PHASE5_TZ, раздел 0 и 4.0 п. 8; PHASE5A.md).
+  //
+  // Что было. Запрет 5а «себе» закрывал запись в СВОЙ профиль, а не
+  // получение прав: супер клиники обычным «Добавить сотрудника» заводил
+  // супер-админа на второй адрес, которым владеет сам, входил им и писал
+  // первому analyses.approve / lab.refs.approve — запись проходила (ревью
+  // безопасности 5а, воспроизведено на эмуляторе). Теперь ветки супера в
+  // allow create и allow update не ставят никому ни флаг is_superuser, ни
+  // роль «Супер-админ» — по отдельности и вместе; владелец платформы ставит
+  // как раньше. Понизить и отключить ДРУГОГО супера, править его ФИО и
+  // права супер клиники может, как и до решения.
+  //
+  // Каждый «запрещено» — с зеркалом, отличающимся ровно проверяемым: та же
+  // запись с обычной ролью или тот же пакет от владельца платформы.
+  // Участники заводятся заново В НАЧАЛЕ каждого шага: на правилах до
+  // решения повышение ПРОХОДИТ и меняет профиль (красная фаза).
+  describe('Решение владельца 07.12.2026: супер-админа заводит и повышает только владелец платформы', () => {
+    // Ровно StaffRepository.createStaff: роль → права шаблона, флаг —
+    // isSuperRole(role).
+    const created = (who, clinic, role, over = {}) => ({
+      full_name: `Новый (${role})`, email: 'new@clinic.kg', role,
+      permissions: CATALOG_ROLES[role], is_superuser: role === 'Супер-админ',
+      disabled: false, clinic_id: clinic, created_at: sv(), created_by: who, ...over,
+    });
+    // Ровно StaffRepository.updateRole.
+    const roleWrite = (who, role) => ({
+      role, permissions: CATALOG_ROLES[role], is_superuser: role === 'Супер-админ',
+      ...stamp(who),
+    });
+    let n = 0;
+    const newId = (tag) => { n += 1; return `p5a_sup_${tag}_${n}`; };
+    const create = (who, data, tag) => setDoc(doc(ctx(who), 'staff', newId(tag)), data);
+
+    it('фикстура: роль «Супер-админ» в каталоге есть, права её — пустой список; у заведующего — явные коды', () => {
+      assert.deepEqual(CATALOG_ROLES['Супер-админ'], []);
+      for (const c of ['analyses.approve', 'lab.refs.approve']) {
+        assert.ok(CATALOG_ROLES['Заведующий лабораторией'].includes(c), c);
+      }
+    });
+
+    it('супер клиники НЕ заводит супер-админа: флагом, ролью и тем и другим; обычного — заводит', async () => {
+      await reset('p5a_super');
+      // Флаг без роли, роль без флага, оба (ровно «Добавить сотрудника» с
+      // ролью «Супер-админ»).
+      await assertFails(create('p5a_super',
+        created('p5a_super', PAID, 'Кассир', { is_superuser: true }), 'flag'));
+      await assertFails(create('p5a_super',
+        created('p5a_super', PAID, 'Кассир', { role: 'Супер-админ' }), 'role'));
+      await assertFails(create('p5a_super', created('p5a_super', PAID, 'Супер-админ'), 'both'));
+      // Зеркало: тот же пакет с обычной ролью — проходит.
+      await assertSucceeds(create('p5a_super', created('p5a_super', PAID, 'Кассир'), 'ok'));
+    });
+
+    it('супер клиники заводит заведующего лабораторией с явными кодами утверждения — как раньше', async () => {
+      await reset('p5a_super');
+      await assertSucceeds(create('p5a_super',
+        created('p5a_super', PAID, 'Заведующий лабораторией'), 'head'));
+      // И обычную роль с явным кодом галочкой сверх шаблона.
+      await assertSucceeds(create('p5a_super', created('p5a_super', PAID, 'Врач', {
+        permissions: [...CATALOG_ROLES['Врач'], 'analyses.approve'],
+      }), 'docx'));
+    });
+
+    it('владелец платформы заводит супер-админа в любой клинике (флагом, ролью, обоими)', async () => {
+      await reset('p5a_owner');
+      for (const clinic of [PAID, OTHER]) {
+        await assertSucceeds(create('p5a_owner', created('p5a_owner', clinic, 'Супер-админ'), 'own'));
+        await assertSucceeds(create('p5a_owner',
+          created('p5a_owner', clinic, 'Кассир', { is_superuser: true }), 'ownflag'));
+        await assertSucceeds(create('p5a_owner',
+          created('p5a_owner', clinic, 'Кассир', { role: 'Супер-админ' }), 'ownrole'));
+      }
+    });
+
+    it('супер клиники НЕ повышает сотрудника: флаг false → true, роль → «Супер-админ», оба; другую роль — меняет', async () => {
+      await reset('p5a_super', 'p5a_rec');
+      await assertFails(upd('p5a_super', 'p5a_rec', { is_superuser: true, ...stamp('p5a_super') }));
+      await reset('p5a_super', 'p5a_rec');
+      await assertFails(upd('p5a_super', 'p5a_rec', { role: 'Супер-админ', ...stamp('p5a_super') }));
+      await reset('p5a_super', 'p5a_rec');
+      await assertFails(upd('p5a_super', 'p5a_rec', roleWrite('p5a_super', 'Супер-админ')));
+      // Зеркало: тот же пакет «Сменить роль» с обычной ролью — проходит.
+      await reset('p5a_super', 'p5a_rec');
+      await assertSucceeds(upd('p5a_super', 'p5a_rec', roleWrite('p5a_super', 'Кассир')));
+      await reset('p5a_rec');
+    });
+
+    it('владелец платформы повышает сотрудника своей и чужой клиники (флагом, ролью, обоими)', async () => {
+      for (const target of ['p5a_rec', 'p5a_otherRec']) {
+        await reset('p5a_owner', target);
+        await assertSucceeds(upd('p5a_owner', target, { is_superuser: true, ...stamp('p5a_owner') }));
+        await reset('p5a_owner', target);
+        await assertSucceeds(upd('p5a_owner', target, { role: 'Супер-админ', ...stamp('p5a_owner') }));
+        await reset('p5a_owner', target);
+        await assertSucceeds(upd('p5a_owner', target, roleWrite('p5a_owner', 'Супер-админ')));
+        await reset(target);
+      }
+    });
+
+    it('супер клиники правит ДРУГОГО супера как раньше: ФИО и должность, права, пересохранение роли', async () => {
+      // Флаг и роль после записи прежние — вторая половина каждого «или»
+      // (было до записи). Без неё супер не мог бы тронуть другого супера
+      // вовсе: у того флаг и роль «Супер-админ» и после правки ФИО.
+      await reset('p5a_super', 'p5a_super2');
+      await assertSucceeds(upd('p5a_super', 'p5a_super2', {
+        full_name: 'Супер-админ 5а №2 (переименован)', position: 'директор', ...stamp('p5a_super'),
+      }));
+      await reset('p5a_super', 'p5a_super2');
+      await assertSucceeds(upd('p5a_super', 'p5a_super2', {
+        permissions: ['analyses.approve', 'lab.refs.approve'], ...stamp('p5a_super'),
+      }));
+      await reset('p5a_super', 'p5a_super2');
+      await assertSucceeds(upd('p5a_super', 'p5a_super2', roleWrite('p5a_super', 'Супер-админ')));
+      await reset('p5a_super2');
+    });
+
+    it('супер клиники понижает и отключает ДРУГОГО супера — как раньше', async () => {
+      await reset('p5a_super', 'p5a_super2');
+      await assertSucceeds(upd('p5a_super', 'p5a_super2', roleWrite('p5a_super', 'Кассир')));
+      await reset('p5a_super', 'p5a_super2');
+      await assertSucceeds(upd('p5a_super', 'p5a_super2', { is_superuser: false, ...stamp('p5a_super') }));
+      await reset('p5a_super', 'p5a_super2');
+      await assertSucceeds(upd('p5a_super', 'p5a_super2', { disabled: true, ...stamp('p5a_super') }));
+      await reset('p5a_super2');
+    });
+
+    it('обход закрыт: супер не заводит второго супера, и обычный сотрудник второй учётной записи не пишет первому явный код', async () => {
+      // Ровно сценарий ревью безопасности 5а, но на правилах решения: шаг 1
+      // (второй супер) отказывает; на чём-то ещё вторая учётная запись
+      // супера не держится — обычный сотрудник staff не правит никому.
+      await reset('p5a_super', 'p5a_rec');
+      await assertFails(create('p5a_super', created('p5a_super', PAID, 'Супер-админ'), 'alt'));
+      await assertFails(upd('p5a_rec', 'p5a_super', {
+        permissions: ['analyses.approve'], ...stamp('p5a_rec'),
+      }));
+      // Зеркало: тот же код первому пишет ДРУГОЙ супер — да (так коды и
+      // выдаются; заводит этого другого супера владелец платформы).
+      await reset('p5a_super', 'p5a_super2');
+      await assertSucceeds(upd('p5a_super2', 'p5a_super', {
+        permissions: ['analyses.approve'], ...stamp('p5a_super2'),
+      }));
+      await reset('p5a_super');
     });
   });
 });
