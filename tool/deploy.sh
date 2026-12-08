@@ -305,6 +305,9 @@ if [ "$commit" != "nogit" ] && [ -n "$(git status --porcelain 2>/dev/null)" ]; t
 fi
 BUILD_ID="${commit}${dirty}-$(date -u +%Y%m%d%H%M%S)"
 echo "BUILD_ID=$BUILD_ID"
+# Пакеты строго по pubspec.lock из git: прод собирается на тех же версиях,
+# на которых прошли проверки. Расхождение lock и pubspec.yaml — остановка.
+flutter pub get --enforce-lockfile
 flutter analyze
 flutter test --concurrency=1
 flutter build web --release --dart-define=BUILD_ID="$BUILD_ID"

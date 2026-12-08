@@ -1,6 +1,8 @@
 # Miscellaneous
 *.class
 *.lock
+# pubspec.lock приложения хранится в git: прод и проверки собираются на одних версиях пакетов
+!/pubspec.lock
 *.log
 *.pyc
 *.swp
