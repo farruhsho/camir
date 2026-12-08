@@ -169,7 +169,10 @@ void main() {
       expect(canVoid(_legacy, after, labWorkflow: false), isTrue);
       expect(canLinkToCard(_legacy, after, labWorkflow: false), isTrue);
       // И вход ничего не записал.
-      expect(db.writes, isEmpty);
+      // Фаза 5в: вход пишет только свой след (login_events и
+      // last_login_at своей узкой веткой) — прав не трогает.
+      await pumpEventQueue();
+      expect(db.writesBesidesLoginTrail, isEmpty);
     });
   }
 

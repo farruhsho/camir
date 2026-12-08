@@ -34,9 +34,12 @@ _allowed = <String, ({int count, String why})>{
     count: 2,
     why: 'откат Auth-аккаунта и вторичного FirebaseApp',
   ),
+  // Фаза 5в: приглашение письмом заводит учётную запись тем же вторичным
+  // приложением — ещё один откат Auth-аккаунта и ещё одно удаление
+  // вторичного FirebaseApp (заведение паролем: 2, приглашением: 2).
   'lib/features/staff/data/staff_repository.dart': (
-    count: 2,
-    why: 'откат Auth-аккаунта и вторичного FirebaseApp',
+    count: 4,
+    why: 'откат Auth-аккаунта и вторичного FirebaseApp (пароль и приглашение)',
   ),
   'lib/core/update/update_platform_web.dart': (
     count: 1,

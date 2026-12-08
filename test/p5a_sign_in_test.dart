@@ -53,7 +53,10 @@ void main() {
         'clinic_id': 'ibn-sina',
         'permissions': <String>['lab.refs.approve'],
       });
-      expect(db.writes, isEmpty);
+      // Фаза 5в: вход пишет только свой след (login_events и
+      // last_login_at своей узкой веткой) — прав не трогает.
+      await pumpEventQueue();
+      expect(db.writesBesidesLoginTrail, isEmpty);
       expect(hasExplicitPermission(user, 'lab.refs.approve'), isTrue);
     });
 
@@ -63,7 +66,10 @@ void main() {
         'clinic_id': 'default',
         'permissions': <String>['patients.read', 'visits.read'],
       });
-      expect(db.writes, isEmpty);
+      // Фаза 5в: вход пишет только свой след (login_events и
+      // last_login_at своей узкой веткой) — прав не трогает.
+      await pumpEventQueue();
+      expect(db.writesBesidesLoginTrail, isEmpty);
     });
   });
 

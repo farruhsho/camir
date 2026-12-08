@@ -7,6 +7,8 @@ import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
 import '../../../core/utils/url_opener.dart';
 import '../../../core/widgets/koz_widgets.dart';
+import '../../access_log/data/access_log_repository.dart';
+import '../../access_log/domain/access_log_entry.dart';
 import '../../auth/application/auth_controller.dart';
 import '../data/attachments_repository.dart';
 import '../domain/attachment.dart';
@@ -229,10 +231,18 @@ class _AttachmentRow extends ConsumerWidget {
 
   Future<void> _open(BuildContext context, WidgetRef ref) async {
     final messenger = ScaffoldMessenger.of(context);
+    final accessLog = ref.read(accessLogRepositoryProvider);
     try {
       final url = await ref
           .read(attachmentsRepositoryProvider)
           .downloadUrl(attachment);
+      // Журнал доступа (фаза 5в, ТЗ 7): файл пациента открыт. Повтор того
+      // же файла за минуту не пишется.
+      await accessLog.log(
+        patientId: attachment.patientId,
+        action: kAccessView,
+        objectId: '$kAccessObjAttachment${attachment.id}',
+      );
       // На web открываем вкладку; на десктопе/мобильном платформа этого не
       // умеет — тогда даём скопировать ссылку, а не молча ничего не делаем.
       if (!openInNewTab(url)) {

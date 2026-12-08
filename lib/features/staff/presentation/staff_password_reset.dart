@@ -67,6 +67,26 @@ Future<void> sendStaffPasswordReset(
     ),
   );
   if (ok != true || !context.mounted) return;
+  await sendStaffPasswordResetNow(context, ref, s);
+}
+
+/// Галочка в окне «Разблокировать» (ТЗ 5.5, «Восстановить доступ»): письмо
+/// сброса — только при e-mail. Разблокируемый ещё отключён, поэтому не
+/// [staffPasswordResetOffered]: письмо уйдёт ПОСЛЕ успешной разблокировки.
+bool staffUnblockResetOffered(StaffMember s) => s.email.trim().isNotEmpty;
+
+/// Подпись галочки — куда уйдёт письмо.
+String staffUnblockResetLabel(StaffMember s) =>
+    'Отправить письмо для смены пароля на ${s.email.trim()}';
+
+/// Письмо сброса без окна подтверждения (подтверждением была галочка в окне
+/// разблокировки): тот же запрос, тот же журнал и тот же ответ словами, что
+/// у [sendStaffPasswordReset].
+Future<void> sendStaffPasswordResetNow(
+  BuildContext context,
+  WidgetRef ref,
+  StaffMember s,
+) async {
   final repo = ref.read(authRepositoryProvider);
   final result = await repo.requestPasswordReset(s.email);
   if (result.sent) {

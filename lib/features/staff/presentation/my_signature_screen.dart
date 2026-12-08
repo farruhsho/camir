@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/auth/clinic_scope.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
 import '../../../core/widgets/facsimile_picker.dart';
@@ -9,6 +10,9 @@ import '../../auth/application/auth_controller.dart';
 import '../../auth/data/auth_repository.dart';
 import '../../auth/domain/staff_profile.dart';
 import '../data/staff_repository.dart';
+import '../domain/staff_member.dart';
+import 'staff_card_extras.dart'
+    show LoginHistoryBlock, editStaffPhoto, myLoginHistoryProvider;
 
 /// «Моя подпись» — реквизиты СОБСТВЕННОГО профиля для печатных бланков.
 ///
@@ -162,6 +166,32 @@ class _MySignatureScreenState extends ConsumerState<MySignatureScreen> {
                           ),
                         ),
                       ),
+                      const SizedBox(height: 12),
+                      // Своё фото (фаза 5в): staff_media, видно в карточке
+                      // сотрудника. Отдельным окном — сохраняется сразу.
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: OutlinedButton.icon(
+                          icon: const Icon(Icons.portrait_outlined, size: 18),
+                          label: const Text('Моё фото…'),
+                          onPressed: user == null
+                              ? null
+                              : () => editStaffPhoto(
+                                  context,
+                                  ref,
+                                  StaffMember(
+                                    uid: user.id,
+                                    email: user.email,
+                                    fullName: user.fullName,
+                                    role: '',
+                                    clinicId:
+                                        ClinicScope.homeClinic ??
+                                        user.clinicId ??
+                                        '',
+                                  ),
+                                ),
+                        ),
+                      ),
                       const SizedBox(height: 16),
                       GradientButton(
                         label: _saving ? 'Сохранение…' : 'Сохранить',
@@ -206,6 +236,24 @@ class _MySignatureScreenState extends ConsumerState<MySignatureScreen> {
                           label: const Text('Обновить сведения о входе'),
                         ),
                       ),
+                      // Свои входы (фаза 5в, ТЗ 5.7). Первая запись «вход»
+                      // на проде — проверка V0 владельца (ТЗ раздел 6).
+                      if (user != null) ...[
+                        const SizedBox(height: 16),
+                        const Text(
+                          'Мои входы',
+                          style: TextStyle(
+                            fontWeight: FontWeight.w700,
+                            fontSize: 12.5,
+                            color: AppColors.sub,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        LoginHistoryBlock(
+                          key: const Key('my-login-history'),
+                          history: ref.watch(myLoginHistoryProvider(user.id)),
+                        ),
+                      ],
                     ],
                   ),
                 ),

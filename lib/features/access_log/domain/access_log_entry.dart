@@ -30,7 +30,8 @@ const Map<String, String> kAccessActionLabels = <String, String>{
 };
 
 /// Ключи записи — ровно их пишет [buildAccessLogEntry]; `object_id` — только
-/// когда он есть.
+/// когда он есть; `session_id` (`uid__auth_time` текущего входа, фаза 5в) —
+/// кладёт репозиторий перед записью, когда токен его даёт.
 const List<String> kAccessLogKeys = <String>[
   'clinic_id',
   'uid',
@@ -38,7 +39,41 @@ const List<String> kAccessLogKeys = <String>[
   'action',
   'object_id',
   'at',
+  'session_id',
 ];
+
+/// Префиксы `object_id` новых точек журнала (фаза 5в, ТЗ 7): по ним экран
+/// называет действие точнее, чем «Открыл карту» или «Напечатал бланк».
+const String kAccessObjAttachment = 'attachment:';
+const String kAccessObjAnalysisPrint = 'analysis:';
+const String kAccessObjAnalysisDraft = 'analysis_draft:';
+const String kAccessObjFibroscanPrint = 'fibroscan:';
+const String kAccessObjFibroscanJournal = 'fibroscan_journal:';
+const String kAccessObjNotice = 'notice:';
+
+/// Действие словами с учётом того, ЧТО открыли или напечатали.
+String accessActionLabel(String action, String? objectId) {
+  final o = objectId ?? '';
+  if (action == kAccessView && o.startsWith(kAccessObjAttachment)) {
+    return 'Открыл вложение';
+  }
+  if (action == kAccessPrint) {
+    if (o.startsWith(kAccessObjAnalysisDraft)) {
+      return 'Напечатал черновик результата';
+    }
+    if (o.startsWith(kAccessObjAnalysisPrint)) return 'Напечатал результат';
+    if (o.startsWith(kAccessObjFibroscanPrint)) {
+      return 'Напечатал заключение фиброскана';
+    }
+    if (o.startsWith(kAccessObjNotice)) {
+      return 'Напечатал экстренное извещение';
+    }
+  }
+  if (action == kAccessExport && o.startsWith(kAccessObjFibroscanJournal)) {
+    return 'Выгрузил журнал фиброскана';
+  }
+  return kAccessActionLabels[action] ?? action;
+}
 
 /// Не чаще одной записи о ПРОСМОТРЕ карты одного пациента за это время в
 /// одной сессии (PLAN §2.8: открыл карту дважды за минуту — одна запись).
@@ -64,9 +99,10 @@ Map<String, dynamic> buildAccessLogEntry({
   'at': serverTime,
 };
 
-/// Решает, писать ли запись: просмотр карты одного пациента одним
-/// сотрудником в одной клинике — не чаще [window]; печать и выгрузка —
-/// всегда (каждая — отдельный документ, ушедший из системы).
+/// Решает, писать ли запись: просмотр одного и того же (карты пациента,
+/// вложения [objectId]) одним сотрудником в одной клинике — не чаще
+/// [window]; печать и выгрузка — всегда (каждая — отдельный документ,
+/// ушедший из системы).
 ///
 /// Ключ включает клинику и сотрудника: на общем компьютере следующий
 /// вошедший (или та же сессия после переключения клиники владельцем) не
@@ -84,9 +120,11 @@ class AccessLogThrottle {
     required String uid,
     required String patientId,
     required String action,
+    String? objectId,
   }) {
     if (action != kAccessView) return true;
-    final key = '$clinicId|$uid|$patientId';
+    // Вложение — свой ключ: открытие карты не гасит открытие файла в ней.
+    final key = '$clinicId|$uid|$patientId|${objectId?.trim() ?? ''}';
     final now = _now();
     final prev = _last[key];
     if (prev != null && now.difference(prev) < window) return false;
@@ -120,7 +158,7 @@ class AccessLogEntry {
   /// Серверное время; `null` — запись ещё не подтверждена сервером.
   final DateTime? at;
 
-  String get actionLabel => kAccessActionLabels[action] ?? action;
+  String get actionLabel => accessActionLabel(action, objectId);
 
   factory AccessLogEntry.fromMap(String id, Map<String, dynamic> m) {
     String str(dynamic v) => v is String ? v.trim() : '';

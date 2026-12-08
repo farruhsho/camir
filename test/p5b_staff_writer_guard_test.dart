@@ -31,6 +31,13 @@ const Map<String, ({String method, String why})> _allowed =
         method: 'setOwnSignature',
         why: 'своя подпись и должность — своя ветка правил, без журнала',
       ),
+      // Фаза 5в (ТЗ 4.3): свой последний вход — узкая ветка правил
+      // `touched().hasOnly(['last_login_at'])`, временем сервера, без
+      // журнала: это не правка профиля, а отметка о входе.
+      'lib/features/auth/data/login_events.dart': (
+        method: 'writeOwnLastLogin',
+        why: 'свой last_login_at — своя узкая ветка правил, без журнала',
+      ),
     };
 
 /// Исходник без комментариев (`//…` до конца строки).
@@ -66,9 +73,7 @@ List<String> staffWritesOutsideWriter(String path, String rawSrc) {
   // Имена, за которыми стоит коллекция staff: `get _staff =>
   // _db.collection('staff')`, `final staffRef = db.collection('staff')…`.
   final names = <String>{
-    for (final m in RegExp(
-      r'(\w+)\s*(?:=>|=)\s*[^;]*?' + lit,
-    ).allMatches(src))
+    for (final m in RegExp(r'(\w+)\s*(?:=>|=)\s*[^;]*?' + lit).allMatches(src))
       m.group(1)!,
   };
   // …и выведенные из них до неподвижной точки (ревью 5б): `final ref =
@@ -145,6 +150,18 @@ void main() {
     ).readAsStringSync();
     expect(src, contains('Future<void> setOwnSignature('));
     expect(src, contains('_staff.doc(uid).update(<String, dynamic>{'));
+    final login = File(
+      'lib/features/auth/data/login_events.dart',
+    ).readAsStringSync();
+    expect(login, contains('Future<void> writeOwnLastLogin('));
+    // Единственный ключ — last_login_at (узкая ветка правил).
+    expect(
+      login,
+      contains(
+        "update(<String, dynamic>{'last_login_at': "
+        'FieldValue.serverTimestamp()})',
+      ),
+    );
   });
 
   group('проверка поломкой', () {

@@ -10,6 +10,10 @@ import '../../../core/auth/clinic_types.dart';
 import '../../../core/auth/role_catalog.dart';
 import '../../../firebase_options.dart';
 import '../../audit/data/audit_repository.dart';
+import '../../auth/data/auth_repository.dart';
+import '../domain/login_history.dart';
+import 'staff_invite.dart';
+import 'staff_media_repository.dart';
 import '../../../core/pdf/pdf_signature.dart' show kFacsimileMaxBase64;
 import '../domain/staff_member.dart';
 import 'staff_change.dart';
@@ -17,6 +21,7 @@ import '../../../core/utils/error_reporter.dart';
 
 export 'staff_change.dart'
     show StaffDisableKind, kBlockReasonMin, kBlockReasonMax;
+export 'staff_invite.dart' show InviteResult, kInviteExplainText;
 
 final staffRepositoryProvider = Provider<StaffRepository>(
   (ref) => StaffRepository(FirebaseFirestore.instance, FirebaseAuth.instance),
@@ -56,10 +61,12 @@ final specialistsProvider = FutureProvider<List<StaffMember>>(
 /// (супер-админ) остаётся нетронутой. Профиль staff/{uid} пишем уже из основной
 /// сессии (firestore.rules разрешают create/update супер-админу).
 class StaffRepository {
-  StaffRepository(this._db, this._auth);
+  StaffRepository(this._db, this._auth, {StaffMediaRepository? media})
+    : _media = media ?? StaffMediaRepository(() => _db);
 
   final FirebaseFirestore _db;
   final FirebaseAuth _auth;
+  final StaffMediaRepository _media;
 
   CollectionReference<Map<String, dynamic>> get _staff =>
       _db.collection('staff');
@@ -229,6 +236,7 @@ class StaffRepository {
     required String fullName,
     required String role,
     required String clinicId,
+    String? phone,
   }) async {
     final normEmail = email.trim();
     final normName = fullName.trim();
@@ -254,6 +262,7 @@ class StaffRepository {
           'is_superuser': isSuper,
           'disabled': false,
           'clinic_id': clinicId,
+          'phone': normalizeStaffPhone(phone),
         };
         await createStaffProfile(
           _db,
@@ -298,6 +307,177 @@ class StaffRepository {
         await app.delete();
       } catch (_) {}
     }
+  }
+
+  /// Приглашает сотрудника письмом (фаза 5в, ТЗ 5.5): учётная запись со
+  /// случайным паролем, которого не видит никто ([runInvite]); профиль с
+  /// `invited_at` (время сервера) и журналом — одним пакетом, сбой — откат
+  /// учётной записи; письмо «Сброс пароля» на русском; ушло — отметка
+  /// `invite_sent_at` правкой с журналом.
+  ///
+  /// Бросает [StaffException] с текстом для человека, если учётная запись
+  /// или профиль не созданы. Письмо, которое не ушло, — не исключение:
+  /// сотрудник заведён, а исход письма — в [InviteResult.mail].
+  Future<InviteResult> inviteStaff({
+    required String email,
+    required String fullName,
+    required String role,
+    required String clinicId,
+    String? phone,
+  }) async {
+    final normEmail = email.trim();
+    final normName = fullName.trim();
+    final permissions = permissionsForRole(role);
+    final isSuper = isSuperRole(role);
+    final app = await _secondaryApp();
+    final secondaryAuth = FirebaseAuth.instanceFor(app: app);
+    User? newUser;
+    try {
+      return await runInvite(
+        createAccount: (password) async {
+          final cred = await secondaryAuth.createUserWithEmailAndPassword(
+            email: normEmail,
+            password: password,
+          );
+          newUser = cred.user;
+          return cred.user!.uid;
+        },
+        writeProfile: (uid) async {
+          await createStaffProfile(
+            _db,
+            uid: uid,
+            fields: <String, Object?>{
+              'full_name': normName,
+              'email': normEmail,
+              'role': role,
+              'permissions': permissions,
+              'is_superuser': isSuper,
+              'disabled': false,
+              'clinic_id': clinicId,
+              'phone': normalizeStaffPhone(phone),
+              // Правило: только при создании и только временем сервера.
+              'invited_at': FieldValue.serverTimestamp(),
+            },
+            summary:
+                'Приглашён сотрудник «$normName» ($normEmail), роль: '
+                '${role.isEmpty ? 'без роли' : role}',
+          );
+          await _mirrorSpecialist(
+            uid,
+            fullName: normName,
+            role: role,
+            clinicId: clinicId,
+            disabled: false,
+          );
+        },
+        // Сессия вторичного приложения ещё вошла как этот пользователь.
+        rollbackAccount: () async => newUser?.delete(),
+        sendMail: () async {
+          try {
+            await secondaryAuth.signOut();
+          } catch (_) {}
+          return AuthRepository(_auth, _db).requestPasswordReset(normEmail);
+        },
+        markSent: markInviteSent,
+      );
+    } on FirebaseAuthException catch (e) {
+      throw StaffException(_mapAuthError(e));
+    } on InviteProfileFailed catch (e) {
+      throw StaffException(e.toString());
+    } finally {
+      try {
+        await app.delete();
+      } catch (_) {}
+    }
+  }
+
+  /// «Письмо-приглашение ушло»: `invite_sent_at` (время сервера) правкой
+  /// с журналом — тем же кругом, что заводит сотрудника (ТЗ 3.1, 4.3).
+  Future<void> markInviteSent(String uid) async {
+    final written = await writeStaffChange(
+      _db,
+      uid: uid,
+      fields: <String, Object?>{'invite_sent_at': FieldValue.serverTimestamp()},
+      action: 'invite_sent',
+      summary: (before) =>
+          'Отправлено письмо-приглашение: «${_nameOf(before)}»',
+    );
+    if (!written) {
+      throw const StaffException('Профиль сотрудника не найден.');
+    }
+  }
+
+  /// «Отправить письмо ещё раз» (ТЗ 5.4, 5.5): письмо «Сброс пароля» и,
+  /// если ушло, отметка `invite_sent_at`. Исход письма — словами.
+  Future<InviteResult> resendInvite(StaffMember s) async {
+    final mail = await AuthRepository(_auth, _db).requestPasswordReset(s.email);
+    var markFailed = false;
+    if (mail.sent) {
+      try {
+        await markInviteSent(s.uid);
+      } catch (_) {
+        markFailed = true;
+      }
+    }
+    return InviteResult(uid: s.uid, mail: mail, sentMarkFailed: markFailed);
+  }
+
+  /// Телефон сотрудника (фаза 5в) — правкой с журналом. Пусто — стереть.
+  Future<void> updatePhone(String uid, String? phone) async {
+    final p = normalizeStaffPhone(phone);
+    if (p != null && p.length > kStaffPhoneMax) {
+      throw const StaffException(
+        'Телефон — не длиннее $kStaffPhoneMax знаков.',
+      );
+    }
+    await writeStaffChange(
+      _db,
+      uid: uid,
+      fields: <String, Object?>{'phone': p},
+      action: 'update',
+      summary: (before) => p == null
+          ? 'Стёрт телефон сотрудника «${_nameOf(before)}»'
+          : 'Телефон сотрудника «${_nameOf(before)}»: $p',
+    );
+  }
+
+  /// История входов сотрудника [s] — последние [kLoginHistoryLimit], новые
+  /// сверху (ТЗ 5.7). Фильтр клиники обязателен: правило чтения
+  /// администратора — `sameClinic()`, и запрос без него получил бы отказ
+  /// (ТЗ 4.3). Индекс `login_events (clinic_id ↑, uid ↑, at ↓)`.
+  Future<List<LoginEvent>> loginHistory(StaffMember s) async {
+    final snap = await _db
+        .collection('login_events')
+        .where('clinic_id', isEqualTo: s.clinicId)
+        .where('uid', isEqualTo: s.uid)
+        .orderBy('at', descending: true)
+        .limit(kLoginHistoryLimit)
+        .get();
+    return <LoginEvent>[
+      for (final d in snap.docs) LoginEvent.fromMap(d.id, d.data()),
+    ];
+  }
+
+  /// `login_events` для СВОИХ записей — отдельным геттером: сторож фильтра
+  /// клиники (test/clinic_query_guard_test.dart) держит этот запрос в
+  /// исключениях по имени, и другой запрос к коллекции им не прикроется.
+  CollectionReference<Map<String, dynamic>> get _ownLoginEvents =>
+      _db.collection('login_events');
+
+  /// СВОЯ история входов [uid] («Моя подпись»; проверка V0 владельца, ТЗ
+  /// раздел 6) — последние [kLoginHistoryLimit], новые сверху. Правило
+  /// чтения «свои записи» фильтра клиники не требует: свои входы видны и
+  /// владельцу платформы, открывшему чужую клинику. Индекс
+  /// `login_events (uid ↑, at ↓)`.
+  Future<List<LoginEvent>> myLoginHistory(String uid) async {
+    final snap = await _ownLoginEvents
+        .where('uid', isEqualTo: uid)
+        .orderBy('at', descending: true)
+        .limit(kLoginHistoryLimit)
+        .get();
+    return <LoginEvent>[
+      for (final d in snap.docs) LoginEvent.fromMap(d.id, d.data()),
+    ];
   }
 
   /// Меняет роль сотрудника (пересчитывает права и супер-флаг). Только
@@ -405,6 +585,14 @@ class StaffRepository {
       // владельца платформы (ТЗ 5.10).
       clinicId: ClinicScope.homeClinic ?? ClinicScope.current,
     );
+    // Фаза 5в: факсимиле — и в staff_media, его читает лаборант своей
+    // клиники. До приёмки 5в — в ОБА места (ТЗ раздел 6, откат 5в): старый
+    // клиент берёт подпись только из профиля. Клиника — СВОЕГО профиля
+    // (правило сверяет), а не открытая у владельца платформы.
+    if (signaturePng != null) {
+      final home = ClinicScope.homeClinic ?? ClinicScope.current ?? '';
+      await _media.setOwnSignature(clinicId: home, signaturePng: png);
+    }
   }
 
   /// Закрывает доступ сотруднику — блокировка или деактивация, с причиной
@@ -557,6 +745,16 @@ Map<String, dynamic> specialistMirrorData({
   'disabled': ?disabled,
   'updated_at': FieldValue.serverTimestamp(),
 };
+
+/// Предел телефона — то же число, что в правилах (`staffPhoneOk`).
+const int kStaffPhoneMax = 40;
+
+/// Телефон для записи: обрезанные пробелы; пусто — `null` (поле не пишется
+/// при создании и стирается при правке).
+String? normalizeStaffPhone(String? phone) {
+  final t = phone?.trim() ?? '';
+  return t.isEmpty ? null : t;
+}
 
 /// Понятная пользователю ошибка управления персоналом (RU-текст в [message]).
 class StaffException implements Exception {

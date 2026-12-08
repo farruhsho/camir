@@ -248,6 +248,17 @@ const List<_Exception> _crossClinic = <_Exception>[
         'платформенному админу. У остальных фильтр клиники ставится в '
         'следующей строке (StaffRepository.list).',
   ),
+  _Exception(
+    file: 'lib/features/staff/data/staff_repository.dart',
+    snippet: 'await _ownLoginEvents',
+    reason:
+        'СВОЯ история входов (StaffRepository.myLoginHistory, «Моя подпись», '
+        'фаза 5в): where uid == свой. Правило login_events отдаёт сотруднику '
+        'только его записи (resource.data.uid == request.auth.uid), так что '
+        'чужих клиник запрос не вернёт; фильтр клиники лишний и спрятал бы '
+        'от владельца платформы его входы, пока он смотрит чужую клинику. '
+        'История сотрудника у администратора (loginHistory) — с clinic_id.',
+  ),
 ];
 
 class _Exception {

@@ -42,6 +42,11 @@
 // журнал доступа с session_id, запись документа клиники с журналом и
 // настройки клиники: MEASURE_ONLY='^(Сотрудники|Журнал|Клиники|Настройки)'.
 // Токен у всех путей — с auth_time = сейчас − 60 с (ТЗ 4.9, «Замер»).
+//
+// С фазы 5в — запись входа (login_events, исходы 'ok' и 'blocked'), своя
+// ветка последнего входа, фото и факсимиле (staff_media: сам и супер,
+// создание и правка), заведение с приглашением и телефоном, отметка «письмо
+// ушло»: MEASURE_ONLY='^(Сотрудники|Журнал|Клиники|Настройки|Входы|Медиа)'.
 
 import { readFileSync } from 'node:fs';
 import { initializeTestEnvironment } from '@firebase/rules-unit-testing';
@@ -160,6 +165,9 @@ const STAFF_5A = {
     blocked_at: Timestamp.now(), blocked_by: 'st_super', blocked_by_name: 'Супер-админ gt-v1paid',
     blocked_by_super: true,
   }),
+  // Фаза 5в: врач с фото и факсимиле в staff_media — правка своей подписи
+  // и фото поверх подписи супером.
+  st_doc: staffProfile(C, 'Врач', ['patients.read', 'analyses.read']),
 };
 async function seedStaff(db) {
   await setDoc(doc(db, 'clinics', LATE), {
@@ -169,6 +177,11 @@ async function seedStaff(db) {
     name: 'Другая', active: true, modules: V1_MODULES, paid_until: tsIn(30),
   });
   for (const [u, d] of Object.entries(STAFF_5A)) await setDoc(doc(db, 'staff', u), d);
+  // Фаза 5в: фото и факсимиле врача (правка — сам и супер).
+  await setDoc(doc(db, 'staff_media', 'st_doc'), {
+    clinic_id: C, photo_png: MEDIA_PNG, signature_png: MEDIA_PNG, updated_by: 'st_doc',
+    updated_at: Timestamp.now(),
+  });
   // Фаза 5б: реквизиты клиники — путь «Настройки: супер правит реквизиты».
   await setDoc(doc(db, 'clinic_settings', C), {
     clinic_id: C, legal_name: 'ОсОО «Клиника»', inn: '01234567890123',
@@ -177,6 +190,14 @@ async function seedStaff(db) {
   });
 }
 const staffStamp = (who) => ({ updated_by: who, updated_at: serverTimestamp() });
+// Фаза 5в: картинка фото/подписи (base64, размер на цену не влияет — size()
+// одно выражение) и запись входа ровно как у клиента.
+const MEDIA_PNG = 'iVBORw0KGgo'.repeat(100);
+const loginEvent = (uid, outcome) => ({
+  uid, clinic_id: STAFF_5A[uid].clinic_id, auth_time: AUTH_TIME, at: serverTimestamp(), outcome,
+  user_agent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36',
+  build_id: '2026-12-08T10:00:00Z-abc1234', platform: 'web',
+});
 
 // Фаза 5б «Ибн Сина» (PHASE5_TZ 4.2): каждая запись ЧУЖОГО профиля и каждое
 // создание — пакетом «профиль + запись журнала»: change_id профиля — id
@@ -1229,6 +1250,35 @@ const PATHS = {
     legal_name: 'ОсОО «Клиника-2»', address: 'Бишкек', updated_by: 'st_super',
     updated_at: serverTimestamp(),
   }),
+  // Фаза 5в (ТЗ 4.3): вход и попытка заблокированного; свой последний вход;
+  // фото и факсимиле — сам и супер, создание и правка; приглашение.
+  loginOk: (db) => setDoc(doc(db, 'login_events', `st_rec__${AUTH_TIME}`), loginEvent('st_rec', 'ok')),
+  loginBlocked: (db) => setDoc(doc(db, 'login_events', `st_blocked__${AUTH_TIME}`),
+    loginEvent('st_blocked', 'blocked')),
+  staffOwnLastLogin: (db) => updateDoc(doc(db, 'staff', 'st_rec'), { last_login_at: serverTimestamp() }),
+  mediaSelfCreate: (db) => setDoc(doc(db, 'staff_media', 'st_rec'), {
+    clinic_id: C, photo_png: MEDIA_PNG, signature_png: MEDIA_PNG, ...staffStamp('st_rec'),
+  }),
+  mediaSuperCreate: (db) => setDoc(doc(db, 'staff_media', 'st_heavy'), {
+    clinic_id: C, photo_png: MEDIA_PNG, ...staffStamp('st_super'),
+  }),
+  mediaSelfUpdate: (db) => updateDoc(doc(db, 'staff_media', 'st_doc'), {
+    signature_png: `${MEDIA_PNG}A`, ...staffStamp('st_doc'),
+  }),
+  mediaSuperUpdate: (db) => updateDoc(doc(db, 'staff_media', 'st_doc'), {
+    photo_png: `${MEDIA_PNG}B`, ...staffStamp('st_super'),
+  }),
+  staffSuperCreateInvite: (db) => staffCreate(db, 'st_super', 'st_new3', {
+    full_name: 'Приглашённый', email: 'inv@clinic.kg', phone: '+996 555 000 000', role: 'Кассир',
+    permissions: ROLE_CASHIER, is_superuser: false, disabled: false, clinic_id: C,
+    created_at: serverTimestamp(), created_by: 'st_super', invited_at: serverTimestamp(),
+  }),
+  staffSuperInviteSent: (db) => staffChange(db, 'st_super', 'st_rec', {
+    invite_sent_at: serverTimestamp(), ...staffStamp('st_super'),
+  }),
+  staffSuperPhone: (db) => staffChange(db, 'st_super', 'st_rec', {
+    phone: '+996 555 123 456', ...staffStamp('st_super'),
+  }),
 };
 
 // Кто делает запрос пути (по умолчанию — Ресепшен, gt_rec_v1paid).
@@ -1272,6 +1322,17 @@ const PATH_UID = {
   clinicModules: 'st_owner',
   clinicRename: 'st_owner',
   settingsSave: 'st_super',
+  // Фаза 5в.
+  loginOk: 'st_rec',
+  loginBlocked: 'st_blocked',
+  staffOwnLastLogin: 'st_rec',
+  mediaSelfCreate: 'st_rec',
+  mediaSuperCreate: 'st_super',
+  mediaSelfUpdate: 'st_doc',
+  mediaSuperUpdate: 'st_super',
+  staffSuperCreateInvite: 'st_super',
+  staffSuperInviteSent: 'st_super',
+  staffSuperPhone: 'st_super',
 };
 
 // Куда вставляется набивка: начало оператора allow, который пропускает
@@ -1370,6 +1431,14 @@ const ANCHORS = {
   auditCreate: 'allow create: if clinicOpen()\n        && request.resource.data.created_by == request.auth.uid',
   clinicUpdate: 'allow update: if isPlatform() && clinicFieldsOk()',
   settingsUpdate: 'allow update: if clinicSettingsOk(cid)',
+  // Фаза 5в. До 5в этих операторов нет — «пути нет».
+  loginCreate: 'allow create: if loginEventOk(id, request.resource.data)',
+  staffLastLogin: "allow update: if request.auth.uid == uid\n        && touched().hasOnly(['last_login_at'])",
+  // Ревью 5в: профиль сотрудника читается один раз и отдаётся mediaOk и
+  // mediaAdmin (фото владельца платформы супер клиники не трогает). Второй
+  // якорь — правила 5в до правки ревью.
+  mediaCreate: ['allow create: if mediaCreate(uid, get(', 'allow create: if mediaOk(uid)'],
+  mediaUpdate: ['allow update: if mediaUpdate(uid, get(', 'allow update: if mediaOk(uid)'],
 };
 
 // [путь, документ, пакет, якорь, вариант клиники]. Первые семь — ровно
@@ -1510,6 +1579,17 @@ const CASES = [
   ['Клиники: владелец меняет модули и флаги', 'клиника', 'clinicModules', 'clinicUpdate', 'staff'],
   ['Клиники: владелец переименовывает', 'клиника', 'clinicRename', 'clinicUpdate', 'staff'],
   ['Настройки: супер правит реквизиты', 'настройки', 'settingsSave', 'settingsUpdate', 'staff'],
+  // Фаза 5в «Ибн Сина» (ТЗ 4.3, 4.8).
+  ['Входы: свой вход (ok)', 'вход', 'loginOk', 'loginCreate', 'staff'],
+  ['Входы: попытка заблокированного (blocked)', 'вход', 'loginBlocked', 'loginCreate', 'staff'],
+  ['Сотрудники: свой последний вход', 'профиль', 'staffOwnLastLogin', 'staffLastLogin', 'staff'],
+  ['Медиа: сам создаёт фото и подпись', 'медиа', 'mediaSelfCreate', 'mediaCreate', 'staff'],
+  ['Медиа: супер создаёт фото сотрудника', 'медиа', 'mediaSuperCreate', 'mediaCreate', 'staff'],
+  ['Медиа: сам правит подпись', 'медиа', 'mediaSelfUpdate', 'mediaUpdate', 'staff'],
+  ['Медиа: супер правит фото поверх подписи', 'медиа', 'mediaSuperUpdate', 'mediaUpdate', 'staff'],
+  ['Сотрудники: супер заводит с приглашением и телефоном', 'профиль', 'staffSuperCreateInvite', 'staffCreate', 'staff'],
+  ['Сотрудники: супер отмечает письмо (invite_sent_at)', 'профиль', 'staffSuperInviteSent', 'staffMain', 'staff'],
+  ['Сотрудники: супер, телефон чужому', 'профиль', 'staffSuperPhone', 'staffMain', 'staff'],
 ];
 
 function pad(n) {

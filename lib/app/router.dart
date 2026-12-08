@@ -261,8 +261,8 @@ final routerProvider = Provider<GoRouter>((ref) {
             path: '/lab-refs',
             builder: (_, _) => const LabRefsScreen(),
           ),
-          // Журнал доступа к медданным (модуль «Лабораторный процесс»,
-          // audit.read): кто открывал карту, печатал бланк, выгружал.
+          // Журнал доступа к медданным (audit.read; с 5в — в каждой
+          // клинике): кто открывал карту, печатал бланк, выгружал.
           GoRoute(
             onExit: confirmLeave,
             path: '/access-log',

@@ -3,7 +3,10 @@ import 'package:cadmir/features/auth/application/auth_controller.dart';
 import 'package:cadmir/features/auth/data/auth_repository.dart';
 import 'package:cadmir/features/auth/domain/auth_user.dart';
 import 'package:cadmir/features/auth/domain/staff_profile.dart';
+import 'package:cadmir/features/staff/domain/login_history.dart';
 import 'package:cadmir/features/staff/presentation/my_signature_screen.dart';
+import 'package:cadmir/features/staff/presentation/staff_card_extras.dart'
+    show myLoginHistoryProvider;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -24,7 +27,11 @@ class _FakeAuth extends AuthController {
   );
 }
 
-Future<void> _pump(WidgetTester tester, FakeFirebaseAuth auth) async {
+Future<void> _pump(
+  WidgetTester tester,
+  FakeFirebaseAuth auth, {
+  List<LoginEvent> history = const <LoginEvent>[],
+}) async {
   tester.view.physicalSize = const Size(1200, 2400);
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.resetPhysicalSize);
@@ -36,6 +43,8 @@ Future<void> _pump(WidgetTester tester, FakeFirebaseAuth auth) async {
         authRepositoryProvider.overrideWithValue(
           AuthRepository(auth, FakeStaffDb()),
         ),
+        // Свои входы (5в) — без Firestore.
+        myLoginHistoryProvider.overrideWith((ref, uid) async => history),
       ],
       child: const MaterialApp(home: MySignatureScreen()),
     ),
@@ -97,5 +106,35 @@ void main() {
       find.text('Текущий вход: время неизвестно — в сведениях о входе его нет'),
       findsOneWidget,
     );
+  });
+
+  testWidgets('«Мои входы» (5в, проверка V0): строка своего входа видна', (
+    tester,
+  ) async {
+    final auth = FakeFirebaseAuth(signedIn: true);
+    await _pump(
+      tester,
+      auth,
+      history: <LoginEvent>[
+        LoginEvent(
+          id: 'u1__1765170000',
+          uid: 'u1',
+          outcome: 'ok',
+          at: DateTime(2026, 12, 9, 8, 30),
+          userAgent:
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+              '(KHTML, like Gecko) Chrome/131.0 Safari/537.36',
+          buildId: 'b1',
+          platform: 'web',
+        ),
+      ],
+    );
+    expect(find.text('Мои входы'), findsOneWidget);
+    expect(find.textContaining('09.12.2026 08:30 · вход'), findsOneWidget);
+  });
+
+  testWidgets('«Мои входы»: записей нет — так и сказано', (tester) async {
+    await _pump(tester, FakeFirebaseAuth(signedIn: true));
+    expect(find.text('Записанных входов нет.'), findsOneWidget);
   });
 }

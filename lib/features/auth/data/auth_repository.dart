@@ -9,6 +9,7 @@ import '../../../core/utils/cache_reset.dart';
 import '../domain/auth_user.dart';
 import '../domain/password_reset.dart';
 import '../domain/staff_profile.dart';
+import 'login_events.dart';
 
 final authRepositoryProvider = Provider<AuthRepository>(
   (ref) => AuthRepository(FirebaseAuth.instance, FirebaseFirestore.instance),
@@ -43,11 +44,17 @@ class AuthRepository {
     this._auth,
     this._db, {
     Duration resetTimeout = kPasswordResetTimeout,
-  }) : _resetTimeout = resetTimeout;
+    LoginEventRecorder? loginEvents,
+  }) : _resetTimeout = resetTimeout,
+       _loginEvents = loginEvents ?? LoginEventRecorder(_db);
 
   final FirebaseAuth _auth;
   final FirebaseFirestore _db;
   final Duration _resetTimeout;
+
+  /// История входов (фаза 5в): пишется только из [login], не из
+  /// восстановления сеанса.
+  final LoginEventRecorder _loginEvents;
 
   CollectionReference<Map<String, dynamic>> get _staff =>
       _db.collection('staff');
@@ -55,7 +62,13 @@ class AuthRepository {
   /// Вход по email/паролю. После успешной аутентификации собирает [AuthUser]
   /// из профиля staff/{uid}. Кидает [AuthException] с RU-текстом при ошибке.
   ///
-  /// В `staff` вход НЕ пишет ничего. Раньше здесь стоял `_ensureStaffFields`:
+  /// Фаза 5в: настоящий вход пишет запись `login_events` и СВОЙ
+  /// `last_login_at` (своя узкая ветка правил) — без ожидания сервера, сбой
+  /// входу не мешает ([LoginEventRecorder]). Попытка отключённого — запись
+  /// `blocked` перед выходом. Восстановление сеанса ([currentUser]) не
+  /// пишет ничего: это не вход.
+  ///
+  /// Других записей в `staff` вход не делает. Раньше здесь стоял `_ensureStaffFields`:
   /// при расхождении он переписывал `role`, `permissions` и `is_superuser`
   /// «по роли». Правила пропускали это только суперу и владельцу — и именно
   /// у них вход молча стирал права, выданные сверх роли (у «Супер-админа»
@@ -72,7 +85,8 @@ class AuthRepository {
     } on FirebaseAuthException catch (e) {
       throw _mapAuthError(e);
     }
-    return _startSession(cred.user!.uid, cred.user!.email);
+    final u = cred.user!;
+    return _startSession(u.uid, u.email, freshLogin: u);
   }
 
   /// Текущий вошедший сотрудник по сохранённой Firebase-сессии, либо `null`,
@@ -237,11 +251,27 @@ class AuthRepository {
   /// Перед этим `signOut` — очередь записей ([_settleBeforeRefusal]): сеанс,
   /// восстановленный на старте, мог оставить в ней записи прошлой смены
   /// (браузер закрыли без связи), а после выхода их не проверить.
-  Future<AuthUser> _startSession(String uid, String? email) async {
+  ///
+  /// [freshLogin] — учётная запись НАСТОЯЩЕГО входа (пароль введён сейчас);
+  /// `null` — восстановление сеанса: тогда история входов не пишется.
+  Future<AuthUser> _startSession(
+    String uid,
+    String? email, {
+    User? freshLogin,
+  }) async {
     final doc = await _staff.doc(uid).get();
     final data = doc.data();
     final refusal = signInRefusal(data);
     if (refusal != null) {
+      // Попытка войти в отключённую учётку (ТЗ 4.3, 5.7): запись `blocked`
+      // ДО ожидания очереди — ожидание ниже её и отправит, а после
+      // `signOut` запись этого uid уже не ушла бы.
+      if (freshLogin != null && data != null && data['disabled'] == true) {
+        await _loginEvents.recordBlocked(
+          freshLogin,
+          clinicId: (data['clinic_id'] as String?)?.trim() ?? '',
+        );
+      }
       await _settleBeforeRefusal(uid);
       // Вход сверяется прямо перед `signOut`, как у «Выйти» (ревью
       // 07.12.2026). Ожидание очереди выше длится до 5 с, а вход у вкладок
@@ -266,6 +296,11 @@ class AuthRepository {
     // Домашняя клиника — по ней ClinicScope.isForeign узнаёт, что владелец
     // платформы смотрит чужую клинику (там запись правила не примут).
     ClinicScope.homeClinic = user.clinicId;
+    if (freshLogin != null) {
+      unawaited(
+        _loginEvents.recordOk(freshLogin, clinicId: user.clinicId ?? ''),
+      );
+    }
     return user;
   }
 

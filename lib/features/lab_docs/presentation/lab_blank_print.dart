@@ -689,16 +689,26 @@ class LabBlankPrinter {
   Future<Uint8List> _build(LabBlankContent content) async {
     String? performer;
     String? approver;
+    final notes = <String>{};
     if (!content.draft) {
       for (final s in content.signers) {
         final uid = s.uid;
         if (uid == null) continue;
-        final png = uid == _user?.id
-            ? _user?.signaturePng
-            : await _docs.signatureOf(uid);
-        if (s.role == 'performer') performer = png;
-        if (s.role == 'approver') approver = png;
+        // Фаза 5в: из staff_media, иначе из профиля.
+        final found = await _docs.facsimileOf(
+          uid,
+          self: uid == _user?.id,
+          ownProfileSignature: _user?.signaturePng,
+        );
+        final note = found.note;
+        if (note != null) notes.add(note);
+        if (s.role == 'performer') performer = found.png;
+        if (s.role == 'approver') approver = found.png;
       }
+    }
+    // Не «факсимиле нет», а почему его нет (ТЗ 4.3).
+    for (final n in notes) {
+      _say(n);
     }
     return buildLabBlankPdf(
       content,

@@ -10,6 +10,7 @@ import '../domain/lab_blank_snapshot.dart' show kLabBlankLayoutVersion;
 import '../domain/lab_issue_plan.dart' show LabBlankIssueStep;
 import '../domain/lab_issue_record.dart';
 import '../domain/lab_issue_writes.dart';
+import '../../staff/data/staff_media_repository.dart';
 
 final labDocumentsRepositoryProvider = Provider<LabDocumentsRepository>(
   (ref) => LabDocumentsRepository(FirebaseFirestore.instance),
@@ -510,7 +511,22 @@ class LabDocumentsRepository {
     return AnalysisRecord.fromJson(<String, dynamic>{...data, 'id': d.id});
   }
 
-  /// Факсимиле сотрудника [uid] (base64) или `null`.
+  /// Факсимиле подписанта [uid] для бланка: из `staff_media` (фаза 5в —
+  /// его читает вся своя клиника, в том числе лаборант), иначе из профиля
+  /// ([signatureOf]; у себя — [ownProfileSignature] из сессии, без чтения).
+  /// Нет нигде, а `staff_media` ответил отказом — с пояснением «ещё не
+  /// сохранил в новом месте» (ТЗ 4.3).
+  Future<FacsimileLookup> facsimileOf(
+    String uid, {
+    bool self = false,
+    String? ownProfileSignature,
+  }) => lookupFacsimile(
+    media: () => StaffMediaRepository(() => _db).read(uid),
+    profile: self ? () async => ownProfileSignature : () => signatureOf(uid),
+  );
+
+  /// Факсимиле сотрудника [uid] из ПРОФИЛЯ (base64) или `null` — запасной
+  /// путь для подписей, сохранённых до 5в.
   ///
   /// Профиль сотрудника читают сам сотрудник, супер-админ и директор;
   /// лаборант, печатающий бланк, чужой профиль не прочтёт — тогда на бланке

@@ -28,6 +28,7 @@ import {
   getDocs,
   query,
   where,
+  orderBy,
   limit,
   setLogLevel,
   serverTimestamp,
@@ -10264,6 +10265,38 @@ describe('Изоляция двух клиник: «Цадмир (основна
       stealWrites: (c, u, thief) => isoStaffWrites(thief, u, 'update', uidIn(c, 'Медсестра'),
         { clinic_id: thief }, { clinic_id: { from: c, to: thief } }),
     },
+    // История входов (фаза 5в): запись — сам о своём входе, id — uid__auth_time
+    // (тестовый токен — auth_time 0); читают супер своей клиники и сам; правки
+    // нет ни у кого. Чужой пишет тот же вход с клиникой жертвы — отказ.
+    login_events: {
+      seed: (c) => ({
+        uid: 'x', clinic_id: c, auth_time: 1, at: Timestamp.now(), outcome: 'ok',
+        user_agent: 'Mozilla/5.0', build_id: 'b1', platform: 'web',
+      }),
+      reader: 'Супер-админ',
+      create: { by: 'Медсестра', writes: (c, u) => [set('login_events', `${u}__0`, {
+        uid: u, clinic_id: c, auth_time: 0, at: sv(), outcome: 'ok',
+        user_agent: 'Mozilla/5.0', build_id: 'b1', platform: 'web',
+      })] },
+      update: null,
+    },
+    // Фото и факсимиле (фаза 5в): id — uid сотрудника; фото пишет супер своей
+    // клиники, читает любой работающий сотрудник своей. Чужая клиника — ни
+    // прочитать, ни написать фото, ни «увести» (клиника — из профиля).
+    staff_media: {
+      id: (c) => uidIn(c, 'Врач'),
+      seed: (c) => ({
+        clinic_id: c, photo_png: 'iVBORw0KGgo=', signature_png: 'iVBORw0KGgo=',
+        updated_by: 'x', updated_at: Timestamp.now(),
+      }),
+      reader: 'Лаборант',
+      create: { by: 'Супер-админ', writes: (c, u) => [set('staff_media', uidIn(c, 'Медсестра'), {
+        clinic_id: c, photo_png: 'iVBORw0KGgo=', updated_by: u, updated_at: sv(),
+      })] },
+      update: { by: 'Супер-админ', writes: (c, u) => [upd('staff_media', uidIn(c, 'Врач'), {
+        photo_png: 'iVBORw0KGgoAAAA=', updated_by: u, updated_at: sv(),
+      })] },
+    },
     audit: {
       seed: (c) => ({ clinic_id: c, created_by: 'x', action: 'create', created_at: Timestamp.now() }),
       reader: 'Директор',
@@ -17093,8 +17126,10 @@ describe('Фаза 5а «Ибн Сина»: никто не меняет себ�
       const m = t.match(/function staffUpdCommon\(uid\)\s*\{[\s\S]*?return\s*!t\.hasAny\(\[([\s\S]*?)\]\)/);
       assert.ok(m, 'в firestore.rules нет function staffUpdCommon(uid) с первым конъюнктом');
       const inRules = [...m[1].matchAll(/'([^']+)'/g)].map((x) => x[1]);
+      // invited_at — с фазы 5в: «заведён приглашением» пишется только при
+      // создании (блок «Фаза 5в»).
       assert.deepEqual([...new Set(inRules)].sort(), [
-        'last_login_at', 'sessions_valid_after', 'sessions_valid_after_by',
+        'invited_at', 'last_login_at', 'sessions_valid_after', 'sessions_valid_after_by',
         'signature_png', 'temp_until',
       ]);
     });
@@ -17174,6 +17209,9 @@ describe('Фаза 5а «Ибн Сина»: никто не меняет себ�
       ['disabled_kind', () => 'blocked'],
       ['blocked_reason', () => 'проверка'],
       ['signature_png', () => PNG],
+      // Фаза 5в: отметка «письмо-приглашение ушло» — только правкой ПОСЛЕ
+      // письма (PHASE5_TZ 5.5), при создании её нет.
+      ['invite_sent_at', () => sv()],
     ];
     for (const [who, payload] of [['p5a_super', byStaffScreen], ['p5a_owner', byClinicsScreen]]) {
       it(`${who}: создание с любым служебным ключом — отказ (каждый отдельно); без них — да`, async () => {
@@ -18089,6 +18127,674 @@ describe('Фаза 5б «Ибн Сина»: журнал прав, блокир�
           })));
         await resetClinic(OTHER);
       });
+    });
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ФАЗА 5в «Ибн Сина»: история входов, последний вход, приглашение, телефон,
+// фото и факсимиле (docs/ibn_sina/PHASE5_TZ.md 3.1, 3.2, 4.3, 4.9 «5в»).
+//
+// Каждый «запрещено» — с зеркальным «разрешено» в том же тесте: тот же автор,
+// тот же документ, одно отличие. Отказы записи staff на эмуляторе часто
+// приходят пределом 1000 выражений (вычисляются все ветки), поэтому ключевые
+// условия доказаны ещё и мутантами (budget.md, «Фаза 5в»).
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Фаза 5в «Ибн Сина»: входы, последний вход, приглашение, фото и факсимиле', () => {
+  const A = 'p5v-a';
+  const B = 'p5v-b';
+  const LATE = 'p5v-late';
+  const SUSP = 'p5v-susp';
+  const sv = serverTimestamp;
+  const PNG = 'iVBORw0KGgo=';
+  const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36';
+  const BUILD = '2026-12-08T10:00:00Z-abc1234';
+
+  const PROFILES = {
+    p5v_super: catalogStaff(A, 'Супер-админ', { is_platform_admin: false, full_name: 'Супер 5в' }),
+    p5v_owner: catalogStaff(A, 'Супер-админ', {
+      is_platform_admin: true, permissions: ['clinics.manage'], full_name: 'Владелец 5в',
+    }),
+    p5v_rec: catalogStaff(A, 'Ресепшен'),
+    p5v_lab: catalogStaff(A, 'Лаборант'),
+    p5v_doc: catalogStaff(A, 'Врач'),
+    p5v_doc2: catalogStaff(A, 'Врач'),
+    // Держатель staff.manage постоянным кодом (роль «Управляющий клиникой» —
+    // 5д; правила 5в уже пускают его к входам и фото своей клиники).
+    p5v_mgr: catalogStaff(A, 'Ресепшен', {
+      permissions: [...CATALOG_ROLES['Ресепшен'], 'staff.manage'],
+    }),
+    p5v_invited: catalogStaff(A, 'Кассир', { invited_at: Timestamp.now() }),
+    p5v_blocked: catalogStaff(A, 'Ресепшен', {
+      disabled: true, disabled_kind: 'blocked', blocked_reason: 'прежняя блокировка',
+      blocked_at: Timestamp.now(), blocked_by: 'p5v_super', blocked_by_name: 'Супер 5в',
+      blocked_by_super: true,
+    }),
+    p5v_otherSuper: catalogStaff(B, 'Супер-админ', { is_platform_admin: false }),
+    p5v_otherLab: catalogStaff(B, 'Лаборант'),
+    p5v_otherRec: catalogStaff(B, 'Ресепшен'),
+    p5v_lateRec: catalogStaff(LATE, 'Ресепшен'),
+    p5v_suspRec: catalogStaff(SUSP, 'Ресепшен'),
+  };
+  const CLINICS = {
+    [A]: { name: 'Клиника 5в', active: true, paid_until: tsIn(30) },
+    [B]: { name: 'Другая 5в', active: true, paid_until: tsIn(30) },
+    [LATE]: { name: 'Просрочена 5в', active: true, paid_until: tsIn(-10) },
+    [SUSP]: { name: 'Приостановлена 5в', active: false, paid_until: tsIn(30) },
+  };
+  const reset = (...uids) => testEnv.withSecurityRulesDisabled(async (c) => {
+    for (const u of uids) await setDoc(doc(c.firestore(), 'staff', u), PROFILES[u]);
+  });
+  /** staff_media/<uid>: данные — положить, null — убрать документ. */
+  const media = (uid, data) => testEnv.withSecurityRulesDisabled(async (c) => {
+    const ref = doc(c.firestore(), 'staff_media', uid);
+    if (data == null) await deleteDoc(ref); else await setDoc(ref, data);
+  });
+  const stamp = (who) => ({ updated_by: who, updated_at: sv() });
+  const mediaDoc = (who, uid, over = {}) => {
+    const d = { clinic_id: PROFILES[uid].clinic_id, ...stamp(who), ...over };
+    for (const k of Object.keys(d)) if (d[k] === undefined) delete d[k];
+    return d;
+  };
+  const setMedia = (who, uid, data) => setDoc(doc(ctx(who), 'staff_media', uid), data);
+  const updMedia = (who, uid, data) => updateDoc(doc(ctx(who), 'staff_media', uid), data);
+
+  // Время входа: своё на каждый вызов. id записи — uid__auth_time, а запись
+  // входа неизменна: before() убирает записи прежнего прогона в том же
+  // эмуляторе (прогон мутантов), иначе «свой вход — да» наткнулся бы на них.
+  let authSeq = 0;
+  const AUTH_BASE = Math.floor(Date.now() / 1000) - 3600;
+  const nextAuth = () => AUTH_BASE + (++authSeq);
+  const ev = (uid, authTime, over = {}) => {
+    const d = {
+      uid, clinic_id: PROFILES[uid].clinic_id, auth_time: authTime, at: sv(), outcome: 'ok',
+      user_agent: UA, build_id: BUILD, platform: 'web', ...over,
+    };
+    for (const k of Object.keys(d)) if (d[k] === undefined) delete d[k];
+    return d;
+  };
+  /** Запись входа от имени who с токеном auth_time = authTime. */
+  const logIn = (who, authTime, data, id = `${who}__${authTime}`) =>
+    setDoc(doc(ctxAt(who, authTime), 'login_events', id), data);
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      for (const [id, d] of Object.entries(CLINICS)) await setDoc(doc(c.firestore(), 'clinics', id), d);
+    });
+    await reset(...Object.keys(PROFILES));
+    for (const u of Object.keys(PROFILES)) await media(u, null);
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const all = await getDocs(collection(c.firestore(), 'login_events'));
+      for (const d of all.docs) if (d.id.startsWith('p5v_')) await deleteDoc(d.ref);
+    });
+  });
+
+  // ── фото и факсимиле: staff_media ──────────────────────────────────────────
+
+  // ПЕРВЫЙ тест 5в (ТЗ 4.3, Р17): срабатывает ли `resource == null` на get
+  // отсутствующего документа. Своя клиника — «нет» (запрос проходит,
+  // документа нет), а не отказ; чужая — отказ.
+  it('лаборант читает ОТСУТСТВУЮЩИЙ staff_media своей клиники — «нет»; чужой клиники — отказ', async () => {
+    await media('p5v_doc', null);
+    const snap = await assertSucceeds(getDoc(doc(ctx('p5v_lab'), 'staff_media', 'p5v_doc')));
+    assert.equal(snap.exists(), false);
+    await assertFails(getDoc(doc(ctx('p5v_otherLab'), 'staff_media', 'p5v_doc')));
+    await assertFails(getDoc(doc(ctx('p5v_otherSuper'), 'staff_media', 'p5v_doc')));
+    // Отключённый своей клиники — тоже отказ (isActive).
+    await assertFails(getDoc(doc(ctx('p5v_blocked'), 'staff_media', 'p5v_doc')));
+  });
+
+  it('лаборант читает факсимиле подписанта своей клиники; чужая клиника — отказ; владелец платформы — да', async () => {
+    await media('p5v_doc', { clinic_id: A, signature_png: PNG, updated_by: 'p5v_doc', updated_at: Timestamp.now() });
+    const snap = await assertSucceeds(getDoc(doc(ctx('p5v_lab'), 'staff_media', 'p5v_doc')));
+    assert.equal(snap.data().signature_png, PNG);
+    await assertFails(getDoc(doc(ctx('p5v_otherLab'), 'staff_media', 'p5v_doc')));
+    await assertFails(getDoc(doc(ctx('p5v_otherSuper'), 'staff_media', 'p5v_doc')));
+    await assertFails(getDoc(doc(ctx('p5v_blocked'), 'staff_media', 'p5v_doc')));
+    await assertSucceeds(getDoc(doc(ctx('p5v_owner'), 'staff_media', 'p5v_doc')));
+    // Владелец платформы — и документ ЧУЖОЙ ему клиники (isPlatform).
+    await media('p5v_otherLab', { clinic_id: B, photo_png: PNG, updated_by: 'p5v_otherLab', updated_at: Timestamp.now() });
+    await assertSucceeds(getDoc(doc(ctx('p5v_owner'), 'staff_media', 'p5v_otherLab')));
+    await assertFails(getDoc(doc(ctx('p5v_lab'), 'staff_media', 'p5v_otherLab')));
+    await media('p5v_otherLab', null);
+    // Список своей клиники — да; чужой — отказ.
+    await assertSucceeds(getDocs(query(collection(ctx('p5v_lab'), 'staff_media'),
+      where('clinic_id', '==', A))));
+    await assertFails(getDocs(query(collection(ctx('p5v_otherLab'), 'staff_media'),
+      where('clinic_id', '==', A))));
+    await media('p5v_doc', null);
+  });
+
+  it('сам: фото и подпись — создание и правка; подлог автора, времени, клиники, лишний ключ — отказ', async () => {
+    await media('p5v_doc', null);
+    const full = (over = {}) => mediaDoc('p5v_doc', 'p5v_doc', { photo_png: PNG, signature_png: PNG, ...over });
+    await assertFails(setMedia('p5v_doc', 'p5v_doc', full({ updated_by: 'p5v_lab' })));
+    await assertFails(setMedia('p5v_doc', 'p5v_doc', full({ updated_at: Timestamp.now() })));
+    await assertFails(setMedia('p5v_doc', 'p5v_doc', full({ updated_at: undefined })));
+    await assertFails(setMedia('p5v_doc', 'p5v_doc', full({ clinic_id: B })));
+    await assertFails(setMedia('p5v_doc', 'p5v_doc', full({ note: 'лишний' })));
+    await assertSucceeds(setMedia('p5v_doc', 'p5v_doc', full()));
+    // Правка: новая подпись — да; подлог автора — отказ.
+    await assertFails(updMedia('p5v_doc', 'p5v_doc', {
+      signature_png: 'iVBORw0KGgoBBBB=', updated_by: 'p5v_lab', updated_at: sv(),
+    }));
+    await assertSucceeds(updMedia('p5v_doc', 'p5v_doc', { signature_png: 'iVBORw0KGgoBBBB=', ...stamp('p5v_doc') }));
+    // Стереть — записать null (удаления нет).
+    await assertSucceeds(updMedia('p5v_doc', 'p5v_doc', {
+      signature_png: null, photo_png: null, ...stamp('p5v_doc'),
+    }));
+    await media('p5v_doc', null);
+  });
+
+  it('фото больше 150 000 знаков, подпись от 262 144 — отказ; ровно на пределе — да', async () => {
+    await media('p5v_doc', null);
+    await assertFails(setMedia('p5v_doc', 'p5v_doc',
+      mediaDoc('p5v_doc', 'p5v_doc', { photo_png: 'A'.repeat(150001) })));
+    await assertSucceeds(setMedia('p5v_doc', 'p5v_doc',
+      mediaDoc('p5v_doc', 'p5v_doc', { photo_png: 'A'.repeat(150000) })));
+    await assertFails(updMedia('p5v_doc', 'p5v_doc', { signature_png: 'A'.repeat(262144), ...stamp('p5v_doc') }));
+    await assertSucceeds(updMedia('p5v_doc', 'p5v_doc', { signature_png: 'A'.repeat(262143), ...stamp('p5v_doc') }));
+    // Не строка — отказ (список: у него тоже есть size()); администратору —
+    // тот же предел фото.
+    await assertFails(updMedia('p5v_doc', 'p5v_doc', { photo_png: ['a', 'b'], ...stamp('p5v_doc') }));
+    await assertFails(updMedia('p5v_doc', 'p5v_doc', { signature_png: ['a', 'b'], ...stamp('p5v_doc') }));
+    await assertFails(updMedia('p5v_super', 'p5v_doc', { photo_png: 'A'.repeat(150001), ...stamp('p5v_super') }));
+    await assertSucceeds(updMedia('p5v_super', 'p5v_doc', { photo_png: PNG, ...stamp('p5v_super') }));
+    await media('p5v_doc', null);
+  });
+
+  for (const who of ['p5v_super', 'p5v_mgr', 'p5v_owner']) {
+    it(`${who}: фото сотрудника — создание и правка; ЧУЖОЕ факсимиле — нет (создание, правка, стереть)`, async () => {
+      await media('p5v_doc', null);
+      await assertFails(setMedia(who, 'p5v_doc', mediaDoc(who, 'p5v_doc', { photo_png: PNG, signature_png: PNG })));
+      await assertFails(setMedia(who, 'p5v_doc', mediaDoc(who, 'p5v_doc', { photo_png: PNG, signature_png: null })));
+      await assertSucceeds(setMedia(who, 'p5v_doc', mediaDoc(who, 'p5v_doc', { photo_png: PNG })));
+      await assertFails(updMedia(who, 'p5v_doc', { signature_png: PNG, ...stamp(who) }));
+      await assertSucceeds(updMedia(who, 'p5v_doc', { photo_png: 'iVBORw0KGgoCCCC=', ...stamp(who) }));
+      // Документ с подписью самого врача: фото поверх — да; подмена и
+      // стирание подписи, «перезапись целиком» без подписи — нет.
+      await media('p5v_doc', {
+        clinic_id: A, signature_png: PNG, updated_by: 'p5v_doc', updated_at: Timestamp.now(),
+      });
+      await assertFails(updMedia(who, 'p5v_doc', { signature_png: 'iVBORw0KGgoDDDD=', ...stamp(who) }));
+      await assertFails(updMedia(who, 'p5v_doc', { signature_png: null, ...stamp(who) }));
+      await assertFails(setMedia(who, 'p5v_doc', mediaDoc(who, 'p5v_doc', { photo_png: PNG })));
+      await assertSucceeds(updMedia(who, 'p5v_doc', { photo_png: PNG, ...stamp(who) }));
+      await media('p5v_doc', null);
+    });
+  }
+
+  // Владелец платформы — и в ЧУЖОЙ ему клинике (isPlatform в mediaAdmin):
+  // фото — да, факсимиле — нет. В своей домашней его пускает и isSuper().
+  it('владелец платформы: фото сотрудника чужой клиники — да; его факсимиле — нет', async () => {
+    await media('p5v_otherLab', null);
+    const mk = (over) => mediaDoc('p5v_owner', 'p5v_otherLab', over);
+    await assertFails(setMedia('p5v_owner', 'p5v_otherLab', mk({ photo_png: PNG, signature_png: PNG })));
+    await assertSucceeds(setMedia('p5v_owner', 'p5v_otherLab', mk({ photo_png: PNG })));
+    await assertFails(updMedia('p5v_owner', 'p5v_otherLab', { signature_png: PNG, ...stamp('p5v_owner') }));
+    await assertSucceeds(updMedia('p5v_owner', 'p5v_otherLab', { photo_png: 'iVBORw0KGgoEEEE=', ...stamp('p5v_owner') }));
+    await media('p5v_otherLab', null);
+  });
+
+  // Ревью 5в: администратор клиники трогает фото только тех, чей профиль он
+  // вправе править. Профиль владельца платформы супер клиники не трогает ни
+  // одной веткой staff — и его фото тоже; держатель staff.manage (5д) не
+  // трогает супера — и фото супера тоже.
+  it('фото владельца платформы: супер его клиники — нет (создать, правка, стереть); сам владелец — да', async () => {
+    await media('p5v_owner', null);
+    await assertFails(setMedia('p5v_super', 'p5v_owner', mediaDoc('p5v_super', 'p5v_owner', { photo_png: PNG })));
+    await assertFails(setDoc(doc(ctx('p5v_super'), 'staff_media', 'p5v_owner'),
+      mediaDoc('p5v_super', 'p5v_owner', { photo_png: 'HIJACK' }), { merge: true }));
+    await assertFails(setMedia('p5v_mgr', 'p5v_owner', mediaDoc('p5v_mgr', 'p5v_owner', { photo_png: PNG })));
+    await assertSucceeds(setMedia('p5v_owner', 'p5v_owner', mediaDoc('p5v_owner', 'p5v_owner', { photo_png: PNG })));
+    await assertFails(updMedia('p5v_super', 'p5v_owner', { photo_png: 'iVBORw0KGgoHHHH=', ...stamp('p5v_super') }));
+    await assertFails(updMedia('p5v_super', 'p5v_owner', { photo_png: null, ...stamp('p5v_super') }));
+    await assertFails(updMedia('p5v_mgr', 'p5v_owner', { photo_png: null, ...stamp('p5v_mgr') }));
+    await assertSucceeds(updMedia('p5v_owner', 'p5v_owner', { photo_png: null, ...stamp('p5v_owner') }));
+    // Тот же супер — фото рядового сотрудника той же клиники: да (зеркало).
+    await media('p5v_doc', null);
+    await assertSucceeds(setMedia('p5v_super', 'p5v_doc', mediaDoc('p5v_super', 'p5v_doc', { photo_png: PNG })));
+    await assertSucceeds(setDoc(doc(ctx('p5v_super'), 'staff_media', 'p5v_doc'),
+      mediaDoc('p5v_super', 'p5v_doc', { photo_png: 'iVBORw0KGgoHHHH=' }), { merge: true }));
+    await media('p5v_doc', null);
+    await media('p5v_owner', null);
+  });
+
+  it('фото супера: держатель staff.manage — нет (создать, правка); супер — фото держателя staff.manage — да', async () => {
+    await media('p5v_super', null);
+    await media('p5v_mgr', null);
+    await assertFails(setMedia('p5v_mgr', 'p5v_super', mediaDoc('p5v_mgr', 'p5v_super', { photo_png: PNG })));
+    await assertSucceeds(setMedia('p5v_super', 'p5v_mgr', mediaDoc('p5v_super', 'p5v_mgr', { photo_png: PNG })));
+    await media('p5v_super', { clinic_id: A, photo_png: PNG, updated_by: 'p5v_super', updated_at: Timestamp.now() });
+    await assertFails(updMedia('p5v_mgr', 'p5v_super', { photo_png: null, ...stamp('p5v_mgr') }));
+    await assertSucceeds(updMedia('p5v_super', 'p5v_mgr', { photo_png: null, ...stamp('p5v_super') }));
+    // Держатель staff.manage — фото рядового сотрудника: да (тот же автор).
+    await media('p5v_doc', null);
+    await assertSucceeds(setMedia('p5v_mgr', 'p5v_doc', mediaDoc('p5v_mgr', 'p5v_doc', { photo_png: PNG })));
+    await media('p5v_super', null);
+    await media('p5v_mgr', null);
+    await media('p5v_doc', null);
+  });
+
+  it('фото: рядовой сотрудник чужое — нет, своё — да; супер ЧУЖОЙ клиники — нет, своей — да', async () => {
+    await media('p5v_doc', null);
+    await media('p5v_rec', null);
+    await assertFails(setMedia('p5v_rec', 'p5v_doc', mediaDoc('p5v_rec', 'p5v_doc', { photo_png: PNG })));
+    await assertSucceeds(setMedia('p5v_rec', 'p5v_rec', mediaDoc('p5v_rec', 'p5v_rec', { photo_png: PNG })));
+    await assertFails(setMedia('p5v_otherSuper', 'p5v_doc',
+      mediaDoc('p5v_otherSuper', 'p5v_doc', { photo_png: PNG })));
+    await assertFails(setMedia('p5v_otherSuper', 'p5v_doc',
+      mediaDoc('p5v_otherSuper', 'p5v_doc', { photo_png: PNG, clinic_id: B })));
+    await assertSucceeds(setMedia('p5v_super', 'p5v_doc', mediaDoc('p5v_super', 'p5v_doc', { photo_png: PNG })));
+    await media('p5v_doc', null);
+    await media('p5v_rec', null);
+  });
+
+  it('отключённый не пишет себе фото; включённый — да', async () => {
+    await media('p5v_blocked', null);
+    await media('p5v_rec', null);
+    await assertFails(setMedia('p5v_blocked', 'p5v_blocked',
+      mediaDoc('p5v_blocked', 'p5v_blocked', { photo_png: PNG })));
+    await assertSucceeds(setMedia('p5v_rec', 'p5v_rec', mediaDoc('p5v_rec', 'p5v_rec', { photo_png: PNG })));
+    await media('p5v_rec', null);
+  });
+
+  it('удаление staff_media — отказ всем (сам, супер, владелец); стереть полем null — да', async () => {
+    await media('p5v_doc', { clinic_id: A, photo_png: PNG, updated_by: 'p5v_doc', updated_at: Timestamp.now() });
+    for (const who of ['p5v_doc', 'p5v_super', 'p5v_owner']) {
+      await assertFails(deleteDoc(doc(ctx(who), 'staff_media', 'p5v_doc')));
+    }
+    await assertSucceeds(updMedia('p5v_doc', 'p5v_doc', { photo_png: null, ...stamp('p5v_doc') }));
+    await media('p5v_doc', null);
+  });
+
+  // ── история входов: login_events ───────────────────────────────────────────
+
+  it('свой вход — да; чужой uid, чужой auth_time, чужой id, время не сервера, лишний ключ — отказ', async () => {
+    let t = nextAuth();
+    await assertFails(logIn('p5v_rec', t, ev('p5v_lab', t), `p5v_lab__${t}`));
+    await assertFails(logIn('p5v_rec', t, ev('p5v_lab', t)));
+    t = nextAuth();
+    await assertFails(logIn('p5v_rec', t, ev('p5v_rec', t - 1)));
+    await assertFails(logIn('p5v_rec', t, ev('p5v_rec', t - 1), `p5v_rec__${t - 1}`));
+    t = nextAuth();
+    await assertFails(logIn('p5v_rec', t, ev('p5v_rec', t), `p5v_rec__${t + 1}`));
+    await assertFails(logIn('p5v_rec', t, ev('p5v_rec', t), `p5v_lab__${t}`));
+    await assertFails(logIn('p5v_rec', t, ev('p5v_rec', t), `p5v_rec_${t}`));
+    await assertFails(logIn('p5v_rec', t, ev('p5v_rec', t, { at: Timestamp.now() })));
+    await assertFails(logIn('p5v_rec', t, ev('p5v_rec', t, { ip: '10.0.0.1' })));
+    await assertSucceeds(logIn('p5v_rec', t, ev('p5v_rec', t)));
+  });
+
+  it('ключи записи входа: каждый обязателен; user_agent ≤ 300, build_id ≤ 80, platform из списка, клиника своя', async () => {
+    const t = nextAuth();
+    for (const k of ['uid', 'clinic_id', 'auth_time', 'at', 'outcome', 'user_agent', 'build_id', 'platform']) {
+      await assertFails(logIn('p5v_rec', t, ev('p5v_rec', t, { [k]: undefined })));
+    }
+    await assertFails(logIn('p5v_rec', t, ev('p5v_rec', t, { user_agent: 'x'.repeat(301) })));
+    await assertFails(logIn('p5v_rec', t, ev('p5v_rec', t, { user_agent: ['x', 'y', 'z'] })));
+    await assertFails(logIn('p5v_rec', t, ev('p5v_rec', t, { build_id: 'x'.repeat(81) })));
+    await assertFails(logIn('p5v_rec', t, ev('p5v_rec', t, { build_id: ['x', 'y', 'z'] })));
+    await assertFails(logIn('p5v_rec', t, ev('p5v_rec', t, { platform: 'android' })));
+    await assertFails(logIn('p5v_rec', t, ev('p5v_rec', t, { clinic_id: B })));
+    await assertFails(logIn('p5v_rec', t, ev('p5v_rec', t, { outcome: 'failed' })));
+    await assertSucceeds(logIn('p5v_rec', t, ev('p5v_rec', t, {
+      user_agent: 'x'.repeat(300), build_id: 'x'.repeat(80), platform: 'windows',
+    })));
+  });
+
+  it('токен без auth_time — отказ; с ним — да', async () => {
+    const noClaim = testEnv.authenticatedContext('p5v_lab', { auth_time: undefined }).firestore();
+    await assertFails(setDoc(doc(noClaim, 'login_events', 'p5v_lab__0'), ev('p5v_lab', 0)));
+    await assertFails(setDoc(doc(noClaim, 'login_events', 'p5v_lab__undefined'), ev('p5v_lab', 0)));
+    const t = nextAuth();
+    await assertSucceeds(logIn('p5v_lab', t, ev('p5v_lab', t)));
+  });
+
+  it('исход: «ok» у отключённого и «blocked» у включённого — отказ; наоборот — да', async () => {
+    let t = nextAuth();
+    await assertFails(logIn('p5v_blocked', t, ev('p5v_blocked', t)));
+    await assertFails(logIn('p5v_blocked', t, ev('p5v_blocked', t, { outcome: 'blocked', clinic_id: B })));
+    await assertSucceeds(logIn('p5v_blocked', t, ev('p5v_blocked', t, { outcome: 'blocked' })));
+    t = nextAuth();
+    await assertFails(logIn('p5v_rec', t, ev('p5v_rec', t, { outcome: 'blocked' })));
+    await assertSucceeds(logIn('p5v_rec', t, ev('p5v_rec', t)));
+    // Без профиля — ни то, ни другое.
+    t = nextAuth();
+    for (const outcome of ['ok', 'blocked']) {
+      await assertFails(setDoc(doc(ctxAt('p5v_ghost', t), 'login_events', `p5v_ghost__${t}`), {
+        ...ev('p5v_rec', t), uid: 'p5v_ghost', outcome,
+      }));
+    }
+  });
+
+  it('вход в клинике «только просмотр» — да; в приостановленной — отказ (clinicOpen)', async () => {
+    let t = nextAuth();
+    await assertSucceeds(logIn('p5v_lateRec', t, ev('p5v_lateRec', t)));
+    t = nextAuth();
+    await assertFails(logIn('p5v_suspRec', t, ev('p5v_suspRec', t)));
+  });
+
+  it('правка, повтор и удаление записи входа — отказ (сам, супер, владелец); чтение своей — да', async () => {
+    const t = nextAuth();
+    const id = `p5v_doc__${t}`;
+    await assertSucceeds(logIn('p5v_doc', t, ev('p5v_doc', t)));
+    await assertFails(logIn('p5v_doc', t, ev('p5v_doc', t)));
+    for (const who of ['p5v_doc', 'p5v_super', 'p5v_owner']) {
+      await assertFails(updateDoc(doc(ctxAt(who, t), 'login_events', id), { platform: 'other' }));
+      await assertFails(deleteDoc(doc(ctxAt(who, t), 'login_events', id)));
+    }
+    await assertSucceeds(getDoc(doc(ctx('p5v_doc'), 'login_events', id)));
+  });
+
+  it('чтение: сам — свои; супер и staff.manage — своей клиники только с clinic_id; чужая клиника, рядовой — отказ; владелец — да', async () => {
+    const t = nextAuth();
+    await assertSucceeds(logIn('p5v_doc2', t, ev('p5v_doc2', t)));
+    const id = `p5v_doc2__${t}`;
+    const hist = (who, clinic) => {
+      const parts = [];
+      if (clinic) parts.push(where('clinic_id', '==', clinic));
+      parts.push(where('uid', '==', 'p5v_doc2'), orderBy('at', 'desc'), limit(30));
+      return getDocs(query(collection(ctx(who), 'login_events'), ...parts));
+    };
+    // Администратор: без фильтра клиники — отказ, с ним — да.
+    for (const who of ['p5v_super', 'p5v_mgr']) {
+      await assertFails(hist(who, null));
+      const snap = await assertSucceeds(hist(who, A));
+      assert.equal(snap.size, 1);
+      await assertSucceeds(getDoc(doc(ctx(who), 'login_events', id)));
+    }
+    // Входы клиники (clinic_id, at ↓): с клиникой — да, без — отказ.
+    await assertSucceeds(getDocs(query(collection(ctx('p5v_super'), 'login_events'),
+      where('clinic_id', '==', A), orderBy('at', 'desc'), limit(50))));
+    await assertFails(getDocs(query(collection(ctx('p5v_super'), 'login_events'),
+      orderBy('at', 'desc'), limit(50))));
+    // Сам — свои, без клиники (uid, at ↓); рядовой — чужие — отказ.
+    await assertSucceeds(hist('p5v_doc2', null));
+    await assertFails(hist('p5v_rec', A));
+    await assertFails(getDoc(doc(ctx('p5v_rec'), 'login_events', id)));
+    // Чужая клиника — ни запросом, ни по id; своей — да.
+    await assertFails(hist('p5v_otherSuper', A));
+    await assertFails(getDoc(doc(ctx('p5v_otherSuper'), 'login_events', id)));
+    await assertSucceeds(hist('p5v_otherSuper', B));
+    // Владелец платформы — да.
+    await assertSucceeds(hist('p5v_owner', null));
+  });
+
+  // ── staff: последний вход, приглашение, телефон ─────────────────────────────
+
+  it('свой last_login_at временем сервера — да; не временем сервера, с другим ключом, в чужом профиле — отказ', async () => {
+    await reset('p5v_rec', 'p5v_lab', 'p5v_super');
+    const raw = (who, uid, data) => updateDoc(doc(ctx(who), 'staff', uid), data);
+    await assertFails(raw('p5v_rec', 'p5v_rec', { last_login_at: Timestamp.now() }));
+    await assertFails(raw('p5v_rec', 'p5v_rec', { last_login_at: sv(), updated_at: sv() }));
+    await assertFails(raw('p5v_rec', 'p5v_rec', { last_login_at: sv(), full_name: 'Другое имя' }));
+    await assertFails(raw('p5v_rec', 'p5v_lab', { last_login_at: sv() }));
+    await assertFails(raw('p5v_super', 'p5v_lab', { last_login_at: sv() }));
+    // Чужой — и супером, и владельцем, главной веткой с журналом.
+    await assertFails(staffWrite('p5v_super', 'p5v_lab', { last_login_at: sv(), ...stamp('p5v_super') }));
+    await assertFails(staffWrite('p5v_owner', 'p5v_lab', { last_login_at: sv(), ...stamp('p5v_owner') }));
+    // Себе главной веткой (с журналом) — тоже нет: только своей узкой.
+    await assertFails(staffWrite('p5v_super', 'p5v_super', { last_login_at: sv(), ...stamp('p5v_super') }));
+    await assertSucceeds(raw('p5v_rec', 'p5v_rec', { last_login_at: sv() }));
+    await assertSucceeds(raw('p5v_super', 'p5v_super', { last_login_at: sv() }));
+    await assertSucceeds(staffWrite('p5v_super', 'p5v_lab', { full_name: 'Лаборант (5в)', ...stamp('p5v_super') }));
+    await reset('p5v_rec', 'p5v_lab', 'p5v_super');
+  });
+
+  it('last_login_at: отключённый и приостановленная клиника — отказ; «только просмотр» — да', async () => {
+    await reset('p5v_blocked', 'p5v_lateRec', 'p5v_suspRec');
+    await assertFails(updateDoc(doc(ctx('p5v_blocked'), 'staff', 'p5v_blocked'), { last_login_at: sv() }));
+    await assertFails(updateDoc(doc(ctx('p5v_suspRec'), 'staff', 'p5v_suspRec'), { last_login_at: sv() }));
+    await assertSucceeds(updateDoc(doc(ctx('p5v_lateRec'), 'staff', 'p5v_lateRec'), { last_login_at: sv() }));
+    await reset('p5v_lateRec');
+  });
+
+  const newStaff = (who, clinic, over = {}) => {
+    const d = {
+      full_name: 'Приглашённый', email: 'inv@clinic.kg', role: 'Кассир',
+      permissions: CATALOG_ROLES['Кассир'], is_superuser: false, disabled: false,
+      clinic_id: clinic, created_at: sv(), created_by: who, ...over,
+    };
+    for (const k of Object.keys(d)) if (d[k] === undefined) delete d[k];
+    return d;
+  };
+  let newSeq = 0;
+  const newUid = () => `p5v_new_${RUN_5B}_${++newSeq}`;
+
+  for (const [who, clinic] of [['p5v_super', A], ['p5v_owner', B]]) {
+    it(`${who}: создание с invited_at временем сервера — да; иным временем, строкой, null — отказ`, async () => {
+      const mk = (over) => staffWrite(who, newUid(), newStaff(who, clinic, over), { create: true });
+      await assertFails(mk({ invited_at: Timestamp.now() }));
+      await assertFails(mk({ invited_at: '2026-12-08' }));
+      await assertFails(mk({ invited_at: null }));
+      // Отметки «письмо ушло» при создании нет (createServiceKeysFree).
+      await assertFails(mk({ invited_at: sv(), invite_sent_at: sv() }));
+      await assertSucceeds(mk({ invited_at: sv() }));
+      await assertSucceeds(mk({}));
+    });
+  }
+
+  for (const who of ['p5v_super', 'p5v_owner']) {
+    it(`${who}: invited_at правкой — отказ (поставить, сменить, стереть); прочее с журналом — да`, async () => {
+      await reset('p5v_rec', 'p5v_invited');
+      await assertFails(staffWrite(who, 'p5v_rec', { invited_at: sv(), ...stamp(who) }));
+      await assertFails(staffWrite(who, 'p5v_invited', { invited_at: sv(), ...stamp(who) }));
+      await assertFails(staffWrite(who, 'p5v_invited', { invited_at: deleteField(), ...stamp(who) }));
+      await assertSucceeds(staffWrite(who, 'p5v_invited', { full_name: 'Кассир (5в)', ...stamp(who) }));
+      await reset('p5v_rec', 'p5v_invited');
+    });
+
+    it(`${who}: invite_sent_at — с журналом временем сервера — да; иным временем, null, без журнала — отказ`, async () => {
+      await reset('p5v_invited');
+      await assertFails(staffWrite(who, 'p5v_invited', { invite_sent_at: Timestamp.now(), ...stamp(who) }));
+      await assertFails(staffWrite(who, 'p5v_invited', { invite_sent_at: null, ...stamp(who) }));
+      await assertFails(updateDoc(doc(ctx(who), 'staff', 'p5v_invited'), { invite_sent_at: sv(), ...stamp(who) }));
+      await assertSucceeds(staffWrite(who, 'p5v_invited', { invite_sent_at: sv(), ...stamp(who) }));
+      // Повторная отправка — снова временем сервера.
+      await assertSucceeds(staffWrite(who, 'p5v_invited', { invite_sent_at: sv(), ...stamp(who) }));
+      await reset('p5v_invited');
+    });
+  }
+
+  it('invite_sent_at и invited_at себе своей веткой — отказ; должность своей веткой — да', async () => {
+    await reset('p5v_invited');
+    const raw = (data) => updateDoc(doc(ctx('p5v_invited'), 'staff', 'p5v_invited'), data);
+    await assertFails(raw({ invite_sent_at: sv() }));
+    await assertFails(raw({ invited_at: sv() }));
+    await assertFails(raw({ invite_sent_at: sv(), ...stamp('p5v_invited') }));
+    await assertSucceeds(raw({ position: 'кассир', ...stamp('p5v_invited') }));
+    await reset('p5v_invited');
+  });
+
+  it('телефон: строка до 40 знаков или null — да; длиннее, число — отказ (создание и правка)', async () => {
+    await reset('p5v_rec');
+    await assertFails(staffWrite('p5v_super', 'p5v_rec', { phone: '9'.repeat(41), ...stamp('p5v_super') }));
+    // Не строка: список (у него тоже есть size() — без «is string» прошёл бы).
+    await assertFails(staffWrite('p5v_super', 'p5v_rec', { phone: ['+996', '555'], ...stamp('p5v_super') }));
+    await assertSucceeds(staffWrite('p5v_super', 'p5v_rec', { phone: '+996 555 000 000', ...stamp('p5v_super') }));
+    await assertSucceeds(staffWrite('p5v_super', 'p5v_rec', { phone: '9'.repeat(40), ...stamp('p5v_super') }));
+    await assertSucceeds(staffWrite('p5v_super', 'p5v_rec', { phone: null, ...stamp('p5v_super') }));
+    await assertFails(staffWrite('p5v_owner', 'p5v_rec', { phone: '9'.repeat(41), ...stamp('p5v_owner') }));
+    await assertSucceeds(staffWrite('p5v_owner', 'p5v_rec', { phone: '+996 555 000 001', ...stamp('p5v_owner') }));
+    const mk = (who, clinic, phone) => staffWrite(who, newUid(), newStaff(who, clinic, { phone }), { create: true });
+    await assertFails(mk('p5v_super', A, '9'.repeat(41)));
+    await assertFails(mk('p5v_owner', B, ['+996', '555']));
+    await assertSucceeds(mk('p5v_super', A, '+996 555 111 222'));
+    await assertSucceeds(mk('p5v_owner', B, '+996 555 111 223'));
+    await reset('p5v_rec');
+  });
+  // ── точная форма записей клиента 5в — разрешено ────────────────────────────
+  // Каждая новая запись клиента ровно в той форме, в какой её строит код
+  // (сведение 5в): login_events.dart (buildLoginEvent, writeOwnLastLogin),
+  // staff_media_repository.dart (staffMediaData, set с merge),
+  // staff_change.dart (createStaffProfile, writeStaffChange — транзакция с
+  // журналом и его мета-ключами), access_log_repository.dart (session_id),
+  // запросы карточки (loginHistory, lastByAuthor). Если клиент и правила
+  // разойдутся, краснеет этот блок, а не прод.
+  describe('точная форма записей клиента 5в — разрешено', () => {
+    const AT = Math.floor(Date.now() / 1000) - 90;
+    const nameOf = (who) => (PROFILES[who].full_name ?? '').trim();
+    const pair = (from, to) => ({ from, to });
+    // writeAuditedEntry: мета-ключи журнала, которые кладёт клиент.
+    const meta = (who) => ({
+      created_by: who, created_by_name: nameOf(who) || who, created_at: sv(),
+      session_id: `${who}__${AT}`, section: '/staff',
+      user_agent: UA, build_id: BUILD,
+    });
+    let n = 0;
+    const aid = () => { n += 1; return `p5v-cl-${RUN_5B}-${n}`; };
+    // commitAuditedTransaction / commitAuditedChange: профиль с change_id и
+    // запись журнала с тем же id одним пакетом.
+    const pack = (who, uid, data, entry, create = false) => {
+      const d = ctxAt(who, AT);
+      const a = aid();
+      const b = writeBatch(d);
+      if (create) b.set(doc(d, 'staff', uid), { ...data, change_id: a });
+      else b.update(doc(d, 'staff', uid), { ...data, change_id: a });
+      b.set(doc(d, 'audit', a), entry);
+      return b.commit();
+    };
+    const staffEntry = (who, uid, clinic, action, summary, changes) => ({
+      clinic_id: clinic, module: 'staff', entity: 'staff', entity_id: uid, action, summary,
+      ...(Object.keys(changes).length ? { changes } : {}), ...meta(who),
+    });
+    // build_id клиента (kEmbeddedBuildId) и user_agent, обрезанные до пределов.
+    const clientEvent = (uid, t, outcome) => ({
+      uid, clinic_id: PROFILES[uid].clinic_id, auth_time: t, at: sv(), outcome,
+      user_agent: (UA + ' '.repeat(400)).slice(0, 300), build_id: BUILD, platform: 'web',
+    });
+
+    it('настоящий вход: login_events «ok» (set), свой last_login_at (update), история в карточке', async () => {
+      await reset('p5v_doc', 'p5v_super');
+      const t = nextAuth();
+      await assertSucceeds(setDoc(doc(ctxAt('p5v_doc', t), 'login_events', `p5v_doc__${t}`),
+        clientEvent('p5v_doc', t, 'ok')));
+      await assertSucceeds(updateDoc(doc(ctxAt('p5v_doc', t), 'staff', 'p5v_doc'),
+        { last_login_at: sv() }));
+      // StaffRepository.loginHistory: clinic_id + uid, at ↓, 30 — супер, сам.
+      for (const who of ['p5v_super', 'p5v_doc']) {
+        const snap = await assertSucceeds(getDocs(query(collection(ctx(who), 'login_events'),
+          where('clinic_id', '==', A), where('uid', '==', 'p5v_doc'),
+          orderBy('at', 'desc'), limit(30))));
+        assert.ok(snap.size >= 1);
+      }
+      await reset('p5v_doc');
+    });
+
+    it('попытка отключённого: login_events «blocked» до выхода', async () => {
+      await reset('p5v_blocked');
+      const t = nextAuth();
+      await assertSucceeds(setDoc(doc(ctxAt('p5v_blocked', t), 'login_events', `p5v_blocked__${t}`),
+        clientEvent('p5v_blocked', t, 'blocked')));
+    });
+
+    it('staff_media: своё факсимиле, фото администратора поверх, своё фото, стереть подпись (set merge)', async () => {
+      await reset('p5v_doc', 'p5v_super');
+      await media('p5v_doc', null);
+      const merge = (who, uid, data) =>
+        setDoc(doc(ctxAt(who, AT), 'staff_media', uid), data, { merge: true });
+      const mediaData = (who, uid, over) => ({
+        clinic_id: PROFILES[uid].clinic_id, ...over, updated_by: who, updated_at: sv(),
+      });
+      // setOwnSignature — документа ещё нет (создание).
+      await assertSucceeds(merge('p5v_doc', 'p5v_doc', mediaData('p5v_doc', 'p5v_doc', { signature_png: PNG })));
+      // setPhoto супером — поверх документа с подписью (правка).
+      await assertSucceeds(merge('p5v_super', 'p5v_doc', mediaData('p5v_super', 'p5v_doc', { photo_png: PNG })));
+      // setPhoto самим; стереть фото и подпись — null.
+      await assertSucceeds(merge('p5v_doc', 'p5v_doc', mediaData('p5v_doc', 'p5v_doc', { photo_png: PNG })));
+      await assertSucceeds(merge('p5v_super', 'p5v_doc', mediaData('p5v_super', 'p5v_doc', { photo_png: null })));
+      await assertSucceeds(merge('p5v_doc', 'p5v_doc', mediaData('p5v_doc', 'p5v_doc', { signature_png: null })));
+      // setPhoto супером и владельцем — документа ещё нет (создание без подписи).
+      await media('p5v_doc2', null);
+      await assertSucceeds(merge('p5v_super', 'p5v_doc2', mediaData('p5v_super', 'p5v_doc2', { photo_png: PNG })));
+      await media('p5v_otherLab', null);
+      await assertSucceeds(merge('p5v_owner', 'p5v_otherLab',
+        mediaData('p5v_owner', 'p5v_otherLab', { photo_png: PNG })));
+      // Печать: лаборант читает факсимиле подписанта своей клиники.
+      await assertSucceeds(getDoc(doc(ctx('p5v_lab'), 'staff_media', 'p5v_doc')));
+      await media('p5v_doc', null);
+      await media('p5v_doc2', null);
+      await media('p5v_otherLab', null);
+    });
+
+    for (const [who, clinic] of [['p5v_super', A], ['p5v_owner', B]]) {
+      it(`${who}: приглашение — создание профиля с invited_at и телефоном, отметка «письмо ушло», телефон`, async () => {
+        for (const phone of [null, '+996 555 123 456']) {
+          const uid = `p5v_cl_${RUN_5B}_${aid()}`.replace(/-/g, '_');
+          const fields = {
+            full_name: 'Приглашённый Кассир', email: 'inv5v@clinic.kg', role: 'Кассир',
+            permissions: CATALOG_ROLES['Кассир'], is_superuser: false, disabled: false,
+            clinic_id: clinic, phone,
+          };
+          // staffChange(create): ключи со значением null не пишутся; заглушки
+          // сервера в «было/стало» не идут.
+          const written = Object.fromEntries(Object.entries(fields).filter(([, v]) => v != null));
+          await assertSucceeds(pack(who, uid,
+            { ...written, invited_at: sv(), created_at: sv(), created_by: who },
+            staffEntry(who, uid, clinic, 'create',
+              'Приглашён сотрудник «Приглашённый Кассир» (inv5v@clinic.kg), роль: Кассир',
+              Object.fromEntries(Object.entries(written).map(([k, v]) => [k, pair(null, v)]))),
+            true));
+          // markInviteSent: invite_sent_at временем сервера, «было/стало» пусто.
+          await assertSucceeds(pack(who, uid,
+            { invite_sent_at: sv(), updated_by: who, updated_at: sv() },
+            staffEntry(who, uid, clinic, 'invite_sent',
+              'Отправлено письмо-приглашение: «Приглашённый Кассир»', {})));
+          // updatePhone: поставить, сменить, стереть (FieldValue.delete).
+          await assertSucceeds(pack(who, uid,
+            { phone: '+996 700 000 001', updated_by: who, updated_at: sv() },
+            staffEntry(who, uid, clinic, 'update', 'Телефон сотрудника «…»: +996 700 000 001',
+              { phone: pair(phone, '+996 700 000 001') })));
+          await assertSucceeds(pack(who, uid,
+            { phone: deleteField(), updated_by: who, updated_at: sv() },
+            staffEntry(who, uid, clinic, 'update', 'Стёрт телефон сотрудника «…»',
+              { phone: pair('+996 700 000 001', null) })));
+        }
+      });
+    }
+
+    it('журнал доступа с session_id в новых точках (одиночная запись и пакет) — в любой клинике', async () => {
+      const al = (who, patient, action, objectId) => ({
+        clinic_id: PROFILES[who].clinic_id, uid: who, patient_id: patient, action,
+        object_id: objectId, at: sv(), session_id: `${who}__${AT}`,
+      });
+      const d = ctxAt('p5v_doc', AT);
+      let i = 0;
+      const id = () => `p5v-al-${RUN_5B}-${++i}`;
+      for (const [action, obj] of [
+        ['view', 'attachment:att-1'], ['print', 'analysis:an-1'], ['print', 'analysis_draft:an-2'],
+        ['print', 'fibroscan:fs-1'], ['print', 'notice:nt-1'],
+      ]) {
+        await assertSucceeds(setDoc(doc(d, 'access_log', id()), al('p5v_doc', 'pat-1', action, obj)));
+      }
+      // Журнал анализов / фиброскана: по записи на пациента, одним пакетом.
+      const b = writeBatch(d);
+      for (const p of ['pat-1', 'pat-2', 'pat-3']) {
+        b.set(doc(d, 'access_log', id()), al('p5v_doc', p, 'print', `fibroscan_journal:2026-12-08`));
+      }
+      await assertSucceeds(b.commit());
+      // Клиника без лабораторного модуля — то же самое (журнал — в обеих).
+      await assertSucceeds(setDoc(doc(ctxAt('p5v_otherRec', AT), 'access_log', id()),
+        al('p5v_otherRec', 'pat-9', 'view', 'attachment:att-9')));
+    });
+
+    it('карточка: последнее действие (lastByAuthor) и история изменений (historyOf) — супер и владелец', async () => {
+      for (const who of ['p5v_super', 'p5v_owner']) {
+        await assertSucceeds(getDocs(query(collection(ctx(who), 'audit'),
+          where('clinic_id', '==', A), where('created_by', '==', 'p5v_doc'),
+          orderBy('created_at', 'desc'), limit(1))));
+        await assertSucceeds(getDocs(query(collection(ctx(who), 'audit'),
+          where('clinic_id', '==', A), where('entity_id', '==', 'p5v_doc'),
+          orderBy('created_at', 'desc'), limit(20))));
+      }
+    });
+
+    it('«Моя подпись»: свои входы (myLoginHistory) — любой сотрудник и владелец', async () => {
+      for (const who of ['p5v_rec', 'p5v_owner', 'p5v_lateRec']) {
+        await assertSucceeds(getDocs(query(collection(ctx(who), 'login_events'),
+          where('uid', '==', who), orderBy('at', 'desc'), limit(30))));
+      }
     });
   });
 });

@@ -6,6 +6,8 @@ import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
 import '../../../core/widgets/async_value_widget.dart';
 import '../../../core/widgets/koz_widgets.dart';
+import '../../access_log/data/access_log_repository.dart';
+import '../../access_log/domain/access_log_entry.dart';
 import '../../auth/application/auth_controller.dart';
 import '../data/notices_repository.dart';
 import '../domain/emergency_notice.dart';
@@ -266,8 +268,16 @@ class NoticesScreen extends ConsumerWidget {
     EmergencyNotice n,
   ) async {
     final messenger = ScaffoldMessenger.of(context);
+    final accessLog = ref.read(accessLogRepositoryProvider);
     try {
       await printEmergencyNotice(n, brand: ref.read(pdfBrandProvider));
+      // Журнал доступа (фаза 5в, ТЗ 7): извещение — диагноз пациента на
+      // бумаге, ушедшей из системы.
+      await accessLog.log(
+        patientId: n.patientId,
+        action: kAccessPrint,
+        objectId: '$kAccessObjNotice${n.id}',
+      );
     } catch (e) {
       messenger.showSnackBar(
         SnackBar(

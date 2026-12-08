@@ -24,6 +24,8 @@ import '../../../core/widgets/koz_widgets.dart';
 import '../../analysis_types/data/analysis_types_repository.dart';
 import '../../analysis_types/domain/analysis_type.dart';
 import '../../access_log/data/access_log_repository.dart';
+import '../../access_log/domain/access_log_entry.dart';
+import '../../staff/data/staff_media_repository.dart';
 import '../../auth/application/auth_controller.dart';
 import '../../auth/domain/auth_user.dart';
 import '../../clinics/data/clinics_repository.dart';
@@ -1069,6 +1071,10 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
   Future<void> Function(AnalysisRecord, AnalysisType?) _analysisPrinter() {
     final me = ref.read(authControllerProvider).user;
     final brand = ref.read(pdfBrandProvider);
+    // Журнал доступа и факсимиле — сейчас, пока экран жив (кнопка живёт и
+    // в снэке «Сохранено»).
+    final accessLog = ref.read(accessLogRepositoryProvider);
+    final media = ref.read(staffMediaRepositoryProvider);
     // Три состояния, а не закрытый при неизвестности labWorkflowOnProvider:
     // тот в первые секунды отвечал «не лаборатория», и запись лаборатории
     // без ключа версии вышла бы номерным бланком с флагами по черновым
@@ -1168,25 +1174,39 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
         // Номер выдаётся В МОМЕНТ печати: нумеруются выданные бланки, а не
         // записи в журнале. Если счётчик недоступен, печать не блокируется —
         // бланк выйдет без номера и QR.
+        // Номер не только присваивается, но и РЕГИСТРИРУЕТСЯ: иначе
+        // предъявленный бланк не с чем сверить.
+        final documentNumber = draft
+            ? null
+            : await issueDocumentNumber(
+                FirebaseFirestore.instance,
+                kind: 'analysis_result',
+                entity: 'analysis',
+                entityId: r.id,
+                patientName: r.fullName,
+              );
+        // Факсимиле — из staff_media, иначе из профиля (фаза 5в).
+        final facsimile = await media.ownFacsimile(me);
         await printAnalysisRecord(
           r,
           type,
           brand: brand,
           labWorkflow: labOn,
-          // Номер не только присваивается, но и РЕГИСТРИРУЕТСЯ: иначе
-          // предъявленный бланк не с чем сверить.
-          documentNumber: draft
-              ? null
-              : await issueDocumentNumber(
-                  FirebaseFirestore.instance,
-                  kind: 'analysis_result',
-                  entity: 'analysis',
-                  entityId: r.id,
-                  patientName: r.fullName,
-                ),
+          documentNumber: documentNumber,
           specialistName: me?.fullName,
           specialistPosition: me?.position,
-          signaturePng: me?.signaturePng,
+          signaturePng: facsimile.png,
+        );
+        // Журнал доступа (фаза 5в): результат ушёл из системы — и
+        // черновик тоже (ТЗ 7). Запись без карты пациента журнал не пишет.
+        unawaited(
+          accessLog.log(
+            patientId: r.patientId ?? '',
+            action: kAccessPrint,
+            objectId: draft
+                ? '$kAccessObjAnalysisDraft${r.id}'
+                : '$kAccessObjAnalysisPrint${documentNumber ?? r.id}',
+          ),
         );
         if (draft) {
           messenger.showSnackBar(
@@ -1436,16 +1456,14 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
         );
       }
       // Журнал доступа к медданным (P5): выгрузка уходит из системы — по
-      // записи на каждого пациента журнала. Только у клиники с
-      // «Лабораторным процессом»: у «Цадмир» ни записи, ни чтения.
-      if (labOn) {
-        await ref
-            .read(accessLogRepositoryProvider)
-            .logExport(
-              patientIds: filtered.map((r) => r.patientId),
-              objectId: 'analyses_journal:$fromIso..$toIso',
-            );
-      }
+      // записи на каждого пациента журнала. С фазы 5в — в каждой клинике
+      // (решение владельца 06.12.2026, ответ 3).
+      await ref
+          .read(accessLogRepositoryProvider)
+          .logExport(
+            patientIds: filtered.map((r) => r.patientId),
+            objectId: 'analyses_journal:$fromIso..$toIso',
+          );
     } catch (e) {
       if (mounted) _snack(friendlyError(e), error: true);
     }

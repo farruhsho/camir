@@ -305,10 +305,17 @@ void main() {
         expect(src, contains('final isSuper = isSuperRole(role);'));
         expect(src, contains("'is_superuser': isSuper,"));
         expect(src, contains("'is_superuser': isSuperRole(role),"));
+        // Фаза 5в: третья запись — приглашение письмом (inviteStaff), тем
+        // же флагом из роли и из той же выпадашки, что createStaff.
         expect(
           RegExp("'is_superuser':").allMatches(src).length,
-          2,
+          3,
           reason: 'новая запись супер-флага в staff — проверь её против правил',
+        );
+        expect(
+          RegExp("'is_superuser': isSuper,").allMatches(src).length,
+          2,
+          reason: 'createStaff и inviteStaff — флаг ровно из роли',
         );
         final offered = roleChoicesFor(
           labWorkflowOn: true,

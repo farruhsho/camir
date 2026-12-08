@@ -15,6 +15,8 @@ import '../../lab_refs/domain/lab_workflow_gate.dart';
 import '../data/staff_repository.dart';
 import '../domain/staff_member.dart';
 import '../domain/staff_rights.dart';
+import '../domain/staff_status.dart';
+import 'staff_card_extras.dart';
 import 'staff_password_reset.dart';
 
 /// Значение роли в выпадашках → человеко-читаемая подпись. Пустая строка —
@@ -189,6 +191,14 @@ class StaffTile extends ConsumerWidget {
     final viewerIsPlatform =
         ref.watch(authControllerProvider).user?.isPlatformAdmin ?? false;
     final rightsLine = individualRightsLine(staff, hidden: hidden);
+    // Статус (фаза 5в, ТЗ 5.4) — по профилю; история входов читается только
+    // в карточке (на плитке — лишние чтения на каждого сотрудника). Без
+    // истории плитка «ещё не входил» не утверждает (historyRead: false).
+    final status = staffStatus(
+      staff,
+      now: DateTime.now(),
+      historyRead: false,
+    );
     final showActions = staffActionsAllowed(
       staff,
       isSelf: isSelf,
@@ -263,15 +273,30 @@ class StaffTile extends ConsumerWidget {
                           'Владелец платформы',
                           kind: BadgeKind.info,
                         ),
-                      if (staff.disabled)
+                      if (status.kind != StaffStatusKind.active ||
+                          status.longAbsent)
                         StatusBadge(
-                          staffDisabledLabel(staff),
-                          kind: BadgeKind.danger,
+                          status.longAbsent ? 'Давно не входил' : status.label,
+                          kind: staffStatusBadge(status),
                         ),
                       if (clinicLabel != null && clinicLabel!.isNotEmpty)
                         Pill(label: clinicLabel!),
                     ],
                   ),
+                  // Статус словами: причина блокировки, «ещё не входил»,
+                  // последний вход (фаза 5в, ТЗ 5.3, 5.4, 5.12).
+                  if (status.detail.isNotEmpty) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      status.detail,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: status.inviteNotSent || status.longAbsent
+                            ? AppColors.amber
+                            : AppColors.sub,
+                      ),
+                    ),
+                  ],
                   // Отличие прав от шаблона роли (фаза 5а). Права — список
                   // в профиле; роль — шаблон и подпись. Отличие — не ошибка,
                   // но видно здесь, у человека, а не общей плашкой.
@@ -308,6 +333,12 @@ class StaffTile extends ConsumerWidget {
                       toggleStaffDisabled(context, ref, staff);
                     case 'reset_password':
                       sendStaffPasswordReset(context, ref, staff);
+                    case 'resend_invite':
+                      resendStaffInvite(context, ref, staff);
+                    case 'phone':
+                      editStaffPhone(context, ref, staff);
+                    case 'photo':
+                      editStaffPhoto(context, ref, staff);
                   }
                 },
                 itemBuilder: (_) => [
@@ -324,7 +355,17 @@ class StaffTile extends ConsumerWidget {
                       value: 'percent',
                       child: Text('Ставка процента'),
                     ),
-                  if (staffPasswordResetOffered(staff))
+                  const PopupMenuItem(value: 'phone', child: Text('Телефон…')),
+                  const PopupMenuItem(value: 'photo', child: Text('Фото…')),
+                  // Приглашён и ещё не входил — «Отправить письмо ещё раз»
+                  // (ТЗ 5.4, 5.5); иначе — обычный сброс пароля.
+                  if (status.canResendInvite &&
+                      staffPasswordResetOffered(staff))
+                    const PopupMenuItem(
+                      value: 'resend_invite',
+                      child: Text(kResendInviteAction),
+                    )
+                  else if (staffPasswordResetOffered(staff))
                     const PopupMenuItem(
                       value: 'reset_password',
                       child: Text(kStaffPasswordResetAction),
@@ -365,6 +406,9 @@ bool staffActionsAllowed(
   if (staff.isPlatformAdmin && !viewerIsPlatformAdmin) return false;
   return true;
 }
+
+/// Пункт меню приглашённого, который ещё не входил (фаза 5в).
+const String kResendInviteAction = 'Отправить письмо ещё раз';
 
 /// Ставка процента от выработки.
 ///
@@ -858,19 +902,47 @@ Future<void> toggleStaffDisabled(
   final repo = ref.read(staffRepositoryProvider);
   try {
     if (s.disabled) {
-      final reason = await askReason(
-        context,
-        title: 'Разблокировать «$who»?',
-        message:
-            'Сотрудник снова сможет входить в приложение с прежними правами. '
-            'Причина попадёт в журнал изменений.',
-        hint: 'разобрались, вернулся из отпуска…',
-        confirmText: 'Разблокировать',
-        minLength: kBlockReasonMin,
-        maxLength: kBlockReasonMax,
-      );
+      // «Восстановить доступ» (ТЗ 5.5): разблокировать с причиной и — по
+      // галочке, только при e-mail — письмо сброса пароля (забыл пароль за
+      // время блокировки). Письмо — ПОСЛЕ успешной разблокировки: отказ
+      // правил не должен оставить в почте ссылку от отключённой учётной
+      // записи.
+      const message =
+          'Сотрудник снова сможет входить в приложение с прежними правами. '
+          'Причина попадёт в журнал изменений.';
+      const hint = 'разобрались, вернулся из отпуска…';
+      String? reason;
+      var sendReset = false;
+      if (staffUnblockResetOffered(s)) {
+        final r = await askReasonWithOption(
+          context,
+          title: 'Разблокировать «$who»?',
+          message: message,
+          optionLabel: staffUnblockResetLabel(s),
+          hint: hint,
+          confirmText: 'Разблокировать',
+          minLength: kBlockReasonMin,
+          maxLength: kBlockReasonMax,
+        );
+        reason = r?.reason;
+        sendReset = r?.option ?? false;
+      } else {
+        reason = await askReason(
+          context,
+          title: 'Разблокировать «$who»?',
+          message: message,
+          hint: hint,
+          confirmText: 'Разблокировать',
+          minLength: kBlockReasonMin,
+          maxLength: kBlockReasonMax,
+        );
+      }
       if (reason == null) return;
       await repo.unblock(s.uid, reason: reason);
+      if (sendReset && context.mounted) {
+        ref.invalidate(staffListProvider);
+        await sendStaffPasswordResetNow(context, ref, s);
+      }
     } else {
       if (!context.mounted) return;
       final kind = await _askDisableKind(context, who);
@@ -975,6 +1047,8 @@ void showStaffDetail(
     rows: [
       DetailRow('ФИО', s.fullName),
       DetailRow('Email', s.email),
+      DetailRow('Телефон', s.phone ?? ''),
+      DetailRow('Должность', s.position ?? ''),
       DetailRow('Роль', s.displayRole, strong: true),
       // Пустое значение скрывается — строка видна только в смешанном списке.
       DetailRow('Клиника', clinicLabel ?? ''),
@@ -989,8 +1063,13 @@ void showStaffDetail(
       if (isSelf) const DetailRow('Это вы', kOwnProfileRightsNote),
       DetailRow.section('Служебное'),
       DetailRow('Создан', _fmtStaffTs(s.createdAt)),
+      DetailRow('Приглашён', _fmtStaffTs(s.invitedAt)),
+      DetailRow('Письмо-приглашение', _fmtStaffTs(s.inviteSentAt)),
       DetailRow('UID', s.uid),
     ],
+    // Фото, статус по истории входов, последнее действие, история входов
+    // (фаза 5в) — внутри прокрутки: история длинная.
+    scrollable: [StaffCardExtrasSlot(staff: s)],
   );
 }
 

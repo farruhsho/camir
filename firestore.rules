@@ -150,6 +150,17 @@ service cloud.firestore {
     function explicitWorkingAs(s, p) {
       return workingAs(s) && s.get('permissions', []).hasAny([p]);
     }
+    // Право ПОСТОЯННЫМ кодом (фаза 5 «Ибн Сина», PHASE5_TZ 4.0 п. 5, 4.5):
+    // супер-админ или код в staff.permissions. Временную карту (temp_until,
+    // 5е) не читает НИКОГДА: staff.manage и settings.manage временными не
+    // бывают, и карта, заложенная в обход правил, этих прав не даёт. До 5е
+    // совпадает с hasPerm. С 5в его зовут чтение истории входов и запись
+    // фото сотрудника (login_events, staff_media ниже).
+    function hasFixedPerm(p) {
+      return hasStaff() && workingAs(staffData())
+        && (staffData().get('is_superuser', false) == true
+            || staffData().get('permissions', []).hasAny([p]));
+    }
 
     // ---- мульти-клиничность ----
     // Клиника текущего сотрудника. Вызывается только после isActive()/hasPerm()
@@ -4574,9 +4585,11 @@ service cloud.firestore {
     // Владелец платформы пишет и в чужую клинику: его доступ к медданным
     // клиники — именно то, что журнал обязан показать ей.
     // Читают супер-админ и держатель audit.read своей клиники, владелец
-    // платформы. Модулем не закрыт (как client_errors): журнал ведётся у
-    // клиник с «Лабораторным процессом» и не должен пропадать от выключения
-    // другого модуля.
+    // платформы. Модулем не закрыт (как client_errors): журнал не должен
+    // пропадать от выключения другого модуля. С фазы 5в (решение владельца
+    // 06.12.2026, PHASE5_TZ раздел 9, вопрос 3) он ведётся во всех клиниках,
+    // а не только с «Лабораторным процессом»; правилу это ничего не меняет —
+    // модуль оно и прежде не спрашивало.
     match /access_log/{id} {
       allow read: if (hasPerm('audit.read') && sameClinic()) || isPlatform();
       allow create: if clinicOpen()
@@ -4704,6 +4717,10 @@ service cloud.firestore {
     //      метка запирала бы сотрудника навсегда, и исправить её можно было
     //      бы только консолью Firebase. 5г снимает метку с этого списка
     //      вместе с тем, как вводит её проверку (ТЗ 4.4, шаг 3).
+    //    * invited_at — «когда заведён приглашением» (5в): пишется только
+    //      при создании (createInviteOk ниже); правкой его не ставит, не
+    //      меняет и не стирает никто, иначе статус «Приглашён» в карточке
+    //      сотрудника можно было бы подделать задним числом.
     //    Условие действует и на своём профиле: свою подпись пишут своей
     //    веткой, а не этой.
     // 2) СЕБЕ — ни одного ключа прав (staffRightsKeys выше). ФИО, почту и
@@ -4714,6 +4731,12 @@ service cloud.firestore {
     //    разблокировка — с причиной в журнале. Свою подпись и должность
     //    пишут своей узкой веткой, без журнала; правка СЕБЯ этой веткой
     //    (ФИО) — тоже с журналом: писатель профилей у клиента один.
+    // 4) Фаза 5в (PHASE5_TZ 3.1, 4.3): invite_sent_at — «письмо-приглашение
+    //    ушло» — только временем сервера (часами компьютера статус
+    //    «письмо отправлено» не подделать) и, как всё в этой ветке, с
+    //    журналом; телефон — строка до 40 знаков (или null — стереть).
+    //    Проверки — только когда ключ тронут: профиль, где эти поля когда-то
+    //    легли в обход приложения, правится как прежде.
     //
     // o, d, t — let и аргументами (идиома «документ — аргументом»): форма,
     // где diff() считается заново в каждой паре, на ревью ТЗ стоила на 6–7
@@ -4722,11 +4745,25 @@ service cloud.firestore {
       let o = resource.data;
       let d = request.resource.data;
       let t = d.diff(o).affectedKeys();
-      return !t.hasAny(['temp_until', 'signature_png', 'last_login_at',
+      return !t.hasAny(['temp_until', 'signature_png', 'last_login_at', 'invited_at',
                         'sessions_valid_after', 'sessions_valid_after_by'])
         && (request.auth.uid != uid || !t.hasAny(staffRightsKeys()))
         && blockOk(o, d, t)
+        && (!t.hasAny(['invite_sent_at']) || d.invite_sent_at == request.time)
+        && (!t.hasAny(['phone']) || staffPhoneOk(d))
         && staffAuditedUpd(uid, o, d, t);
+    }
+    // Телефон сотрудника (5в): строка до 40 знаков; null — «не указан».
+    function staffPhoneOk(d) {
+      return d.get('phone', null) == null || (d.phone is string && d.phone.size() <= 40);
+    }
+    // Создание профиля (5в, PHASE5_TZ 3.1, 5.5): invited_at — только
+    // временем сервера (профиль заведён приглашением письмом сейчас, а не
+    // «когда-то»); телефон — как при правке. invite_sent_at при создании нет
+    // вовсе (createServiceKeysFree): письмо уходит ПОСЛЕ пакета «профиль +
+    // журнал», и отметка о нём — отдельная правка с журналом.
+    function createInviteOk(d) {
+      return (!('invited_at' in d) || d.invited_at == request.time) && staffPhoneOk(d);
     }
 
     // ---- журнал прав и блокировка (фаза 5б, PHASE5_TZ 4.2) ----
@@ -4824,7 +4861,8 @@ service cloud.firestore {
     // Создание профиля — без служебных ключей (фаза 5а, PHASE5_TZ 4.1). Их
     // пишут только свои переходы: метку сеансов — «завершить все сеансы»
     // (5г), вид и причину блокировки — 5б, временные права — 5е, последний
-    // вход и факсимиле — сам сотрудник. До 5а создание принимало любые ключи,
+    // вход и факсимиле — сам сотрудник, отметку «письмо-приглашение ушло»
+    // (invite_sent_at, 5в) — правка после письма. До 5а создание принимало любые ключи,
     // и профиль, рождённый с sessions_valid_after: null, после 5г запирал бы
     // сотрудника навсегда: новый вход давал бы отказ (int > null — ошибка
     // вычисления), а починить метку из приложения было бы нельзя (ревью ТЗ,
@@ -4833,7 +4871,7 @@ service cloud.firestore {
     function createServiceKeysFree(d) {
       return !d.keys().hasAny(['sessions_valid_after', 'sessions_valid_after_by', 'temp_until',
         'last_login_at', 'blocked_at', 'blocked_by', 'blocked_by_name', 'blocked_by_super',
-        'disabled_kind', 'blocked_reason', 'signature_png']);
+        'disabled_kind', 'blocked_reason', 'signature_png', 'invite_sent_at']);
     }
 
     // ---- сотрудники ----
@@ -4889,6 +4927,9 @@ service cloud.firestore {
       // Фаза 5б: и с записью журнала того же пакета (staffAuditedNew):
       // кто, когда и с какими правами завёл — видно в журнале клиники
       // профиля, в том числе заведение владельцем платформы.
+      // Фаза 5в: invited_at — только временем сервера, телефон — строка до
+      // 40 знаков, отметки «письмо ушло» при создании нет (createInviteOk,
+      // createServiceKeysFree выше).
       allow create: if (isPlatform()
         || (isSuper()
             && request.resource.data.clinic_id == myClinic()
@@ -4896,6 +4937,7 @@ service cloud.firestore {
             && request.resource.data.get('is_superuser', false) != true
             && request.resource.data.get('role', '') != 'Супер-админ'))
         && createServiceKeysFree(request.resource.data)
+        && createInviteOk(request.resource.data)
         && staffAuditedNew(uid, request.resource.data);
       // 1) СВОЯ подпись и должность.
       // Сотрудник заводит СЕБЕ факсимиле подписи и должность для бланка.
@@ -4904,7 +4946,10 @@ service cloud.firestore {
       // нельзя. Без него подпись мог бы поставить только супер-админ — то
       // есть за врача, что для подписи бессмысленно. С фазы 5а это
       // единственный путь к signature_png вообще: главная ветка ключ не
-      // пропускает никому (staffUpdCommon). Ветка стоит первой и начинается
+      // пропускает никому (staffUpdCommon). С 5в факсимиле живёт в
+      // staff_media (ниже); до приёмки 5в клиент пишет его в ОБА места
+      // (PHASE5_TZ, раздел 6, откат 5в): старый клиент берёт подпись только
+      // из профиля, поэтому эта ветка остаётся как есть. Ветка стоит первой и начинается
       // с `uid == uid` (до 5а — второй и с isActive()): правке ЧУЖОГО
       // профиля она стоит одно сравнение.
       allow update: if request.auth.uid == uid
@@ -4920,6 +4965,24 @@ service cloud.firestore {
         // стереть подпись, ни сохранить должность для бланка.
         && (request.resource.data.get('signature_png', null) == null
             || request.resource.data.signature_png.size() < 262144);
+      // 1а) СВОЙ последний вход (фаза 5в, PHASE5_TZ 4.3, 5.7).
+      // Пишет сам сотрудник при настоящем входе, вместе с записью
+      // login_events (ниже): один ключ, временем сервера — «последний вход»
+      // в карточке нельзя ни сдвинуть, ни поставить другому. ЧУЖОМУ профилю
+      // этот ключ не пишет никто (staffUpdCommon, «только просмотр» — свой
+      // закрытый набор ключей). clinicOpen(), а не isActive(): вход в
+      // клинике с истёкшей оплатой («только просмотр») тоже вход;
+      // отключённый сюда не проходит (staffOk) — его попытка пишется в
+      // login_events с исходом 'blocked'. Журнала нет: это не правка
+      // профиля чужими руками. `uid == uid` первым — правке ЧУЖОГО профиля
+      // ветка стоит одно сравнение; набор ключей — вторым, до clinicOpen():
+      // СВОЯ правка другими ключами (супер себе ФИО главной веткой) не платит
+      // за чтение профиля и клиники (замер 5в: с clinicOpen() вторым запас
+      // этой правки был 29, так — 50; budget.md, «Фаза 5в»).
+      allow update: if request.auth.uid == uid
+        && touched().hasOnly(['last_login_at'])
+        && request.resource.data.last_login_at == request.time
+        && clinicOpen();
       // 2) Владелец платформы и супер своей клиники.
       // Правка супером: только своя клиника; платформенный флаг и клиника
       // сотрудника при этом НЕ меняются (get с дефолтом — поля могло не быть).
@@ -5001,6 +5064,124 @@ service cloud.firestore {
       // нельзя. Клиент профили не удаляет — увольнение это disabled: true
       // (ветки update выше), и вход закрывается так же надёжно.
       allow delete: if false;
+    }
+
+    // ---- история входов (фаза 5в «Ибн Сина», PHASE5_TZ 3.2, 4.3, 5.7) ----
+    // Входы, ЗАПИСАННЫЕ ПРИЛОЖЕНИЕМ: при настоящем входе (не при
+    // восстановлении сеанса) клиент пишет одну запись. Сервера нет, поэтому
+    // вход в обход приложения сюда не попадает — экран говорит это словами.
+    //
+    // id — `uid__auth_time`, единственный id сеанса, который правила могут
+    // проверить по токену (scratch/auth-sessions/probe_run1.log, P4). Второй
+    // записи того же входа быть не может: она была бы правкой, а правки нет.
+    // Время входа — клейм auth_time без умолчания: токена без клейма правило
+    // не примет (ошибка вычисления — отказ).
+    //
+    // Исход 'ok' — вошёл работающий сотрудник (clinicOpen: профиль включён,
+    // клиника не приостановлена; оплату вход не спрашивает). 'blocked' —
+    // попытка войти в ОТКЛЮЧЁННУЮ учётную запись: профиль есть и отключён,
+    // клиент пишет запись и сразу выходит. Клиника записи — всегда клиника
+    // своего профиля.
+    //
+    // Читают: сам сотрудник — свои записи; супер-админ и держатель
+    // staff.manage (постоянным кодом) — записи своей клиники; владелец
+    // платформы — все. Запрос администратора обязан фильтровать clinic_id
+    // (sameClinic() иначе не доказать): where clinic_id == своя, uid == X,
+    // orderBy at desc — индекс (clinic_id, uid, at ↓).
+    match /login_events/{id} {
+      allow read: if resource.data.uid == request.auth.uid
+        || ((isSuper() || hasFixedPerm('staff.manage')) && sameClinic())
+        || isPlatform();
+      allow create: if loginEventOk(id, request.resource.data)
+        && ((request.resource.data.outcome == 'ok' && clinicOpen()
+             && request.resource.data.clinic_id == myClinic())
+            // попытка войти в ЗАБЛОКИРОВАННУЮ учётку: профиль есть, он отключён
+            || (request.resource.data.outcome == 'blocked' && hasStaff()
+                && staffData().get('disabled', false) == true
+                && request.resource.data.clinic_id == myClinic()));
+      allow update, delete: if false;
+    }
+    // Ключи записи входа — закрытый набор, и все обязательны (каждый читается
+    // без умолчания). user_agent и build_id — со слов клиента, длина ограничена.
+    function loginEventOk(id, d) {
+      return d.keys().hasOnly(['uid', 'clinic_id', 'auth_time', 'at', 'outcome',
+                               'user_agent', 'build_id', 'platform'])
+        && d.uid == request.auth.uid
+        && d.auth_time == request.auth.token.auth_time
+        && id == request.auth.uid + '__' + string(request.auth.token.auth_time)
+        && d.at == request.time
+        && d.user_agent is string && d.user_agent.size() <= 300
+        && d.build_id is string && d.build_id.size() <= 80
+        && d.platform in ['web', 'windows', 'other'];
+    }
+
+    // ---- фото и факсимиле сотрудника (фаза 5в, PHASE5_TZ 3.2, 4.3) ----
+    // Отдельно от профиля: факсимиле печатает лаборант на бланке, а профили
+    // своей клиники ему не видны (и не должны: права, ставки). Читает
+    // документ любой работающий сотрудник своей клиники и владелец
+    // платформы. Фото пишут сам сотрудник и администратор (супер-админ,
+    // держатель staff.manage своей клиники, владелец платформы); ФАКСИМИЛЕ —
+    // ТОЛЬКО сам: подпись врача на бланке не ставит за него никто, владелец
+    // платформы тоже (то же правило, что signature_png в профиле с 5а).
+    // Удаления нет: стереть фото или подпись — записать null.
+    match /staff_media/{uid} {
+      // Документа ещё нет: своя клиника получает «нет» (подписант не
+      // сохранил факсимиле), а не отказ; чужой клинике — отказ, без
+      // подсказки, есть ли такой сотрудник. Клиника — из профиля сотрудника.
+      allow get: if resource == null && isActive()
+        && get(/databases/$(database)/documents/staff/$(uid)).data.get('clinic_id', '') == myClinic();
+      allow read: if (isActive() && resource.data.clinic_id == myClinic()) || isPlatform();
+      //
+      // Профиль сотрудника (p) читается ОДИН раз — в mediaCreate/mediaUpdate —
+      // и отдаётся и сверке клиники (mediaOk), и администратору (mediaAdmin):
+      // новое обращение к документам не добавлено.
+      allow create: if mediaCreate(uid, get(/databases/$(database)/documents/staff/$(uid)).data);
+      allow update: if mediaUpdate(uid, get(/databases/$(database)/documents/staff/$(uid)).data);
+      allow delete: if false;
+    }
+    // touched() на создании — ошибка вычисления (resource == null), поэтому
+    // у create своё условие «подписи в документе нет».
+    function mediaCreate(uid, p) {
+      return mediaOk(p)
+        && ((request.auth.uid == uid && isActive())                     // сам: фото и подпись
+            || (mediaAdmin(request.resource.data.clinic_id, p)          // админ: только фото
+                && !('signature_png' in request.resource.data)));
+    }
+    function mediaUpdate(uid, p) {
+      return mediaOk(p)
+        && ((request.auth.uid == uid && isActive())
+            || (mediaAdmin(request.resource.data.clinic_id, p)
+                && !touched().hasAny(['signature_png'])));
+    }
+    // Администратор фото сотрудника клиники cid (профиль сотрудника — p).
+    // Владелец платформы — тоже только фото (подпись держит вторая половина
+    // веток выше).
+    //
+    // Ревью 5в: администратор клиники трогает фото только тех, чей профиль
+    // он вправе править. ПРОФИЛЬ ВЛАДЕЛЬЦА ПЛАТФОРМЫ супер клиники не трогает
+    // ни одной веткой staff (ветка 2: resource.data.is_platform_admin != true)
+    // — и фото владельца (его карточка, шапка) ему тоже закрыто; владелец
+    // пишет его сам (ветка «сам») или как владелец (isPlatform). Держатель
+    // staff.manage (ветка 5д) супера не трогает — и фото супера тоже.
+    function mediaAdmin(cid, p) {
+      return isPlatform()
+        || (cid == myClinic()
+            && p.get('is_platform_admin', false) != true
+            && (isSuper()
+                || (hasFixedPerm('staff.manage') && p.get('is_superuser', false) != true)));
+    }
+    // Документ после записи: закрытый набор ключей, кто и когда — автор и
+    // время сервера, клиника — ровно клиника профиля сотрудника p (профиль
+    // обязан существовать), размеры — фото до 150 000 знаков base64,
+    // подпись — как в профиле (меньше 262 144).
+    function mediaOk(p) {
+      let d = request.resource.data;
+      return d.keys().hasOnly(['clinic_id', 'photo_png', 'signature_png', 'updated_by', 'updated_at'])
+        && d.updated_by == request.auth.uid && d.updated_at == request.time
+        && d.clinic_id == p.get('clinic_id', '')
+        && (d.get('photo_png', null) == null || (d.photo_png is string && d.photo_png.size() <= 150000))
+        && (d.get('signature_png', null) == null
+            || (d.signature_png is string && d.signature_png.size() < 262144));
     }
 
     // ---- аудит (append-only) ----

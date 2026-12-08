@@ -26,6 +26,22 @@ class FakeStaffDb extends Fake implements FirebaseFirestore {
   /// Каждая запись: `set staff/<uid>` или `update staff/<uid>`.
   final List<String> writes = <String>[];
 
+  /// Данные каждой записи — в том же порядке, что [writes] (фаза 5в:
+  /// тесты истории входов сверяют ключи).
+  final List<Map<Object?, Object?>> writeData = <Map<Object?, Object?>>[];
+
+  /// Записи, которые НЕ являются следом входа 5в: всё, кроме
+  /// `set login_events/…` и `update staff/<uid>` ровно с `last_login_at`.
+  /// Вход 5а не пишет в `staff` ничего — с 5в только свою отметку входа.
+  List<String> get writesBesidesLoginTrail => <String>[
+    for (var i = 0; i < writes.length; i++)
+      if (!(writes[i].startsWith('set login_events/') ||
+          (writes[i].startsWith('update staff/') &&
+              writeData[i].keys.toSet().length == 1 &&
+              writeData[i].containsKey('last_login_at'))))
+        writes[i],
+  ];
+
   /// Сколько раз читали документ (`get`).
   final List<String> reads = <String>[];
 
@@ -122,11 +138,13 @@ class _FakeDoc extends Fake implements DocumentReference<Map<String, dynamic>> {
   @override
   Future<void> set(Map<String, dynamic> data, [SetOptions? options]) async {
     db.writes.add('set $path');
+    db.writeData.add(Map<Object?, Object?>.of(data));
   }
 
   @override
   Future<void> update(Map<Object, Object?> data) async {
     db.writes.add('update $path');
+    db.writeData.add(Map<Object?, Object?>.of(data));
   }
 }
 
@@ -180,6 +198,16 @@ class FakeFirebaseAuth extends Fake implements FirebaseAuth {
   Map<String, dynamic>? refreshedClaims;
   final bool signedIn;
 
+  /// Токен не приходит никогда (нет связи): вход не должен его ждать.
+  bool tokenHangs = false;
+
+  /// Сколько записей было в базе в момент каждого `signOut` (фаза 5в:
+  /// попытка заблокированного пишется ДО выхода).
+  final List<int> writesAtSignOut = <int>[];
+
+  /// База, чьи записи считает [writesAtSignOut].
+  FakeStaffDb? db;
+
   User? _current;
   int signOuts = 0;
   int forcedRefreshes = 0;
@@ -207,6 +235,7 @@ class FakeFirebaseAuth extends Fake implements FirebaseAuth {
   @override
   Future<void> signOut() async {
     signOuts++;
+    writesAtSignOut.add(db?.writes.length ?? -1);
     _current = null;
   }
 }
@@ -234,6 +263,7 @@ class FakeUser extends Fake implements User {
 
   @override
   Future<IdTokenResult> getIdTokenResult([bool forceRefresh = false]) async {
+    if (auth.tokenHangs) return Completer<IdTokenResult>().future;
     if (forceRefresh) await getIdToken(true);
     return _FakeTokenResult(auth.claims);
   }

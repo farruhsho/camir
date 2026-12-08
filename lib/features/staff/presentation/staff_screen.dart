@@ -12,6 +12,8 @@ import '../../clinics/data/clinics_repository.dart';
 import '../../clinics/domain/clinic.dart';
 import '../data/staff_repository.dart';
 import '../domain/staff_member.dart';
+import '../../auth/domain/password_reset.dart' show kPasswordResetMailboxNote;
+import 'staff_card_extras.dart' show inviteOutcomeText;
 import 'staff_tile.dart';
 
 /// Экран «Сотрудники» — только для супер-админа: список персонала, заведение
@@ -123,24 +125,38 @@ class StaffScreen extends ConsumerWidget {
   }
 
   Future<void> _addStaff(BuildContext context, WidgetRef ref) async {
-    final created = await showDialog<bool>(
+    final done = await showDialog<({String text, bool warn})>(
       context: context,
       builder: (_) => const _AddStaffDialog(),
     );
-    if (created == true && context.mounted) {
+    if (done != null && context.mounted) {
       ref.invalidate(staffListProvider);
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(
-            'Сотрудник создан. Передайте ему email и пароль для входа.',
-          ),
+        SnackBar(
+          content: Text(done.text),
+          backgroundColor: done.warn ? AppColors.red : null,
+          duration: const Duration(seconds: 8),
         ),
       );
     }
   }
 }
 
-/// Диалог заведения сотрудника. Возвращает `true`, если аккаунт создан.
+/// Как сотрудник получит пароль (фаза 5в, ТЗ 5.5; вопрос 2 раздела 9).
+enum StaffSignUpMode {
+  /// Пароль задаёт администратор при заведении (без настоящей почты).
+  password,
+
+  /// Приглашение письмом: пароль задаёт сам сотрудник по ссылке.
+  invite,
+}
+
+/// Текст снэка после заведения с паролем от администратора.
+const String kStaffCreatedWithPasswordText =
+    'Сотрудник создан. Передайте ему email и пароль для входа.';
+
+/// Диалог заведения сотрудника. Возвращает текст для снэка, если аккаунт
+/// создан.
 class _AddStaffDialog extends ConsumerStatefulWidget {
   const _AddStaffDialog();
 
@@ -153,6 +169,13 @@ class _AddStaffDialogState extends ConsumerState<_AddStaffDialog> {
   final _fullName = TextEditingController();
   final _email = TextEditingController();
   final _password = TextEditingController();
+  final _phone = TextEditingController();
+
+  /// Способ входа. По умолчанию — прежний путь «пароль задаю я»: у
+  /// «Цадмир» адреса для входа бывают выдуманными, и письмо туда не дойдёт
+  /// никогда. Приглашение выбирают явно (у «Ибн Сина» — рабочая почта,
+  /// ответ владельца 2).
+  StaffSignUpMode _mode = StaffSignUpMode.password;
   // По умолчанию — «без роли»: доступ к данным сотрудник получает только когда
   // супер-админ осознанно выберет роль (а не проскочит диалог на «Создать»).
   String _role = '';
@@ -177,6 +200,7 @@ class _AddStaffDialogState extends ConsumerState<_AddStaffDialog> {
     _fullName.dispose();
     _email.dispose();
     _password.dispose();
+    _phone.dispose();
     super.dispose();
   }
 
@@ -196,16 +220,38 @@ class _AddStaffDialogState extends ConsumerState<_AddStaffDialog> {
     }
     setState(() => _saving = true);
     try {
-      await ref
-          .read(staffRepositoryProvider)
-          .createStaff(
-            email: _email.text,
-            password: _password.text,
-            fullName: _fullName.text,
-            role: _role,
-            clinicId: clinicId,
-          );
-      if (mounted) Navigator.pop(context, true);
+      final repo = ref.read(staffRepositoryProvider);
+      if (_mode == StaffSignUpMode.invite) {
+        // Случайный пароль заводит репозиторий; на экране его нет нигде.
+        final r = await repo.inviteStaff(
+          email: _email.text,
+          fullName: _fullName.text,
+          role: _role,
+          clinicId: clinicId,
+          phone: _phone.text,
+        );
+        if (mounted) {
+          Navigator.pop(context, (
+            text: 'Сотрудник приглашён. ${inviteOutcomeText(r)}',
+            warn: !r.mailSent || r.sentMarkFailed,
+          ));
+        }
+        return;
+      }
+      await repo.createStaff(
+        email: _email.text,
+        password: _password.text,
+        fullName: _fullName.text,
+        role: _role,
+        clinicId: clinicId,
+        phone: _phone.text,
+      );
+      if (mounted) {
+        Navigator.pop(context, (
+          text: kStaffCreatedWithPasswordText,
+          warn: false,
+        ));
+      }
     } catch (e) {
       if (mounted) {
         setState(() => _saving = false);
@@ -325,23 +371,55 @@ class _AddStaffDialogState extends ConsumerState<_AddStaffDialog> {
               ),
               const SizedBox(height: 12),
               TextFormField(
-                controller: _password,
-                obscureText: _obscure,
-                decoration: InputDecoration(
-                  labelText: 'Пароль',
+                controller: _phone,
+                keyboardType: TextInputType.phone,
+                maxLength: kStaffPhoneMax,
+                decoration: const InputDecoration(
+                  labelText: 'Телефон (необязательно)',
                   isDense: true,
-                  helperText: 'Минимум 6 символов',
-                  suffixIcon: IconButton(
-                    icon: Icon(
-                      _obscure ? Icons.visibility_off : Icons.visibility,
-                      size: 20,
-                    ),
-                    onPressed: () => setState(() => _obscure = !_obscure),
-                  ),
+                  counterText: '',
                 ),
-                validator: (v) =>
-                    (v == null || v.length < 6) ? 'Минимум 6 символов' : null,
               ),
+              const SizedBox(height: 12),
+              SegmentedButton<StaffSignUpMode>(
+                segments: const [
+                  ButtonSegment(
+                    value: StaffSignUpMode.password,
+                    label: Text('Пароль задаю я'),
+                  ),
+                  ButtonSegment(
+                    value: StaffSignUpMode.invite,
+                    label: Text('Пригласить письмом'),
+                  ),
+                ],
+                selected: {_mode},
+                onSelectionChanged: (v) => setState(() => _mode = v.first),
+              ),
+              const SizedBox(height: 12),
+              if (_mode == StaffSignUpMode.invite)
+                const Text(
+                  '$kInviteExplainText $kPasswordResetMailboxNote',
+                  style: TextStyle(fontSize: 12, color: AppColors.sub),
+                )
+              else
+                TextFormField(
+                  controller: _password,
+                  obscureText: _obscure,
+                  decoration: InputDecoration(
+                    labelText: 'Пароль',
+                    isDense: true,
+                    helperText: 'Минимум 6 символов',
+                    suffixIcon: IconButton(
+                      icon: Icon(
+                        _obscure ? Icons.visibility_off : Icons.visibility,
+                        size: 20,
+                      ),
+                      onPressed: () => setState(() => _obscure = !_obscure),
+                    ),
+                  ),
+                  validator: (v) =>
+                      (v == null || v.length < 6) ? 'Минимум 6 символов' : null,
+                ),
               if (ClinicScope.isPlatformAdmin) ...[
                 const SizedBox(height: 12),
                 _clinicField(),
@@ -394,7 +472,9 @@ class _AddStaffDialogState extends ConsumerState<_AddStaffDialog> {
                   height: 18,
                   child: CircularProgressIndicator(strokeWidth: 2),
                 )
-              : const Text('Создать'),
+              : Text(
+                  _mode == StaffSignUpMode.invite ? 'Пригласить' : 'Создать',
+                ),
         ),
       ],
     );

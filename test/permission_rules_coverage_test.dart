@@ -54,6 +54,7 @@ void main() {
       assignable: kAssignablePermissions,
       uiOnly: kUiOnlyPermissions,
       explicitOnly: kExplicitOnlyPermissions,
+      rulesOnly: kRulesOnlyPermissions,
     );
     expect(
       problems.map((p) => p.message).toList(),
@@ -76,7 +77,7 @@ void main() {
   group('сторож видит поломку', () {
     final real = scanRulesPermissions(realRules);
 
-    test('разбор находит в правилах все пять форм проверки', () {
+    test('разбор находит в правилах все шесть форм проверки', () {
       // Если форму переименуют (hasPermOpen → hasPermOpen2), коды, которые
       // проверялись только ею, сторож назовёт непроверенными. Но лучше
       // узнать причину прямо: форма пропала из разбора.
@@ -89,6 +90,10 @@ void main() {
       final codes = real.checks.map((c) => c.code).toSet();
       expect(codes, isNotEmpty);
       for (final code in codes) {
+        // Код «только правил» (kRulesOnlyPermissions) не назначается — его
+        // пропажу из правил назначение не заметит; держат его тесты
+        // эмулятора (test/rules, блок «Фаза 5в»).
+        if (kRulesOnlyPermissions.containsKey(code)) continue;
         final broken = rulesWithoutCode(realRules, code);
         // Поломка настоящая: литерала кода в правилах (вне комментариев)
         // не осталось ни в одной форме.
@@ -158,9 +163,9 @@ void main() {
     });
 
     test('код в незнакомой форме — сторож требует научить его форме', () {
-      // Так придёт `hasFixedPerm('staff.manage')` в 5д: пока сторож формы
-      // не знает, он не может сказать, проверяется ли код, — и говорит это,
-      // а не молчит.
+      // Так пришёл `hasFixedPerm('staff.manage')` в 5в: пока сторож формы
+      // не знал, он не мог сказать, проверяется ли код, — и говорил это,
+      // а не молчал.
       final broken = realRules.replaceAll(
         "hasPerm('payments.refund')",
         "hasNewPerm('payments.refund')",
@@ -210,6 +215,7 @@ void main() {
         assignable: <String>[...kAssignablePermissions, 'reports.print'],
         uiOnly: kUiOnlyPermissions,
         explicitOnly: kExplicitOnlyPermissions,
+        rulesOnly: kRulesOnlyPermissions,
       );
       expect(problems.map((p) => (p.kind, p.code)), [
         (PermProblemKind.notChecked, 'reports.print'),
@@ -228,11 +234,52 @@ void main() {
               'уже прочитанного, правила её не видят.',
         },
         explicitOnly: kExplicitOnlyPermissions,
+        rulesOnly: kRulesOnlyPermissions,
       );
       expect(problems.map((p) => (p.kind, p.code)).toSet(), {
         (PermProblemKind.uiOnlyNoReason, 'reports.view'),
         (PermProblemKind.uiOnlyNotAssignable, 'reports.print'),
       });
+    });
+
+    test('hasFixedPerm — форма проверки; код «только правил» назван', () {
+      // Фаза 5в: история входов и фото сотрудника читают/пишут держатель
+      // staff.manage постоянным кодом (PHASE5_TZ 4.3). Код до 5д не
+      // назначается — без пометки сторож назвал бы его «неизвестным».
+      final checks = real.checks.where((c) => c.form == 'hasFixedPerm');
+      expect(checks.map((c) => c.code).toSet(), <String>{'staff.manage'});
+      final unmarked = permissionCoverageProblems(
+        realRules,
+        assignable: kAssignablePermissions,
+        uiOnly: kUiOnlyPermissions,
+        explicitOnly: kExplicitOnlyPermissions,
+      );
+      expect(unmarked.map((p) => (p.kind, p.code)), [
+        (PermProblemKind.unknownInRules, 'staff.manage'),
+      ]);
+      // Опечатка в коде «только правил» ловится, как любая другая.
+      final typo = realRules.replaceFirst(
+        "hasFixedPerm('staff.manage')",
+        "hasFixedPerm('staff.manag')",
+      );
+      expect(_problems(typo).map((p) => (p.kind, p.code)), [
+        (PermProblemKind.unknownInRules, 'staff.manag'),
+      ]);
+    });
+
+    test('код «только правил» стал назначаемым — пометка устарела', () {
+      // 5д вносит staff.manage в мастер-список: пометка из
+      // kRulesOnlyPermissions тогда — ложь, и сторож требует её убрать.
+      final problems = permissionCoverageProblems(
+        realRules,
+        assignable: <String>[...kAssignablePermissions, 'staff.manage'],
+        uiOnly: kUiOnlyPermissions,
+        explicitOnly: kExplicitOnlyPermissions,
+        rulesOnly: kRulesOnlyPermissions,
+      );
+      expect(problems.map((p) => (p.kind, p.code)), [
+        (PermProblemKind.rulesOnlyButAssignable, 'staff.manage'),
+      ]);
     });
 
     test('пустые правила — не «всё хорошо», а «ничего не разобрано»', () {
@@ -278,18 +325,35 @@ List<PermProblem> _problems(String rules) => permissionCoverageProblems(
   assignable: kAssignablePermissions,
   uiOnly: kUiOnlyPermissions,
   explicitOnly: kExplicitOnlyPermissions,
+  rulesOnly: kRulesOnlyPermissions,
 );
+
+/// Коды, которые правила проверяют, но которые ещё НЕ назначаются в
+/// редакторе «Права» (нет в kAssignablePermissions), — с причиной.
+/// Пометка — осознанное решение, видное на ревью: без неё сторож назвал бы
+/// код «неизвестным правилам» (опечаткой).
+const Map<String, String> kRulesOnlyPermissions = <String, String>{
+  'staff.manage':
+      'Фаза 5в (PHASE5_TZ 4.3): держатель staff.manage постоянным кодом '
+      '(hasFixedPerm) читает историю входов своей клиники и пишет фото '
+      'сотрудника. В мастер-список код входит в 5д (роль «Управляющий '
+      'клиникой», 3.5); до этого ни одна роль его не даёт '
+      '(role_catalog.dart), и пометку 5д убирает.',
+};
 
 // ── Разбор правил: чистые функции ───────────────────────────────────────────
 
 /// Формы, которыми правила проверяют право кодом. `raw` — «сырая» проверка
 /// списка: `….get('permissions', []).hasAny([...])` (так `labApproveOk`
-/// требует явный `analyses.verify`).
+/// требует явный `analyses.verify`). `hasFixedPerm` — постоянный код без
+/// временной карты (5в, PHASE5_TZ 4.0 п. 5); супер-админа пропускает
+/// флагом, поэтому для явных кодов не годится.
 const List<String> kPermCheckForms = <String>[
   'hasPerm',
   'hasPermOpen',
   'permNow',
   'hasExplicitPerm',
+  'hasFixedPerm',
   'raw',
 ];
 
@@ -332,6 +396,9 @@ enum PermProblemKind {
   /// Явный код проверяется формой, которая пускает супер-админа флагом.
   explicitViaSuperForm,
 
+  /// Код помечен «только правил», но уже назначается.
+  rulesOnlyButAssignable,
+
   /// Код помечен «только интерфейс», а правила его проверяют.
   uiOnlyButChecked,
 
@@ -359,7 +426,7 @@ class PermProblem {
 final RegExp _codeShape = RegExp(r'^[a-z][a-z0-9_]*(\.[a-z0-9_]+)+$');
 
 final RegExp _callForm = RegExp(
-  r'''\b(hasPerm|hasPermOpen|permNow|hasExplicitPerm)\s*\(\s*(['"])([^'"\n]*)\2\s*\)''',
+  r'''\b(hasPerm|hasPermOpen|permNow|hasExplicitPerm|hasFixedPerm)\s*\(\s*(['"])([^'"\n]*)\2\s*\)''',
 );
 
 final RegExp _rawForm = RegExp(
@@ -468,6 +535,7 @@ List<PermProblem> permissionCoverageProblems(
   required List<String> assignable,
   required Map<String, String> uiOnly,
   required Set<String> explicitOnly,
+  Map<String, String> rulesOnly = const <String, String>{},
 }) {
   final scan = scanRulesPermissions(rulesText);
   final byCode = <String, List<PermCheck>>{};
@@ -481,7 +549,8 @@ List<PermProblem> permissionCoverageProblems(
         PermProblemKind.nothingParsed,
         '',
         'В правилах не найдено ни одной проверки права (hasPerm, '
-            'hasPermOpen, permNow, hasExplicitPerm, сырой permissions … '
+            'hasPermOpen, permNow, hasExplicitPerm, hasFixedPerm, сырой '
+            'permissions … '
             'hasAny): разбор сломан или подан не тот файл. Молча «пройти» '
             'сторож не может — иначе он ничего не проверяет.',
       ),
@@ -505,7 +574,7 @@ List<PermProblem> permissionCoverageProblems(
   for (final entry in byCode.entries) {
     final code = entry.key;
     final lines = entry.value.map((c) => c.line).join(', ');
-    if (!assignable.contains(code)) {
+    if (!assignable.contains(code) && !rulesOnly.containsKey(code)) {
       out.add(
         PermProblem(
           PermProblemKind.unknownInRules,
@@ -541,11 +610,23 @@ List<PermProblem> permissionCoverageProblems(
         s.literal,
         'Строка ${s.line}: литерал «${s.literal}» похож на код права, но '
         'стоит вне известных форм проверки ($kPermCheckForms). Если это '
-        'новая форма (например hasFixedPerm в 5д) — научите ей сторожа '
+        'новая форма — научите ей сторожа '
         '(_callForm в test/permission_rules_coverage_test.dart), иначе он её '
         'не видит и не может сказать, проверяется ли код.',
       ),
     );
+  }
+  for (final code in rulesOnly.keys) {
+    if (assignable.contains(code)) {
+      out.add(
+        PermProblem(
+          PermProblemKind.rulesOnlyButAssignable,
+          code,
+          'Код «$code» помечен «только правил» (kRulesOnlyPermissions), но '
+          'уже назначается (kAssignablePermissions) — уберите пометку.',
+        ),
+      );
+    }
   }
   for (final entry in uiOnly.entries) {
     final code = entry.key;
@@ -590,7 +671,7 @@ List<PermProblem> permissionCoverageProblems(
 String rulesWithoutCode(String rules, String code) {
   final q = RegExp.escape(code);
   final calls = RegExp(
-    '\\b(hasPerm|hasPermOpen|permNow|hasExplicitPerm)\\s*\\(\\s*([\'"])$q\\2\\s*\\)',
+    '\\b(hasPerm|hasPermOpen|permNow|hasExplicitPerm|hasFixedPerm)\\s*\\(\\s*([\'"])$q\\2\\s*\\)',
   );
   final raw = RegExp(r'(hasAny|hasAll)\(\s*\[([^\]]*)\]\s*\)');
   return rules

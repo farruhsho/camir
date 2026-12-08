@@ -9,7 +9,6 @@ import '../../../core/widgets/patient_search.dart';
 import '../../auth/application/auth_controller.dart';
 import '../../auth/domain/auth_user.dart';
 import '../../lab_docs/domain/lab_blank_snapshot.dart' show labDateTimeLabel;
-import '../../lab_refs/domain/lab_workflow_gate.dart';
 import '../../patients/data/patients_repository.dart';
 import '../../patients/domain/patient.dart';
 import '../../staff/data/staff_repository.dart';
@@ -39,8 +38,9 @@ final _patientNameProvider = FutureProvider.autoDispose.family<String?, String>(
   },
 );
 
-/// Экран «Журнал доступа к медданным» (`/access-log`, модуль
-/// «Лабораторный процесс»).
+/// Экран «Журнал доступа к медданным» (`/access-log`). С фазы 5в журнал
+/// ведётся в каждой клинике (решение владельца 06.12.2026), а не только с
+/// «Лабораторным процессом».
 class AccessLogScreen extends ConsumerStatefulWidget {
   const AccessLogScreen({super.key});
 
@@ -59,23 +59,11 @@ class _AccessLogScreenState extends ConsumerState<AccessLogScreen> {
   @override
   Widget build(BuildContext context) {
     final user = ref.watch(authControllerProvider).user;
-    final lab = ref.watch(labWorkflowStateProvider);
     Widget body;
     if (!canReadAccessLog(user)) {
       body = _message(
         'Журнал доступа к медданным видят супер-админ клиники и сотрудники с '
         'правом на просмотр журнала.',
-      );
-    } else if (lab == LabWorkflowState.unknown) {
-      body = _message(
-        'Настройки клиники загружаются — журнал появится, как только станет '
-        'известно, ведётся ли он в этой клинике. Если это затянулось, '
-        'обновите страницу.',
-      );
-    } else if (lab == LabWorkflowState.off) {
-      body = _message(
-        'Журнал доступа к медданным ведётся только в клинике с модулем '
-        '«Лабораторный процесс».',
       );
     } else {
       body = _journal();

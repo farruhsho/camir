@@ -18,6 +18,9 @@ import '../../../core/widgets/confirm_dialog.dart';
 import '../../../core/widgets/patient_search.dart';
 import '../../../core/widgets/detail_sheet.dart';
 import '../../../core/widgets/koz_widgets.dart';
+import '../../access_log/data/access_log_repository.dart';
+import '../../access_log/domain/access_log_entry.dart';
+import '../../staff/data/staff_media_repository.dart';
 import '../../fibroscan_refs/data/fibroscan_refs_repository.dart';
 import '../../fibroscan_refs/domain/fibro_ref.dart';
 import '../../auth/application/auth_controller.dart';
@@ -394,6 +397,8 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
     final brand = ref.read(pdfBrandProvider);
     final messenger = ScaffoldMessenger.of(context);
     final errorColor = Theme.of(context).colorScheme.error;
+    final accessLog = ref.read(accessLogRepositoryProvider);
+    final media = ref.read(staffMediaRepositoryProvider);
     return (r, refs) async {
       // Последний рубеж: кнопок печати у погашенной записи на экране нет, но
       // если путь к печати появится снова, бланк погашенного исследования —
@@ -411,20 +416,31 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
         return;
       }
       try {
+        final documentNumber = await issueDocumentNumber(
+          FirebaseFirestore.instance,
+          kind: 'fibroscan_conclusion',
+          entity: 'fibroscan_record',
+          entityId: r.id,
+          patientName: r.fullName,
+        );
+        // Факсимиле — из staff_media, иначе из профиля (фаза 5в).
+        final facsimile = await media.ownFacsimile(me);
         await printFibroscanReport(
           r,
           refs,
           brand: brand,
-          documentNumber: await issueDocumentNumber(
-            FirebaseFirestore.instance,
-            kind: 'fibroscan_conclusion',
-            entity: 'fibroscan_record',
-            entityId: r.id,
-            patientName: r.fullName,
-          ),
+          documentNumber: documentNumber,
           specialistName: me?.fullName,
           specialistPosition: me?.position,
-          signaturePng: me?.signaturePng,
+          signaturePng: facsimile.png,
+        );
+        // Журнал доступа (фаза 5в, ТЗ 7): заключение ушло из системы.
+        unawaited(
+          accessLog.log(
+            patientId: r.patientId ?? '',
+            action: kAccessPrint,
+            objectId: '$kAccessObjFibroscanPrint${documentNumber ?? r.id}',
+          ),
         );
       } catch (e) {
         messenger.showSnackBar(
@@ -518,6 +534,7 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
       // Пользователь выбирает: печать (PDF → принтер) или выгрузка в Excel.
       final format = await pickExportFormat(context);
       if (format == null || !mounted) return;
+      final accessLog = ref.read(accessLogRepositoryProvider);
       if (format == ExportFormat.printPdf) {
         await printFibroscanJournal(
           records: records,
@@ -530,6 +547,13 @@ class _FibroscanScreenState extends ConsumerState<FibroscanScreen> {
       } else {
         await _exportJournalXlsx(periodLabel, records, refs, from, to);
       }
+      // Журнал доступа (фаза 5в, ТЗ 7): журнал фиброскана ушёл из системы —
+      // и печатью, и выгрузкой; по записи на каждого пациента, как журнал
+      // анализов.
+      await accessLog.logExport(
+        patientIds: records.map((r) => r.patientId),
+        objectId: '$kAccessObjFibroscanJournal${_iso(from)}..${_iso(to)}',
+      );
     } catch (e) {
       if (mounted) _snack(friendlyError(e), error: true);
     }

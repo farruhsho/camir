@@ -5,12 +5,10 @@
 //  * запись — ровно поля контракта, ключи и действия — как в правилах;
 //  * просмотр одной карты — не чаще раза в минуту на сотрудника и клинику,
 //    печать и выгрузка — всегда;
-//  * вне клиники с «Лабораторным процессом» журнал НЕ ТРОГАЕТ базу вовсе
-//    (у «Цадмир» открытие карты как было), в лаборатории — пишет;
-//  * раздел «Журнал доступа» — только модуль lab_workflow и право
-//    audit.read, закрыт, пока документ клиники не загружен.
+//  * с фазы 5в журнал пишется в КАЖДОЙ клинике (решение владельца
+//    06.12.2026, ответ 3), а не только с «Лабораторным процессом»;
+//  * раздел «Журнал доступа» — ядро «Пациенты» и право audit.read.
 
-import 'dart:async';
 import 'dart:io';
 
 import 'package:cadmir/core/auth/clinic_types.dart';
@@ -19,29 +17,30 @@ import 'package:cadmir/features/access_log/data/access_log_repository.dart';
 import 'package:cadmir/features/access_log/domain/access_log_entry.dart';
 import 'package:cadmir/features/access_log/presentation/access_log_screen.dart';
 import 'package:cadmir/features/auth/domain/auth_user.dart';
-import 'package:cadmir/features/clinics/domain/clinic.dart';
-import 'package:cadmir/features/lab_refs/domain/lab_workflow_gate.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-/// Обращение к базе в тесте без Firebase — признак «журнал попытался
-/// записать». Бросается синхронно из геттера коллекции.
-class _WriteAttempted implements Exception {}
-
+/// Журнал доступа на подставном вводе-выводе: [written] — каждая ушедшая
+/// запись (с `session_id`, если он был), [touched] — обращения к базе мимо
+/// подстановки (их быть не должно).
 AccessLogRepository _repo({
-  required bool labOn,
   String? clinic = 'ibn',
   String? uid = 'u1',
   AccessLogThrottle? throttle,
   List<String>? touched,
+  List<Map<String, dynamic>>? written,
+  String? sessionId,
 }) => AccessLogRepository(
   () {
     touched?.add('db');
-    throw _WriteAttempted();
+    throw StateError('база в тесте не нужна');
   },
   clinicId: () => clinic,
   uid: () => uid,
-  labWorkflowOn: () async => labOn,
+  sessionId: () async => sessionId,
+  add: (e) async => written?.add(e),
+  addAll: (es) async => written?.addAll(es),
+  report: (e, {required module, required operation, stack}) async {},
   throttle: throttle,
 );
 
@@ -51,14 +50,6 @@ AuthUser _user(List<String> perms, {bool superuser = false}) => AuthUser(
   fullName: 'U',
   permissions: perms,
   isSuperuser: superuser,
-);
-
-Clinic _clinic(Set<String> stored, {String id = 'c1'}) => Clinic(
-  id: id,
-  name: 'Клиника',
-  type: 'general',
-  subtitle: '',
-  modules: effectiveModules(stored),
 );
 
 void main() {
@@ -102,9 +93,9 @@ void main() {
           .allMatches(block.substring(keysAt, block.indexOf(']', keysAt)))
           .map((m) => m.group(1))
           .toSet();
-      // session_id (фаза 5б) — необязательный ключ: правила сверяют его с
-      // токеном, клиент журнала доступа его пока не пишет.
-      expect(keys.difference(<String>{'session_id'}), kAccessLogKeys.toSet());
+      // session_id (фаза 5б в правилах, 5в в клиенте) — необязательный
+      // ключ: правила сверяют его с токеном.
+      expect(keys, kAccessLogKeys.toSet());
       final actAt = block.indexOf("get('action', '') in [");
       expect(actAt, greaterThan(0));
       final actions = RegExp(r"'([a-z]+)'")
@@ -165,146 +156,59 @@ void main() {
     });
   });
 
-  group('Ворота: только клиника с «Лабораторным процессом»', () {
-    test('модуль выключен («Цадмир») — базу не трогает вовсе', () async {
+  group('Запись: в каждой клинике (фаза 5в)', () {
+    test('без «Лабораторного процесса» («Цадмир») — пишет', () async {
+      final written = <Map<String, dynamic>>[];
       final touched = <String>[];
-      final r = _repo(labOn: false, touched: touched);
+      final r = _repo(clinic: 'default', written: written, touched: touched);
       await r.log(patientId: 'p1', action: kAccessView);
       await r.log(patientId: 'p1', action: kAccessPrint, objectId: 'x');
       await r.logExport(patientIds: ['p1', null], objectId: 'j');
+      await pumpEventQueue();
+      expect(written, hasLength(4));
+      expect(written.map((e) => e['clinic_id']).toSet(), {'default'});
       expect(touched, isEmpty);
-    });
-
-    test('модуль включён — пишет (попытка записи видна)', () async {
-      final r = _repo(labOn: true);
-      expect(
-        r.log(patientId: 'p1', action: kAccessView),
-        throwsA(isA<_WriteAttempted>()),
-      );
-      expect(
-        _repo(labOn: true).logExport(patientIds: ['p1'], objectId: 'j'),
-        throwsA(isA<_WriteAttempted>()),
-      );
     });
 
     test(
       'повторный просмотр той же карты в течение минуты — без записи',
       () async {
-        final touched = <String>[];
+        final written = <Map<String, dynamic>>[];
         final r = _repo(
-          labOn: true,
           throttle: AccessLogThrottle(now: () => DateTime(2026)),
-          touched: touched,
-        );
-        await expectLater(
-          r.log(patientId: 'p1', action: kAccessView),
-          throwsA(isA<_WriteAttempted>()),
+          written: written,
         );
         await r.log(patientId: 'p1', action: kAccessView);
-        expect(touched, hasLength(1));
+        await r.log(patientId: 'p1', action: kAccessView);
+        await pumpEventQueue();
+        expect(written, hasLength(1));
       },
     );
 
     test('без пациента, с неизвестным действием, без клиники или входа — '
         'без записи', () async {
-      final touched = <String>[];
+      final written = <Map<String, dynamic>>[];
+      await _repo(written: written).log(patientId: '  ', action: kAccessView);
+      await _repo(written: written).log(patientId: 'p1', action: 'delete');
       await _repo(
-        labOn: true,
-        touched: touched,
-      ).log(patientId: '  ', action: kAccessView);
-      await _repo(
-        labOn: true,
-        touched: touched,
-      ).log(patientId: 'p1', action: 'delete');
-      await _repo(
-        labOn: true,
         clinic: null,
-        touched: touched,
+        written: written,
       ).log(patientId: 'p1', action: kAccessView);
       await _repo(
-        labOn: true,
         uid: null,
-        touched: touched,
+        written: written,
       ).log(patientId: 'p1', action: kAccessView);
-      expect(touched, isEmpty);
-    });
-
-    // Ворота провайдера — то, что держит «Цадмир» без единой записи
-    // журнала. Прежние тесты подставляли готовый ответ «да/нет» и ворот не
-    // видели: поломка `off → true` оставляла их зелёными (проверка
-    // интеграции фазы 3).
-    test('ворота провайдера: off — нет и документ клиники не читается; on — '
-        'да', () async {
-      var reads = 0;
-      Future<Clinic?> clinic() async {
-        reads++;
-        return _clinic({kModAnalyses, kModOrders, kModLabWorkflow});
-      }
-
-      expect(
-        await accessLogGateOpen(
-          state: LabWorkflowState.off,
-          clinic: clinic,
-          sessionClinicId: () => 'c1',
-        ),
-        isFalse,
-      );
-      expect(reads, 0);
-      expect(
-        await accessLogGateOpen(
-          state: LabWorkflowState.on,
-          clinic: clinic,
-          sessionClinicId: () => 'c1',
-        ),
-        isTrue,
-      );
-    });
-
-    test('ворота провайдера: состояние неизвестно — по документу клиники; '
-        'не дождались или сбой — нет', () async {
-      Future<bool> unknown(
-        Future<Clinic?> Function() clinic, {
-        Duration timeout = const Duration(seconds: 15),
-      }) => accessLogGateOpen(
-        state: LabWorkflowState.unknown,
-        clinic: clinic,
-        sessionClinicId: () => 'c1',
-        timeout: timeout,
-      );
-      expect(
-        await unknown(
-          () async => _clinic({kModAnalyses, kModOrders, kModLabWorkflow}),
-        ),
-        isTrue,
-      );
-      // «Цадмир»: модуля нет.
-      expect(await unknown(() async => _clinic({kModAnalyses})), isFalse);
-      // Документ другой клиники (сессию только что переключили).
-      expect(
-        await unknown(
-          () async =>
-              _clinic({kModAnalyses, kModOrders, kModLabWorkflow}, id: 'other'),
-        ),
-        isFalse,
-      );
-      expect(await unknown(() async => null), isFalse);
-      expect(await unknown(() async => throw StateError('нет связи')), isFalse);
-      expect(
-        await unknown(
-          () => Completer<Clinic?>().future,
-          timeout: const Duration(milliseconds: 20),
-        ),
-        isFalse,
-      );
+      await pumpEventQueue();
+      expect(written, isEmpty);
     });
 
     test('выгрузка: пустой список — без записи', () async {
-      final touched = <String>[];
+      final written = <Map<String, dynamic>>[];
       await _repo(
-        labOn: true,
-        touched: touched,
+        written: written,
       ).logExport(patientIds: const <String?>[], objectId: 'j');
-      expect(touched, isEmpty);
+      await pumpEventQueue();
+      expect(written, isEmpty);
     });
   });
 
@@ -343,8 +247,8 @@ void main() {
   });
 
   group('Раздел «Журнал доступа»', () {
-    test('модуль «Лабораторный процесс», право audit.read', () {
-      expect(kRouteModule['/access-log'], kModLabWorkflow);
+    test('ядро «Пациенты», право audit.read — в обеих клиниках (5в)', () {
+      expect(kRouteModule['/access-log'], kModPatients);
       const lab = <String>{kModAnalyses, kModLabWorkflow, kModPatients};
       const cadmir = <String>{kModAnalyses, kModPatients, kModAudit};
       expect(
@@ -352,15 +256,16 @@ void main() {
         isTrue,
       );
       expect(shellRouteAllowed('/access-log', _user([]), lab), isFalse);
-      // «Цадмир»: модуля нет — раздела нет, даже с правом.
+      // «Цадмир»: журнал ведётся и у неё (ответ владельца 3) — раздел есть.
       expect(
         shellRouteAllowed('/access-log', _user(['audit.read']), cadmir),
-        isFalse,
+        isTrue,
       );
-      // Документ клиники не загружен — закрыт (не мелькает у «Цадмир»).
+      // Документ клиники не загружен — раздел ядра открыт: журнал ведётся
+      // в любой клинике, ждать модуль незачем.
       expect(
         shellRouteAllowed('/access-log', _user(['audit.read']), null),
-        isFalse,
+        isTrue,
       );
       // Супер-админ клиники видит (как журнал изменений).
       expect(

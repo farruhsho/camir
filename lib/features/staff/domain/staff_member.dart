@@ -26,7 +26,25 @@ class StaffMember {
     this.blockedReason,
     this.blockedByName,
     this.blockedAt,
+    this.phone,
+    this.invitedAt,
+    this.inviteSentAt,
+    this.lastLoginAt,
   });
+
+  /// Телефон (фаза 5в, ≤ 40 знаков). `null` — не записан.
+  final String? phone;
+
+  /// Заведён приглашением письмом (фаза 5в): время сервера при создании.
+  final DateTime? invitedAt;
+
+  /// Письмо-приглашение ушло (фаза 5в). Нет при [invitedAt] — письмо не
+  /// отправлено: статус «Приглашён (письмо не отправлено)».
+  final DateTime? inviteSentAt;
+
+  /// Последний вход, записанный приложением (фаза 5в, без гарантии:
+  /// пишется своей веткой при настоящем входе, сбой входу не мешает).
+  final DateTime? lastLoginAt;
 
   /// Вид отключения (фаза 5б): `blocked` | `deactivated`; `null` — не
   /// записан (отключён до 5б или включён).
@@ -165,6 +183,12 @@ class StaffMember {
       blockedReason: map['blocked_reason']?.toString(),
       blockedByName: map['blocked_by_name']?.toString(),
       blockedAt: readTs(map['blocked_at']),
+      phone: (map['phone']?.toString().trim().isEmpty ?? true)
+          ? null
+          : map['phone'].toString().trim(),
+      invitedAt: readTs(map['invited_at']),
+      inviteSentAt: readTs(map['invite_sent_at']),
+      lastLoginAt: readTs(map['last_login_at']),
     );
   }
 }

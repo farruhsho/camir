@@ -21,12 +21,14 @@ class DetailRow {
 /// Любой список в системе (история пациента, журнал анализов/фиброскана,
 /// движения склада, платежи, визиты, сотрудники) при тапе по строке открывает
 /// ЭТО, показывая ВСЕ поля записи. [rows] — плоский список подпись→значение;
-/// [extra] — произвольные виджеты (кнопки «Печать», статусы и т.п.) внизу.
+/// [extra] — произвольные виджеты (кнопки «Печать», статусы и т.п.) внизу;
+/// [scrollable] — длинные блоки внутри прокрутки, под строками.
 Future<void> showDetailSheet(
   BuildContext context, {
   required String title,
   required List<DetailRow> rows,
   List<Widget> extra = const <Widget>[],
+  List<Widget> scrollable = const <Widget>[],
 }) {
   return showModalBottomSheet<void>(
     context: context,
@@ -119,6 +121,9 @@ Future<void> showDetailSheet(
                               ],
                             ),
                           ),
+                      // Длинные блоки (история входов сотрудника) — внутри
+                      // прокрутки, под строками; кнопки [extra] — под ней.
+                      ...scrollable,
                     ],
                   ),
                 ),

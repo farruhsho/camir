@@ -48,7 +48,7 @@ Future<String?> askReason(
   int maxLength = 160,
   int minLength = 1,
 }) async {
-  final reason = await showDialog<String>(
+  final r = await showDialog<({String reason, bool option})>(
     context: context,
     builder: (_) => _ReasonDialog(
       title: title,
@@ -60,9 +60,44 @@ Future<String?> askReason(
       minLength: minLength,
     ),
   );
-  final trimmed = reason?.trim();
+  final trimmed = r?.reason.trim();
   if (trimmed == null || !reasonIsEnough(trimmed, minLength)) return null;
   return trimmed;
+}
+
+/// То же окно причины с ГАЛОЧКОЙ [optionLabel] под полем (выключена по
+/// умолчанию). Возвращает причину и состояние галочки или `null` при отмене.
+///
+/// Появилось в 5в (ТЗ 5.5): «Восстановить доступ» — разблокировка с
+/// причиной и по галочке письмо сброса пароля.
+Future<({String reason, bool option})?> askReasonWithOption(
+  BuildContext context, {
+  required String title,
+  required String message,
+  required String optionLabel,
+  String label = 'Причина',
+  String hint = 'заведено по ошибке, дубликат…',
+  String confirmText = 'Подтвердить',
+  int maxLength = 160,
+  int minLength = 1,
+}) async {
+  final r = await showDialog<({String reason, bool option})>(
+    context: context,
+    builder: (_) => _ReasonDialog(
+      title: title,
+      message: message,
+      label: label,
+      hint: hint,
+      confirmText: confirmText,
+      maxLength: maxLength,
+      minLength: minLength,
+      optionLabel: optionLabel,
+    ),
+  );
+  if (r == null) return null;
+  final trimmed = r.reason.trim();
+  if (!reasonIsEnough(trimmed, minLength)) return null;
+  return (reason: trimmed, option: r.option);
 }
 
 /// Окно причины. Поле живёт в состоянии окна и освобождается вместе с ним:
@@ -78,6 +113,7 @@ class _ReasonDialog extends StatefulWidget {
     required this.confirmText,
     required this.maxLength,
     required this.minLength,
+    this.optionLabel,
   });
 
   final String title;
@@ -88,12 +124,16 @@ class _ReasonDialog extends StatefulWidget {
   final int maxLength;
   final int minLength;
 
+  /// Галочка под полем; `null` — галочки нет.
+  final String? optionLabel;
+
   @override
   State<_ReasonDialog> createState() => _ReasonDialogState();
 }
 
 class _ReasonDialogState extends State<_ReasonDialog> {
   final _controller = TextEditingController();
+  bool _option = false;
 
   @override
   void dispose() {
@@ -133,6 +173,19 @@ class _ReasonDialogState extends State<_ReasonDialog> {
                 isDense: true,
               ),
             ),
+            if (widget.optionLabel != null)
+              CheckboxListTile(
+                key: const Key('reason-dialog-option'),
+                value: _option,
+                onChanged: (v) => setState(() => _option = v ?? false),
+                title: Text(
+                  widget.optionLabel!,
+                  style: const TextStyle(fontSize: 13),
+                ),
+                controlAffinity: ListTileControlAffinity.leading,
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+              ),
           ],
         ),
       ),
@@ -145,7 +198,9 @@ class _ReasonDialogState extends State<_ReasonDialog> {
         FilledButton(
           key: const Key('reason-dialog-confirm'),
           onPressed: enough
-              ? () => Navigator.of(context).pop(text.trim())
+              ? () => Navigator.of(
+                  context,
+                ).pop((reason: text.trim(), option: _option))
               : null,
           child: Text(widget.confirmText),
         ),

@@ -129,6 +129,44 @@ class AuditRepository {
     }
   }
 
+  /// Последняя запись журнала клиники [clinicId], сделанная сотрудником
+  /// [uid] (карточка сотрудника, фаза 5в, ТЗ 5.3); `null` — записей нет.
+  /// Индекс `audit (clinic_id ↑, created_by ↑, created_at ↓)`.
+  Future<AuditEntry?> lastByAuthor({
+    required String clinicId,
+    required String uid,
+  }) async {
+    final snap = await _col
+        .where('clinic_id', isEqualTo: clinicId)
+        .where('created_by', isEqualTo: uid)
+        .orderBy('created_at', descending: true)
+        .limit(1)
+        .get();
+    if (snap.docs.isEmpty) return null;
+    final d = snap.docs.first;
+    return AuditEntry.fromMap(<String, dynamic>{...d.data(), 'id': d.id});
+  }
+
+  /// История изменений записи [entityId] (карточка сотрудника — его uid,
+  /// фаза 5в, ТЗ 5.3) в журнале клиники [clinicId], свежие сверху.
+  /// Индекс `audit (clinic_id ↑, entity_id ↑, created_at ↓)`.
+  Future<List<AuditEntry>> historyOf({
+    required String clinicId,
+    required String entityId,
+    int limit = 20,
+  }) async {
+    final snap = await _col
+        .where('clinic_id', isEqualTo: clinicId)
+        .where('entity_id', isEqualTo: entityId)
+        .orderBy('created_at', descending: true)
+        .limit(limit)
+        .get();
+    return <AuditEntry>[
+      for (final d in snap.docs)
+        AuditEntry.fromMap(<String, dynamic>{...d.data(), 'id': d.id}),
+    ];
+  }
+
   /// Последние [limit] записей журнала, свежие сверху (по `created_at`).
   ///
   /// Берём на одну больше запрошенного, чтобы знать, есть ли ещё. Директор
