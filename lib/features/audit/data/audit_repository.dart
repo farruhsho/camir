@@ -1,10 +1,14 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/auth/clinic_scope.dart';
+import '../domain/all_clinics_audit.dart';
 import '../domain/audit_entry.dart';
+import 'audit_writer.dart';
 import '../../../core/utils/date_range.dart';
+
+export '../domain/audit_diff.dart' show auditDiff;
+export 'audit_writer.dart' show AuditSession;
 
 final auditRepositoryProvider = Provider<AuditRepository>(
   (ref) => AuditRepository(FirebaseFirestore.instance),
@@ -84,6 +88,47 @@ class AuditRepository {
     );
   }
 
+  /// Порция журнала ОДНОЙ клиники [clinicId] за период — для «Все
+  /// клиники» у владельца платформы (фаза 5б). [after] — курсор прошлой
+  /// порции ([ClinicAuditFeed.cursor]); `null` — с начала.
+  Future<ClinicAuditFeed> clinicPage(
+    ClinicAuditFeed feed,
+    DateRange range, {
+    int limit = kAllClinicsAuditPage,
+  }) async {
+    final r = range.normalized();
+    final from = DateTime.parse('${r.fromIso}T00:00:00');
+    final to = DateTime.parse('${r.toIso}T23:59:59');
+    try {
+      var q = _col
+          .where('clinic_id', isEqualTo: feed.clinicId)
+          .where('created_at', isGreaterThanOrEqualTo: Timestamp.fromDate(from))
+          .where('created_at', isLessThanOrEqualTo: Timestamp.fromDate(to))
+          .orderBy('created_at', descending: true);
+      final cursor = feed.cursor;
+      if (cursor is DocumentSnapshot) q = q.startAfterDocument(cursor);
+      final snap = await q.limit(limit + 1).get();
+      final more = snap.docs.length > limit;
+      final docs = more ? snap.docs.sublist(0, limit) : snap.docs;
+      return feed.append(
+        [
+          for (final d in docs) AuditEntry.fromMap({...d.data(), 'id': d.id}),
+        ],
+        hasMore: more,
+        cursor: docs.isEmpty ? cursor : docs.last,
+      );
+    } catch (_) {
+      return ClinicAuditFeed(
+        clinicId: feed.clinicId,
+        clinicName: feed.clinicName,
+        entries: feed.entries,
+        hasMore: feed.hasMore,
+        cursor: feed.cursor,
+        failed: true,
+      );
+    }
+  }
+
   /// Последние [limit] записей журнала, свежие сверху (по `created_at`).
   ///
   /// Берём на одну больше запрошенного, чтобы знать, есть ли ещё. Директор
@@ -109,13 +154,23 @@ class AuditRepository {
 
 /// Пишет запись в журнал аудита (коллекция `audit`).
 ///
-/// **Best-effort по контракту:** обёрнута в try/catch и НИКОГДА не бросает —
-/// падение аудита не должно ломать основную мутацию, которую он логирует.
-/// Штампует автора (`created_by` = текущий `FirebaseAuth` uid, `created_by_name`
-/// — best-effort из staff/{uid}) и `created_at` серверным временем.
+/// **Best-effort по контракту:** НИКОГДА не бросает — падение аудита не
+/// должно ломать основную мутацию, которую он логирует. Но и не пропадает
+/// молча: отказ уходит в журнал ошибок кодами, без описания и имён
+/// ([writeAuditEntry]).
+///
+/// Штампует автора (`created_by` = текущий `FirebaseAuth` uid,
+/// `created_by_name` — ФИО из подписки на свой профиль, [AuditSession]; до
+/// фазы 5б — отдельным чтением `staff/{uid}` на КАЖДУЮ запись) и
+/// `created_at` серверным временем. С 5б ещё `session_id` (из токена перед
+/// каждой записью; отказ — один повтор без него), `section`, `user_agent`,
+/// `build_id` (ТЗ 3.3).
 ///
 /// [action]: create|update|delete|void|refund|status_change|role_change|
-/// disable|archive.
+/// block|unblock|archive и др. — подписи в `kAuditActionLabels`.
+///
+/// [changes] — с 5б в форме [auditDiff]: `{поле: {from, to}}`.
+/// [reason] — причина действия (отдельное поле записи, ТЗ 3.3).
 ///
 /// [clinicId] — в журнал КАКОЙ клиники запись; по умолчанию — клиники
 /// текущей сессии ([ClinicScope.current]). Указывать явно, когда действие
@@ -125,6 +180,9 @@ class AuditRepository {
 /// администратора) ложились в журнал C — их читал директор чужой клиники,
 /// а в журнале самой B следа не оставалось. Правило `audit create` владельца
 /// пускает в журнал любой клиники (`createSameClinic() || isPlatform()`).
+///
+/// Записи о СОТРУДНИКАХ сюда не идут: они пишутся одним пакетом с профилем
+/// (`writeStaffChange`, ТЗ 5.10).
 Future<void> logAudit({
   required String module,
   required String entity,
@@ -133,40 +191,16 @@ Future<void> logAudit({
   String? summary,
   Map<String, dynamic>? changes,
   String? clinicId,
-}) async {
-  try {
-    final db = FirebaseFirestore.instance;
-    final uid = FirebaseAuth.instance.currentUser?.uid;
-    final name = await _resolveName(db, uid);
-    await db.collection('audit').add(<String, dynamic>{
-      'clinic_id': clinicId ?? ClinicScope.current,
-      'module': module,
-      'entity': entity,
-      if (entityId != null && entityId.isNotEmpty) 'entity_id': entityId,
-      'action': action,
-      if (summary != null && summary.isNotEmpty) 'summary': summary,
-      if (changes != null && changes.isNotEmpty) 'changes': changes,
-      'created_by': uid,
-      if (name != null && name.isNotEmpty) 'created_by_name': name,
-      'created_at': FieldValue.serverTimestamp(),
-    });
-  } catch (_) {
-    // Best-effort: аудит НИКОГДА не должен ломать логируемую операцию.
-  }
-}
-
-/// Имя автора для журнала: `full_name` из staff/{uid}, иначе сам uid.
-/// Best-effort — при любой ошибке возвращаем uid (или null, если не залогинен).
-/// Сотрудник по правилам Firestore может читать только свой профиль staff/{uid},
-/// что и требуется (логируем всегда от имени текущего пользователя).
-Future<String?> _resolveName(FirebaseFirestore db, String? uid) async {
-  if (uid == null) return null;
-  try {
-    final doc = await db.collection('staff').doc(uid).get();
-    final name = (doc.data()?['full_name'] as String?)?.trim();
-    if (name != null && name.isNotEmpty) return name;
-  } catch (_) {
-    // Нет доступа/офлайн — откатываемся на uid.
-  }
-  return uid;
-}
+  String? reason,
+}) => writeAuditEntry(
+  AuditDraft(
+    clinicId: clinicId ?? ClinicScope.current,
+    module: module,
+    entity: entity,
+    entityId: entityId,
+    action: action,
+    summary: summary,
+    changes: changes,
+    reason: reason,
+  ),
+);

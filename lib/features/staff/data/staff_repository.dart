@@ -12,7 +12,11 @@ import '../../../firebase_options.dart';
 import '../../audit/data/audit_repository.dart';
 import '../../../core/pdf/pdf_signature.dart' show kFacsimileMaxBase64;
 import '../domain/staff_member.dart';
+import 'staff_change.dart';
 import '../../../core/utils/error_reporter.dart';
+
+export 'staff_change.dart'
+    show StaffDisableKind, kBlockReasonMin, kBlockReasonMax;
 
 final staffRepositoryProvider = Provider<StaffRepository>(
   (ref) => StaffRepository(FirebaseFirestore.instance, FirebaseAuth.instance),
@@ -230,8 +234,6 @@ class StaffRepository {
     final normName = fullName.trim();
     final permissions = permissionsForRole(role);
     final isSuper = isSuperRole(role);
-    final createdBy = _auth.currentUser?.uid;
-
     final app = await _secondaryApp();
     final secondaryAuth = FirebaseAuth.instanceFor(app: app);
     try {
@@ -242,7 +244,9 @@ class StaffRepository {
       final newUser = cred.user!;
       final uid = newUser.uid;
       try {
-        await _staff.doc(uid).set(<String, dynamic>{
+        // Профиль и запись журнала «create» — одним пакетом (фаза 5б):
+        // правила принимают создание профиля только с журналом.
+        final profile = <String, dynamic>{
           'full_name': normName,
           'email': normEmail,
           'role': role,
@@ -250,9 +254,15 @@ class StaffRepository {
           'is_superuser': isSuper,
           'disabled': false,
           'clinic_id': clinicId,
-          'created_at': FieldValue.serverTimestamp(),
-          'created_by': createdBy,
-        });
+        };
+        await createStaffProfile(
+          _db,
+          uid: uid,
+          fields: profile,
+          summary:
+              'Заведён сотрудник «$normName» ($normEmail), роль: '
+              '${role.isEmpty ? 'без роли' : role}',
+        );
         await _mirrorSpecialist(
           uid,
           fullName: normName,
@@ -272,15 +282,6 @@ class StaffRepository {
         );
       }
       await secondaryAuth.signOut();
-      await logAudit(
-        module: 'staff',
-        entity: 'staff',
-        entityId: uid,
-        action: 'create',
-        summary:
-            'Заведён сотрудник «$normName» ($normEmail), роль: '
-            '${role.isEmpty ? 'без роли' : role}',
-      );
       return StaffMember(
         uid: uid,
         email: normEmail,
@@ -305,23 +306,25 @@ class StaffRepository {
   /// не назначает никому (правила `staff`, решение владельца 07.12.2026).
   /// Понизить другого супера супер клиники может.
   Future<void> updateRole(String uid, String role) async {
-    await _staff.doc(uid).update(<String, dynamic>{
-      'role': role,
-      'permissions': permissionsForRole(role),
-      'is_superuser': isSuperRole(role),
-      'updated_by': _auth.currentUser?.uid,
-      'updated_at': FieldValue.serverTimestamp(),
-    });
-    await _mirrorSpecialist(uid, role: role);
-    await logAudit(
-      module: 'staff',
-      entity: 'staff',
-      entityId: uid,
+    // Роль, права и супер-флаг — одним пакетом с журналом (фаза 5б);
+    // «было» — из профиля, прочитанного в той же транзакции.
+    final written = await writeStaffChange(
+      _db,
+      uid: uid,
+      fields: <String, Object?>{
+        'role': role,
+        'permissions': permissionsForRole(role),
+        'is_superuser': isSuperRole(role),
+      },
       action: 'role_change',
-      summary:
-          'Изменена роль сотрудника на «${role.isEmpty ? 'без роли' : role}»',
-      changes: <String, dynamic>{'role': role},
+      summary: (before) {
+        final was = before['role']?.toString() ?? '';
+        return 'Роль сотрудника «${_nameOf(before)}»: '
+            '«${was.isEmpty ? 'без роли' : was}» → '
+            '«${role.isEmpty ? 'без роли' : role}»';
+      },
     );
+    if (written) await _mirrorSpecialist(uid, role: role);
   }
 
   /// Точечно переопределяет ГРАНУЛЯРНЫЕ права сотрудника, НЕ трогая его роль
@@ -338,36 +341,34 @@ class StaffRepository {
     if (percent != null && (percent < 0 || percent > 100)) {
       throw ArgumentError.value(percent, 'percent', 'Ставка вне 0–100%');
     }
-    await _staff.doc(uid).update(<String, dynamic>{
-      'salary_percent': percent ?? FieldValue.delete(),
-      'updated_by': _auth.currentUser?.uid,
-      'updated_at': FieldValue.serverTimestamp(),
-    });
-    await logAudit(
-      module: 'staff',
-      entity: 'staff',
-      entityId: uid,
+    await writeStaffChange(
+      _db,
+      uid: uid,
+      // null — поле удаляется («ставка не задана»).
+      fields: <String, Object?>{'salary_percent': percent},
       action: 'update',
-      summary: percent == null
-          ? 'Снята ставка процента'
-          : 'Ставка процента: $percent%',
-      changes: <String, dynamic>{'salary_percent': percent},
+      summary: (before) => percent == null
+          ? 'Снята ставка процента — «${_nameOf(before)}»'
+          : 'Ставка процента «${_nameOf(before)}»: $percent%',
     );
   }
 
   Future<void> updatePermissions(String uid, List<String> permissions) async {
-    await _staff.doc(uid).update(<String, dynamic>{
-      'permissions': permissions,
-      'updated_by': _auth.currentUser?.uid,
-      'updated_at': FieldValue.serverTimestamp(),
-    });
-    await logAudit(
-      module: 'staff',
-      entity: 'staff',
-      entityId: uid,
+    await writeStaffChange(
+      _db,
+      uid: uid,
+      fields: <String, Object?>{'permissions': permissions},
       action: 'update',
-      summary: 'Изменены права сотрудника (${permissions.length} шт.)',
-      changes: <String, dynamic>{'permissions': permissions},
+      summary: (before) {
+        final was = before['permissions'] is List
+            ? (before['permissions'] as List).map((e) => '$e').toSet()
+            : <String>{};
+        final now = permissions.toSet();
+        final added = now.difference(was).length;
+        final removed = was.difference(now).length;
+        return 'Права сотрудника «${_nameOf(before)}»: добавлено $added, '
+            'снято $removed';
+      },
     );
   }
 
@@ -400,33 +401,80 @@ class StaffRepository {
       entityId: uid,
       action: 'update',
       summary: 'Обновлены реквизиты для бланков (подпись/должность)',
+      // Журнал клиники СОТРУДНИКА (своей), а не той, что открыта у
+      // владельца платформы (ТЗ 5.10).
+      clinicId: ClinicScope.homeClinic ?? ClinicScope.current,
     );
   }
 
-  /// Отзывает/возвращает доступ сотруднику (флаг `disabled`). Auth-аккаунт при
-  /// этом не удаляется (для этого нужен Admin SDK). Граница — правила
-  /// (`staffOk`): отключённому они отказывают на каждом запросе. Клиент
-  /// вторит: вход не пускает (`signInRefusal`), а открытая вкладка выходит
-  /// сама за секунды — по подписке на свой профиль (`ownStaffProvider`).
-  Future<void> setDisabled(String uid, bool disabled) async {
-    await _staff.doc(uid).update(<String, dynamic>{
-      'disabled': disabled,
-      'updated_by': _auth.currentUser?.uid,
-      'updated_at': FieldValue.serverTimestamp(),
-    });
-    // Уволенный исчезает и из списка исполнителей: записать на него услугу
-    // после отзыва доступа нельзя.
-    await _mirrorSpecialist(uid, disabled: disabled);
-    await logAudit(
-      module: 'staff',
-      entity: 'staff',
-      entityId: uid,
-      action: 'disable',
-      summary: disabled
-          ? 'Доступ сотруднику отозван'
-          : 'Доступ сотруднику восстановлен',
-      changes: <String, dynamic>{'disabled': disabled},
+  /// Закрывает доступ сотруднику — блокировка или деактивация, с причиной
+  /// (фаза 5б, ТЗ 5.6). Auth-аккаунт при этом не удаляется (для этого нужен
+  /// Admin SDK). Граница — правила (`staffOk`): отключённому они отказывают
+  /// на каждом запросе. Клиент вторит: вход не пускает (`signInRefusal`), а
+  /// открытая вкладка выходит сама за секунды — по подписке на свой профиль
+  /// (`ownStaffProvider`).
+  ///
+  /// Одна запись: `disabled`, вид, `blocked_*` и журнал (с причиной) —
+  /// одним пакетом. Кто блокирует — из подписки на СВОЙ профиль
+  /// ([AuditSession]): правила сверяют ФИО и супер-флаг с ним.
+  Future<void> block(
+    String uid, {
+    required StaffDisableKind kind,
+    required String reason,
+  }) async {
+    final why = reason.trim();
+    if (why.length < kBlockReasonMin || why.length > kBlockReasonMax) {
+      throw const StaffException(
+        'Причина — от $kBlockReasonMin до $kBlockReasonMax знаков.',
+      );
+    }
+    final me = _auth.currentUser?.uid;
+    final written = await writeStaffChange(
+      _db,
+      uid: uid,
+      fields: staffBlockFields(
+        kind: kind,
+        reason: why,
+        actorUid: me,
+        actorName: AuditSession.authorUid == me ? AuditSession.authorName : '',
+        actorIsSuperuser:
+            AuditSession.authorUid == me && AuditSession.authorIsSuperuser,
+      ),
+      action: kind == StaffDisableKind.blocked ? 'block' : 'deactivate',
+      summary: (before) => '${kind.noun}: «${_nameOf(before)}»',
+      reason: why,
     );
+    // Уволенный исчезает и из списка исполнителей: записать на него услугу
+    // после отзыва доступа нельзя. Отдельной записью ПОСЛЕ пакета (ТЗ 5.6).
+    if (written) await _mirrorSpecialist(uid, disabled: true);
+  }
+
+  /// Возвращает доступ — с причиной в записи журнала (правила требуют её
+  /// при `disabled: true → false`). Поля `blocked_*` не трогаются: они
+  /// остаются «последней блокировкой», история — в журнале.
+  Future<void> unblock(String uid, {required String reason}) async {
+    final why = reason.trim();
+    if (why.length < kBlockReasonMin || why.length > kBlockReasonMax) {
+      throw const StaffException(
+        'Причина — от $kBlockReasonMin до $kBlockReasonMax знаков.',
+      );
+    }
+    final written = await writeStaffChange(
+      _db,
+      uid: uid,
+      fields: const <String, Object?>{'disabled': false},
+      action: 'unblock',
+      summary: (before) => 'Доступ восстановлен: «${_nameOf(before)}»',
+      reason: why,
+    );
+    if (written) await _mirrorSpecialist(uid, disabled: false);
+  }
+
+  /// ФИО (или email) сотрудника из профиля — для строки журнала.
+  static String _nameOf(Map<String, dynamic> d) {
+    final n = d['full_name']?.toString().trim() ?? '';
+    if (n.isNotEmpty) return n;
+    return d['email']?.toString().trim() ?? '';
   }
 
   /// Инициализирует (или переиспользует) вторичное Firebase-приложение — чтобы

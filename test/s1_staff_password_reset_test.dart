@@ -156,6 +156,7 @@ void main() {
     await tester.tap(find.byIcon(Icons.more_vert));
     await tester.pumpAndSettle();
     expect(find.text(kStaffPasswordResetAction), findsNothing);
-    expect(find.text('Включить'), findsOneWidget);
+    // С 5б пункт — «Разблокировать…» (с причиной).
+    expect(find.text('Разблокировать…'), findsOneWidget);
   });
 }

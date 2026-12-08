@@ -105,7 +105,8 @@ void main() {
 
     test('зеркало пишется — и ПОСЛЕ профиля staff (иначе правила '
         'mirrorOfMyStaff откажут)', () {
-      final staff = body.indexOf('_staff.doc(uid).set(');
+      // С 5б профиль и журнал — одним пакетом (createStaffProfile).
+      final staff = body.indexOf('createStaffProfile(');
       final mirror = body.indexOf('writeSpecialistMirror(');
       expect(staff, greaterThan(0));
       expect(mirror, greaterThan(staff));

@@ -15,7 +15,17 @@ const Map<String, String> kAuditActionLabels = <String, String>{
   'mark_paid': 'Оплата приёма',
   'mark_done': 'Завершение приёма',
   'role_change': 'Смена роли',
-  'disable': 'Отключение',
+  // Доступ сотрудника (фаза 5б): вид отключения и разблокировка — отдельными
+  // кодами, с причиной в записи. До 5б было одно «Отключение» (`disable`)
+  // без причины.
+  'block': 'Блокировка',
+  'deactivate': 'Деактивация',
+  'unblock': 'Разблокировка',
+  // Устаревший код (kAuditLegacyActionCodes): так до 5б писались И
+  // отключение, И включение. Новые записи его не несут, но старые строки
+  // журнала остаются — без подписи директор видел бы `disable`, а поиск по
+  // «Отключение» их бы не находил (ревью 5б).
+  'disable': 'Отключение / включение (до 5б)',
   'archive': 'Архивирование',
   // Эти пять писались в журнал БЕЗ подписи, и директор видел в графе
   // «Действие» латинские коды: `call`, `cancel`, `contact_opened`,
@@ -47,6 +57,11 @@ const Map<String, String> kAuditActionLabels = <String, String>{
   // деньги могли уже уйти. Без подписи директор видел бы код `rejected`.
   'rejected': 'Отклонено сервером',
 };
+
+/// Коды действий, которые код больше НЕ пишет, но которые лежат в журнале
+/// клиник с прежних выкаток. Подпись у них обязана остаться (сторож
+/// test/audit_labels_guard_test.dart): журнал читают за любой период.
+const Set<String> kAuditLegacyActionCodes = <String>{'disable'};
 
 /// Человеко-читаемые подписи модулей (значения поля `module`). Список
 /// best-effort: если модуль не найден — показываем исходное значение как есть.
@@ -92,6 +107,9 @@ const Map<String, String> kAuditModuleLabels = <String, String>{
   // Журнал доступа к медданным (фаза 3 «Ибн Сина»): его сбой записи уходит
   // в журнал ошибок (reportError) с этим кодом.
   'access_log': 'Журнал доступа к медданным',
+  // Сбой записи самого журнала изменений (фаза 5б): отказ с `session_id` и
+  // повтор без него, неудавшаяся запись — в журнал ошибок с этим кодом.
+  'audit': 'Журнал изменений',
 };
 
 /// Подпись действия для экрана: человеческий текст либо сам код.
@@ -120,7 +138,31 @@ class AuditEntry {
     this.createdBy,
     this.createdByName,
     this.createdAt,
+    this.clinicId,
+    this.reason,
+    this.sessionId,
+    this.section,
+    this.userAgent,
+    this.buildId,
   });
+
+  /// В журнале какой клиники запись (`clinic_id`).
+  final String? clinicId;
+
+  /// Причина действия (фаза 5б): блокировка, разблокировка и т. п.
+  final String? reason;
+
+  /// Сеанс автора — `uid__auth_time` (фаза 5б; правила сверяют с токеном).
+  final String? sessionId;
+
+  /// Раздел приложения, из которого сделана запись (`/staff`).
+  final String? section;
+
+  /// Браузер или система — со слов приложения.
+  final String? userAgent;
+
+  /// Сборка приложения — со слов приложения.
+  final String? buildId;
 
   final String id;
 
@@ -211,6 +253,12 @@ class AuditEntry {
       createdBy: str(map['created_by']),
       createdByName: str(map['created_by_name']),
       createdAt: readTs(map['created_at']),
+      clinicId: str(map['clinic_id']),
+      reason: str(map['reason']),
+      sessionId: str(map['session_id']),
+      section: str(map['section']),
+      userAgent: str(map['user_agent']),
+      buildId: str(map['build_id']),
     );
   }
 }

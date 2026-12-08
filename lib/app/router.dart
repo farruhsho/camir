@@ -48,6 +48,8 @@ import '../features/staff/presentation/my_signature_screen.dart';
 import '../features/staff/presentation/staff_screen.dart';
 import '../features/payments/presentation/cash_history_screen.dart';
 import '../features/visit_journal/presentation/visit_journal_screen.dart';
+import '../features/audit/data/audit_writer.dart'
+    show AuditSession, auditSectionOf;
 
 final routerProvider = Provider<GoRouter>((ref) {
   final notifier = RouterGuardNotifier(ref);
@@ -57,7 +59,7 @@ final routerProvider = Provider<GoRouter>((ref) {
   FutureOr<bool> confirmLeave(BuildContext _, GoRouterState state) =>
       confirmShellLeave(ref, state.matchedLocation);
 
-  return GoRouter(
+  final router = GoRouter(
     initialLocation: '/splash',
     refreshListenable: notifier,
     redirect: notifier.redirect,
@@ -284,6 +286,14 @@ final routerProvider = Provider<GoRouter>((ref) {
       ),
     ],
   );
+  // Раздел для записей журнала (фаза 5б, ТЗ 3.3): шаблон маршрута без
+  // параметров — id пациента или анализа в журнал не попадает.
+  void trackSection() => AuditSession.section = auditSectionOf(
+    router.routerDelegate.currentConfiguration.fullPath,
+  );
+  router.routerDelegate.addListener(trackSection);
+  ref.onDispose(() => router.routerDelegate.removeListener(trackSection));
+  return router;
 });
 
 /// Свой домашний экран для ролей, которым «первый разрешённый пункт меню» чужой.

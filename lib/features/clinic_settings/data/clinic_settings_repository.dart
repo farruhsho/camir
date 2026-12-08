@@ -90,12 +90,16 @@ class ClinicSettingsRepository {
     // runTransaction, приходит из JS-обёртки нетипизированной ошибкой, и
     // вместо «настройки изменились, откройте заново» человек видел «Проверьте
     // доступ и соединение» (тот же дефект нашёлся у утверждения норм, фаза 2).
+    // «Было» для журнала (фаза 5б, [auditDiff]) — из того же чтения, что и
+    // разница: транзакция могла повториться, берётся последнее.
+    var wasFields = const <String, Object?>{};
     final changes = await _db.runTransaction<Map<String, Object?>?>((tx) async {
       final snap = await tx.get(ref);
       final data = snap.data();
       final before = (snap.exists && data != null)
           ? ClinicSettings.fromMap(snap.id, data)
           : null;
+      wasFields = before?.fields ?? const <String, Object?>{};
       if (clinicSettingsStale(base, before)) return null;
       final changes = clinicSettingsChanges(before, draft);
       if (changes.isEmpty) return changes;
@@ -114,7 +118,7 @@ class ClinicSettingsRepository {
       entityId: draft.clinicId,
       action: 'update',
       summary: clinicSettingsAuditSummary(changes),
-      changes: clinicSettingsAuditChanges(changes),
+      changes: clinicSettingsAuditChanges(changes, before: wasFields),
       // Журнал той клиники, чьи настройки, — владелец платформы правит их и
       // из своей домашней (см. ClinicsRepository).
       clinicId: draft.clinicId,

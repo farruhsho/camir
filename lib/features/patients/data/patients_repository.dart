@@ -768,7 +768,17 @@ class PatientsRepository {
     bool? messagingConsent,
   }) async {
     final year = birthDate?.year ?? birthYear;
-    await _col.doc(id).update(<String, dynamic>{
+    // Карта ДО правки — для «было/стало» в журнале (фаза 5б, [auditDiff]).
+    // Правка идёт на месте: после update() прежних значений нет нигде.
+    // Не прочиталась (нет связи и нет в кэше) — журнал без разницы, а
+    // правка карты от этого не зависит.
+    Map<String, dynamic>? prev;
+    try {
+      prev = (await _col.doc(id).get()).data();
+    } catch (_) {
+      prev = null;
+    }
+    final data = <String, dynamic>{
       'last_name': lastName.trim(),
       'first_name': firstName.trim(),
       'middle_name': _clean(middleName),
@@ -799,7 +809,8 @@ class PatientsRepository {
       'clinic_id': ClinicScope.current,
       'updated_by': FirebaseAuth.instance.currentUser?.uid,
       'updated_at': FieldValue.serverTimestamp(),
-    });
+    };
+    await _col.doc(id).update(data);
     final patient = await byId(id);
     await logAudit(
       module: 'patients',
@@ -807,6 +818,7 @@ class PatientsRepository {
       entityId: id,
       action: 'update',
       summary: '№ ${patient.mrn} · ${patient.fullName}',
+      changes: prev == null ? null : patientAuditChanges(prev, data),
     );
     return patient;
   }
@@ -827,3 +839,17 @@ class PatientsRepository {
 final patientByIdProvider = FutureProvider.autoDispose.family<Patient, String>(
   (ref, id) => ref.watch(patientsRepositoryProvider).byId(id),
 );
+
+/// «Было/стало» правки карты для журнала (фаза 5б): только изменённые поля
+/// карты, без поискового индекса и служебных меток. Удаление поля
+/// (`FieldValue.delete()`) — это `to: null`.
+Map<String, dynamic> patientAuditChanges(
+  Map<String, dynamic> prev,
+  Map<String, dynamic> data,
+) => auditDiff(prev, <String, Object?>{
+  for (final e in data.entries)
+    if (e.key != 'search_prefixes' &&
+        e.key != 'search_v' &&
+        e.key != 'clinic_id')
+      e.key: e.value is FieldValue ? null : e.value,
+});

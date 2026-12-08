@@ -201,11 +201,11 @@ void main() {
         'result_value',
       ]);
       expect(AnalysesRepository.auditChanges(prev, data), <String, dynamic>{
-        'result': {'было': '900', 'стало': '40'},
-        'phone': {'было': '+996700000000', 'стало': null},
-        'analysis_type': {'было': null, 'стало': 'АЛТ'},
-        'date': {'было': '2026-12-01', 'стало': '2026-12-02'},
-        'birth_year': {'было': 1970, 'стало': 1971},
+        'result': {'from': '900', 'to': '40'},
+        'phone': {'from': '+996700000000', 'to': null},
+        'analysis_type': {'from': null, 'to': 'АЛТ'},
+        'date': {'from': '2026-12-01', 'to': '2026-12-02'},
+        'birth_year': {'from': 1970, 'to': 1971},
       });
     });
 

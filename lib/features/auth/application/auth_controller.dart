@@ -11,6 +11,7 @@ import '../data/auth_repository.dart';
 import '../domain/auth_user.dart';
 import '../domain/staff_profile.dart';
 import '../../../core/utils/cache_reset.dart';
+import '../../audit/data/audit_writer.dart' show AuditSession;
 
 enum AuthStatus { unknown, authenticated, unauthenticated }
 
@@ -178,6 +179,10 @@ class AuthController extends Notifier<AuthState> {
         shown.dispose();
       });
     }
+    // Автор записей журнала — из того же живого профиля (фаза 5б, ТЗ
+    // 5.10): ФИО и супер-флаг, с которыми правила сверяют `created_by_name`
+    // и `blocked_by_*`. Раньше `logAudit` читал профиль на каждую запись.
+    listenSelf((_, next) => syncAuditAuthor(next.user));
     // Restore any persisted Firebase session on startup.
     Future.microtask(_restore);
     return const AuthState(AuthStatus.unknown);
@@ -773,4 +778,18 @@ class AuthController extends Notifier<AuthState> {
     container.invalidate(currentClinicProvider);
     invalidateClinicScoped(container.invalidate);
   }
+}
+
+/// Автор журнала ([AuditSession]) по состоянию сессии: вошёл — его uid,
+/// ФИО и супер-флаг из профиля; нет — сброс.
+void syncAuditAuthor(AuthUser? user) {
+  if (user == null) {
+    AuditSession.clear();
+    return;
+  }
+  AuditSession.setAuthor(
+    uid: user.id,
+    fullName: user.fullName,
+    isSuperuser: user.isSuperuser,
+  );
 }

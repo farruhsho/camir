@@ -102,7 +102,9 @@ void main() {
           .allMatches(block.substring(keysAt, block.indexOf(']', keysAt)))
           .map((m) => m.group(1))
           .toSet();
-      expect(keys, kAccessLogKeys.toSet());
+      // session_id (фаза 5б) — необязательный ключ: правила сверяют его с
+      // токеном, клиент журнала доступа его пока не пишет.
+      expect(keys.difference(<String>{'session_id'}), kAccessLogKeys.toSet());
       final actAt = block.indexOf("get('action', '') in [");
       expect(actAt, greaterThan(0));
       final actions = RegExp(r"'([a-z]+)'")

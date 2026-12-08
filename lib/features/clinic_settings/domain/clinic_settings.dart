@@ -1,4 +1,5 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
+import '../../audit/domain/audit_diff.dart';
 
 /// Настройки клиники — документ `clinic_settings/{clinicId}` (docs/ibn_sina/
 /// PLAN.md §2.3, контракт C5 фазы 1).
@@ -350,11 +351,27 @@ String clinicSettingsAuditSummary(Map<String, Object?> changes) {
   return 'Настройки клиники: ${[for (final e in changes.entries) '${kClinicSettingsLabels[e.key] ?? e.key} — ${value(e.key, e.value)}'].join('; ')}';
 }
 
-/// Изменения для журнала — без картинки логотипа.
-Map<String, Object?> clinicSettingsAuditChanges(Map<String, Object?> changes) =>
+/// Изменения для журнала в единой форме «было/стало» ([auditDiff], фаза 5б)
+/// — без картинки логотипа: вместо неё «есть» / «нет».
+///
+/// [changes] — новые значения изменённых полей ([clinicSettingsChanges]),
+/// [before] — значения этих полей до записи (нет документа — пусто).
+Map<String, Object?> clinicSettingsAuditChanges(
+  Map<String, Object?> changes, {
+  Map<String, Object?> before = const <String, Object?>{},
+}) {
+  Object? shown(String key, Object? v) =>
+      key == 'logo_png' ? (v == null ? null : 'есть') : v;
+  final diff = auditDiff(
+    <String, Object?>{for (final k in changes.keys) k: shown(k, before[k])},
     <String, Object?>{
-      for (final e in changes.entries)
-        e.key: e.key == 'logo_png'
-            ? (e.value == null ? 'удалён' : 'обновлён')
-            : e.value,
-    };
+      for (final e in changes.entries) e.key: shown(e.key, e.value),
+    },
+  );
+  // Логотип заменили другим: «есть → есть» сравнение бы съело, а правка
+  // была — пишем словом.
+  if (changes.containsKey('logo_png') && !diff.containsKey('logo_png')) {
+    diff['logo_png'] = <String, Object?>{'from': 'есть', 'to': 'обновлён'};
+  }
+  return diff;
+}

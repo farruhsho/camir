@@ -22,7 +22,25 @@ class StaffMember {
     this.position,
     this.createdAt,
     this.salaryPercent,
+    this.disabledKind,
+    this.blockedReason,
+    this.blockedByName,
+    this.blockedAt,
   });
+
+  /// Вид отключения (фаза 5б): `blocked` | `deactivated`; `null` — не
+  /// записан (отключён до 5б или включён).
+  final String? disabledKind;
+
+  /// Причина ПОСЛЕДНЕЙ блокировки или деактивации. После разблокировки
+  /// поля `blocked_*` остаются как были — история в журнале.
+  final String? blockedReason;
+
+  /// Кто отключил (ФИО из его профиля в момент блокировки).
+  final String? blockedByName;
+
+  /// Когда отключён (время сервера).
+  final DateTime? blockedAt;
 
   /// UID Firebase Auth (он же id документа staff).
   final String uid;
@@ -143,6 +161,10 @@ class StaffMember {
           : map['position'].toString().trim(),
       createdAt: readTs(map['created_at']),
       salaryPercent: map['salary_percent'] as num?,
+      disabledKind: map['disabled_kind']?.toString(),
+      blockedReason: map['blocked_reason']?.toString(),
+      blockedByName: map['blocked_by_name']?.toString(),
+      blockedAt: readTs(map['blocked_at']),
     );
   }
 }

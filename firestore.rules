@@ -4581,12 +4581,17 @@ service cloud.firestore {
       allow read: if (hasPerm('audit.read') && sameClinic()) || isPlatform();
       allow create: if clinicOpen()
         && request.resource.data.keys().hasOnly(['clinic_id', 'uid',
-             'patient_id', 'action', 'object_id', 'at'])
+             'patient_id', 'action', 'object_id', 'at', 'session_id'])
         && request.resource.data.get('uid', '') == request.auth.uid
         && request.resource.data.get('at', null) == request.time
         && request.resource.data.get('action', '') in ['view', 'print', 'export']
         && accessEntryOk(request.resource.data)
-        && (createSameClinic() || isPlatform());
+        && (createSameClinic() || isPlatform())
+        // Фаза 5б: необязательный session_id — та же сверка с токеном, что у
+        // журнала audit (PHASE5_TZ 3.3).
+        && (!('session_id' in request.resource.data)
+            || request.resource.data.session_id
+                 == request.auth.uid + '__' + string(request.auth.token.auth_time));
       allow update, delete: if false;
     }
     // Пациент — строка до 200 знаков; пустая — только у выгрузки журнала
@@ -4703,11 +4708,118 @@ service cloud.firestore {
     //    веткой, а не этой.
     // 2) СЕБЕ — ни одного ключа прав (staffRightsKeys выше). ФИО, почту и
     //    прочее себе по-прежнему можно.
+    // 3) Фаза 5б (PHASE5_TZ 4.2): отключение — с видом и причиной (blockOk)
+    //    и КАЖДАЯ запись — с записью журнала того же пакета
+    //    (staffAuditedUpd): «было/стало» ключей прав — ровно из профиля,
+    //    разблокировка — с причиной в журнале. Свою подпись и должность
+    //    пишут своей узкой веткой, без журнала; правка СЕБЯ этой веткой
+    //    (ФИО) — тоже с журналом: писатель профилей у клиента один.
+    //
+    // o, d, t — let и аргументами (идиома «документ — аргументом»): форма,
+    // где diff() считается заново в каждой паре, на ревью ТЗ стоила на 6–7
+    // единиц больше.
     function staffUpdCommon(uid) {
-      let t = request.resource.data.diff(resource.data).affectedKeys();
+      let o = resource.data;
+      let d = request.resource.data;
+      let t = d.diff(o).affectedKeys();
       return !t.hasAny(['temp_until', 'signature_png', 'last_login_at',
                         'sessions_valid_after', 'sessions_valid_after_by'])
-        && (request.auth.uid != uid || !t.hasAny(staffRightsKeys()));
+        && (request.auth.uid != uid || !t.hasAny(staffRightsKeys()))
+        && blockOk(o, d, t)
+        && staffAuditedUpd(uid, o, d, t);
+    }
+
+    // ---- журнал прав и блокировка (фаза 5б, PHASE5_TZ 4.2) ----
+    // Каждая ветка, правящая профиль чужими руками (владелец, супер,
+    // «только просмотр»; с 5д — staff.manage), и каждое создание профиля
+    // требуют запись журнала audit/<change_id> В ТОМ ЖЕ ПАКЕТЕ: change_id
+    // профиля — id этой записи. Форма — `!exists(до) && getAfter(после)`:
+    // одного getAfter мало, правку можно было бы привязать к любой СТАРОЙ
+    // записи про этого сотрудника (проба scratch/audit/run3.log). Автора,
+    // время сервера и имя автора держит само правило audit create ниже.
+    // Проверки id перед getAfter нет: пустой или не строковый change_id —
+    // ошибка вычисления, то есть тот же отказ.
+    //
+    // Создание и правка — РАЗНЫЕ функции: diff() от resource == null на
+    // создании — ошибка вычисления, и общая функция со сверкой пар запирала
+    // бы заведение сотрудника у всех (ревью ТЗ, Б10).
+    function staffAuditedNew(uid, d) {
+      let a = getAfter(/databases/$(database)/documents/audit/$(d.change_id)).data;
+      return !exists(/databases/$(database)/documents/audit/$(d.change_id))
+        && a.module == 'staff' && a.entity_id == uid && a.clinic_id == d.clinic_id;
+    }
+    // a.clinic_id — журнал клиники, КУДА относится профиль ПОСЛЕ записи
+    // (перевод владельцем — журнал клиники назначения). Разблокировка
+    // (disabled true → false) — только с причиной в записи журнала, от 3
+    // знаков; поля blocked_* при этом не трогаются: они остаются «последней
+    // блокировкой», история — в журнале.
+    function staffAuditedUpd(uid, o, d, t) {
+      let a = getAfter(/databases/$(database)/documents/audit/$(d.change_id)).data;
+      return !exists(/databases/$(database)/documents/audit/$(d.change_id))
+        && a.module == 'staff' && a.entity_id == uid
+        && a.clinic_id == d.clinic_id
+        && rightsPairsOk(a.get('changes', {}), t, o, d)
+        && (o.get('disabled', false) != true || d.get('disabled', false) == true
+            || (a.get('reason', '') is string && a.get('reason', '').size() >= 3));
+    }
+    // «Было/стало» ключа прав k в записи журнала — те, что записаны в
+    // профиле до и после записи, а не со слов клиента: changes[k] ровно
+    // {'from': прежнее, 'to': новое}; ключа не было (или его удаляют) —
+    // null. Ключ не тронут записью — пары не требуется.
+    function pairOk(ch, t, o, d, k) {
+      return !t.hasAny([k]) || ch.get(k, null) == {'from': o.get(k, null), 'to': d.get(k, null)};
+    }
+    // temp_until в парах нет: его меняет только узкая ветка 5е, и та сверяет
+    // пару сама. role_ids и sessions_valid_after — ключи 5д и 5г: до них их
+    // не пишет никто (role_ids себе закрыт staffRightsKeys, чужому пишется
+    // только с парой), так что пара заложена заранее.
+    function rightsPairsOk(ch, t, o, d) {
+      return pairOk(ch, t, o, d, 'permissions') && pairOk(ch, t, o, d, 'is_superuser')
+        && pairOk(ch, t, o, d, 'is_platform_admin') && pairOk(ch, t, o, d, 'disabled')
+        && pairOk(ch, t, o, d, 'role_ids') && pairOk(ch, t, o, d, 'clinic_id')
+        && pairOk(ch, t, o, d, 'salary_percent') && pairOk(ch, t, o, d, 'sessions_valid_after')
+        && pairOk(ch, t, o, d, 'disabled_kind');
+    }
+    // Блокировка — с видом и причиной в КАЖДОЙ ветке, где disabled
+    // становится true (владелец, супер, «только просмотр»; с 5д —
+    // staff.manage). Иначе старая вкладка отключила бы сотрудника без вида и
+    // причины, а экран показал бы «отключён до 5б» — ложь (ревью ТЗ, Ч6).
+    // blocked_by_super — держатель staff.manage (5д) снимает только
+    // блокировку вида «заблокирован», поставленную не супером.
+    function blockFieldsOk(d) {
+      return d.disabled_kind in ['blocked', 'deactivated']
+        && d.blocked_reason is string && d.blocked_reason.size() >= 3
+        && d.blocked_reason.size() <= 500
+        && d.blocked_by == request.auth.uid && d.blocked_at == request.time
+        && d.blocked_by_name == staffData().get('full_name', '').trim()
+        && d.blocked_by_super == (staffData().get('is_superuser', false) == true);
+    }
+    // Вид и blocked_* пишутся ТОЛЬКО на переходе в отключённое состояние
+    // (disabled false → true) и тогда держатся blockFieldsOk. На любой
+    // другой записи — правке активного, правке уже отключённого,
+    // разблокировке — эти ключи не меняются вовсе (ревью 5б, находка 1):
+    // иначе владелец или супер с любой записью журнала переписывал бы
+    // «кто и когда заблокировал» (пар у blocked_* нет) и сбрасывал
+    // blocked_by_super, от которого зависит снятие блокировки в 5д.
+    // То же правило, что у ветки «только просмотр» (там blockFieldsOk на
+    // каждой записи). Ветка staff.manage (5д) зовёт её так же, с t.
+    function blockOk(o, d, t) {
+      return d.get('disabled', false) == true && o.get('disabled', false) != true
+        ? blockFieldsOk(d)
+        : !t.hasAny(['disabled_kind', 'blocked_reason', 'blocked_at', 'blocked_by',
+                     'blocked_by_name', 'blocked_by_super']);
+    }
+    // Ветка «только просмотр» (5б): ключи — только отключение и его
+    // служебные поля, вид и причина, журнал. diff() — один раз.
+    function readOnlyBlockOk(uid) {
+      let o = resource.data;
+      let d = request.resource.data;
+      let t = d.diff(o).affectedKeys();
+      return t.hasOnly(['disabled', 'updated_at', 'updated_by', 'change_id', 'disabled_kind',
+                        'blocked_reason', 'blocked_at', 'blocked_by', 'blocked_by_name',
+                        'blocked_by_super'])
+        && blockFieldsOk(d)
+        && staffAuditedUpd(uid, o, d, t);
     }
     // Создание профиля — без служебных ключей (фаза 5а, PHASE5_TZ 4.1). Их
     // пишут только свои переходы: метку сеансов — «завершить все сеансы»
@@ -4774,13 +4886,17 @@ service cloud.firestore {
       // (сверяет test/p5a_super_by_owner_test.dart).
       //
       // Фаза 5а: и без служебных ключей (createServiceKeysFree выше).
+      // Фаза 5б: и с записью журнала того же пакета (staffAuditedNew):
+      // кто, когда и с какими правами завёл — видно в журнале клиники
+      // профиля, в том числе заведение владельцем платформы.
       allow create: if (isPlatform()
         || (isSuper()
             && request.resource.data.clinic_id == myClinic()
             && request.resource.data.get('is_platform_admin', false) != true
             && request.resource.data.get('is_superuser', false) != true
             && request.resource.data.get('role', '') != 'Супер-админ'))
-        && createServiceKeysFree(request.resource.data);
+        && createServiceKeysFree(request.resource.data)
+        && staffAuditedNew(uid, request.resource.data);
       // 1) СВОЯ подпись и должность.
       // Сотрудник заводит СЕБЕ факсимиле подписи и должность для бланка.
       // Разрешение точечное: список изменяемых полей ограничен, поэтому
@@ -4861,6 +4977,11 @@ service cloud.firestore {
       // веткой сам себя — и у оплаченной клиники тоже (clinicEnabled() не
       // смотрит оплату), а у «Ибн Сина» супер один: включить его обратно
       // мог бы только владелец платформы.
+      //
+      // Фаза 5б: отключение — только ВКЛЮЧЁННОГО (повторно «отключить» уже
+      // отключённого и тем переписать вид и причину прежней блокировки
+      // нельзя), с видом и причиной и с записью журнала (readOnlyBlockOk).
+      // Разблокировать этой веткой по-прежнему нельзя.
       allow update: if request.auth.uid != uid
         && staffOk()
         && staffData().get('is_superuser', false) == true
@@ -4868,8 +4989,8 @@ service cloud.firestore {
         && resource.data.get('clinic_id', '') == myClinic()
         && resource.data.get('is_platform_admin', false) != true
         && request.resource.data.get('disabled', false) == true
-        && request.resource.data.diff(resource.data).affectedKeys()
-             .hasOnly(['disabled', 'updated_at', 'updated_by']);
+        && resource.data.get('disabled', false) != true
+        && readOnlyBlockOk(uid);
       // УДАЛЕНИЕ ЗАКРЫТО ВСЕМ, включая владельца платформы (фаза 0 «Ибн
       // Сина»). Раньше супер-админ удалял профиль сотрудника своей клиники,
       // а владелец — любой. На uid сотрудника ссылаются платежи и приёмы
@@ -4933,7 +5054,21 @@ service cloud.firestore {
         // не мог записать об этом ни строки в её журнал: createSameClinic()
         // требовал его домашнюю клинику. Действия самого привилегированного
         // аккаунта не оставляли следов.
-        && (createSameClinic() || isPlatform());
+        && (createSameClinic() || isPlatform())
+        // Фаза 5б (PHASE5_TZ 3.3, 4.2): набор ключей закрыт. Писатели
+        // журнала у клиента — logAudit и пакетный писатель записей о
+        // сотрудниках; их ключи входят в список (сторож — Dart-тест «ключи
+        // записи журнала ⊆ правила»). Скрипты пишут по REST в обход правил.
+        && request.resource.data.keys().hasOnly(['clinic_id', 'module', 'entity', 'entity_id',
+             'action', 'summary', 'changes', 'reason', 'created_by', 'created_by_name',
+             'created_at', 'session_id', 'section', 'user_agent', 'build_id', 'role_change_id'])
+        // session_id — «uid__auth_time» ТЕКУЩЕГО входа — доказывается
+        // токеном, без чтения документа. Нет ключа — проверки нет: старая
+        // вкладка и повтор клиента после отказа (продление сеанса паролем
+        // меняет auth_time) пишут без него, и журнал не пропадает молча.
+        && (!('session_id' in request.resource.data)
+            || request.resource.data.session_id
+                 == request.auth.uid + '__' + string(request.auth.token.auth_time));
       allow read: if (hasPerm('audit.read') || isSuper()) && moduleOn('audit')
         && (sameClinic() || isPlatform());
       allow update, delete: if false;
@@ -5329,6 +5464,23 @@ service cloud.firestore {
         && request.resource.data.get('register_priced_when_cash_closed', false)
              is bool;
     }
+    // diff() — один раз (let).
+    function clinicUpdOk(id) {
+      let d = request.resource.data;
+      let t = d.diff(resource.data).affectedKeys();
+      return (!t.hasAny(['modules', 'modules_v'])
+              || d.get('modules_at', null) == request.time)
+        && (!t.hasAny(['modules', 'modules_v', 'active', 'paid_until', 'cash_override_allowed',
+                       'register_priced_when_cash_closed', 'session_max_hours'])
+            || clinicAudited(id, d));
+    }
+    // Запись журнала клиники id, созданная этим пакетом (та же форма, что у
+    // staffAuditedNew): change_id документа клиники — её id.
+    function clinicAudited(id, d) {
+      let a = getAfter(/databases/$(database)/documents/audit/$(d.change_id)).data;
+      return !exists(/databases/$(database)/documents/audit/$(d.change_id))
+        && a.module == 'clinics' && a.entity_id == id && a.clinic_id == id;
+    }
     match /clinics/{id} {
       // Через staffOk(), а не isActive(): сотрудник приостановленной или
       // просроченной клиники обязан прочитать СВОЙ документ — из него экран
@@ -5354,10 +5506,16 @@ service cloud.firestore {
       // modules_v, а это безвредная семантика версии 1 (ключи + модули v2).
       // Правка без modules/modules_v (название, приостановка, оплата) идёт
       // как раньше — из любой сборки.
+      //
+      // Фаза 5б (PHASE5_TZ 3.4): правка ключей, от которых зависит работа
+      // клиники — состав модулей, активность, оплата, флаги кассы, срок
+      // сеанса (5г), — только с записью журнала ЭТОЙ клиники в том же
+      // пакете (clinicAudited). modules_v — вместе с modules: смена версии
+      // списка меняет его прочтение, то есть тоже состав модулей; клиент
+      // пишет их одной записью. Правка прочих ключей (название, тип,
+      // reception_payment) — как раньше.
       allow update: if isPlatform() && clinicFieldsOk()
-        && (!request.resource.data.diff(resource.data).affectedKeys()
-               .hasAny(['modules', 'modules_v'])
-            || request.resource.data.get('modules_at', null) == request.time);
+        && clinicUpdOk(id);
       // Удаление закрыто даже владельцу платформы: документа нет — значит
       // «наследие: активна, оплачена, все модули». Удаление стало бы способом
       // снять приостановку и оплату. Клиент клиники не удаляет вовсе;

@@ -7,9 +7,9 @@ import '../../../core/auth/module_access.dart';
 import '../../../core/auth/role_catalog.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
-import '../../../core/widgets/confirm_dialog.dart';
 import '../../../core/widgets/detail_sheet.dart';
 import '../../../core/widgets/koz_widgets.dart';
+import '../../../core/widgets/reason_dialog.dart';
 import '../../auth/application/auth_controller.dart';
 import '../../lab_refs/domain/lab_workflow_gate.dart';
 import '../data/staff_repository.dart';
@@ -264,7 +264,10 @@ class StaffTile extends ConsumerWidget {
                           kind: BadgeKind.info,
                         ),
                       if (staff.disabled)
-                        const StatusBadge('Отключён', kind: BadgeKind.danger),
+                        StatusBadge(
+                          staffDisabledLabel(staff),
+                          kind: BadgeKind.danger,
+                        ),
                       if (clinicLabel != null && clinicLabel!.isNotEmpty)
                         Pill(label: clinicLabel!),
                     ],
@@ -328,7 +331,9 @@ class StaffTile extends ConsumerWidget {
                     ),
                   PopupMenuItem(
                     value: 'disabled',
-                    child: Text(staff.disabled ? 'Включить' : 'Отключить'),
+                    child: Text(
+                      staff.disabled ? 'Разблокировать…' : 'Отключить доступ…',
+                    ),
                   ),
                 ],
               ),
@@ -805,26 +810,85 @@ Future<void> editStaffPermissions(
   }
 }
 
-/// «Отключить/Включить» доступ сотруднику (флаг `disabled`).
+/// Что говорит окно блокировки (ТЗ 5.6): как быстро и до какой границы
+/// сотрудник теряет доступ. «Секунды» измерены на эмуляторе; офлайн-кэш
+/// стирается только при следующем старте (`auth_controller.dart`).
+const String kStaffBlockEffectText =
+    'К новым данным сотрудник теряет доступ сразу. Вкладки на связи '
+    'закроются в течение нескольких секунд; на компьютере без связи уже '
+    'загруженное остаётся видно, пока он не выйдет в сеть.';
+
+/// Подпись отключённого сотрудника по виду (фаза 5б): «Заблокирован»,
+/// «Неактивен» или «Отключён» — вид не записан (отключён до 5б).
+String staffDisabledLabel(StaffMember s) =>
+    switch (StaffDisableKind.fromCode(s.disabledKind)) {
+      StaffDisableKind.blocked => 'Заблокирован',
+      StaffDisableKind.deactivated => 'Неактивен',
+      null => 'Отключён',
+    };
+
+/// Строка карточки об отключении: вид, причина, кто и когда. До 5б вид и
+/// причина не записывались — так и сказано, без выдумки.
+String staffDisabledDetail(StaffMember s) {
+  if (!s.disabled) return 'Активен';
+  final kind = StaffDisableKind.fromCode(s.disabledKind);
+  if (kind == null) return 'Отключён — вид и причина не записаны';
+  final parts = <String>[
+    staffDisabledLabel(s),
+    if ((s.blockedReason ?? '').trim().isNotEmpty)
+      'причина: ${s.blockedReason!.trim()}',
+    if ((s.blockedByName ?? '').trim().isNotEmpty)
+      'кто: ${s.blockedByName!.trim()}',
+    if (s.blockedAt != null) 'когда: ${_fmtStaffTs(s.blockedAt)}',
+  ];
+  return parts.join('; ');
+}
+
+/// «Отключить доступ…» / «Разблокировать…» (фаза 5б, ТЗ 5.6).
+///
+/// Отключение — вид («Заблокировать» или «Деактивировать») и причина
+/// (`askReason`, 3–500 знаков): одним пакетом с журналом. Разблокировка —
+/// тоже с причиной: правила без неё в записи журнала её не примут.
 Future<void> toggleStaffDisabled(
   BuildContext context,
   WidgetRef ref,
   StaffMember s,
 ) async {
-  final disable = !s.disabled;
   final who = s.fullName.isEmpty ? s.email : s.fullName;
-  final ok = await confirmDialog(
-    context,
-    title: disable ? 'Отключить доступ?' : 'Включить доступ?',
-    message: disable
-        ? 'Сотрудник «$who» больше не сможет войти в приложение.'
-        : 'Сотрудник «$who» снова сможет входить в приложение.',
-    confirmLabel: disable ? 'Отключить' : 'Включить',
-    danger: disable,
-  );
-  if (!ok) return;
+  final repo = ref.read(staffRepositoryProvider);
   try {
-    await ref.read(staffRepositoryProvider).setDisabled(s.uid, disable);
+    if (s.disabled) {
+      final reason = await askReason(
+        context,
+        title: 'Разблокировать «$who»?',
+        message:
+            'Сотрудник снова сможет входить в приложение с прежними правами. '
+            'Причина попадёт в журнал изменений.',
+        hint: 'разобрались, вернулся из отпуска…',
+        confirmText: 'Разблокировать',
+        minLength: kBlockReasonMin,
+        maxLength: kBlockReasonMax,
+      );
+      if (reason == null) return;
+      await repo.unblock(s.uid, reason: reason);
+    } else {
+      if (!context.mounted) return;
+      final kind = await _askDisableKind(context, who);
+      if (kind == null || !context.mounted) return;
+      final reason = await askReason(
+        context,
+        title: '${kind.verb} «$who»?',
+        message: kStaffBlockEffectText,
+        hint: kind == StaffDisableKind.blocked
+            ? 'нарушение, разбирательство…'
+            : 'уволен, длительный отпуск…',
+        confirmText: kind.verb,
+        minLength: kBlockReasonMin,
+        maxLength: kBlockReasonMax,
+      );
+      if (reason == null) return;
+      await repo.block(s.uid, kind: kind, reason: reason);
+    }
     if (context.mounted) ref.invalidate(staffListProvider);
   } catch (e) {
     if (context.mounted) {
@@ -836,6 +900,51 @@ Future<void> toggleStaffDisabled(
       );
     }
   }
+}
+
+/// Окно выбора вида отключения. `null` — отмена.
+Future<StaffDisableKind?> _askDisableKind(BuildContext context, String who) {
+  return showDialog<StaffDisableKind>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: Text('Отключить доступ «$who»'),
+      content: const SizedBox(
+        width: 420,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '«Заблокировать» — нарушение или разбирательство: статус '
+              '«Заблокирован».\n'
+              '«Деактивировать» — уволен или долго отсутствует: статус '
+              '«Неактивен».',
+            ),
+            SizedBox(height: 10),
+            Text(
+              kStaffBlockEffectText,
+              style: TextStyle(fontSize: 12.5, color: AppColors.sub),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(ctx),
+          child: const Text('Отмена'),
+        ),
+        OutlinedButton(
+          onPressed: () => Navigator.pop(ctx, StaffDisableKind.deactivated),
+          child: Text(StaffDisableKind.deactivated.verb),
+        ),
+        FilledButton(
+          style: FilledButton.styleFrom(backgroundColor: AppColors.red),
+          onPressed: () => Navigator.pop(ctx, StaffDisableKind.blocked),
+          child: Text(StaffDisableKind.blocked.verb),
+        ),
+      ],
+    ),
+  );
 }
 
 /// Строка «Это вы» в карточке своего профиля: почему у своей плитки нет
@@ -875,7 +984,7 @@ void showStaffDetail(
           'Владелец платформы',
           'Да — профиль меняет только владелец платформы',
         ),
-      DetailRow('Доступ', s.disabled ? 'Отключён' : 'Активен'),
+      DetailRow('Доступ', staffDisabledDetail(s)),
       DetailRow('Права', _permissionsSummary(s, hidden: hiddenPermissions)),
       if (isSelf) const DetailRow('Это вы', kOwnProfileRightsNote),
       DetailRow.section('Служебное'),

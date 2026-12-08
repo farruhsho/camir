@@ -36,6 +36,12 @@
 // С фазы 5а здесь же пути staff («Сотрудники: …», вариант клиники
 // 'staff'; порог ТЗ 4.8 — не ниже 20): MEASURE_ONLY='^Сотрудники: '. На
 // правилах до 5а их якорей нет — «пути нет в этих правилах».
+//
+// С фазы 5б пути staff пишут пакет «профиль + запись журнала» (staffChange,
+// staffCreate), и добавлены запись журнала (audit, с session_id и без),
+// журнал доступа с session_id, запись документа клиники с журналом и
+// настройки клиники: MEASURE_ONLY='^(Сотрудники|Журнал|Клиники|Настройки)'.
+// Токен у всех путей — с auth_time = сейчас − 60 с (ТЗ 4.9, «Замер»).
 
 import { readFileSync } from 'node:fs';
 import { initializeTestEnvironment } from '@firebase/rules-unit-testing';
@@ -148,6 +154,12 @@ const STAFF_5A = {
   st_lateSuper: staffProfile(LATE, 'Супер-админ', [], { is_platform_admin: false }),
   st_lateRec: staffProfile(LATE, 'Ресепшен', ROLE_RECEPTION),
   st_otherRec: staffProfile(OTHER, 'Ресепшен', ROLE_RECEPTION),
+  // Фаза 5б: заблокирован супером — цель разблокировки.
+  st_blocked: staffProfile(C, 'Ресепшен', ROLE_RECEPTION, {
+    disabled: true, disabled_kind: 'blocked', blocked_reason: 'проверка',
+    blocked_at: Timestamp.now(), blocked_by: 'st_super', blocked_by_name: 'Супер-админ gt-v1paid',
+    blocked_by_super: true,
+  }),
 };
 async function seedStaff(db) {
   await setDoc(doc(db, 'clinics', LATE), {
@@ -157,9 +169,74 @@ async function seedStaff(db) {
     name: 'Другая', active: true, modules: V1_MODULES, paid_until: tsIn(30),
   });
   for (const [u, d] of Object.entries(STAFF_5A)) await setDoc(doc(db, 'staff', u), d);
+  // Фаза 5б: реквизиты клиники — путь «Настройки: супер правит реквизиты».
+  await setDoc(doc(db, 'clinic_settings', C), {
+    clinic_id: C, legal_name: 'ОсОО «Клиника»', inn: '01234567890123',
+    phones: ['+996 555 000 000'], created_by: 'seed', created_at: Timestamp.now(),
+    updated_by: 'seed', updated_at: Timestamp.now(),
+  });
 }
 const staffStamp = (who) => ({ updated_by: who, updated_at: serverTimestamp() });
-const staffUpd = (db, id, data) => updateDoc(doc(db, 'staff', id), data);
+
+// Фаза 5б «Ибн Сина» (PHASE5_TZ 4.2): каждая запись ЧУЖОГО профиля и каждое
+// создание — пакетом «профиль + запись журнала»: change_id профиля — id
+// записи audit этого же пакета, «было/стало» ключей прав — пары {from, to}
+// из профиля до записи. Пакет тот же, что пишет клиент 5б; на правилах до 5б
+// он тоже проходит (журнал там не требуется, но и не мешает), поэтому один
+// набор путей мерит и «до», и «после».
+//
+// Токен — с auth_time = сейчас − 60 с (ТЗ 4.9, «Замер»): session_id записи
+// журнала сверяется с ним. Остальным путям клейм ничего не стоит.
+const AUTH_TIME = Math.floor(Date.now() / 1000) - 60;
+const PAIR_KEYS = ['permissions', 'is_superuser', 'is_platform_admin', 'disabled', 'role_ids',
+  'clinic_id', 'salary_percent', 'sessions_valid_after', 'disabled_kind'];
+const pairsOf = (prev, data) => Object.fromEntries(PAIR_KEYS.filter((k) => k in data)
+  .map((k) => [k, { from: prev?.[k] ?? null, to: data[k] }]));
+const staffChange = (db, who, id, data, { reason, sessionId = false } = {}) => {
+  const prev = STAFF_5A[id];
+  const b = writeBatch(db);
+  const au = `au-${id}-${who}`;
+  b.update(doc(db, 'staff', id), { ...data, change_id: au });
+  b.set(doc(db, 'audit', au), {
+    clinic_id: data.clinic_id ?? prev.clinic_id, module: 'staff', entity: 'staff', entity_id: id,
+    action: 'update', summary: 'Правка сотрудника', changes: pairsOf(prev, data),
+    ...(reason ? { reason } : {}), created_by: who, created_by_name: STAFF_5A[who].full_name,
+    created_at: serverTimestamp(), section: '/staff',
+    ...(sessionId ? { session_id: `${who}__${AUTH_TIME}` } : {}),
+  });
+  return b.commit();
+};
+const staffCreate = (db, who, id, data) => {
+  const b = writeBatch(db);
+  const au = `au-${id}-${who}`;
+  b.set(doc(db, 'staff', id), { ...data, change_id: au });
+  b.set(doc(db, 'audit', au), {
+    clinic_id: data.clinic_id, module: 'staff', entity: 'staff', entity_id: id,
+    action: 'create', summary: 'Новый сотрудник', changes: pairsOf({}, data),
+    created_by: who, created_by_name: STAFF_5A[who].full_name, created_at: serverTimestamp(),
+    section: '/staff',
+  });
+  return b.commit();
+};
+// Блокировка (5б): вид, причина, кто и когда — пишутся вместе с disabled.
+const blockOf = (who, kind = 'blocked') => ({
+  disabled: true, disabled_kind: kind, blocked_reason: 'нарушение порядка работы',
+  blocked_at: serverTimestamp(), blocked_by: who, blocked_by_name: STAFF_5A[who].full_name,
+  blocked_by_super: STAFF_5A[who].is_superuser === true,
+});
+// Запись клиники владельцем (5б, ТЗ 3.4): ключи состава, оплаты, активности и
+// флагов кассы — с записью журнала клиники в том же пакете.
+const clinicChange = (db, who, cid, data) => {
+  const b = writeBatch(db);
+  const au = `au-clinic-${cid}-${who}`;
+  b.update(doc(db, 'clinics', cid), { ...data, change_id: au });
+  b.set(doc(db, 'audit', au), {
+    clinic_id: cid, module: 'clinics', entity: 'clinic', entity_id: cid, action: 'update',
+    summary: 'Правка клиники', created_by: who, created_by_name: STAFF_5A[who].full_name,
+    created_at: serverTimestamp(), section: '/clinics',
+  });
+  return b.commit();
+};
 
 const REG = `${C}__main`;
 const SH = `${C}-sh`;
@@ -1051,52 +1128,106 @@ const PATHS = {
     return b.commit();
   },
   // Фаза 5а «Ибн Сина»: пути staff — ровно записи клиента (StaffRepository,
-  // ClinicsRepository.createClinicAdmin, setOwnSignature).
-  staffSuperRole: (db) => staffUpd(db, 'st_rec', {
+  // ClinicsRepository.createClinicAdmin, setOwnSignature). С 5б запись
+  // ЧУЖОГО профиля и создание — пакетом с записью журнала (staffChange,
+  // staffCreate), отключение — с видом и причиной (blockOf).
+  staffSuperRole: (db) => staffChange(db, 'st_super', 'st_rec', {
     role: 'Кассир', permissions: ROLE_CASHIER, is_superuser: false, ...staffStamp('st_super'),
   }),
-  staffSuperHeavy: (db) => staffUpd(db, 'st_heavy', {
+  staffSuperHeavy: (db) => staffChange(db, 'st_super', 'st_heavy', {
     permissions: ALL_CODES.slice(1), ...staffStamp('st_super'),
   }),
-  staffSuperPercent: (db) => staffUpd(db, 'st_rec', { salary_percent: 12, ...staffStamp('st_super') }),
-  staffSuperDisable: (db) => staffUpd(db, 'st_rec', { disabled: true, ...staffStamp('st_super') }),
-  staffSuperSelfName: (db) => staffUpd(db, 'st_super', {
+  staffSuperPercent: (db) => staffChange(db, 'st_super', 'st_rec', {
+    salary_percent: 12, ...staffStamp('st_super'),
+  }),
+  staffSuperDisable: (db) => staffChange(db, 'st_super', 'st_rec', {
+    ...blockOf('st_super'), ...staffStamp('st_super'),
+  }),
+  staffSuperSelfName: (db) => staffChange(db, 'st_super', 'st_super', {
     full_name: 'Новое имя', ...staffStamp('st_super'),
   }),
-  staffOwnerOther: (db) => staffUpd(db, 'st_otherRec', {
+  staffOwnerOther: (db) => staffChange(db, 'st_owner', 'st_otherRec', {
     role: 'Кассир', permissions: ROLE_CASHIER, is_superuser: false, ...staffStamp('st_owner'),
   }),
-  staffOwnerSelf: (db) => staffUpd(db, 'st_owner', {
+  staffOwnerSelf: (db) => staffChange(db, 'st_owner', 'st_owner', {
     full_name: 'Владелец', position: 'Владелец платформы', ...staffStamp('st_owner'),
   }),
-  staffReadOnlyDisable: (db) => staffUpd(db, 'st_lateRec', {
-    disabled: true, ...staffStamp('st_lateSuper'),
+  staffReadOnlyDisable: (db) => staffChange(db, 'st_lateSuper', 'st_lateRec', {
+    ...blockOf('st_lateSuper'), ...staffStamp('st_lateSuper'),
   }),
-  staffOwnSignatureRec: (db) => staffUpd(db, 'st_rec', {
+  staffOwnSignatureRec: (db) => updateDoc(doc(db, 'staff', 'st_rec'), {
     signature_png: 'iVBORw0KGgo=', position: 'администратор', ...staffStamp('st_rec'),
   }),
-  staffOwnSignatureSuper: (db) => staffUpd(db, 'st_super', {
+  staffOwnSignatureSuper: (db) => updateDoc(doc(db, 'staff', 'st_super'), {
     signature_png: 'iVBORw0KGgo=', ...staffStamp('st_super'),
   }),
   // Решение владельца 07.12.2026: самый тяжёлый вариант ветки супера после
   // новых условий — правка ДРУГОГО супера (флаг и роль «Супер-админ» и после
   // записи, вычисляются обе половины каждого «или»); и повышение владельцем
   // (ровно updateRole на «Супер-админ»).
-  staffSuperOtherSuper: (db) => staffUpd(db, 'st_super2', {
+  staffSuperOtherSuper: (db) => staffChange(db, 'st_super', 'st_super2', {
     full_name: 'Супер №2', position: 'директор', ...staffStamp('st_super'),
   }),
-  staffOwnerPromote: (db) => staffUpd(db, 'st_otherRec', {
+  staffOwnerPromote: (db) => staffChange(db, 'st_owner', 'st_otherRec', {
     role: 'Супер-админ', permissions: [], is_superuser: true, ...staffStamp('st_owner'),
   }),
-  staffSuperCreate: (db) => setDoc(doc(db, 'staff', 'st_new1'), {
+  staffSuperCreate: (db) => staffCreate(db, 'st_super', 'st_new1', {
     full_name: 'Новый', email: 'n@clinic.kg', role: 'Кассир', permissions: ROLE_CASHIER,
     is_superuser: false, disabled: false, clinic_id: C, created_at: serverTimestamp(),
     created_by: 'st_super',
   }),
-  staffOwnerCreate: (db) => setDoc(doc(db, 'staff', 'st_new2'), {
+  staffOwnerCreate: (db) => staffCreate(db, 'st_owner', 'st_new2', {
     full_name: 'Админ', email: 'a@other.kg', role: 'Супер-админ', is_superuser: true,
     disabled: false, clinic_id: OTHER, is_platform_admin: false, permissions: [],
     created_at: serverTimestamp(), created_by: 'st_owner',
+  }),
+  // Фаза 5б: новые пути. Разблокировка — с причиной в записи журнала;
+  // перевод владельцем — журнал клиники, КУДА переводит; «всё разом» —
+  // самая дорогая сверка пар (четыре ключа пар и блокировка одной записью,
+  // тяжёлый профиль: список из всех кодов мастер-списка в обеих половинах
+  // пары permissions).
+  staffSuperUnblock: (db) => staffChange(db, 'st_super', 'st_blocked', {
+    disabled: false, ...staffStamp('st_super'),
+  }, { reason: 'ошибочная блокировка' }),
+  staffOwnerTransfer: (db) => staffChange(db, 'st_owner', 'st_otherRec', {
+    clinic_id: C, ...staffStamp('st_owner'),
+  }),
+  staffSuperAllPairs: (db) => staffChange(db, 'st_super', 'st_heavy', {
+    permissions: ALL_CODES.slice(2), salary_percent: 15, role: 'Кассир',
+    ...blockOf('st_super', 'deactivated'), ...staffStamp('st_super'),
+  }),
+  // Журнал (5б, ТЗ 4.2): запись logAudit — полный набор ключей писателя (без
+  // session_id — старая вкладка; с ним — 5б) и журнал доступа с session_id.
+  auditLog: (db) => setDoc(doc(db, 'audit', 'au-log-m'), {
+    clinic_id: C, module: 'patients', entity: 'patient', entity_id: 'pat-m', action: 'update',
+    summary: 'Правка карты пациента', changes: { phone: { from: '1', to: '2' } },
+    created_by: 'gt_rec_v1paid', created_by_name: 'Ресепшен', created_at: serverTimestamp(),
+  }),
+  auditLogSession: (db) => setDoc(doc(db, 'audit', 'au-log-s'), {
+    clinic_id: C, module: 'patients', entity: 'patient', entity_id: 'pat-m', action: 'update',
+    summary: 'Правка карты пациента', changes: { phone: { from: '1', to: '2' } },
+    reason: 'уточнение', created_by: 'gt_rec_v1paid', created_by_name: 'Ресепшен',
+    created_at: serverTimestamp(), session_id: `gt_rec_v1paid__${AUTH_TIME}`,
+    section: '/patients', user_agent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131',
+    build_id: '2026-12-08T10:00:00Z-abc1234',
+  }),
+  accessLogSession: (db) => setDoc(doc(db, 'access_log', 'al-s'), {
+    clinic_id: C, uid: 'gt_rec_v1paid', patient_id: 'pat-m', action: 'view',
+    at: serverTimestamp(), session_id: `gt_rec_v1paid__${AUTH_TIME}`,
+  }),
+  // Клиника (5б, ТЗ 3.4): владелец продлевает оплату и меняет состав модулей
+  // — с журналом; переименование — ключ вне списка, журнал не нужен.
+  clinicPaid: (db) => clinicChange(db, 'st_owner', OTHER, { paid_until: tsIn(60) }),
+  clinicModules: (db) => clinicChange(db, 'st_owner', OTHER, {
+    modules: [...V1_MODULES, 'lab_reception', 'lab_workflow'], modules_v: 2,
+    modules_at: serverTimestamp(), active: true, cash_override_allowed: false,
+    register_priced_when_cash_closed: true,
+  }),
+  clinicRename: (db) => updateDoc(doc(db, 'clinics', OTHER), { name: 'Другая клиника' }),
+  // Настройки клиники (журнал — 5д; меряется как точка отсчёта).
+  settingsSave: (db) => updateDoc(doc(db, 'clinic_settings', C), {
+    legal_name: 'ОсОО «Клиника-2»', address: 'Бишкек', updated_by: 'st_super',
+    updated_at: serverTimestamp(),
   }),
 };
 
@@ -1133,6 +1264,14 @@ const PATH_UID = {
   staffOwnerCreate: 'st_owner',
   staffSuperOtherSuper: 'st_super',
   staffOwnerPromote: 'st_owner',
+  // Фаза 5б.
+  staffSuperUnblock: 'st_super',
+  staffOwnerTransfer: 'st_owner',
+  staffSuperAllPairs: 'st_super',
+  clinicPaid: 'st_owner',
+  clinicModules: 'st_owner',
+  clinicRename: 'st_owner',
+  settingsSave: 'st_super',
 };
 
 // Куда вставляется набивка: начало оператора allow, который пропускает
@@ -1227,6 +1366,10 @@ const ANCHORS = {
   staffOwn: 'allow update: if request.auth.uid == uid\n        && isActive()',
   staffReadOnly: 'allow update: if request.auth.uid != uid\n        && staffOk()',
   staffCreate: 'allow create: if (isPlatform()\n        || (isSuper()\n            && request.resource.data.clinic_id == myClinic()',
+  // Фаза 5б: запись журнала, клиники и настроек.
+  auditCreate: 'allow create: if clinicOpen()\n        && request.resource.data.created_by == request.auth.uid',
+  clinicUpdate: 'allow update: if isPlatform() && clinicFieldsOk()',
+  settingsUpdate: 'allow update: if clinicSettingsOk(cid)',
 };
 
 // [путь, документ, пакет, якорь, вариант клиники]. Первые семь — ровно
@@ -1353,6 +1496,20 @@ const CASES = [
   // Решение владельца 07.12.2026: супер-админа ставит только владелец.
   ['Сотрудники: супер, ФИО другому суперу', 'профиль', 'staffSuperOtherSuper', 'staffMain', 'staff'],
   ['Сотрудники: владелец повышает до супера', 'профиль', 'staffOwnerPromote', 'staffMain', 'staff'],
+  // Фаза 5б «Ибн Сина» (ТЗ 4.2, 4.9 «Замер»): журнал прав, разблокировка,
+  // перевод, все пары разом; запись журнала, журнала доступа, клиники и
+  // настроек. MEASURE_ONLY='^(Сотрудники|Журнал|Клиники|Настройки)'.
+  ['Сотрудники: супер разблокирует с причиной', 'профиль', 'staffSuperUnblock', 'staffMain', 'staff'],
+  ['Сотрудники: владелец переводит в другую клинику', 'профиль', 'staffOwnerTransfer', 'staffMain', 'staff'],
+  ['Сотрудники: супер, 4 пары и блокировка, тяжёлый профиль', 'профиль', 'staffSuperAllPairs', 'staffMain', 'staff'],
+  ['Сотрудники: супер, роль и права чужому', 'журнал', 'staffSuperRole', 'auditCreate', 'staff'],
+  ['Журнал: запись logAudit', 'запись', 'auditLog', 'auditCreate', 'lab'],
+  ['Журнал: запись с session_id и полями 5б', 'запись', 'auditLogSession', 'auditCreate', 'lab'],
+  ['Журнал доступа: открыл карту, с session_id', 'запись', 'accessLogSession', 'accessLogCreate', 'lab'],
+  ['Клиники: владелец продлевает оплату', 'клиника', 'clinicPaid', 'clinicUpdate', 'staff'],
+  ['Клиники: владелец меняет модули и флаги', 'клиника', 'clinicModules', 'clinicUpdate', 'staff'],
+  ['Клиники: владелец переименовывает', 'клиника', 'clinicRename', 'clinicUpdate', 'staff'],
+  ['Настройки: супер правит реквизиты', 'настройки', 'settingsSave', 'settingsUpdate', 'staff'],
 ];
 
 function pad(n) {
@@ -1384,7 +1541,9 @@ async function attempt(rules, pathKey, variant) {
     await env.withSecurityRulesDisabled((c) => seed(c.firestore(), variant));
     try {
       const uid = PATH_UID[pathKey] ?? 'gt_rec_v1paid';
-      await PATHS[pathKey](env.authenticatedContext(uid).firestore());
+      // auth_time — для session_id журнала (фаза 5б); правилам других
+      // путей клейм ничего не стоит.
+      await PATHS[pathKey](env.authenticatedContext(uid, { auth_time: AUTH_TIME }).firestore());
       return { ok: true };
     } catch (e) {
       return { ok: false, message: String(e?.message ?? e) };

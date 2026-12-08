@@ -258,7 +258,23 @@ void main() {
       expect(summary, contains('Логотип — обновлён'));
       expect(summary, contains('ИНН — «7»'));
       expect(summary.contains('iVBOR'), isFalse);
-      expect(clinicSettingsAuditChanges(ch)['logo_png'], 'обновлён');
+      // Форма журнала с 5б — «было/стало»; логотип словом.
+      expect(clinicSettingsAuditChanges(ch)['logo_png'], <String, Object?>{
+        'from': null,
+        'to': 'есть',
+      });
+      expect(clinicSettingsAuditChanges(ch)['inn'], <String, Object?>{
+        'from': null,
+        'to': '7',
+      });
+      // Логотип заменили другим — правка видна, хотя «есть → есть».
+      expect(
+        clinicSettingsAuditChanges(
+          <String, Object?>{'logo_png': 'B'},
+          before: <String, Object?>{'logo_png': 'A'},
+        )['logo_png'],
+        <String, Object?>{'from': 'есть', 'to': 'обновлён'},
+      );
     });
   });
 

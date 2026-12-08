@@ -8,6 +8,8 @@ import '../../../core/auth/clinic_types.dart';
 import '../../../core/auth/role_catalog.dart';
 import '../../../firebase_options.dart';
 import '../../audit/data/audit_repository.dart';
+import '../../audit/data/audit_writer.dart';
+import '../../staff/data/staff_change.dart' show createStaffProfile;
 import '../../staff/data/staff_repository.dart' show writeSpecialistMirror;
 import '../domain/clinic.dart';
 
@@ -84,8 +86,39 @@ class ClinicsRepository {
   CollectionReference<Map<String, dynamic>> get _clinics =>
       _db.collection('clinics');
 
-  CollectionReference<Map<String, dynamic>> get _staff =>
-      _db.collection('staff');
+  /// Запись документа клиники [clinicId] одним пакетом с записью журнала
+  /// ЭТОЙ клиники (фаза 5б, ТЗ 3.4): `change_id` документа — id записи
+  /// `audit`, созданной тем же пакетом. Правила требуют её при правке
+  /// `modules`, `active`, `paid_until`, `cash_override_allowed`,
+  /// `register_priced_when_cash_closed`, `session_max_hours`; до 5б
+  /// журнал писался следом и мог не записаться вовсе.
+  Future<void> _writeClinicAudited({
+    required String clinicId,
+    required Map<String, dynamic> data,
+    required String action,
+    required String summary,
+    Map<String, dynamic>? changes,
+    bool create = false,
+  }) => commitAuditedChange(
+    _db,
+    AuditedChange(
+      target: PlannedWrite(
+        collection: 'clinics',
+        id: clinicId,
+        data: data,
+        create: create,
+      ),
+      audit: AuditDraft(
+        clinicId: clinicId,
+        module: 'clinics',
+        entity: 'clinic',
+        entityId: clinicId,
+        action: action,
+        summary: summary,
+        changes: changes,
+      ),
+    ),
+  );
 
   /// Все клиники, свежие сверху. Сортируем на КЛИЕНТЕ (а не `orderBy`), т.к.
   /// клиника по умолчанию (`default`, заведённая при миграции) может не иметь
@@ -118,25 +151,32 @@ class ClinicsRepository {
   Future<String> create({required String name, required String type}) async {
     final normName = name.trim();
     final typeInfo = clinicTypeFor(type);
-    final ref = await _clinics.add(<String, dynamic>{
-      'name': normName,
-      'type': typeInfo.key,
-      'subtitle': typeInfo.subtitle,
-      ..._modulesFields(typeInfo.modules, null),
-      'active': true,
-      'created_at': FieldValue.serverTimestamp(),
-      'created_by': _auth.currentUser?.uid,
-    });
-    await logAudit(
-      module: 'clinics',
-      entity: 'clinic',
-      entityId: ref.id,
+    final id = _clinics.doc().id;
+    final modules = _modulesFields(typeInfo.modules, null);
+    // Клиника и запись журнала о создании — одним пакетом (фаза 5б).
+    await _writeClinicAudited(
+      // Журнал той клиники, о которой запись, — см. описание класса.
+      clinicId: id,
+      create: true,
+      data: <String, dynamic>{
+        'name': normName,
+        'type': typeInfo.key,
+        'subtitle': typeInfo.subtitle,
+        ...modules,
+        'active': true,
+        'created_at': FieldValue.serverTimestamp(),
+        'created_by': _auth.currentUser?.uid,
+      },
       action: 'create',
       summary: 'Создана клиника «$normName» (${typeInfo.label})',
-      // Журнал той клиники, о которой запись, — см. описание класса.
-      clinicId: ref.id,
+      changes: auditDiff(null, <String, Object?>{
+        'name': normName,
+        'type': typeInfo.key,
+        'modules': modules['modules'],
+        'active': true,
+      }),
     );
-    return ref.id;
+    return id;
   }
 
   /// Переименовывает клинику и/или меняет её профиль (тип).
@@ -157,18 +197,34 @@ class ClinicsRepository {
     String? licenseNo,
     String? stampPng,
   }) async {
+    // Текущий документ — одним чтением: «было» для журнала и сверка
+    // реквизитов и типа с тем, что уже записано.
+    final current =
+        (await _clinics.doc(id).get()).data() ?? const <String, dynamic>{};
     final data = <String, dynamic>{
       'updated_by': _auth.currentUser?.uid,
       'updated_at': FieldValue.serverTimestamp(),
     };
-    final changes = <String, dynamic>{};
+    // «Было/стало» (фаза 5б): [auditDiff] по полям, которые меняются.
+    final next = <String, Object?>{};
     final parts = <String>[];
 
     final normName = name?.trim();
     if (normName != null && normName.isNotEmpty) {
       data['name'] = normName;
-      changes['name'] = normName;
+      next['name'] = normName;
       parts.add('название: «$normName»');
+    }
+
+    // Штамп меняется отдельной веткой: сравнивать base64-картинку с прежним
+    // значением бессмысленно, а логировать её содержимое в аудит — тем более.
+    // В журнал идёт слово «обновлён» / «очищен», а не картинка.
+    final stampWord = <String, Object?>{};
+    if (stampPng != null) {
+      final v = stampPng.trim();
+      data['stamp_png'] = v.isEmpty ? null : v;
+      stampWord['stamp_png'] = v.isEmpty ? 'очищен' : 'обновлён';
+      parts.add(v.isEmpty ? 'штамп: очищен' : 'штамп: обновлён');
     }
 
     // Реквизиты бланка: пустая строка = очистить, null = не трогать.
@@ -176,60 +232,48 @@ class ClinicsRepository {
     // Сравниваем с текущим значением в документе: без этого КАЖДОЕ сохранение
     // формы (она всегда передаёт содержимое полей, в т.ч. пустое) писало бы в
     // аудит ложное «адрес: очищен» и плодило пустые записи об изменении.
-    // Штамп меняется отдельной веткой: сравнивать base64-картинку с прежним
-    // значением бессмысленно, а логировать её содержимое в аудит — тем более.
-    if (stampPng != null) {
-      final v = stampPng.trim();
-      data['stamp_png'] = v.isEmpty ? null : v;
-      changes['stamp_png'] = v.isEmpty ? 'очищен' : 'обновлён';
-      parts.add(v.isEmpty ? 'штамп: очищен' : 'штамп: обновлён');
+    void putRequisite(String field, String? raw, String label) {
+      if (raw == null) return;
+      final v = raw.trim();
+      final nextValue = v.isEmpty ? null : v;
+      final was = current[field]?.toString().trim();
+      if (nextValue == (was == null || was.isEmpty ? null : was)) return;
+      data[field] = nextValue;
+      next[field] = nextValue;
+      parts.add(nextValue == null ? '$label: очищен' : '$label: «$nextValue»');
     }
 
-    if (address != null || phone != null || licenseNo != null) {
-      final current = (await _clinics.doc(id).get()).data() ?? const {};
-      void putRequisite(String field, String? raw, String label) {
-        if (raw == null) return;
-        final v = raw.trim();
-        final next = v.isEmpty ? null : v;
-        final was = current[field]?.toString().trim();
-        if (next == (was == null || was.isEmpty ? null : was)) return;
-        data[field] = next;
-        changes[field] = next;
-        parts.add(next == null ? '$label: очищен' : '$label: «$next»');
-      }
-
-      putRequisite('address', address, 'адрес');
-      putRequisite('phone', phone, 'телефон');
-      putRequisite('license_no', licenseNo, 'лицензия');
-    }
+    putRequisite('address', address, 'адрес');
+    putRequisite('phone', phone, 'телефон');
+    putRequisite('license_no', licenseNo, 'лицензия');
 
     if (type != null) {
-      // Читаем текущий тип, чтобы сбрасывать шаблон ТОЛЬКО при реальной смене
-      // (иначе повторное сохранение затёрло бы ручную настройку модулей).
-      final snap = await _clinics.doc(id).get();
-      final oldKey = clinicTypeFor(snap.data()?['type']?.toString()).key;
+      // Сбрасываем шаблон ТОЛЬКО при реальной смене типа (иначе повторное
+      // сохранение затёрло бы ручную настройку модулей).
+      final oldKey = clinicTypeFor(current['type']?.toString()).key;
       final typeInfo = clinicTypeFor(type);
       if (typeInfo.key != oldKey) {
-        final fields = _modulesFields(typeInfo.modules, snap.data());
+        final fields = _modulesFields(typeInfo.modules, current);
         data['type'] = typeInfo.key;
         data['subtitle'] = typeInfo.subtitle;
         data.addAll(fields);
-        changes['type'] = typeInfo.key;
-        changes['modules'] = fields['modules'];
+        next['type'] = typeInfo.key;
+        next['modules'] = fields['modules'];
         parts.add('тип: ${typeInfo.label} (модули сброшены на шаблон)');
       }
     }
 
-    if (changes.isEmpty) return; // Нечего менять — не пишем пустой update.
-    await _clinics.doc(id).update(data);
-    await logAudit(
-      module: 'clinics',
-      entity: 'clinic',
-      entityId: id,
+    if (next.isEmpty && stampWord.isEmpty) return; // Нечего менять.
+    await _writeClinicAudited(
+      clinicId: id,
+      data: data,
       action: 'update',
       summary: 'Изменена клиника — ${parts.join('; ')}',
-      changes: changes,
-      clinicId: id,
+      changes: <String, dynamic>{
+        ...auditDiff(current, next),
+        for (final e in stampWord.entries)
+          e.key: <String, Object?>{'from': null, 'to': e.value},
+      },
     );
   }
 
@@ -249,19 +293,18 @@ class ClinicsRepository {
     final after = (fields['modules'] as List<String>).toSet();
     final diff = _modulesDiff(before, after);
     if (diff == null) return;
-    await _clinics.doc(id).update(<String, dynamic>{
-      ...fields,
-      'updated_by': _auth.currentUser?.uid,
-      'updated_at': FieldValue.serverTimestamp(),
-    });
-    await logAudit(
-      module: 'clinics',
-      entity: 'clinic',
-      entityId: id,
+    await _writeClinicAudited(
+      clinicId: id,
+      data: <String, dynamic>{
+        ...fields,
+        'updated_by': _auth.currentUser?.uid,
+        'updated_at': FieldValue.serverTimestamp(),
+      },
       action: 'update',
       summary: 'Модули клиники${_nameOf(current)}: $diff',
-      changes: <String, dynamic>{'modules': fields['modules']},
-      clinicId: id,
+      changes: auditDiff(current, <String, Object?>{
+        'modules': fields['modules'],
+      }),
     );
   }
 
@@ -282,21 +325,20 @@ class ClinicsRepository {
     final after = (fields['modules'] as List<String>).toSet();
     final diff = _modulesDiff(_storedOf(id, current), after);
     if (diff == null) return false;
-    await _clinics.doc(id).update(<String, dynamic>{
-      ...fields,
-      'updated_by': _auth.currentUser?.uid,
-      'updated_at': FieldValue.serverTimestamp(),
-    });
-    await logAudit(
-      module: 'clinics',
-      entity: 'clinic',
-      entityId: id,
+    await _writeClinicAudited(
+      clinicId: id,
+      data: <String, dynamic>{
+        ...fields,
+        'updated_by': _auth.currentUser?.uid,
+        'updated_at': FieldValue.serverTimestamp(),
+      },
       action: 'update',
       summary:
           'Модули клиники${_nameOf(current)} приведены к шаблону '
           '«${typeInfo.label}»: $diff',
-      changes: <String, dynamic>{'modules': fields['modules']},
-      clinicId: id,
+      changes: auditDiff(current, <String, Object?>{
+        'modules': fields['modules'],
+      }),
     );
     return true;
   }
@@ -328,13 +370,6 @@ class ClinicsRepository {
         ? raw == null
         : wasBoundary != null && wasBoundary.isAtSameMomentAs(boundary);
     if (same) return;
-    await _clinics.doc(id).update(<String, dynamic>{
-      'paid_until': boundary == null
-          ? FieldValue.delete()
-          : Timestamp.fromDate(boundary),
-      'updated_by': _auth.currentUser?.uid,
-      'updated_at': FieldValue.serverTimestamp(),
-    });
     // Дата — по Бишкеку, а не `граница - 1 день` в поясе устройства: иначе
     // владелец в UTC записал бы в журнал «по 29.11» вместо «по 30.11».
     String describe(DateTime? b) =>
@@ -342,19 +377,31 @@ class ClinicsRepository {
     final wasText = raw != null && wasBoundary == null
         ? 'нераспознанное значение'
         : describe(wasBoundary);
-    await logAudit(
-      module: 'clinics',
-      entity: 'clinic',
-      entityId: id,
+    await _writeClinicAudited(
+      clinicId: id,
+      data: <String, dynamic>{
+        'paid_until': boundary == null
+            ? FieldValue.delete()
+            : Timestamp.fromDate(boundary),
+        'updated_by': _auth.currentUser?.uid,
+        'updated_at': FieldValue.serverTimestamp(),
+      },
       action: 'update',
       summary:
           'Оплата клиники${_nameOf(current)}: $wasText → '
           '${describe(boundary)}',
-      changes: <String, dynamic>{
-        // Последний оплаченный день — по-человечески; граница — в документе.
-        'paid_until': lastPaidDay == null ? null : _iso(lastPaidDay),
-      },
-      clinicId: id,
+      // Последний оплаченный день — по-человечески (ГГГГ-ММ-ДД, по
+      // Бишкеку); граница (начало следующего дня) — в документе.
+      changes: auditDiff(
+        <String, Object?>{
+          'paid_until': wasBoundary == null
+              ? (raw == null ? null : 'нераспознанное значение')
+              : _iso(lastPaidDayOf(wasBoundary)),
+        },
+        <String, Object?>{
+          'paid_until': lastPaidDay == null ? null : _iso(lastPaidDay),
+        },
+      ),
     );
   }
 
@@ -391,7 +438,10 @@ class ClinicsRepository {
           'Оплата в Регистратуре${_nameOf(current)}: '
           '${receptionPaymentLabel(next)}'
           '${was == next ? '' : ' (было: ${receptionPaymentLabel(was)})'}',
-      changes: <String, dynamic>{'reception_payment': next},
+      changes: auditDiff(
+        <String, Object?>{'reception_payment': current?['reception_payment']},
+        <String, Object?>{'reception_payment': next},
+      ),
       clinicId: clinicId,
     );
   }
@@ -440,7 +490,9 @@ class ClinicsRepository {
         on: on,
         was: was,
       ),
-      changes: <String, dynamic>{kReceptionAutoPayField: on},
+      changes: <String, dynamic>{
+        kReceptionAutoPayField: <String, Object?>{'from': was, 'to': on},
+      },
       clinicId: clinicId,
     );
     return true;
@@ -496,19 +548,20 @@ class ClinicsRepository {
       );
     }
     if (data.isEmpty) return false;
-    await _clinics.doc(clinicId).update(<String, dynamic>{
-      ...data,
-      'updated_by': _auth.currentUser?.uid,
-      'updated_at': FieldValue.serverTimestamp(),
-    });
-    await logAudit(
-      module: 'clinics',
-      entity: 'clinic',
-      entityId: clinicId,
+    await _writeClinicAudited(
+      clinicId: clinicId,
+      data: <String, dynamic>{
+        ...data,
+        'updated_by': _auth.currentUser?.uid,
+        'updated_at': FieldValue.serverTimestamp(),
+      },
       action: 'update',
       summary: 'Касса клиники${_nameOf(current)}: ${parts.join('; ')}',
-      changes: data,
-      clinicId: clinicId,
+      // «Было» — действующее значение (нет поля = умолчание), как в окне.
+      changes: auditDiff(<String, Object?>{
+        kCashOverrideAllowedField: was.overrideAllowed,
+        kRegisterPricedField: was.registerPriced,
+      }, data),
     );
     return true;
   }
@@ -518,25 +571,25 @@ class ClinicsRepository {
   /// закрывают им чтение и запись), владелец платформы — работает.
   /// [name] — только для понятной строки журнала.
   Future<void> setActive(String id, bool active, {String? name}) async {
-    await _clinics.doc(id).update(<String, dynamic>{
-      'active': active,
-      'updated_by': _auth.currentUser?.uid,
-      'updated_at': FieldValue.serverTimestamp(),
-    });
     final who = (name == null || name.trim().isEmpty)
         ? ''
         : ' «${name.trim()}»';
-    await logAudit(
-      module: 'clinics',
-      entity: 'clinic',
-      entityId: id,
+    await _writeClinicAudited(
+      clinicId: id,
+      data: <String, dynamic>{
+        'active': active,
+        'updated_by': _auth.currentUser?.uid,
+        'updated_at': FieldValue.serverTimestamp(),
+      },
       action: 'status_change',
       summary: active
           ? 'Клиника$who снова работает'
           : 'Клиника$who приостановлена: сотрудники не могут работать, '
                 'данные сохранены',
-      changes: <String, dynamic>{'active': active},
-      clinicId: id,
+      // «Было» — противоположное: экран зовёт смену только при отличии.
+      changes: <String, dynamic>{
+        'active': <String, Object?>{'from': !active, 'to': active},
+      },
     );
   }
 
@@ -634,7 +687,6 @@ class ClinicsRepository {
     final normName = fullName.trim();
     const role = roleSuperadmin;
     final permissions = permissionsForRole(role);
-    final createdBy = _auth.currentUser?.uid;
 
     final app = await _secondaryApp();
     final secondaryAuth = FirebaseAuth.instanceFor(app: app);
@@ -646,7 +698,12 @@ class ClinicsRepository {
       final newUser = cred.user!;
       final uid = newUser.uid;
       try {
-        await _staff.doc(uid).set(<String, dynamic>{
+        // Профиль и запись журнала «create» — одним пакетом (фаза 5б):
+        // правила принимают создание профиля только с журналом. Журнал —
+        // клиники АДМИНИСТРАТОРА (clinic_id профиля), а не той, где сидит
+        // владелец; модуль — «Сотрудники», как у любого заведения
+        // сотрудника (до 5б здесь стояло «Клиники»).
+        final profile = <String, dynamic>{
           'full_name': normName,
           'email': normEmail,
           'role': role,
@@ -655,9 +712,13 @@ class ClinicsRepository {
           'clinic_id': clinicId,
           'is_platform_admin': false,
           'permissions': permissions,
-          'created_at': FieldValue.serverTimestamp(),
-          'created_by': createdBy,
-        });
+        };
+        await createStaffProfile(
+          _db,
+          uid: uid,
+          fields: profile,
+          summary: 'Заведён администратор клиники «$normName» ($normEmail)',
+        );
         // Зеркало `specialists` — как у createStaff, и ПОСЛЕ профиля:
         // правила (фаза 0) пускают зеркало только сотрудника, чей
         // staff/{uid} уже лежит в той же клинике. Раньше первый
@@ -685,16 +746,6 @@ class ClinicsRepository {
         );
       }
       await secondaryAuth.signOut();
-      await logAudit(
-        module: 'clinics',
-        entity: 'staff',
-        entityId: uid,
-        action: 'create',
-        summary: 'Заведён администратор клиники «$normName» ($normEmail)',
-        // ФИО и email администратора — в журнал ЕГО клиники, а не той, где
-        // сейчас сидит владелец.
-        clinicId: clinicId,
-      );
     } on FirebaseAuthException catch (e) {
       throw ClinicException(_mapAuthError(e));
     } finally {

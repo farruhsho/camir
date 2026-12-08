@@ -6,8 +6,11 @@ import '../../../core/theme/app_colors.dart';
 import '../../../core/widgets/async_value_widget.dart';
 import '../../../core/widgets/koz_widgets.dart';
 import '../../auth/application/auth_controller.dart';
+import '../../clinics/data/clinics_repository.dart';
 import '../data/audit_repository.dart';
+import '../domain/all_clinics_audit.dart';
 import '../domain/audit_entry.dart';
+import 'audit_changes_text.dart';
 import '../../../core/utils/date_range.dart';
 
 /// Экран «Журнал изменений» — только для чтения (гейт по праву `audit.read`).
@@ -33,6 +36,58 @@ class _AuditLogScreenState extends ConsumerState<AuditLogScreen> {
   String? _module;
   String? _action;
   String _query = '';
+
+  /// «Все клиники» у владельца платформы (фаза 5б): журнал каждой клиники
+  /// своей порцией, слитый по времени. `null` — ещё не читали.
+  bool _allClinics = false;
+  List<ClinicAuditFeed>? _feeds;
+  bool _loadingAll = false;
+
+  /// Номер чтения «Всех клиник»: ответ устаревшего чтения (сменили период,
+  /// пока шло) не подменяет свежий.
+  int _allRun = 0;
+
+  Future<void> _loadAll({bool more = false}) async {
+    final run = ++_allRun;
+    setState(() => _loadingAll = true);
+    final repo = ref.read(auditRepositoryProvider);
+    final range = _range;
+    List<ClinicAuditFeed> feeds;
+    try {
+      if (more && _feeds != null) {
+        feeds = await Future.wait([
+          for (final f in _feeds!)
+            clinicFeedWantsMore(f)
+                ? repo.clinicPage(f, range)
+                : Future.value(f),
+        ]);
+      } else {
+        final clinics = await ref.read(clinicsProvider.future);
+        feeds = await Future.wait([
+          for (final c in clinics)
+            repo.clinicPage(
+              ClinicAuditFeed(
+                clinicId: c.id,
+                clinicName: c.name.trim().isEmpty ? c.id : c.name.trim(),
+              ),
+              range,
+            ),
+        ]);
+      }
+    } catch (_) {
+      feeds = _feeds ?? const <ClinicAuditFeed>[];
+    }
+    if (!mounted || run != _allRun) return;
+    setState(() {
+      _feeds = feeds;
+      _loadingAll = false;
+    });
+  }
+
+  void _setRange(DateRange r) {
+    setState(() => _range = r);
+    if (_allClinics) _loadAll();
+  }
 
   static DateRange _lastDays(int days) {
     final now = DateTime.now();
@@ -62,6 +117,8 @@ class _AuditLogScreenState extends ConsumerState<AuditLogScreen> {
       );
     }
 
+    final isPlatform = user?.isPlatformAdmin ?? false;
+    if (_allClinics && isPlatform) return _allClinicsScaffold();
     final log = ref.watch(auditForPeriodProvider(_range));
     return Scaffold(
       backgroundColor: AppColors.bg,
@@ -208,6 +265,124 @@ class _AuditLogScreenState extends ConsumerState<AuditLogScreen> {
     );
   }
 
+  /// «Все клиники» у владельца платформы: лента из журналов всех клиник,
+  /// пометки по каждой, где прочитаны не все, и «Загрузить ещё».
+  Widget _allClinicsScaffold() {
+    final feeds = _feeds;
+    final merged = feeds == null
+        ? const <AuditEntry>[]
+        : mergeClinicAudit(feeds);
+    final names = <String, String>{
+      for (final f in feeds ?? const <ClinicAuditFeed>[])
+        f.clinicId: f.clinicName,
+    };
+    final notes = feeds == null ? const <String>[] : allClinicsNotes(feeds);
+    final anyMore = feeds?.any(clinicFeedWantsMore) ?? false;
+    final items = _applyFilters(merged);
+    final rows = _withDayHeaders(items);
+    return Scaffold(
+      backgroundColor: AppColors.bg,
+      appBar: AppBar(
+        title: const Text('Журнал изменений — все клиники'),
+        actions: [
+          IconButton(
+            tooltip: 'Обновить',
+            icon: const Icon(Icons.refresh, size: 20),
+            onPressed: _loadingAll ? null : () => _loadAll(),
+          ),
+        ],
+      ),
+      body: SafeArea(
+        child: Column(
+          children: [
+            _filterBar(merged),
+            if (_loadingAll) const LinearProgressIndicator(minHeight: 2),
+            Expanded(
+              child: Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 820),
+                  child: ListView(
+                    padding: const EdgeInsets.all(16),
+                    children: [
+                      // Пометки — ПЕРВЫМИ: о неполноте ленты надо узнать до
+                      // того, как начать искать в ней запись.
+                      for (final n in notes)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 8),
+                          child: Container(
+                            padding: const EdgeInsets.all(12),
+                            decoration: BoxDecoration(
+                              color: AppColors.amberBg,
+                              borderRadius: BorderRadius.circular(
+                                AppColors.rField,
+                              ),
+                            ),
+                            child: Text(
+                              n,
+                              style: const TextStyle(
+                                fontSize: 12,
+                                color: AppColors.amber,
+                              ),
+                            ),
+                          ),
+                        ),
+                      if (feeds != null && items.isEmpty && !_loadingAll)
+                        Padding(
+                          padding: const EdgeInsets.all(24),
+                          child: Text(
+                            notes.isEmpty
+                                ? 'Записей ${_range.label} нет ни в одной '
+                                      'клинике.'
+                                : 'Среди прочитанного совпадений нет — это '
+                                      'НЕ значит, что операции не было: '
+                                      'прочитаны не все записи.',
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(color: AppColors.sub),
+                          ),
+                        ),
+                      for (final row in rows)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 10),
+                          child: row.header != null
+                              ? Text(
+                                  row.header!,
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w800,
+                                    fontSize: 13,
+                                    color: AppColors.sub,
+                                  ),
+                                )
+                              : _AuditRow(
+                                  entry: row.entry!,
+                                  clinicLabel:
+                                      names[row.entry!.clinicId] ??
+                                      row.entry!.clinicId,
+                                ),
+                        ),
+                      if (anyMore)
+                        Center(
+                          child: OutlinedButton.icon(
+                            onPressed: _loadingAll
+                                ? null
+                                : () => _loadAll(more: true),
+                            icon: const Icon(Icons.expand_more, size: 18),
+                            label: const Text(
+                              'Загрузить ещё (по $kAllClinicsAuditPage '
+                              'на клинику)',
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   /// Применяет фильтры к загруженным записям.
   ///
   /// Фильтрация КЛИЕНТСКАЯ по уже прочитанному периоду, а не запросом:
@@ -295,14 +470,24 @@ class _AuditLogScreenState extends ConsumerState<AuditLogScreen> {
                     ChoiceChip(
                       label: Text(p.label),
                       selected: _isLastDays(p.days),
-                      onSelected: (_) =>
-                          setState(() => _range = _lastDays(p.days)),
+                      onSelected: (_) => _setRange(_lastDays(p.days)),
                     ),
                   ActionChip(
                     avatar: const Icon(Icons.date_range, size: 16),
                     label: Text(_isCustom() ? _range.label : 'Период…'),
                     onPressed: _pickRange,
                   ),
+                  // Владелец платформы: журнал всех клиник одной лентой.
+                  if (ref.watch(authControllerProvider).user?.isPlatformAdmin ??
+                      false)
+                    FilterChip(
+                      label: const Text('Все клиники'),
+                      selected: _allClinics,
+                      onSelected: (on) {
+                        setState(() => _allClinics = on);
+                        if (on) _loadAll();
+                      },
+                    ),
                 ],
               ),
               const SizedBox(height: 8),
@@ -388,7 +573,7 @@ class _AuditLogScreenState extends ConsumerState<AuditLogScreen> {
       saveText: 'Выбрать',
     );
     if (picked == null || !mounted) return;
-    setState(() => _range = DateRange(picked.start, picked.end));
+    _setRange(DateRange(picked.start, picked.end));
   }
 }
 
@@ -414,6 +599,7 @@ bool auditEntryMatches(AuditEntry e, String query) {
   final fields = <String>[
     for (final raw in <String?>[
       e.summary,
+      e.reason,
       e.createdByName,
       e.entity,
       e.entityId,
@@ -433,26 +619,33 @@ String _auditSearchForm(String raw) => normalizeForSearch(
 ).replaceAllMapped(RegExp(r'(\d) (?=\d)'), (m) => m[1]!);
 
 /// Семантический цвет бейджа для действия.
-BadgeKind _kindFor(String action) => switch (action) {
+@visibleForTesting
+BadgeKind auditActionBadgeKind(String action) => switch (action) {
   'create' => BadgeKind.success,
   'update' || 'status_change' || 'role_change' => BadgeKind.info,
-  'delete' || 'void' || 'disable' => BadgeKind.danger,
-  'refund' || 'archive' => BadgeKind.warning,
+  // 'disable' — устаревший код до 5б (отключение и включение одним кодом):
+  // старые строки журнала остаются красными, как были.
+  'delete' || 'void' || 'block' || 'disable' => BadgeKind.danger,
+  'refund' || 'archive' || 'deactivate' => BadgeKind.warning,
+  'unblock' => BadgeKind.success,
   _ => BadgeKind.neutral,
 };
 
 /// Одна строка журнала: бейдж действия + модуль/сущность + описание + кто/когда.
 class _AuditRow extends StatelessWidget {
-  const _AuditRow({required this.entry});
+  const _AuditRow({required this.entry, this.clinicLabel});
 
   final AuditEntry entry;
+
+  /// Клиника записи — в ленте «Все клиники».
+  final String? clinicLabel;
 
   @override
   Widget build(BuildContext context) {
     final subtitle = entry.summary ?? _entityLine(entry);
     return AppCard(
       padding: const EdgeInsets.all(14),
-      onTap: () => _showDetail(context, entry),
+      onTap: () => _showDetail(context, entry, clinicLabel: clinicLabel),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -464,7 +657,7 @@ class _AuditRow extends StatelessWidget {
                   children: [
                     StatusBadge(
                       entry.actionLabel,
-                      kind: _kindFor(entry.action),
+                      kind: auditActionBadgeKind(entry.action),
                     ),
                     const SizedBox(width: 8),
                     Flexible(
@@ -491,7 +684,11 @@ class _AuditRow extends StatelessWidget {
                 ],
                 const SizedBox(height: 8),
                 Text(
-                  '${entry.whoDisplay} · ${entry.whenDisplay}',
+                  [
+                    ?clinicLabel,
+                    entry.whoDisplay,
+                    entry.whenDisplay,
+                  ].join(' · '),
                   style: const TextStyle(color: AppColors.muted, fontSize: 12),
                 ),
               ],
@@ -514,14 +711,18 @@ String _entityLine(AuditEntry e) {
 }
 
 /// Полная карточка записи журнала: все поля + детали изменений.
-Future<void> _showDetail(BuildContext context, AuditEntry e) {
+Future<void> _showDetail(
+  BuildContext context,
+  AuditEntry e, {
+  String? clinicLabel,
+}) {
   return showDialog<void>(
     context: context,
     builder: (context) => AlertDialog(
       backgroundColor: AppColors.card,
       title: Row(
         children: [
-          StatusBadge(e.actionLabel, kind: _kindFor(e.action)),
+          StatusBadge(e.actionLabel, kind: auditActionBadgeKind(e.action)),
           const SizedBox(width: 10),
           Expanded(
             child: Text(
@@ -547,8 +748,15 @@ Future<void> _showDetail(BuildContext context, AuditEntry e) {
               if (e.entity.isNotEmpty) _DetailRow('Сущность', e.entity),
               if (e.entityId != null) _DetailRow('ID записи', e.entityId!),
               if (e.summary != null) _DetailRow('Описание', e.summary!),
+              if (e.reason != null) _DetailRow('Причина', e.reason!),
               _DetailRow('Кто', e.whoDisplay),
               _DetailRow('Когда', e.whenDisplay),
+              if (clinicLabel != null) _DetailRow('Клиника', clinicLabel),
+              if (e.section != null) _DetailRow('Раздел', e.section!),
+              if (e.sessionId != null)
+                _DetailRow('Вход', auditSessionText(e.sessionId!)),
+              if (e.buildId != null) _DetailRow('Сборка', e.buildId!),
+              if (e.userAgent != null) _DetailRow('Браузер', e.userAgent!),
               if (e.hasChanges) ...[
                 const SizedBox(height: 12),
                 const Text(
@@ -636,13 +844,13 @@ class _ChangesBlock extends StatelessWidget {
                   style: const TextStyle(color: AppColors.ink, fontSize: 13),
                   children: [
                     TextSpan(
-                      text: '${entry.key}: ',
+                      text: '${auditFieldLabel(entry.key)}: ',
                       style: const TextStyle(
                         color: AppColors.sub,
                         fontWeight: FontWeight.w600,
                       ),
                     ),
-                    TextSpan(text: _fmtValue(entry.value)),
+                    TextSpan(text: auditChangeText(entry.key, entry.value)),
                   ],
                 ),
               ),
@@ -653,23 +861,13 @@ class _ChangesBlock extends StatelessWidget {
   }
 }
 
-/// Аккуратно приводит значение изменения к строке. Пара «до → после»
-/// (`{from/before, to/after}` или список `[до, после]`) показывается как «a → b».
-String _fmtValue(dynamic value) {
-  if (value == null) return '—';
-  if (value is Map) {
-    final before = value['from'] ?? value['before'] ?? value['old'];
-    final after = value['to'] ?? value['after'] ?? value['new'];
-    if (before != null || after != null) {
-      return '${_scalar(before)} → ${_scalar(after)}';
-    }
-    return value.entries.map((e) => '${e.key}: ${_scalar(e.value)}').join(', ');
-  }
-  if (value is List) {
-    if (value.length == 2) return '${_scalar(value[0])} → ${_scalar(value[1])}';
-    return value.map(_scalar).join(', ');
-  }
-  return _scalar(value);
+/// «Вход ДД.ММ.ГГГГ ЧЧ:ММ» из `session_id` (`uid__auth_time`): какой вход
+/// сделал запись. Правила сверяют его с токеном автора (фаза 5б).
+String auditSessionText(String sessionId) {
+  final at = int.tryParse(sessionId.split('__').last);
+  if (at == null) return sessionId;
+  final d = DateTime.fromMillisecondsSinceEpoch(at * 1000);
+  String two(int v) => v.toString().padLeft(2, '0');
+  return 'от ${two(d.day)}.${two(d.month)}.${d.year} '
+      '${two(d.hour)}:${two(d.minute)}';
 }
-
-String _scalar(dynamic v) => v == null ? '—' : v.toString();

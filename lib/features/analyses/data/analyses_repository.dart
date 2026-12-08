@@ -444,33 +444,29 @@ class AnalysesRepository {
   }
 
   /// В журнал идут только реально изменённые поля, и каждое — парой
-  /// «было → стало». Поля-штампы (`*_by`, `*_at`, служебная копия ФИО) не
+  /// «было → стало» в единой форме журнала `{from, to}` ([auditDiff], фаза
+  /// 5б; записи до 5б несут `{было, стало}` — экран журнала понимает обе).
+  /// Поля-штампы (`*_by`, `*_at`, служебная копия ФИО) не
   /// пишем: они меняются при каждой правке и засоряли бы запись, не
   /// объясняя ничего; кто правил — и так в самой записи журнала.
   static Map<String, dynamic> auditChanges(
     Map<String, dynamic> prev,
     Map<String, dynamic> data,
   ) {
-    final changes = <String, dynamic>{};
-    for (final key in data.keys) {
-      if (key == 'updated_by' ||
-          key == 'updated_at' ||
-          key == 'full_name_norm' ||
-          // Кто вносил значения (результат лаборатории) — служебный список
-          // «четырёх глаз», дописывается arrayUnion; «было → стало» он не
-          // объясняет, как и подписи *_by.
-          key == 'value_editors' ||
-          key.endsWith('_by') ||
-          key.endsWith('_at')) {
-        continue;
-      }
-      final was = prev[key];
-      final now = data[key];
-      if (was?.toString() != now?.toString()) {
-        changes[key] = <String, dynamic>{'было': was, 'стало': now};
-      }
-    }
-    return changes;
+    return auditDiff(
+      prev,
+      data,
+      only: data.keys.where(
+        (key) =>
+            key != 'full_name_norm' &&
+            // Кто вносил значения (результат лаборатории) — служебный
+            // список «четырёх глаз», дописывается arrayUnion; «было →
+            // стало» он не объясняет, как и подписи *_by.
+            key != 'value_editors' &&
+            !key.endsWith('_by') &&
+            !key.endsWith('_at'),
+      ),
+    );
   }
 
   // ── Результат лаборатории: статусы (фаза 3, контракт P3) ────────────────
@@ -944,10 +940,7 @@ class AnalysesRepository {
             'Результат «${fresh.analysisType}» — ${fresh.fullName} заменён '
             'редакцией $revisionNo',
         changes: <String, dynamic>{
-          'superseded_by_id': <String, dynamic>{
-            'было': null,
-            'стало': newRef.id,
-          },
+          'superseded_by_id': <String, Object?>{'from': null, 'to': newRef.id},
         },
       );
     }
@@ -1046,9 +1039,9 @@ class AnalysesRepository {
         action: 'status_change',
         summary: '$label результат «${r.analysisType}» — ${r.fullName}',
         changes: <String, dynamic>{
-          'status': <String, dynamic>{
-            'было': r.status,
-            'стало': plan.update?['status'],
+          'status': <String, Object?>{
+            'from': r.status,
+            'to': plan.update?['status'],
           },
         },
       );
@@ -1135,7 +1128,7 @@ class AnalysesRepository {
       action: 'update',
       summary: 'Анализ «$type» — $name привязан к карте $patientLabel',
       changes: <String, dynamic>{
-        'patient_id': <String, dynamic>{'было': null, 'стало': patientId},
+        'patient_id': <String, Object?>{'from': null, 'to': patientId},
       },
     );
   }

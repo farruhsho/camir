@@ -100,11 +100,13 @@ void main() {
   for (final (path, anchor) in <(String, String)>[
     (
       'lib/features/staff/data/staff_repository.dart',
-      '_staff.doc(uid).set(<String, dynamic>{',
+      // С 5б профиль пишется одним пакетом с журналом (createStaffProfile);
+      // его поля — эта карта.
+      'final profile = <String, dynamic>{',
     ),
     (
       'lib/features/clinics/data/clinics_repository.dart',
-      '_staff.doc(uid).set(<String, dynamic>{',
+      'final profile = <String, dynamic>{',
     ),
   ]) {
     test('заведение профиля без служебных ключей: $path', () {

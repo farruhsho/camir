@@ -819,13 +819,20 @@ void main() {
     // оплаты, приостановку и ФИО с email администратора B в журнале C — его
     // читает директор C, а в журнале B следа не было.
     test('каждый logAudit в ClinicsRepository передаёт clinicId', () {
-      final calls = _logAuditCalls(
-        File(
-          'lib/features/clinics/data/clinics_repository.dart',
-        ).readAsStringSync(),
-      );
-      // Создание, правка, модули, шаблон, оплата, приостановка, админ.
-      expect(calls.length, greaterThanOrEqualTo(7), reason: 'разбор нашёл');
+      final src = File(
+        'lib/features/clinics/data/clinics_repository.dart',
+      ).readAsStringSync();
+      // С 5б правка документа клиники пишет журнал одним пакетом
+      // (_writeClinicAudited) — его вызовы проверяются так же. Заведение
+      // администратора пишет журнал пакетом профиля (createStaffProfile,
+      // журнал клиники профиля).
+      final calls = <String>[
+        ..._logAuditCalls(src),
+        ..._logAuditCalls(src, name: '_writeClinicAudited'),
+      ];
+      // Создание, правка, модули, шаблон, оплата, приостановка, касса,
+      // регистратура, автооплата.
+      expect(calls.length, greaterThanOrEqualTo(8), reason: 'разбор нашёл');
       // В сообщении — вызов одной строкой: «logAudit(» ничего не говорит о
       // том, какое действие осталось без клиники.
       final missing = [
@@ -1120,9 +1127,11 @@ Clinic _clinic({DateTime? paidUntil}) => Clinic(
 
 /// Тексты вызовов `logAudit(…)` в исходнике [src] — от имени до парной
 /// закрывающей скобки.
-List<String> _logAuditCalls(String src) {
+List<String> _logAuditCalls(String src, {String name = 'logAudit'}) {
   final out = <String>[];
-  for (final m in RegExp(r'\blogAudit\(').allMatches(src)) {
+  for (final m in RegExp(r'\b' + name + r'\(').allMatches(src)) {
+    // Объявление (`Future<void> _writeClinicAudited({`) — не вызов.
+    if (m.start >= 2 && src.substring(m.start - 2, m.start) == '> ') continue;
     var depth = 0;
     for (var i = m.end - 1; i < src.length; i++) {
       final ch = src[i];
