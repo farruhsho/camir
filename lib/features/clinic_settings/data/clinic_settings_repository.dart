@@ -3,7 +3,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/auth/clinic_scope.dart';
-import '../../audit/data/audit_repository.dart';
+import '../../audit/data/audit_writer.dart';
 import '../domain/clinic_settings.dart';
 
 final clinicSettingsRepositoryProvider = Provider<ClinicSettingsRepository>(
@@ -32,9 +32,14 @@ final clinicSettingsProvider = StreamProvider<ClinicSettings?>((ref) {
 
 /// Настройки клиники в Firestore (`clinic_settings`).
 ///
-/// Пишут супер-админ этой клиники и владелец платформы (правила
-/// `clinicSettingsWriter`); читают все активные сотрудники этой клиники —
-/// чек печатает кассир.
+/// Пишут супер-админ этой клиники, владелец платформы и (фаза 5д) держатель
+/// `settings.manage` своей клиники — без «четырёх глаз»; читают все
+/// активные сотрудники этой клиники — чек печатает кассир.
+///
+/// С фазы 5д КАЖДАЯ запись — вместе с записью журнала в той же транзакции
+/// (правило `settingsAudited`: `change_id` документа — id записи журнала
+/// этого пакета, `module == 'clinic_settings'`, `entity_id` и `clinic_id` —
+/// клиника). Раньше журнал писался следом, без гарантии.
 class ClinicSettingsRepository {
   ClinicSettingsRepository(this._db, this._auth);
 
@@ -84,48 +89,71 @@ class ClinicSettingsRepository {
       throw ClinicSettingsException(errors.values.first);
     }
     final uid = _auth.currentUser?.uid;
-    final ref = _col.doc(draft.clinicId);
-    // «Устарело» возвращается ЗНАЧЕНИЕМ (null) и бросается после
-    // транзакции: на Flutter web исключение, брошенное внутри обработчика
-    // runTransaction, приходит из JS-обёртки нетипизированной ошибкой, и
-    // вместо «настройки изменились, откройте заново» человек видел «Проверьте
-    // доступ и соединение» (тот же дефект нашёлся у утверждения норм, фаза 2).
-    // «Было» для журнала (фаза 5б, [auditDiff]) — из того же чтения, что и
-    // разница: транзакция могла повториться, берётся последнее.
-    var wasFields = const <String, Object?>{};
-    final changes = await _db.runTransaction<Map<String, Object?>?>((tx) async {
-      final snap = await tx.get(ref);
-      final data = snap.data();
-      final before = (snap.exists && data != null)
-          ? ClinicSettings.fromMap(snap.id, data)
-          : null;
-      wasFields = before?.fields ?? const <String, Object?>{};
-      if (clinicSettingsStale(base, before)) return null;
-      final changes = clinicSettingsChanges(before, draft);
-      if (changes.isEmpty) return changes;
-      if (before == null) {
-        tx.set(ref, clinicSettingsCreateData(draft, uid: uid));
-      } else {
-        tx.update(ref, clinicSettingsUpdateData(changes, uid: uid));
-      }
-      return changes;
-    });
-    if (changes == null) throw const ClinicSettingsStaleException();
-    if (changes.isEmpty) return changes;
-    await logAudit(
-      module: 'clinics',
-      entity: 'clinic_settings',
-      entityId: draft.clinicId,
-      action: 'update',
-      summary: clinicSettingsAuditSummary(changes),
-      changes: clinicSettingsAuditChanges(changes, before: wasFields),
-      // Журнал той клиники, чьи настройки, — владелец платформы правит их и
-      // из своей домашней (см. ClinicsRepository).
-      clinicId: draft.clinicId,
+    // «Устарело» возвращается ЗНАЧЕНИЕМ и бросается после транзакции: на
+    // Flutter web исключение, брошенное внутри обработчика runTransaction,
+    // приходит из JS-обёртки нетипизированной ошибкой, и вместо «настройки
+    // изменились, откройте заново» человек видел «Проверьте доступ и
+    // соединение» (тот же дефект нашёлся у утверждения норм, фаза 2).
+    // Транзакция могла повториться — значения берутся последнего прохода.
+    var stale = false;
+    var changes = const <String, Object?>{};
+    await commitAuditedTransaction(
+      _db,
+      collection: 'clinic_settings',
+      id: draft.clinicId,
+      plan: (current) {
+        final before = current == null
+            ? null
+            : ClinicSettings.fromMap(draft.clinicId, current);
+        stale = clinicSettingsStale(base, before);
+        if (stale) return null;
+        changes = clinicSettingsChanges(before, draft);
+        if (changes.isEmpty) return null;
+        return clinicSettingsChange(
+          draft,
+          before: before,
+          changes: changes,
+          uid: uid,
+        );
+      },
     );
+    if (stale) throw const ClinicSettingsStaleException();
     return changes;
   }
 }
+
+/// Запись настроек и запись журнала о ней — ОДНОЙ парой (фаза 5д, ТЗ 4.5):
+/// документа нет — создание целиком, есть — только изменённые поля.
+/// Журнал — той клиники, чьи настройки (владелец платформы правит их и из
+/// своей домашней): `module` `clinic_settings`, `entity_id` — клиника.
+/// Чистая функция — её проверяет тест вместе с формой правил.
+AuditedChange clinicSettingsChange(
+  ClinicSettings draft, {
+  required ClinicSettings? before,
+  required Map<String, Object?> changes,
+  required String? uid,
+}) => AuditedChange(
+  target: PlannedWrite(
+    collection: 'clinic_settings',
+    id: draft.clinicId,
+    create: before == null,
+    data: before == null
+        ? clinicSettingsCreateData(draft, uid: uid)
+        : clinicSettingsUpdateData(changes, uid: uid),
+  ),
+  audit: AuditDraft(
+    clinicId: draft.clinicId,
+    module: 'clinic_settings',
+    entity: 'clinic_settings',
+    entityId: draft.clinicId,
+    action: before == null ? 'create' : 'update',
+    summary: clinicSettingsAuditSummary(changes),
+    changes: clinicSettingsAuditChanges(
+      changes,
+      before: before?.fields ?? const <String, Object?>{},
+    ),
+  ),
+);
 
 /// Документ при первом сохранении: заданные поля и служебные метки.
 Map<String, dynamic> clinicSettingsCreateData(

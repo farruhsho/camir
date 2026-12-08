@@ -217,8 +217,11 @@ void main() {
         explicitOnly: kExplicitOnlyPermissions,
         rulesOnly: kRulesOnlyPermissions,
       );
+      // С 5д новый код обязан попасть и в knownPermissionCodes() правил:
+      // иначе роль клиники с ним база не примет.
       expect(problems.map((p) => (p.kind, p.code)), [
         (PermProblemKind.notChecked, 'reports.print'),
+        (PermProblemKind.codeListMismatch, 'reports.print'),
       ]);
     });
 
@@ -242,22 +245,15 @@ void main() {
       });
     });
 
-    test('hasFixedPerm — форма проверки; код «только правил» назван', () {
-      // Фаза 5в: история входов и фото сотрудника читают/пишут держатель
-      // staff.manage постоянным кодом (PHASE5_TZ 4.3). Код до 5д не
-      // назначается — без пометки сторож назвал бы его «неизвестным».
+    test('hasFixedPerm — форма проверки: staff.manage и settings.manage (5д)', () {
+      // Фаза 5в: история входов и фото сотрудника; фаза 5д: управляющий
+      // клиникой и настройки — постоянным кодом (PHASE5_TZ 4.0 п. 5, 4.5).
       final checks = real.checks.where((c) => c.form == 'hasFixedPerm');
-      expect(checks.map((c) => c.code).toSet(), <String>{'staff.manage'});
-      final unmarked = permissionCoverageProblems(
-        realRules,
-        assignable: kAssignablePermissions,
-        uiOnly: kUiOnlyPermissions,
-        explicitOnly: kExplicitOnlyPermissions,
-      );
-      expect(unmarked.map((p) => (p.kind, p.code)), [
-        (PermProblemKind.unknownInRules, 'staff.manage'),
-      ]);
-      // Опечатка в коде «только правил» ловится, как любая другая.
+      expect(checks.map((c) => c.code).toSet(), <String>{
+        'staff.manage',
+        'settings.manage',
+      });
+      // Опечатка в коде ловится, как любая другая.
       final typo = realRules.replaceFirst(
         "hasFixedPerm('staff.manage')",
         "hasFixedPerm('staff.manag')",
@@ -268,18 +264,75 @@ void main() {
     });
 
     test('код «только правил» стал назначаемым — пометка устарела', () {
-      // 5д вносит staff.manage в мастер-список: пометка из
-      // kRulesOnlyPermissions тогда — ложь, и сторож требует её убрать.
+      // Так было с staff.manage: в 5в он стоял в kRulesOnlyPermissions, 5д
+      // внёс его в мастер-список, и пометку пришлось убрать.
       final problems = permissionCoverageProblems(
         realRules,
-        assignable: <String>[...kAssignablePermissions, 'staff.manage'],
+        assignable: kAssignablePermissions,
         uiOnly: kUiOnlyPermissions,
         explicitOnly: kExplicitOnlyPermissions,
-        rulesOnly: kRulesOnlyPermissions,
+        rulesOnly: const <String, String>{
+          'staff.manage': 'Пометка 5в: код ещё не назначался.',
+        },
       );
       expect(problems.map((p) => (p.kind, p.code)), [
         (PermProblemKind.rulesOnlyButAssignable, 'staff.manage'),
       ]);
+    });
+
+    test('списки кодов правил (5д) = Dart; убрать код из копии — красный', () {
+      // knownPermissionCodes() — мастер-список (роль клиники из чужих кодов
+      // не составить), managerForbidden() — kManagerForbiddenPermissions
+      // (галочки, которые управляющему не активны). Расхождение — галочка,
+      // которой база откажет, или запрет, которого в базе нет.
+      expect(real.lists.keys.toSet(), kRulesCodeLists);
+      expect(
+        real.lists['knownPermissionCodes']!.map((c) => c.code).toSet(),
+        kAssignablePermissions.toSet(),
+      );
+      expect(
+        real.lists['managerForbidden']!.map((c) => c.code).toSet(),
+        kManagerForbiddenPermissions.toSet(),
+      );
+      for (final (fn, code) in <(String, String)>[
+        ('knownPermissionCodes', 'kkm.manage'),
+        ('knownPermissionCodes', 'settings.manage'),
+        ('managerForbidden', 'cash.override'),
+        ('managerForbidden', 'analyses.approve'),
+      ]) {
+        final broken = rulesWithoutListCode(realRules, fn, code);
+        expect(broken, isNot(realRules), reason: '$fn без $code');
+        expect(
+          _problems(broken).map((p) => (p.kind, p.code)),
+          [(PermProblemKind.codeListMismatch, code)],
+          reason: '$fn без $code, а сторож молчит',
+        );
+      }
+      // Лишний (опечатка) — тоже красный.
+      final extra = realRules.replaceFirst(
+        "return ['staff.manage', 'settings.manage', 'clinics.manage',",
+        "return ['staff.manage', 'settings.manage', 'clinics.manage', 'cash.adjst',",
+      );
+      expect(extra, isNot(realRules));
+      expect(
+        _problems(extra).map((p) => (p.kind, p.code)).toSet(),
+        <(PermProblemKind, String)>{
+          (PermProblemKind.codeListMismatch, 'cash.adjst'),
+        },
+      );
+      // Список пропал из правил — красный, а не «нечего сверять».
+      final gone = realRules.replaceFirst(
+        'function managerForbidden()',
+        'function managerForbidden2()',
+      );
+      expect(
+        _problems(gone).any(
+          (p) =>
+              p.kind == PermProblemKind.codeListMismatch &&
+              p.message.contains('managerForbidden'),
+        ),
+        isTrue,
+      );
     });
 
     test('пустые правила — не «всё хорошо», а «ничего не разобрано»', () {
@@ -332,13 +385,19 @@ List<PermProblem> _problems(String rules) => permissionCoverageProblems(
 /// редакторе «Права» (нет в kAssignablePermissions), — с причиной.
 /// Пометка — осознанное решение, видное на ревью: без неё сторож назвал бы
 /// код «неизвестным правилам» (опечаткой).
-const Map<String, String> kRulesOnlyPermissions = <String, String>{
-  'staff.manage':
-      'Фаза 5в (PHASE5_TZ 4.3): держатель staff.manage постоянным кодом '
-      '(hasFixedPerm) читает историю входов своей клиники и пишет фото '
-      'сотрудника. В мастер-список код входит в 5д (роль «Управляющий '
-      'клиникой», 3.5); до этого ни одна роль его не даёт '
-      '(role_catalog.dart), и пометку 5д убирает.',
+///
+/// Сейчас пусто: `staff.manage` стоял здесь с 5в (история входов и фото) и
+/// ушёл в 5д, когда вошёл в мастер-список вместе с `settings.manage`
+/// (роль «Управляющий клиникой», PHASE5_TZ 3.5).
+const Map<String, String> kRulesOnlyPermissions = <String, String>{};
+
+/// Функции правил, которые возвращают СПИСОК кодов (фаза 5д, PHASE5_TZ 4.5):
+/// литералы в них — не проверки права, а данные, и сверяются с Dart целиком.
+/// * `knownPermissionCodes()` — ровно [kAssignablePermissions];
+/// * `managerForbidden()` — ровно [kManagerForbiddenPermissions].
+const Set<String> kRulesCodeLists = <String>{
+  'knownPermissionCodes',
+  'managerForbidden',
 };
 
 // ── Разбор правил: чистые функции ───────────────────────────────────────────
@@ -377,9 +436,16 @@ class StrayLiteral {
 }
 
 class RulesPermissionScan {
-  const RulesPermissionScan(this.checks, this.stray);
+  const RulesPermissionScan(
+    this.checks,
+    this.stray, [
+    this.lists = const <String, List<PermCheck>>{},
+  ]);
   final List<PermCheck> checks;
   final List<StrayLiteral> stray;
+
+  /// Списки кодов ([kRulesCodeLists]): имя функции → её коды (form 'list').
+  final Map<String, List<PermCheck>> lists;
 }
 
 enum PermProblemKind {
@@ -410,6 +476,9 @@ enum PermProblemKind {
 
   /// В правилах не нашлось ни одной проверки — разбор сломан или файл не тот.
   nothingParsed,
+
+  /// Список кодов правил ([kRulesCodeLists]) расходится с Dart или пропал.
+  codeListMismatch,
 }
 
 class PermProblem {
@@ -435,6 +504,12 @@ final RegExp _rawForm = RegExp(
 );
 
 final RegExp _literal = RegExp(r'''(['"])([^'"\\\n]*)\1''');
+
+/// `function knownPermissionCodes() { return [ … ]; }` — список кодов (5д).
+final RegExp _listForm = RegExp(
+  r'function\s+(knownPermissionCodes|managerForbidden)\s*\(\s*\)\s*\{\s*'
+  r'return\s*\[([^\]]*)\]\s*;\s*\}',
+);
 
 /// Текст правил без комментариев (`//…` и `/*…*/`), с сохранением строк:
 /// номера строк в сообщениях — номера в настоящем файле. Строковые литералы
@@ -517,6 +592,17 @@ RulesPermissionScan scanRulesPermissions(String rulesText) {
     }
     covered.add((m.start, m.end));
   }
+  final lists = <String, List<PermCheck>>{};
+  for (final m in _listForm.allMatches(text)) {
+    final name = m.group(1)!;
+    final list = m.group(2)!;
+    final listStart = m.start + m.group(0)!.lastIndexOf(list);
+    lists[name] = <PermCheck>[
+      for (final l in _literal.allMatches(list))
+        PermCheck(l.group(2)!, 'list', lineAt(listStart + l.start)),
+    ];
+    covered.add((m.start, m.end));
+  }
   checks.sort((a, b) => a.line.compareTo(b.line));
   final stray = <StrayLiteral>[];
   for (final l in _literal.allMatches(text)) {
@@ -525,7 +611,7 @@ RulesPermissionScan scanRulesPermissions(String rulesText) {
     if (covered.any((c) => l.start >= c.$1 && l.end <= c.$2)) continue;
     stray.add(StrayLiteral(v, lineAt(l.start)));
   }
-  return RulesPermissionScan(checks, stray);
+  return RulesPermissionScan(checks, stray, lists);
 }
 
 /// Все расхождения между мастер-списком прав, пометками «только интерфейс»
@@ -536,6 +622,7 @@ List<PermProblem> permissionCoverageProblems(
   required Map<String, String> uiOnly,
   required Set<String> explicitOnly,
   Map<String, String> rulesOnly = const <String, String>{},
+  List<String> managerForbidden = kManagerForbiddenPermissions,
 }) {
   final scan = scanRulesPermissions(rulesText);
   final byCode = <String, List<PermCheck>>{};
@@ -598,6 +685,49 @@ List<PermProblem> permissionCoverageProblems(
             '(kExplicitOnlyPermissions) — только hasExplicitPerm или сырой '
             "permissions … hasAny: иначе администратор клиники подписывает "
             'медицинское утверждение своим именем молча.',
+          ),
+        );
+      }
+    }
+  }
+  // Списки кодов (5д): только если правила вообще разобраны — у пустых
+  // правил хватает nothingParsed.
+  if (scan.checks.isNotEmpty) {
+    final expected = <String, Set<String>>{
+      'knownPermissionCodes': assignable.toSet(),
+      'managerForbidden': managerForbidden.toSet(),
+    };
+    for (final e in expected.entries) {
+      final got = scan.lists[e.key];
+      if (got == null) {
+        out.add(
+          PermProblem(
+            PermProblemKind.codeListMismatch,
+            '',
+            'В firestore.rules нет function ${e.key}() { return [ … ]; } '
+            '(фаза 5д): сторож не может сверить список кодов с Dart.',
+          ),
+        );
+        continue;
+      }
+      final codes = got.map((c) => c.code).toSet();
+      for (final c in e.value.difference(codes)) {
+        out.add(
+          PermProblem(
+            PermProblemKind.codeListMismatch,
+            c,
+            'В ${e.key}() правил нет кода «$c», а в Dart он есть: '
+            'интерфейс и база разошлись.',
+          ),
+        );
+      }
+      for (final c in codes.difference(e.value)) {
+        out.add(
+          PermProblem(
+            PermProblemKind.codeListMismatch,
+            c,
+            'В ${e.key}() правил есть код «$c», которого нет в Dart '
+            '(опечатка или забытый в каталоге код).',
           ),
         );
       }
@@ -674,10 +804,31 @@ String rulesWithoutCode(String rules, String code) {
     '\\b(hasPerm|hasPermOpen|permNow|hasExplicitPerm|hasFixedPerm)\\s*\\(\\s*([\'"])$q\\2\\s*\\)',
   );
   final raw = RegExp(r'(hasAny|hasAll)\(\s*\[([^\]]*)\]\s*\)');
-  return rules
+  var out = rules
       .replaceAll(calls, 'true')
       .replaceAllMapped(
         raw,
         (m) => m[0]!.replaceAll("'$code'", '').replaceAll('"$code"', ''),
       );
+  // Списки кодов (5д) — данные, а не проверки, но литерал кода в них тоже
+  // убирается: «правила без кода» значат «без кода нигде».
+  for (final fn in kRulesCodeLists) {
+    out = rulesWithoutListCode(out, fn, code);
+  }
+  return out;
+}
+
+/// Правила, где из списка [fn] ([kRulesCodeLists]) убран [code] (с запятой).
+String rulesWithoutListCode(String rules, String fn, String code) {
+  final q = RegExp.escape(code);
+  final list = RegExp(
+    'function\\s+$fn\\s*\\(\\s*\\)\\s*\\{\\s*return\\s*\\[([^\\]]*)\\]',
+  );
+  return rules.replaceAllMapped(
+    list,
+    (m) => m[0]!
+        .replaceAll(RegExp("['\"]$q['\"]\\s*,\\s*"), '')
+        .replaceAll(RegExp(",\\s*['\"]$q['\"]"), '')
+        .replaceAll(RegExp("['\"]$q['\"]"), ''),
+  );
 }

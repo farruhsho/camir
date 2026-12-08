@@ -8,6 +8,7 @@
 library;
 
 import '../../../core/auth/role_catalog.dart';
+import 'clinic_roles.dart';
 import 'staff_member.dart';
 
 /// Отличие набора прав от другого набора: [added] — есть в первом, нет во
@@ -73,9 +74,16 @@ RightsDiff rightsDiff(
 ///   Раньше отключённый владелец rdqeee (снимок прода, 21 старый код)
 ///   показывался «индивидуальные права: +21 к роли „Супер-админ“» — плитка
 ///   говорила об отличиях, которые ничего не дают (ревью 5а).
+///
+/// С 5д у сотрудника бывает несколько ролей (`role_ids`, роли каталога и
+/// клиники): сравнение — с ОБЪЕДИНЕНИЕМ его ролей; роли клиники берутся из
+/// [clinicRoles]. Роль клиники не найдена (не загружена, чужая клиника) —
+/// сравнивать не с чем, так и сказано. `role_ids` не сходится с подписью
+/// (`roleIdsStale`) — так и сказано: роли надо назначить заново.
 String? individualRightsLine(
   StaffMember s, {
   Set<String> hidden = const <String>{},
+  List<ClinicRole> clinicRoles = const <ClinicRole>[],
 }) {
   if (!s.permissionsRecorded && !s.isSuperuser) {
     return 'права не записаны — назначьте роль';
@@ -87,6 +95,25 @@ String? individualRightsLine(
             if (!kExplicitOnlyPermissions.contains(c)) c,
         }
       : hidden;
+  final raw = s.roleIds;
+  // Устаревший role_ids (ревью 5д: смена роли прежним клиентом) — сравнивать
+  // не с чем: ни с ним, ни с подписью (права могли выдать по любой из них).
+  if (raw != null && roleIdsStale(s.role, raw)) {
+    return 'роли в профиле расходятся — назначьте роль заново';
+  }
+  final ids = raw;
+  if (ids != null && ids.isNotEmpty) {
+    final refs = [for (final id in ids) resolveRoleId(id, clinicRoles)];
+    if (refs.any((r) => r == null)) {
+      return 'роль клиники не найдена — права только из профиля';
+    }
+    final roles = refs.whereType<RoleRef>().toList();
+    final d = rightsDiff(s.permissions, rolesUnion(roles), hidden: skip);
+    if (d.isEmpty) return null;
+    final names = roles.map((r) => '„${r.label}“').join(', ');
+    return 'индивидуальные права: ${d.compact} к '
+        '${roles.length == 1 ? 'роли' : 'ролям'} $names';
+  }
   final role = s.role.trim();
   if (role.isEmpty) {
     final n = rightsDiff(
@@ -167,11 +194,22 @@ RoleChangePreview roleChangePreview(
   StaffMember s,
   String newRole, {
   Set<String> hidden = const <String>{},
+}) => rolesChangePreview(s, roleRefsForCatalogRole(newRole), hidden: hidden);
+
+/// То же для нескольких ролей (фаза 5д): права станут объединением [roles];
+/// супер-флаг — только у единственной роли «Супер-админ».
+RoleChangePreview rolesChangePreview(
+  StaffMember s,
+  List<RoleRef> roles, {
+  Set<String> hidden = const <String>{},
 }) {
-  final willBeSuper = isSuperRole(newRole);
+  final willBeSuper = roles.length == 1 && roles.single.isSuper;
   return RoleChangePreview(
     diff: rightsDiff(
-      effectivePermissions(permissionsForRole(newRole), superuser: willBeSuper),
+      effectivePermissions(
+        willBeSuper ? const <String>[] : rolesUnion(roles),
+        superuser: willBeSuper,
+      ),
       effectivePermissions(s.permissions, superuser: s.isSuperuser),
       hidden: hidden,
     ),

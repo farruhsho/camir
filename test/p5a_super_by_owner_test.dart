@@ -8,6 +8,7 @@ import 'package:cadmir/features/auth/domain/auth_user.dart';
 import 'package:cadmir/features/clinics/data/clinics_repository.dart';
 import 'package:cadmir/features/clinics/domain/clinic.dart';
 import 'package:cadmir/features/staff/data/staff_repository.dart';
+import 'package:cadmir/features/staff/domain/clinic_roles.dart';
 import 'package:cadmir/features/staff/domain/staff_member.dart';
 import 'package:cadmir/features/staff/presentation/staff_screen.dart';
 import 'package:cadmir/features/staff/presentation/staff_tile.dart';
@@ -55,9 +56,15 @@ class _FakeAuth extends AuthController {
 class _FakeStaffRepo extends Fake implements StaffRepository {
   final savedRoles = <String>[];
 
+  /// Фаза 5д: смена роли идёт списком ролей ([StaffRepository.updateRoles]);
+  /// записываем первую (её имя ложится в `role`).
   @override
-  Future<void> updateRole(String uid, String role) async {
-    savedRoles.add(role);
+  Future<void> updateRoles(
+    String uid,
+    List<RoleRef> roles, {
+    String? reason,
+  }) async {
+    savedRoles.add(roles.isEmpty ? '' : roles.first.label);
   }
 }
 
@@ -300,16 +307,31 @@ void main() {
       'каждая выбираемая суперу клиники роль даёт запись, которую правила '
       'примут: is_superuser = isSuperRole(role) — false, роль — не «$roleSuperadmin»',
       () {
-        // Запись клиента: createStaff и updateRole пишут флаг ровно из роли.
+        // Запись клиента: createStaff и inviteStaff пишут флаг ровно из роли.
         final src = _read('lib/features/staff/data/staff_repository.dart');
         expect(src, contains('final isSuper = isSuperRole(role);'));
         expect(src, contains("'is_superuser': isSuper,"));
-        expect(src, contains("'is_superuser': isSuperRole(role),"));
-        // Фаза 5в: третья запись — приглашение письмом (inviteStaff), тем
-        // же флагом из роли и из той же выпадашки, что createStaff.
+        // Фаза 5д: смена роли (updateRole → updateRoles) пишет флаг через
+        // roleAssignmentFields — супер ровно при единственной роли
+        // «Супер-админ» каталога (её правила проверяют как раньше).
+        final roles = _read('lib/features/staff/domain/clinic_roles.dart');
+        expect(roles, contains("'is_superuser': superuser,"));
+        expect(
+          roles,
+          contains(
+            'final superuser = roles.length == 1 && roles.single.isSuper;',
+          ),
+        );
+        expect(
+          RegExp("'is_superuser':").allMatches(roles).length,
+          1,
+          reason: 'новая запись супер-флага в staff — проверь её против правил',
+        );
+        // Фаза 5в: вторая запись в репозитории — приглашение письмом
+        // (inviteStaff), тем же флагом из роли и из той же выпадашки.
         expect(
           RegExp("'is_superuser':").allMatches(src).length,
-          3,
+          2,
           reason: 'новая запись супер-флага в staff — проверь её против правил',
         );
         expect(

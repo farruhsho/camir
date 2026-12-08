@@ -36,7 +36,10 @@ import '../../features/payments/data/expenses_repository.dart';
 import '../../features/payments/data/payments_repository.dart';
 import '../../features/payments/data/services_repository.dart';
 import '../../features/referrals/data/referral_kinds_repository.dart';
+import '../../features/staff/data/clinic_roles_repository.dart';
 import '../../features/staff/data/staff_repository.dart';
+import '../../features/staff/presentation/clinic_roles_screen.dart'
+    show pendingRolePropagationProvider;
 import '../../features/visits/data/visit_repository.dart';
 import '../navigation/patient_intents.dart';
 import '../widgets/pay_method_selector.dart';
@@ -82,6 +85,10 @@ final List<ProviderOrFamily> kClinicScopedProviders = <ProviderOrFamily>[
   activeAnalysisTypesProvider,
   fibroRefsProvider,
   staffListProvider,
+  // Роли клиники (фаза 5д) — свои у каждой клиники; и незаконченный разнос
+  // правки роли — он про носителей ЭТОЙ клиники.
+  clinicRolesProvider,
+  pendingRolePropagationProvider,
   auditLogProvider,
   dashboardProvider,
   patientsListProvider,

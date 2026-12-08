@@ -10,6 +10,7 @@ import 'package:cadmir/features/auth/domain/auth_user.dart';
 import 'package:cadmir/features/clinics/data/clinics_repository.dart';
 import 'package:cadmir/features/clinics/domain/clinic.dart';
 import 'package:cadmir/features/staff/data/staff_repository.dart';
+import 'package:cadmir/features/staff/domain/clinic_roles.dart';
 import 'package:cadmir/features/staff/domain/staff_member.dart';
 import 'package:cadmir/features/staff/domain/staff_rights.dart';
 import 'package:cadmir/features/staff/presentation/staff_screen.dart';
@@ -34,14 +35,27 @@ class _FakeStaffRepo extends Fake implements StaffRepository {
   final savedPermissions = <List<String>>[];
   final savedRoles = <String>[];
 
-  @override
-  Future<void> updatePermissions(String uid, List<String> permissions) async {
-    savedPermissions.add(permissions);
-  }
+  final savedReasons = <String?>[];
 
   @override
-  Future<void> updateRole(String uid, String role) async {
-    savedRoles.add(role);
+  Future<void> updatePermissions(
+    String uid,
+    List<String> permissions, {
+    String? reason,
+  }) async {
+    savedPermissions.add(permissions);
+    savedReasons.add(reason);
+  }
+
+  /// Фаза 5д: смена роли идёт списком ролей ([StaffRepository.updateRoles]);
+  /// записываем первую (её имя ложится в `role`).
+  @override
+  Future<void> updateRoles(
+    String uid,
+    List<RoleRef> roles, {
+    String? reason,
+  }) async {
+    savedRoles.add(roles.isEmpty ? '' : roles.first.label);
   }
 }
 
@@ -118,7 +132,7 @@ StaffMember _member(
   'permissions': ?permissions,
 });
 
-/// Высокое окно: в редакторе прав 39 галочек, в выборе роли — 13 ролей;
+/// Высокое окно: в редакторе прав 41 галочка, в выборе роли — 15 ролей;
 /// в стандартных 800×600 нижние вне экрана и нажатие «промахивается».
 void _tallView(WidgetTester tester) {
   tester.view.physicalSize = const Size(1200, 3200);
@@ -536,7 +550,7 @@ void main() {
     // список пуст) → «Регистратор» — «+11 / −0», хотя теряет полный доступ.
     // Числа — что сотрудник СМОЖЕТ делать до и после (effectivePermissions).
     testWidgets('Rr71jv: Ресепшен → Супер-админ — строка супера первой, '
-        '«+7 / −0», ничего не «снимется»', (tester) async {
+        '«+9 / −0», ничего не «снимется»', (tester) async {
       final repo = _FakeStaffRepo();
       await tester.pumpWidget(
         _app(repo, _member(roleReception, permissionsForRole(roleReception))),
@@ -554,13 +568,14 @@ void main() {
         lessThan(tester.getTopLeft(summary).dy),
         reason: 'строка о супер-флаге — первой',
       );
-      expect(find.textContaining('+7 / −0'), findsOneWidget);
-      expect(find.textContaining('Добавится (7)'), findsOneWidget);
+      // Фаза 5д: +2 — staff.manage и settings.manage, супер держит их флагом.
+      expect(find.textContaining('+9 / −0'), findsOneWidget);
+      expect(find.textContaining('Добавится (9)'), findsOneWidget);
       expect(find.textContaining('Снимется'), findsNothing);
     });
 
     testWidgets('ofT5Vf: Супер-админ (список пуст) → Регистратор — строка '
-        'супера первой, «+0 / −25»', (tester) async {
+        'супера первой, «+0 / −27»', (tester) async {
       final repo = _FakeStaffRepo();
       await tester.pumpWidget(
         _app(repo, _member(roleSuperadmin, const <String>[], superuser: true)),
@@ -576,8 +591,8 @@ void main() {
         tester.getTopLeft(superLine).dy,
         lessThan(tester.getTopLeft(summary).dy),
       );
-      expect(find.textContaining('+0 / −25'), findsOneWidget);
-      expect(find.textContaining('Снимется (25)'), findsOneWidget);
+      expect(find.textContaining('+0 / −27'), findsOneWidget);
+      expect(find.textContaining('Снимется (27)'), findsOneWidget);
       expect(find.textContaining('Добавится'), findsNothing);
       // Смотрит владелец платформы: вернуть роль он может сам — строки «вернуть
       // сможет только владелец» у него нет (у супера клиники она есть —
@@ -592,30 +607,33 @@ void main() {
   group(
     'roleChangePreview: что сотрудник сможет делать, с учётом супер-флага',
     () {
-      // Числа считаются по мастер-списку (39 кодов): у супер-админа действуют
-      // все, кроме трёх явных кодов утверждения (36); у Ресепшен — 29 по
-      // каталогу, у Регистратора — 11.
+      // Числа считаются по мастер-списку (41 код с фазы 5д: + staff.manage
+      // и settings.manage): у супер-админа действуют все, кроме трёх явных
+      // кодов утверждения (38); у Ресепшен — 29 по каталогу, у
+      // Регистратора — 11.
       test(
-        'фикстура каталога: 39 / 3 явных / Ресепшен 29 / Регистратор 11',
+        'фикстура каталога: 41 / 3 явных / Ресепшен 29 / Регистратор 11',
         () {
-          expect(kAssignablePermissions, hasLength(39));
+          expect(kAssignablePermissions, hasLength(41));
           expect(kExplicitOnlyPermissions, hasLength(3));
           expect(permissionsForRole(roleReception), hasLength(29));
           expect(permissionsForRole(roleRegistrar), hasLength(11));
           expect(
             effectivePermissions(const <String>[], superuser: true),
-            hasLength(36),
+            hasLength(38),
           );
         },
       );
 
-      test('Rr71jv → Супер-админ: +7 / −0 (у «Цадмир» без ККМ и '
-          '«Лабораторного процесса» — тоже +7 / −0)', () {
+      test('Rr71jv → Супер-админ: +9 / −0 (у «Цадмир» без ККМ и '
+          '«Лабораторного процесса» — тоже +9 / −0)', () {
         final rr = _member(roleReception, permissionsForRole(roleReception));
         final p = roleChangePreview(rr, roleSuperadmin);
         expect(p.superChange, isTrue);
-        expect(p.diff.full, '+7 / −0');
+        expect(p.diff.full, '+9 / −0');
         expect(p.diff.added.toSet(), <String>{
+          'staff.manage',
+          'settings.manage',
           'dashboard.view',
           'encounters.write',
           'finance.view',
@@ -631,14 +649,14 @@ void main() {
           roleSuperadmin,
           hidden: <String>{'kkm.manage', ...kLabWorkflowPermissions},
         );
-        expect(tsadmir.diff.full, '+7 / −0');
+        expect(tsadmir.diff.full, '+9 / −0');
       });
 
-      test('ofT5Vf (супер, список пуст) → Регистратор: +0 / −25', () {
+      test('ofT5Vf (супер, список пуст) → Регистратор: +0 / −27', () {
         final of = _member(roleSuperadmin, const <String>[], superuser: true);
         final p = roleChangePreview(of, roleRegistrar);
         expect(p.superChange, isFalse);
-        expect(p.diff.full, '+0 / −25');
+        expect(p.diff.full, '+0 / −27');
         expect(p.diff.removed, isNot(contains('patients.read')));
         expect(p.diff.removed, contains('payments.create'));
         expect(p.diff.removed, isNot(contains(kAnalysesApprovePermission)));

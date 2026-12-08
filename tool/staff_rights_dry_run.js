@@ -89,8 +89,10 @@
  *     проверяют вовсе — они вне сравнения с правилами. Состояние клиники
  *     (приостановка, оплата) не моделируется: оно одинаково для клиента до
  *     и после 5а.
- *     С 5д staff.manage войдёт в мастер-список и будет проверяться правилами
- *     (hasFixedPerm) — тогда особый случай staff.manage здесь надо снять.
+ *     С 5д staff.manage — в мастер-списке и проверяется правилами
+ *     (hasFixedPerm): у правил он есть у супера, владельца и того, у кого
+ *     код в списке (роль «Управляющий клиникой»). settings.manage (5д) —
+ *     обычный код мастер-списка.
  *
  * Находки (каждая — код 2):
  *   * у включённого сотрудника меняется вход или хоть одна кнопка;
@@ -380,7 +382,10 @@ function rulesView(d, cat, uiOnly, universe) {
     if (uiOnly.has(c)) continue;
     if (c === ROW_ACTIONS) v = isSuper || stored.has(ANALYSES_WRITE);
     else if (c === CLINICS_MANAGE) v = isPlat;
-    else if (c === STAFF_MANAGE) v = isSuper || isPlat;
+    // С 5д staff.manage — в мастер-списке, правила проверяют его постоянным
+    // кодом (hasFixedPerm: супер-флаг или код в списке); владелец платформы
+    // ведёт сотрудников своими ветками, как до 5д.
+    else if (c === STAFF_MANAGE) v = isSuper || isPlat || stored.has(c);
     else if (!cat.assignable.includes(c)) continue;
     else if (cat.explicit.has(c)) v = stored.has(c);
     else v = isSuper || stored.has(c);

@@ -210,7 +210,7 @@ final routerProvider = Provider<GoRouter>((ref) {
             path: '/inventory',
             builder: (_, _) => const InventoryScreen(),
           ),
-          // Управление персоналом — только супер-админ (гейт staff.manage).
+          // Управление персоналом — супер-админ и держатель staff.manage (5д).
           GoRoute(
             onExit: confirmLeave,
             path: '/staff',
@@ -229,7 +229,8 @@ final routerProvider = Provider<GoRouter>((ref) {
             builder: (_, _) => const ClinicsScreen(),
           ),
           // Настройки клиники (реквизиты, логотип, бланки) — супер-админ
-          // клиники и владелец платформы; экран сверяет это сам, граница —
+          // клиники, держатель settings.manage и владелец платформы; экран
+          // сверяет это сам, граница —
           // правила `clinic_settings`.
           GoRoute(
             onExit: confirmLeave,

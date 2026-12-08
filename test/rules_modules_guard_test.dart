@@ -463,14 +463,15 @@ void main() {
       ),
       isNotEmpty,
     );
-    // 2) Удаление спряталось в `allow write`.
+    // 2) Удаление спряталось в `allow write`. (Фаза 5д: за веткой супера —
+    // ветка staff.manage, поэтому фрагмент без «;».)
     expect(
       deleteGateProblems(
         spoil(
           '      allow create: if isPlatform()\n'
-              '        || (isSuper() && mirrorOfMyStaff(uid));',
+              '        || (isSuper() && mirrorOfMyStaff(uid))',
           '      allow write: if isPlatform()\n'
-              '        || (isSuper() && mirrorOfMyStaff(uid));',
+              '        || (isSuper() && mirrorOfMyStaff(uid))',
         ),
       ),
       isNotEmpty,
@@ -2012,6 +2013,9 @@ const Set<String> _core = <String>{
   // составе модулей.
   'login_events',
   'staff_media',
+  // Роли клиники (фаза 5д «Ибн Сина», PHASE5_TZ 3.2, 4.5): часть управления
+  // персоналом, как сам `staff`, — модулем не закрываются.
+  'roles',
   'clinics',
 };
 

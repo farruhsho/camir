@@ -204,6 +204,9 @@ const Set<String> kClinicSettingsKeys = <String>{
   'created_at',
   'updated_by',
   'updated_at',
+  // Фаза 5д: запись настроек — парой с журналом (commitAuditedTransaction
+  // ставит id записи журнала), правила (`settingsAudited`) её требуют.
+  'change_id',
 };
 
 /// Подписи полей — для формы и журнала.

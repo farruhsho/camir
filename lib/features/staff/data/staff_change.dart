@@ -45,6 +45,7 @@ AuditedChange staffChange({
   required String summary,
   String? reason,
   required String? actorUid,
+  String? roleChangeId,
 }) {
   final create = before == null;
   final data = <String, dynamic>{};
@@ -94,6 +95,7 @@ AuditedChange staffChange({
       summary: summary,
       changes: changes,
       reason: reason,
+      roleChangeId: roleChangeId,
     ),
   );
 }
@@ -109,14 +111,22 @@ AuditedChange staffChange({
 ///
 /// [fieldsOf] — поля, которые зависят от профиля «до» (метка сеансов 5г
 /// только растёт: новая считается по лежащей); добавляются к [fields].
+///
+/// [fieldsFrom] (фаза 5д) — поля целиком по профилю «до» вместо [fields] и
+/// [fieldsOf]: разнос правки роли клиники носителю считает его новые права
+/// по лежащим (его «+» и «−» сохраняются). `null` из [fieldsFrom] — этому
+/// профилю писать нечего. [roleChangeId] — ссылка записи журнала на запись
+/// правки роли (`role_change_id`).
 Future<bool> writeStaffChange(
   FirebaseFirestore db, {
   required String uid,
-  required Map<String, Object?> fields,
+  Map<String, Object?> fields = const <String, Object?>{},
   required String action,
   required String Function(Map<String, dynamic> before) summary,
   String? reason,
   Map<String, Object?> Function(Map<String, dynamic> before)? fieldsOf,
+  Map<String, Object?>? Function(Map<String, dynamic> before)? fieldsFrom,
+  String? roleChangeId,
 }) {
   final actor = FirebaseAuth.instance.currentUser?.uid;
   return commitAuditedTransaction(
@@ -125,19 +135,28 @@ Future<bool> writeStaffChange(
     id: uid,
     plan: (current) {
       if (current == null) return null;
+      final Map<String, Object?> all;
+      if (fieldsFrom != null) {
+        final p = fieldsFrom(current);
+        if (p == null) return null;
+        all = p;
+      } else {
+        all = <String, Object?>{...fields, ...?fieldsOf?.call(current)};
+      }
       final change = staffChange(
         uid: uid,
         before: current,
-        fields: <String, Object?>{...fields, ...?fieldsOf?.call(current)},
+        fields: all,
         action: action,
         summary: summary(current),
         reason: reason,
         actorUid: actor,
+        roleChangeId: roleChangeId,
       );
       // Пусто в «было/стало» и не блокировка — значения те же, писать
       // нечего (блокировка пишет время сервера, его в разнице нет).
       if ((change.audit.changes?.isEmpty ?? true) &&
-          !fields.values.any((v) => v is FieldValue)) {
+          !all.values.any((v) => v is FieldValue)) {
         return null;
       }
       return change;

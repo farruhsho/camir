@@ -203,6 +203,7 @@ Map<String, dynamic> auditDocData({
   String? section,
   String? userAgent,
   String? buildId,
+  String? roleChangeId,
 }) => <String, dynamic>{
   'clinic_id': clinicId,
   'module': module,
@@ -223,6 +224,10 @@ Map<String, dynamic> auditDocData({
         ? userAgent.substring(0, 300)
         : userAgent,
   if (buildId != null && buildId.isNotEmpty) 'build_id': buildId,
+  // Фаза 5д (ТЗ 3.3, 5.8): запись о разносе правки роли клиники носителю
+  // ссылается на запись журнала самой правки роли.
+  if (roleChangeId != null && roleChangeId.isNotEmpty)
+    'role_change_id': roleChangeId,
 };
 
 /// Запись журнала без того, что знает только момент записи (`session_id`,
@@ -237,6 +242,7 @@ class AuditDraft {
     this.summary,
     this.changes,
     this.reason,
+    this.roleChangeId,
   });
 
   final String? clinicId;
@@ -247,6 +253,10 @@ class AuditDraft {
   final String? summary;
   final Map<String, dynamic>? changes;
   final String? reason;
+
+  /// Id записи журнала правки роли клиники, которую разносят этому
+  /// носителю (`role_change_id`, фаза 5д).
+  final String? roleChangeId;
 
   /// Готовая карта записи: автор, раздел, браузер, сборка и [sessionId].
   Map<String, dynamic> toData({
@@ -267,6 +277,7 @@ class AuditDraft {
     section: AuditSession.section,
     userAgent: _userAgent,
     buildId: kEmbeddedBuildId,
+    roleChangeId: roleChangeId,
   );
 }
 
@@ -366,12 +377,16 @@ class _TxSink implements AuditWriteSink {
 /// Пишет [change] одним пакетом с записью журнала. Отказ правил с
 /// `session_id` — один повтор без него (тот же id записи журнала: первый
 /// пакет не записал ничего).
+///
+/// [auditId] — id записи журнала, если его надо знать заранее (фаза 5д:
+/// создание роли клиники возвращает его вызывающему).
 Future<void> commitAuditedChange(
   FirebaseFirestore db,
   AuditedChange change, {
   AuditErrorSink report = reportError,
+  String? auditId,
 }) {
-  final auditId = db.collection('audit').doc().id;
+  final aid = auditId ?? db.collection('audit').doc().id;
   final uid = FirebaseAuth.instance.currentUser?.uid;
   return withSessionFallback<void>(
     sessionId: currentAuditSessionId,
@@ -382,7 +397,7 @@ Future<void> commitAuditedChange(
       stageAuditedChange(
         _BatchSink(db, batch),
         change,
-        auditId: auditId,
+        auditId: aid,
         createdBy: uid,
         sessionId: sid,
       );
@@ -391,19 +406,29 @@ Future<void> commitAuditedChange(
   );
 }
 
+/// Новый id записи журнала — заранее, для [commitAuditedTransaction]
+/// (`auditId`), когда его надо знать до записи (фаза 5д: правка роли
+/// клиники — `role_change_id` разноса носителям). Ссылка на коллекцию
+/// журнала — только в этом файле (сторож test/p5b_audit_keys_guard_test.dart).
+String newAuditId(FirebaseFirestore db) => db.collection('audit').doc().id;
+
 /// То же, что [commitAuditedChange], но изменение строится по документу,
 /// ПРОЧИТАННОМУ в транзакции: «было» в журнале — ровно то, что лежит в
 /// документе (правила сверяют пары с ним). [plan] получает текущие данные
 /// документа `collection/id` (`null` — документа нет) и возвращает
 /// изменение или `null` — писать нечего. Возвращает, было ли что писать.
+///
+/// [auditId] — id записи журнала, если его надо знать заранее (фаза 5д:
+/// запись правки роли клиники — `role_change_id` разноса носителям).
 Future<bool> commitAuditedTransaction(
   FirebaseFirestore db, {
   required String collection,
   required String id,
   required AuditedChange? Function(Map<String, dynamic>? current) plan,
   AuditErrorSink report = reportError,
+  String? auditId,
 }) {
-  final auditId = db.collection('audit').doc().id;
+  final aid = auditId ?? db.collection('audit').doc().id;
   final uid = FirebaseAuth.instance.currentUser?.uid;
   return withSessionFallback<bool>(
     sessionId: currentAuditSessionId,
@@ -417,7 +442,7 @@ Future<bool> commitAuditedTransaction(
       stageAuditedChange(
         _TxSink(db, tx),
         change,
-        auditId: auditId,
+        auditId: aid,
         createdBy: uid,
         sessionId: sid,
       );

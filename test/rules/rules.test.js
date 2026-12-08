@@ -327,6 +327,28 @@ const clinicWrite = async (who, cid, data, opts = {}) => {
   if (!opts.noAudit) b.set(doc(db, 'audit', id), entry);
   return b.commit();
 };
+/**
+ * Запись настроек клиники пакетом с журналом этой клиники (5д, ТЗ 3.4, 4.5):
+ * change_id — id записи audit того же пакета, module 'clinic_settings',
+ * entity_id и clinic_id — id клиники. opts — как у staffWrite (create, audit,
+ * auditId, noAudit, db).
+ */
+const settingsWrite = async (who, cid, data, opts = {}) => {
+  const id = opts.auditId ?? newAuditId();
+  const entry = {
+    clinic_id: cid, module: 'clinic_settings', entity: 'clinic_settings', entity_id: cid,
+    action: opts.create ? 'create' : 'update', created_by: who, created_at: serverTimestamp(),
+    ...(opts.audit ?? {}),
+  };
+  for (const k of Object.keys(entry)) if (entry[k] === undefined) delete entry[k];
+  const db = opts.db ?? ctx(who);
+  const b = writeBatch(db);
+  const payload = { ...data, change_id: id };
+  if (opts.create) b.set(doc(db, 'clinic_settings', cid), payload);
+  else b.update(doc(db, 'clinic_settings', cid), payload);
+  if (!opts.noAudit) b.set(doc(db, 'audit', id), entry);
+  return b.commit();
+};
 /** Поля блокировки (5б): вид, причина, кто и когда — вместе с disabled. */
 const blockFields = (who, name, isSuper, kind = 'blocked') => ({
   disabled: true, disabled_kind: kind, blocked_reason: 'нарушение порядка работы',
@@ -9769,6 +9791,33 @@ describe('Изоляция двух клиник: «Цадмир (основна
     ];
   };
 
+  // Фаза 5д: запись роли клиники c — с записью журнала ролей.
+  const isoRoleWrites = (c, u, action, rid, data) => {
+    isoAuditN += 1;
+    const au = `iso-au5d-${RUN_5B}-${isoAuditN}`;
+    return [
+      action === 'create' ? set('roles', rid, { ...data, change_id: au })
+        : upd('roles', rid, { ...data, change_id: au }),
+      set('audit', au, {
+        clinic_id: c, module: 'roles', entity: 'role', entity_id: rid, action,
+        created_by: u, created_at: sv(),
+      }),
+    ];
+  };
+  // Фаза 5д: запись настроек клиники c — с записью журнала настроек.
+  const isoSettingsWrites = (c, u, action, data) => {
+    isoAuditN += 1;
+    const au = `iso-au5d-${RUN_5B}-${isoAuditN}`;
+    return [
+      action === 'create' ? set('clinic_settings', c, { ...data, change_id: au })
+        : upd('clinic_settings', c, { ...data, change_id: au }),
+      set('audit', au, {
+        clinic_id: c, module: 'clinic_settings', entity: 'clinic_settings', entity_id: c,
+        action, created_by: u, created_at: sv(),
+      }),
+    ];
+  };
+
   const refundDoc = (c, u, payId) => ({
     clinic_id: c, payment_id: payId, amount: 100, cash_amount: 100,
     card_amount: 0, transfer_amount: 0, reason: 'Ошибочно проведён',
@@ -10297,6 +10346,26 @@ describe('Изоляция двух клиник: «Цадмир (основна
         photo_png: 'iVBORw0KGgoAAAA=', updated_by: u, updated_at: sv(),
       })] },
     },
+    // Роли клиники (фаза 5д): id — '<клиника>__<ключ>'; читает и пишет супер
+    // своей клиники, каждая запись — с журналом (module 'roles'). Чужой пишет
+    // тот же пакет, что свой; «увод» — правка clinic_id (id его не пускает).
+    roles: {
+      id: (c) => `${c}__iso_role`,
+      seed: (c) => ({
+        clinic_id: c, key: 'iso_role', name: 'Роль изоляции', permissions: ['patients.read'],
+        base_role: null, archived: false, change_id: 'x', created_by: 'x',
+        created_at: Timestamp.now(),
+      }),
+      reader: 'Супер-админ',
+      create: { by: 'Супер-админ', writes: (c, u) => isoRoleWrites(c, u, 'create', `${c}__iso_new`, {
+        clinic_id: c, key: 'iso_new', name: 'Новая роль', permissions: ['patients.read', 'visits.read'],
+        base_role: 'Регистратор', archived: false, created_by: u, created_at: sv(),
+        updated_by: u, updated_at: sv(),
+      }) },
+      update: { by: 'Супер-админ', writes: (c, u) => isoRoleWrites(c, u, 'update', `${c}__iso_role`, {
+        name: 'Роль изоляции (правка)', updated_by: u, updated_at: sv(),
+      }) },
+    },
     audit: {
       seed: (c) => ({ clinic_id: c, created_by: 'x', action: 'create', created_at: Timestamp.now() }),
       reader: 'Директор',
@@ -10429,13 +10498,14 @@ describe('Изоляция двух клиник: «Цадмир (основна
       id: (c) => c,
       seed: null,
       reader: 'Медсестра',
-      create: { by: 'Супер-админ', writes: (c, u) => [set('clinic_settings', c, {
+      // С фазы 5д — пакетом с записью журнала настроек (ТЗ 4.5).
+      create: { by: 'Супер-админ', writes: (c, u) => isoSettingsWrites(c, u, 'create', {
         clinic_id: c, legal_name: 'Клиника', short_code: 'ISO',
         created_by: u, created_at: sv(), updated_by: u, updated_at: sv(),
-      })] },
-      update: { by: 'Супер-админ', writes: (c, u) => [upd('clinic_settings', c, {
+      }) },
+      update: { by: 'Супер-админ', writes: (c, u) => isoSettingsWrites(c, u, 'update', {
         legal_name: 'Клиника (реквизиты)', updated_by: u, updated_at: sv(),
-      })] },
+      }) },
     },
   };
   function docId(coll, c) {
@@ -11013,9 +11083,9 @@ describe('Фаза 1 «Ибн Сина»: регистратура и касса
       short_code: 'IBN', four_eyes: true, receipt_footer: 'Спасибо!',
       created_by: uid, created_at: sv(), updated_by: uid, updated_at: sv(), ...over,
     });
-    const setS = (uid, c, over) => setDoc(doc(ctx(uid), 'clinic_settings', c),
-      settings(c, uid, over));
-    const updS = (uid, c, patch) => updateDoc(doc(ctx(uid), 'clinic_settings', c), {
+    // С фазы 5д — пакетом с записью журнала настроек (settingsWrite).
+    const setS = (uid, c, over) => settingsWrite(uid, c, settings(c, uid, over), { create: true });
+    const updS = (uid, c, patch) => settingsWrite(uid, c, {
       updated_by: uid, updated_at: sv(), ...patch,
     });
     const getS = (uid, c) => getDoc(doc(ctx(uid), 'clinic_settings', c));
@@ -11088,13 +11158,13 @@ describe('Фаза 1 «Ибн Сина»: регистратура и касса
 
     it('кто и когда — вошедший и время сервера; клиника и автор создания неизменны', async () => {
       const u = 'p1_superL';
-      await assertFails(updateDoc(doc(ctx(u), 'clinic_settings', LAB), {
+      await assertFails(settingsWrite(u, LAB, {
         legal_name: 'Х', updated_by: 'p1_regL', updated_at: sv(),
       }));
-      await assertFails(updateDoc(doc(ctx(u), 'clinic_settings', LAB), {
+      await assertFails(settingsWrite(u, LAB, {
         legal_name: 'Х', updated_by: u, updated_at: Timestamp.fromDate(new Date(2020, 0, 1)),
       }));
-      await assertFails(updateDoc(doc(ctx(u), 'clinic_settings', LAB), { legal_name: 'Х' }));
+      await assertFails(settingsWrite(u, LAB, { legal_name: 'Х' }));
       await assertFails(updS(u, LAB, { clinic_id: LIVE }));
       await assertFails(updS(u, LAB, { created_by: 'p1_regL' }));
       // Создание: clinic_id не равен id документа, чужой автор — отказ.
@@ -19483,6 +19553,1092 @@ describe('Фаза 5г «Ибн Сина»: сеансы, метка, срок �
       await assertSucceeds(q('p5g_owner2', where('clinic_id', '==', H),
         where('at', '>=', Timestamp.fromMillis(Date.now() - 72 * HOUR * 1000)), orderBy('at', 'desc')));
       await assertFails(q('p5g_hrec', where('clinic_id', '==', H), orderBy('at', 'desc'), limit(500)));
+    });
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ФАЗА 5д «ИБН СИНА»: управляющий клиникой (staff.manage), роли клиники,
+// настройки клиники с журналом (docs/ibn_sina/PHASE5_TZ.md: 3.1, 3.2, 3.4,
+// 3.5, 4.5, 4.9 «5д»).
+//
+// Каждый «запрещено» стоит рядом с зеркальным «разрешено» (та же запись без
+// проверяемого нарушения). Отказ записи staff почти всегда приходит по
+// пределу 1000 выражений (вычисляются все ветки, ТЗ 4.9), поэтому ключевые
+// условия доказаны мутантами (docs/ibn_sina/budget.md, «Фаза 5д»).
+// Клиники и сотрудники — свои (префикс p5d).
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Фаза 5д «Ибн Сина»: управляющий клиникой, роли клиники, настройки с журналом', () => {
+  const M = 'p5d-a'; // клиника управляющего
+  const O = 'p5d-b'; // другая клиника
+  const LATE = 'p5d-late'; // оплата истекла — «только просмотр»
+  const S1 = 'p5d-s1'; // клиника без настроек — их заводит держатель settings.manage
+  const S2 = 'p5d-s2'; // клиника без настроек — их заводят супер и владелец
+  const sv = serverTimestamp;
+  const nowSec = () => Math.floor(Date.now() / 1000);
+  const MGR_CODES = CATALOG_ROLES['Управляющий клиникой'] ?? [];
+  const CASHIER = CATALOG_ROLES['Кассир'];
+  const RECEPTION = CATALOG_ROLES['Ресепшен'];
+  const HEAD = CATALOG_ROLES['Заведующий лабораторией'];
+  const DIRECTOR = CATALOG_ROLES['Директор'];
+  // Профиль «с явными кодами и cash.*»: заведующий + директор.
+  const HEAVY = [...new Set([...HEAD, ...DIRECTOR])];
+  const blkOld = (by, isSuper, kind = 'blocked') => ({
+    disabled: true, disabled_kind: kind, blocked_reason: 'прежняя блокировка',
+    blocked_at: Timestamp.now(), blocked_by: by, blocked_by_name: 'кто-то',
+    blocked_by_super: isSuper,
+  });
+
+  const PROFILES = {
+    p5d_super: catalogStaff(M, 'Супер-админ', { is_platform_admin: false, full_name: 'Супер 5д' }),
+    p5d_super2: catalogStaff(M, 'Супер-админ', { is_platform_admin: false, full_name: 'Супер 5д №2' }),
+    p5d_owner: catalogStaff(O, 'Супер-админ', {
+      is_platform_admin: true, permissions: ['clinics.manage'], full_name: 'Владелец 5д',
+    }),
+    // Владелец платформы, числящийся в клинике управляющего.
+    p5d_ownerHome: catalogStaff(M, 'Супер-админ', {
+      is_platform_admin: true, permissions: ['clinics.manage'], full_name: 'Владелец дома 5д',
+    }),
+    p5d_mgr: catalogStaff(M, 'Управляющий клиникой', { full_name: 'Управляющий 5д' }),
+    // Узкий держатель staff.manage: коды Ресепшена + staff.manage.
+    p5d_mgrN: catalogStaff(M, 'Ресепшен', {
+      permissions: [...RECEPTION, 'staff.manage'], full_name: 'Управляющий узкий 5д',
+    }),
+    p5d_mgrLate: catalogStaff(LATE, 'Управляющий клиникой', { full_name: 'Управляющий просрочка' }),
+    p5d_mgrO: catalogStaff(O, 'Управляющий клиникой', { full_name: 'Управляющий другой' }),
+    // Держатель только settings.manage (без staff.manage).
+    p5d_setmgr: catalogStaff(M, 'Ресепшен', { permissions: [...RECEPTION, 'settings.manage'] }),
+    p5d_setmgrS1: catalogStaff(S1, 'Ресепшен', { permissions: [...RECEPTION, 'settings.manage'] }),
+    p5d_superS2: catalogStaff(S2, 'Супер-админ', { is_platform_admin: false }),
+    p5d_rec: catalogStaff(M, 'Ресепшен', { full_name: 'Ресепшен 5д' }),
+    p5d_cash: catalogStaff(M, 'Кассир', { full_name: 'Кассир 5д' }),
+    p5d_head: catalogStaff(M, 'Заведующий лабораторией', { full_name: 'Заведующий 5д' }),
+    p5d_dir: catalogStaff(M, 'Директор', { full_name: 'Директор 5д' }),
+    p5d_heavy: catalogStaff(M, 'Директор', { permissions: HEAVY }),
+    p5d_otherRec: catalogStaff(O, 'Ресепшен'),
+    // Супер и владелец платформы с ролью-подписью не «Супер-админ»: отсечка
+    // цели обязана идти по флагам, а не только по подписи.
+    p5d_superLbl: catalogStaff(M, 'Директор', { is_superuser: true, full_name: 'Супер-директор 5д' }),
+    p5d_ownerLbl: catalogStaff(M, 'Директор', { is_platform_admin: true, full_name: 'Владелец-директор 5д' }),
+    p5d_blkMgr: catalogStaff(M, 'Кассир', blkOld('p5d_mgr', false)),
+    p5d_blkSuper: catalogStaff(M, 'Кассир', blkOld('p5d_super', true)),
+    p5d_deact: catalogStaff(M, 'Кассир', blkOld('p5d_mgr', false, 'deactivated')),
+    // Отключён до 5б: ни вида, ни blocked_by_super.
+    p5d_old: catalogStaff(M, 'Кассир', { disabled: true }),
+    // Вид «заблокирован» без blocked_by_super (флаг потерян): кто блокировал —
+    // неизвестно, значит, включает только супер (умолчание флага — true).
+    p5d_oldBlk: catalogStaff(M, 'Кассир', {
+      disabled: true, disabled_kind: 'blocked', blocked_reason: 'прежняя блокировка',
+    }),
+    p5d_lateSuper: catalogStaff(LATE, 'Супер-админ', { is_platform_admin: false }),
+    p5d_lateRec: catalogStaff(LATE, 'Ресепшен'),
+    // Сведение 5д — цели записей «точной формы клиента».
+    p5d_xRole: catalogStaff(M, 'Кассир', { full_name: 'Кассир сведение 5д' }),
+    p5d_xHolder: catalogStaff(M, 'Кассир', {
+      full_name: 'Носитель роли 5д',
+      permissions: ['payments.read', 'patients.read', 'visits.read'],
+      role: 'Роль 5д', role_ids: [`${M}__seed_role`, 'catalog:Кассир'],
+    }),
+    p5d_xBlock: catalogStaff(M, 'Кассир', { full_name: 'Блокируемый 5д' }),
+  };
+  // Профиль без ключа is_superuser (заведён до того, как клиент стал его
+  // писать): смена роли управляющим не должна его добавлять (сведение 5д).
+  PROFILES.p5d_xNoFlag = (({ is_superuser: _x, ...rest }) => rest)(
+    catalogStaff(M, 'Кассир', { full_name: 'Без флага 5д' }));
+  const CLINICS = {
+    [M]: { name: 'Клиника 5д', active: true, paid_until: tsIn(30) },
+    [O]: { name: 'Другая 5д', active: true, paid_until: tsIn(30) },
+    [LATE]: { name: 'Просрочена 5д', active: true, paid_until: tsIn(-10) },
+    [S1]: { name: 'Без настроек 5д', active: true, paid_until: tsIn(30) },
+    [S2]: { name: 'Без настроек 5д №2', active: true, paid_until: tsIn(30) },
+  };
+  const reset = (...uids) => testEnv.withSecurityRulesDisabled(async (c) => {
+    for (const u of uids) await setDoc(doc(c.firestore(), 'staff', u), PROFILES[u]);
+  });
+  const stamp = (who) => ({ updated_by: who, updated_at: sv() });
+  const nameOf = (who) => (PROFILES[who].full_name ?? '').trim();
+  const blk = (who) => blockFields(who, nameOf(who), PROFILES[who].is_superuser === true);
+  const mark = (who) => ({ sessions_valid_after: nowSec() - 1, sessions_valid_after_by: who });
+  let seq = 0;
+  const uniq = (tag) => { seq += 1; return `p5d-${tag}-${RUN_5B}-${seq}`; };
+  /** Новый профиль (создание) — как пишет клиент: без служебных ключей. */
+  const newProfile = (who, over = {}) => {
+    const d = {
+      clinic_id: M, full_name: 'Новый 5д', email: 'n5d@clinic.kg', role: 'Кассир',
+      role_ids: ['catalog:Кассир'], permissions: CASHIER, is_superuser: false, disabled: false,
+      created_by: who, created_at: sv(), ...over,
+    };
+    for (const k of Object.keys(d)) if (d[k] === undefined) delete d[k];
+    return d;
+  };
+  const create = (who, data, opts = {}) => staffWrite(who, uniq('st'), data, { create: true, ...opts });
+  const upd = (who, uid, data, opts = {}) => staffWrite(who, uid, { ...data, ...stamp(who) }, opts);
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      for (const [id, d] of Object.entries(CLINICS)) await setDoc(doc(db, 'clinics', id), d);
+      for (const cid of [M, O, S1, S2]) await deleteDoc(doc(db, 'clinic_settings', cid));
+      // Настройки клиники управляющего и другой — для правки (создание — в S1/S2).
+      await setDoc(doc(db, 'clinic_settings', M), {
+        clinic_id: M, legal_name: 'ОсОО «Клиника 5д»', four_eyes: true,
+        created_by: 'seed', created_at: Timestamp.now(), updated_by: 'seed', updated_at: Timestamp.now(),
+      });
+      await setDoc(doc(db, 'clinic_settings', O), {
+        clinic_id: O, legal_name: 'ОсОО «Другая 5д»',
+        created_by: 'seed', created_at: Timestamp.now(), updated_by: 'seed', updated_at: Timestamp.now(),
+      });
+      // Зеркала исполнителей.
+      for (const u of ['p5d_rec', 'p5d_super2', 'p5d_otherRec', 'p5d_lateSuper', 'p5d_lateRec']) {
+        await setDoc(doc(db, 'specialists', u), {
+          clinic_id: PROFILES[u].clinic_id, full_name: nameOf(u), role: PROFILES[u].role,
+          disabled: false, updated_at: Timestamp.now(),
+        });
+      }
+      for (const u of ['p5d_cash', 'p5d_head']) await deleteDoc(doc(db, 'specialists', u));
+      // Роль клиники M для правки и чтения; роль клиники O — для чтения чужим.
+      for (const [rid, cid] of [[`${M}__seed_role`, M], [`${O}__seed_role`, O]]) {
+        await setDoc(doc(db, 'roles', rid), {
+          clinic_id: cid, key: 'seed_role', name: 'Роль 5д', permissions: ['patients.read'],
+          base_role: null, archived: false, change_id: 'seed', created_by: 'seed',
+          created_at: Timestamp.now(),
+        });
+      }
+    });
+    await reset(...Object.keys(PROFILES));
+  });
+
+  it('каталог: «Управляющий клиникой» несёт staff.manage и settings.manage и ни одного другого кода managerForbidden()', () => {
+    assert.ok(MGR_CODES.includes('staff.manage') && MGR_CODES.includes('settings.manage'),
+      'роль «Управляющий клиникой» не разобрана из role_catalog.dart');
+    for (const c of ['cash.adjust', 'cash.override', 'lab.refs.approve', 'analyses.verify',
+      'analyses.approve', 'clinics.manage']) {
+      assert.ok(!MGR_CODES.includes(c), `у управляющего ${c}`);
+    }
+  });
+
+  // ── staff: чтение ─────────────────────────────────────────────────────────
+
+  it('чтение staff: управляющий — своя клиника (документ и список с clinic_id); чужая, без фильтра — отказ; рядовой — отказ', async () => {
+    await assertSucceeds(getDoc(doc(ctx('p5d_mgr'), 'staff', 'p5d_rec')));
+    await assertSucceeds(getDocs(query(collection(ctx('p5d_mgr'), 'staff'), where('clinic_id', '==', M))));
+    await assertFails(getDoc(doc(ctx('p5d_mgr'), 'staff', 'p5d_otherRec')));
+    await assertFails(getDocs(query(collection(ctx('p5d_mgr'), 'staff'), where('clinic_id', '==', O))));
+    await assertFails(getDocs(collection(ctx('p5d_mgr'), 'staff')));
+    // Узкий держатель (Ресепшен + staff.manage, без dashboard.view и
+    // payroll.manage) читает только благодаря staff.manage.
+    await assertSucceeds(getDoc(doc(ctx('p5d_mgrN'), 'staff', 'p5d_cash')));
+    await assertSucceeds(getDocs(query(collection(ctx('p5d_mgrN'), 'staff'), where('clinic_id', '==', M))));
+    // Без staff.manage (и без dashboard.view/payroll.manage) — нет.
+    await assertFails(getDoc(doc(ctx('p5d_rec'), 'staff', 'p5d_cash')));
+    // Держатель только settings.manage — нет.
+    await assertFails(getDoc(doc(ctx('p5d_setmgr'), 'staff', 'p5d_cash')));
+    // Управляющий в «только просмотр» читает (чтение оплаты не требует).
+    await assertSucceeds(getDoc(doc(ctx('p5d_mgrLate'), 'staff', 'p5d_lateRec')));
+  });
+
+  // ── staff: создание управляющим ───────────────────────────────────────────
+
+  describe('создание профиля держателем staff.manage', () => {
+    it('в пределах своих кодов, с ролями, телефоном и приглашением, с журналом — да', async () => {
+      await assertSucceeds(create('p5d_mgr', newProfile('p5d_mgr', {
+        phone: '+996 555 000 111', invited_at: sv(),
+        role_ids: ['catalog:Кассир', `${M}__seed_role`],
+      })));
+      await assertSucceeds(create('p5d_mgrN', newProfile('p5d_mgrN', {
+        role: 'Ресепшен', role_ids: ['catalog:Ресепшен'], permissions: RECEPTION,
+      })));
+    });
+
+    it('код, которого нет у себя — отказ; свой — да', async () => {
+      await assertFails(create('p5d_mgrN', newProfile('p5d_mgrN', {
+        permissions: [...CASHIER, 'finance.view'],
+      })));
+      await assertSucceeds(create('p5d_mgrN', newProfile('p5d_mgrN', {
+        permissions: [...CASHIER, 'reports.view'],
+      })));
+    });
+
+    it('staff.manage, settings.manage, явный код, cash.adjust, cash.override — отказ (каждый); супер такого заводит', async () => {
+      for (const c of ['staff.manage', 'settings.manage', 'analyses.approve', 'analyses.verify',
+        'lab.refs.approve', 'cash.adjust', 'cash.override']) {
+        await assertFails(create('p5d_mgr', newProfile('p5d_mgr', { permissions: [...CASHIER, c] })), c);
+      }
+      await assertSucceeds(create('p5d_super', newProfile('p5d_super', {
+        permissions: [...CASHIER, 'cash.override', 'staff.manage'],
+      })));
+    });
+
+    it('супер, владелец платформы, роль «Супер-админ», ставка процента — отказ; без них — да', async () => {
+      await assertFails(create('p5d_mgr', newProfile('p5d_mgr', { is_superuser: true })));
+      await assertFails(create('p5d_mgr', newProfile('p5d_mgr', { is_platform_admin: true })));
+      await assertFails(create('p5d_mgr', newProfile('p5d_mgr', { role: 'Супер-админ' })));
+      await assertFails(create('p5d_mgr', newProfile('p5d_mgr', { salary_percent: 10 })));
+      await assertSucceeds(create('p5d_mgr', newProfile('p5d_mgr', { is_platform_admin: false })));
+    });
+
+    it('чужая клиника; без журнала; служебный ключ; в «только просмотр» — отказ', async () => {
+      await assertFails(create('p5d_mgr', newProfile('p5d_mgr', { clinic_id: O })));
+      await assertFails(create('p5d_mgr', newProfile('p5d_mgr'), { noAudit: true }));
+      await assertFails(create('p5d_mgr', newProfile('p5d_mgr', { blocked_reason: 'x' })));
+      await assertFails(create('p5d_mgr', newProfile('p5d_mgr', { sessions_valid_after: nowSec() - 1 })));
+      await assertFails(create('p5d_mgr', newProfile('p5d_mgr', { temp_until: {} })));
+      await assertFails(create('p5d_mgr', newProfile('p5d_mgr', { invited_at: Timestamp.fromMillis(Date.now() - 864e5) })));
+      await assertFails(create('p5d_mgrLate', newProfile('p5d_mgrLate', { clinic_id: LATE })));
+      await assertSucceeds(create('p5d_mgr', newProfile('p5d_mgr')));
+    });
+
+    it('role_ids: больше 5, не строка, null, не список — отказ; 5 строк, пустой список — да (управляющий и супер)', async () => {
+      const ids = (n) => Array.from({ length: n }, (_, i) => `catalog:Роль ${i}`);
+      for (const who of ['p5d_mgr', 'p5d_super']) {
+        await assertFails(create(who, newProfile(who, { role_ids: ids(6) })), who);
+        await assertFails(create(who, newProfile(who, { role_ids: ['catalog:Кассир', 7] })), who);
+        await assertFails(create(who, newProfile(who, { role_ids: [1, 2, 3, 4, 'x'] })), who);
+        await assertFails(create(who, newProfile(who, { role_ids: null })), who);
+        await assertFails(create(who, newProfile(who, { role_ids: 'catalog:Кассир' })), who);
+        await assertSucceeds(create(who, newProfile(who, { role_ids: ids(5) })), who);
+        await assertSucceeds(create(who, newProfile(who, { role_ids: [] })), who);
+      }
+    });
+  });
+
+  // ── staff: правка управляющим ─────────────────────────────────────────────
+
+  describe('правка профиля держателем staff.manage', () => {
+    it('свой код, роль и роли, телефон, должность — да; чужой код — отказ', async () => {
+      await reset('p5d_cash');
+      await assertSucceeds(upd('p5d_mgr', 'p5d_cash', {
+        permissions: [...CASHIER, 'finance.view'], role: 'Кассир',
+        role_ids: ['catalog:Кассир', `${M}__seed_role`], phone: '+996 555 222 333', position: 'кассир',
+      }));
+      await reset('p5d_cash');
+      await assertFails(upd('p5d_mgrN', 'p5d_cash', { permissions: [...CASHIER, 'finance.view'] }));
+      await assertSucceeds(upd('p5d_mgrN', 'p5d_cash', { permissions: [...CASHIER, 'patients.create'] }));
+      await reset('p5d_cash');
+    });
+
+    it('переименовать заведующего с analyses.approve — да; снять analyses.approve или lab.refs.approve — отказ', async () => {
+      await reset('p5d_head');
+      await assertSucceeds(upd('p5d_mgr', 'p5d_head', { full_name: 'Заведующий (переименован)' }));
+      await assertFails(upd('p5d_mgr', 'p5d_head', {
+        permissions: HEAD.filter((c) => c !== 'analyses.approve'),
+      }));
+      await assertFails(upd('p5d_mgr', 'p5d_head', {
+        permissions: HEAD.filter((c) => c !== 'lab.refs.approve'),
+      }));
+      await reset('p5d_head');
+    });
+
+    it('снять cash.adjust или cash.override у Директора — отказ; снять свой код у профиля с явными и cash.* — да', async () => {
+      await reset('p5d_dir', 'p5d_heavy');
+      await assertFails(upd('p5d_mgr', 'p5d_dir', { permissions: DIRECTOR.filter((c) => c !== 'cash.adjust') }));
+      await assertFails(upd('p5d_mgr', 'p5d_dir', { permissions: DIRECTOR.filter((c) => c !== 'cash.override') }));
+      await assertSucceeds(upd('p5d_mgr', 'p5d_dir', { permissions: DIRECTOR.filter((c) => c !== 'payments.read') }));
+      await assertSucceeds(upd('p5d_mgr', 'p5d_heavy', { permissions: HEAVY.filter((c) => c !== 'payments.read') }));
+      await reset('p5d_dir', 'p5d_heavy');
+    });
+
+    it('выдать staff.manage, settings.manage, cash.override, явный код — отказ (каждый); свой код — да', async () => {
+      await reset('p5d_cash');
+      for (const c of ['staff.manage', 'settings.manage', 'cash.override', 'analyses.approve']) {
+        await assertFails(upd('p5d_mgr', 'p5d_cash', { permissions: [...CASHIER, c] }), c);
+      }
+      await assertSucceeds(upd('p5d_mgr', 'p5d_cash', { permissions: [...CASHIER, 'dashboard.view'] }));
+      await reset('p5d_cash');
+    });
+
+    it('тронуть супера или владельца платформы — отказ; супер правит того же — да', async () => {
+      await reset('p5d_super2', 'p5d_ownerHome');
+      await assertFails(upd('p5d_mgr', 'p5d_super2', { full_name: 'Супер переименован' }));
+      await assertFails(upd('p5d_mgr', 'p5d_ownerHome', { full_name: 'Владелец переименован' }));
+      await assertFails(upd('p5d_mgr', 'p5d_super2', blk('p5d_mgr'), { audit: { reason: 'нарушение' } }));
+      await assertSucceeds(upd('p5d_super', 'p5d_super2', { full_name: 'Супер переименован' }));
+      await reset('p5d_super2', 'p5d_ownerHome');
+    });
+
+    it('супер и владелец с подписью «Директор» — отказ по флагу; рядовой Директор — да', async () => {
+      await reset('p5d_superLbl', 'p5d_ownerLbl', 'p5d_dir');
+      await assertFails(upd('p5d_mgr', 'p5d_superLbl', { full_name: 'Х' }));
+      await assertFails(upd('p5d_mgr', 'p5d_ownerLbl', { full_name: 'Х' }));
+      await assertSucceeds(upd('p5d_mgr', 'p5d_dir', { full_name: 'Х' }));
+      await assertSucceeds(upd('p5d_super', 'p5d_superLbl', { full_name: 'Х' }));
+      await reset('p5d_superLbl', 'p5d_ownerLbl', 'p5d_dir');
+    });
+
+    it('сделать цель супером (флаг, роль-подпись), владельцем — отказ; другая роль — да', async () => {
+      await reset('p5d_cash');
+      await assertFails(upd('p5d_mgr', 'p5d_cash', { is_superuser: true }));
+      await assertFails(upd('p5d_mgr', 'p5d_cash', { role: 'Супер-админ' }));
+      await assertFails(upd('p5d_mgr', 'p5d_cash', { is_platform_admin: true }));
+      await assertSucceeds(upd('p5d_mgr', 'p5d_cash', { role: 'Регистратор' }));
+      await reset('p5d_cash');
+    });
+
+    it('править себя — отказ (ФИО, права, роли); своя должность своей веткой — да', async () => {
+      await reset('p5d_mgr');
+      await assertFails(upd('p5d_mgr', 'p5d_mgr', { full_name: 'Управляющий себе' }));
+      await assertFails(upd('p5d_mgr', 'p5d_mgr', { permissions: MGR_CODES.filter((c) => c !== 'kkm.manage') }));
+      await assertFails(upd('p5d_mgr', 'p5d_mgr', { role_ids: ['catalog:Директор'] }));
+      await assertSucceeds(updateDoc(doc(ctx('p5d_mgr'), 'staff', 'p5d_mgr'), {
+        position: 'управляющий', ...stamp('p5d_mgr'),
+      }));
+      await reset('p5d_mgr');
+    });
+
+    it('ставка, клиника, факсимиле, последний вход, temp_until, invited_at, почта, автор — отказ (каждый); то же без ключа — да', async () => {
+      await reset('p5d_cash');
+      const bad = {
+        salary_percent: 15,
+        clinic_id: O,
+        signature_png: 'iVBORw0KGgo=',
+        last_login_at: sv(),
+        temp_until: { 'payments.create': tsIn(3) },
+        invited_at: sv(),
+        email: 'other@clinic.kg',
+        created_by: 'p5d_mgr',
+      };
+      for (const [k, v] of Object.entries(bad)) {
+        await assertFails(upd('p5d_mgr', 'p5d_cash', { full_name: 'Кассир (правка)', [k]: v }), k);
+      }
+      await assertSucceeds(upd('p5d_mgr', 'p5d_cash', { full_name: 'Кассир (правка)' }));
+      // invite_sent_at — только временем сервера.
+      await assertFails(upd('p5d_mgr', 'p5d_cash', { invite_sent_at: Timestamp.fromMillis(Date.now() - 864e5) }));
+      await assertSucceeds(upd('p5d_mgr', 'p5d_cash', { invite_sent_at: sv() }));
+      await reset('p5d_cash');
+    });
+
+    it('блокировка: с видом и причиной — да (и деактивация); без причины, без вида, чужой blocked_by, blocked_at не сервера, blocked_by_super true, чужое имя — отказ', async () => {
+      await reset('p5d_cash');
+      const good = blk('p5d_mgr');
+      const bads = [
+        { ...good, blocked_reason: undefined },
+        { ...good, disabled_kind: undefined },
+        { ...good, blocked_by: 'p5d_super' },
+        { ...good, blocked_at: Timestamp.fromMillis(Date.now() - 60e3) },
+        { ...good, blocked_by_super: true },
+        { ...good, blocked_by_name: 'Супер 5д' },
+      ];
+      for (const b of bads) {
+        for (const k of Object.keys(b)) if (b[k] === undefined) delete b[k];
+        await assertFails(upd('p5d_mgr', 'p5d_cash', b, { audit: { reason: 'нарушение порядка работы' } }),
+          JSON.stringify(Object.keys(b)));
+      }
+      await assertSucceeds(upd('p5d_mgr', 'p5d_cash', good, { audit: { reason: 'нарушение порядка работы' } }));
+      await reset('p5d_cash');
+      await assertSucceeds(upd('p5d_mgr', 'p5d_cash',
+        blockFields('p5d_mgr', nameOf('p5d_mgr'), false, 'deactivated'), { audit: { reason: 'уволен' } }));
+      await reset('p5d_cash');
+    });
+
+    it('снять СВОЮ блокировку (вид «заблокирован», не супером) со свежей меткой и причиной — да; без метки, без причины — отказ', async () => {
+      await reset('p5d_blkMgr');
+      await assertFails(upd('p5d_mgr', 'p5d_blkMgr', { disabled: false }, { audit: { reason: 'ошибка блокировки' } }));
+      await assertFails(upd('p5d_mgr', 'p5d_blkMgr', { disabled: false, ...mark('p5d_mgr') }));
+      await assertSucceeds(upd('p5d_mgr', 'p5d_blkMgr', { disabled: false, ...mark('p5d_mgr') },
+        { audit: { reason: 'ошибочная блокировка' } }));
+      await reset('p5d_blkMgr');
+    });
+
+    it('включить деактивированного, заблокированного супером, отключённого до 5б — отказ; супер включает — да', async () => {
+      for (const u of ['p5d_deact', 'p5d_blkSuper', 'p5d_old', 'p5d_oldBlk']) {
+        await reset(u);
+        await assertFails(upd('p5d_mgr', u, { disabled: false, ...mark('p5d_mgr') },
+          { audit: { reason: 'вернуть на работу' } }), u);
+        await assertSucceeds(upd('p5d_super', u, { disabled: false, ...mark('p5d_super') },
+          { audit: { reason: 'вернуть на работу' } }), u);
+        await reset(u);
+      }
+    });
+
+    it('правка отключённого (не включая) — да; поля блокировки у отключённого — отказ', async () => {
+      await reset('p5d_blkSuper');
+      await assertSucceeds(upd('p5d_mgr', 'p5d_blkSuper', { full_name: 'Кассир (уволен)' }));
+      await assertFails(upd('p5d_mgr', 'p5d_blkSuper', { blocked_by_super: false }));
+      await reset('p5d_blkSuper');
+    });
+
+    it('завершить сеансы: свежая метка — да; будущая, чужой автор — отказ', async () => {
+      await reset('p5d_cash');
+      await assertFails(upd('p5d_mgr', 'p5d_cash', { ...mark('p5d_mgr'), sessions_valid_after: nowSec() + 600 }));
+      await assertFails(upd('p5d_mgr', 'p5d_cash', { ...mark('p5d_mgr'), sessions_valid_after_by: 'p5d_super' }));
+      await assertSucceeds(upd('p5d_mgr', 'p5d_cash', mark('p5d_mgr')));
+      await reset('p5d_cash');
+    });
+
+    it('role_ids: больше 5, не строка, null, удаление — отказ; 5 строк, пустой — да (управляющий и супер)', async () => {
+      const ids = (n) => Array.from({ length: n }, (_, i) => `catalog:Роль ${i}`);
+      for (const who of ['p5d_mgr', 'p5d_super']) {
+        await reset('p5d_cash');
+        await assertFails(upd(who, 'p5d_cash', { role_ids: ids(6) }), who);
+        await assertFails(upd(who, 'p5d_cash', { role_ids: [1] }), who);
+        await assertFails(upd(who, 'p5d_cash', { role_ids: ['a', 'b', 'c', 'd', 5] }), who);
+        await assertFails(upd(who, 'p5d_cash', { role_ids: null }), who);
+        await assertSucceeds(upd(who, 'p5d_cash', { role_ids: ids(5) }), who);
+        await assertFails(upd(who, 'p5d_cash', { role_ids: deleteField() }), who);
+        await assertSucceeds(upd(who, 'p5d_cash', { role_ids: [] }), who);
+      }
+      await reset('p5d_cash');
+    });
+
+    it('без журнала, журнал про другого, подложная пара прав, старый change_id — отказ; с журналом — да', async () => {
+      await reset('p5d_cash');
+      await assertFails(upd('p5d_mgr', 'p5d_cash', { full_name: 'Х' }, { noAudit: true }));
+      await assertFails(upd('p5d_mgr', 'p5d_cash', { full_name: 'Х' }, { audit: { entity_id: 'p5d_rec' } }));
+      await assertFails(upd('p5d_mgr', 'p5d_cash', { permissions: [...CASHIER, 'finance.view'] },
+        { audit: { changes: { permissions: { from: CASHIER, to: CASHIER } } } }));
+      await assertFails(upd('p5d_mgr', 'p5d_cash', { role_ids: ['catalog:Кассир'] },
+        { audit: { changes: { role_ids: { from: null, to: [] } } } }));
+      const old = newAuditId();
+      await assertSucceeds(upd('p5d_mgr', 'p5d_cash', { full_name: 'Х1' }, { auditId: old }));
+      // Тот же id ещё раз: запись журнала уже есть — !exists отказывает.
+      await assertFails(upd('p5d_mgr', 'p5d_cash', { full_name: 'Х2' }, { auditId: old }));
+      await reset('p5d_cash');
+    });
+
+    it('«только просмотр» (оплата истекла): управляющий — отказ; супер отключает другого — да', async () => {
+      await reset('p5d_lateRec');
+      await assertFails(upd('p5d_mgrLate', 'p5d_lateRec', { full_name: 'Х' }));
+      await assertFails(upd('p5d_mgrLate', 'p5d_lateRec', blk('p5d_mgrLate'), { audit: { reason: 'нарушение' } }));
+      await assertSucceeds(upd('p5d_lateSuper', 'p5d_lateRec', blk('p5d_lateSuper'), { audit: { reason: 'нарушение' } }));
+      await reset('p5d_lateRec');
+    });
+
+    it('чужая клиника — отказ; управляющий той клиники — да', async () => {
+      await reset('p5d_otherRec');
+      await assertFails(upd('p5d_mgr', 'p5d_otherRec', { full_name: 'Х' }));
+      await assertSucceeds(upd('p5d_mgrO', 'p5d_otherRec', { full_name: 'Х' }));
+      await reset('p5d_otherRec');
+    });
+
+    it('отсечка супера и владельца: их запись проходит при ветке staff.manage (роль, блокировка, себе ФИО, коды)', async () => {
+      await reset('p5d_cash', 'p5d_super', 'p5d_otherRec');
+      await assertSucceeds(upd('p5d_super', 'p5d_cash', { role: 'Регистратор', permissions: CATALOG_ROLES['Регистратор'] }));
+      await assertSucceeds(upd('p5d_super', 'p5d_cash', blk('p5d_super'), { audit: { reason: 'нарушение' } }));
+      await assertSucceeds(upd('p5d_super', 'p5d_super', { full_name: 'Супер 5д (себе)' }));
+      await assertSucceeds(upd('p5d_owner', 'p5d_otherRec', { permissions: [...RECEPTION, 'cash.adjust'] }));
+      await reset('p5d_cash', 'p5d_super', 'p5d_otherRec');
+    });
+  });
+
+  // ── specialists: зеркало ──────────────────────────────────────────────────
+
+  describe('зеркало specialists', () => {
+    const mirror = (u, over = {}) => ({
+      clinic_id: PROFILES[u].clinic_id, full_name: nameOf(u), role: PROFILES[u].role,
+      disabled: false, updated_at: sv(), ...over,
+    });
+    it('управляющий: зеркало своего сотрудника — создать и править да; супера и чужой клиники — отказ', async () => {
+      await assertSucceeds(setDoc(doc(ctx('p5d_mgr'), 'specialists', 'p5d_cash'), mirror('p5d_cash')));
+      await assertSucceeds(setDoc(doc(ctx('p5d_mgr'), 'specialists', 'p5d_rec'),
+        mirror('p5d_rec'), { merge: true }));
+      await assertFails(setDoc(doc(ctx('p5d_mgr'), 'specialists', 'p5d_super2'),
+        mirror('p5d_super2', { full_name: 'Х' }), { merge: true }));
+      await assertFails(setDoc(doc(ctx('p5d_mgr'), 'specialists', 'p5d_otherRec'),
+        mirror('p5d_otherRec', { full_name: 'Х' }), { merge: true }));
+      await assertFails(setDoc(doc(ctx('p5d_mgr'), 'specialists', 'p5d_otherRec'),
+        mirror('p5d_otherRec', { clinic_id: M }), { merge: true }));
+      // Супер — зеркало другого супера своей клиники, как раньше.
+      await assertSucceeds(setDoc(doc(ctx('p5d_super'), 'specialists', 'p5d_super2'),
+        mirror('p5d_super2', { full_name: 'Супер 5д №2' }), { merge: true }));
+      // Рядовой без staff.manage — нет; управляющий — да.
+      await assertFails(setDoc(doc(ctx('p5d_rec'), 'specialists', 'p5d_head'), mirror('p5d_head')));
+      await assertSucceeds(setDoc(doc(ctx('p5d_mgr'), 'specialists', 'p5d_head'), mirror('p5d_head')));
+    });
+
+    // Ревью 5д: зеркало — отражение профиля. Управляющий не «включает» через
+    // него уволенного супером (Б9) и не переписывает подпись роли; каждая
+    // сверка mgrMirrorOk проверена мутантом (budget.md, «Фаза 5д»).
+    it('управляющий: зеркало только как профиль — включить уволенного супером, чужая роль/имя, «Супер-админ», лишний ключ — отказ', async () => {
+      const ref = (u) => doc(ctx('p5d_mgr'), 'specialists', u);
+      await testEnv.withSecurityRulesDisabled(async (c) => {
+        await setDoc(doc(c.firestore(), 'specialists', 'p5d_blkSuper'), {
+          clinic_id: M, full_name: nameOf('p5d_blkSuper'), role: PROFILES.p5d_blkSuper.role,
+          disabled: true, updated_at: Timestamp.now(),
+        });
+        await setDoc(doc(c.firestore(), 'specialists', 'p5d_rec'), {
+          clinic_id: M, full_name: nameOf('p5d_rec'), role: PROFILES.p5d_rec.role,
+          disabled: false, updated_at: Timestamp.now(),
+        });
+        await deleteDoc(doc(c.firestore(), 'specialists', 'p5d_dir'));
+      });
+      await reset('p5d_blkSuper', 'p5d_rec', 'p5d_dir');
+      // Находка ревью: disabled:false + роль «Супер-админ» одним updateDoc.
+      await assertFails(updateDoc(ref('p5d_blkSuper'),
+        { disabled: false, role: 'Супер-админ', updated_at: sv() }));
+      await assertFails(updateDoc(ref('p5d_blkSuper'), { disabled: false, updated_at: sv() }));
+      // Отключённому — переименовать как в профиле можно (disabled совпадает).
+      await assertSucceeds(updateDoc(ref('p5d_blkSuper'),
+        { full_name: nameOf('p5d_blkSuper'), disabled: true, updated_at: sv() }));
+      // Работающего «отключить» в зеркале мимо профиля — отказ.
+      await assertFails(updateDoc(ref('p5d_rec'), { disabled: true, updated_at: sv() }));
+      // Роль и имя — только как в профиле; «Супер-админ» — никогда.
+      await assertFails(updateDoc(ref('p5d_rec'), { role: 'Кассир', updated_at: sv() }));
+      await assertFails(updateDoc(ref('p5d_rec'), { role: 'Супер-админ', updated_at: sv() }));
+      await assertFails(updateDoc(ref('p5d_rec'), { full_name: 'Другой человек', updated_at: sv() }));
+      await assertSucceeds(updateDoc(ref('p5d_rec'),
+        { role: PROFILES.p5d_rec.role, full_name: nameOf('p5d_rec'), updated_at: sv() }));
+      // Лишний ключ (не поле зеркала) — отказ.
+      await assertFails(updateDoc(ref('p5d_rec'), { permissions: ['cash.adjust'], updated_at: sv() }));
+      // Создание: disabled обязан совпасть с профилем, роль — с профилем.
+      await assertFails(setDoc(ref('p5d_dir'), mirror('p5d_dir', { disabled: true })));
+      await assertFails(setDoc(ref('p5d_dir'), mirror('p5d_dir', { role: 'Кассир' })));
+      await assertFails(setDoc(ref('p5d_dir'), mirror('p5d_dir', { note: 'x' })));
+      await assertSucceeds(setDoc(ref('p5d_dir'), mirror('p5d_dir')));
+      // Зеркало с чужой подписью «Супер-админ» (записано мимо клиента):
+      // управляющий не правит его, не исправив роль; самолечение (роль как в
+      // профиле) — да.
+      await testEnv.withSecurityRulesDisabled(async (c) => {
+        await setDoc(doc(c.firestore(), 'specialists', 'p5d_cash'), {
+          clinic_id: M, full_name: nameOf('p5d_cash'), role: 'Супер-админ',
+          disabled: false, updated_at: Timestamp.now(),
+        });
+      });
+      await reset('p5d_cash');
+      await assertFails(updateDoc(ref('p5d_cash'), { disabled: false, updated_at: sv() }));
+      await assertSucceeds(setDoc(ref('p5d_cash'), mirror('p5d_cash'), { merge: true }));
+      // Супер и владелец платформы с подписью «Директор» — по флагам, не по
+      // подписи (у супера с подписью «Супер-админ» отказ дал бы и запрет роли).
+      await reset('p5d_ownerLbl', 'p5d_superLbl');
+      await assertFails(setDoc(ref('p5d_ownerLbl'), mirror('p5d_ownerLbl'), { merge: true }));
+      await assertFails(setDoc(ref('p5d_superLbl'), mirror('p5d_superLbl'), { merge: true }));
+      // Супер снимает свою блокировку и в зеркале — как раньше.
+      await assertSucceeds(updateDoc(doc(ctx('p5d_super'), 'specialists', 'p5d_blkSuper'),
+        { disabled: false, updated_at: sv() }));
+    });
+
+    it('зеркало супера создать управляющим — отказ', async () => {
+      await testEnv.withSecurityRulesDisabled(async (c) => {
+        await deleteDoc(doc(c.firestore(), 'specialists', 'p5d_super'));
+      });
+      await assertFails(setDoc(doc(ctx('p5d_mgr'), 'specialists', 'p5d_super'), mirror('p5d_super')));
+      await assertSucceeds(setDoc(doc(ctx('p5d_super2'), 'specialists', 'p5d_super'), mirror('p5d_super')));
+    });
+
+    it('«только просмотр»: супер отключает зеркало другого — да; своё — отказ', async () => {
+      await assertFails(updateDoc(doc(ctx('p5d_lateSuper'), 'specialists', 'p5d_lateSuper'),
+        { disabled: true, updated_at: sv() }));
+      await assertSucceeds(updateDoc(doc(ctx('p5d_lateSuper'), 'specialists', 'p5d_lateRec'),
+        { disabled: true, updated_at: sv() }));
+    });
+  });
+
+  // ── roles: роли клиники ───────────────────────────────────────────────────
+
+  describe('роли клиники (roles)', () => {
+    const key = () => { seq += 1; return `k${seq}_${RUN_5B}`; };
+    const roleDoc = (who, cid, k, over = {}) => {
+      const d = {
+        clinic_id: cid, key: k, name: `Роль ${k}`, permissions: ['patients.read', 'visits.read'],
+        base_role: 'Регистратор', archived: false, created_by: who, created_at: sv(),
+        updated_by: who, updated_at: sv(), ...over,
+      };
+      for (const x of Object.keys(d)) if (d[x] === undefined) delete d[x];
+      return d;
+    };
+    /** Запись роли пакетом с журналом (module 'roles', entity_id — id роли). */
+    const roleWrite = async (who, rid, data, opts = {}) => {
+      const prev = opts.create ? null : await storedDoc('roles', rid);
+      const id = opts.auditId ?? newAuditId();
+      const entry = {
+        clinic_id: data.clinic_id ?? prev?.clinic_id, module: 'roles', entity: 'role', entity_id: rid,
+        action: opts.create ? 'create' : 'update', summary: 'Роль клиники',
+        created_by: who, created_at: sv(), ...(opts.audit ?? {}),
+      };
+      for (const k of Object.keys(entry)) if (entry[k] === undefined) delete entry[k];
+      const db = ctx(who);
+      const b = writeBatch(db);
+      if (opts.create) b.set(doc(db, 'roles', rid), { ...data, change_id: id });
+      else b.update(doc(db, 'roles', rid), { ...data, change_id: id });
+      if (!opts.noAudit) b.set(doc(db, 'audit', id), entry);
+      return b.commit();
+    };
+    const createRole = (who, cid, over = {}, opts = {}) => {
+      const k = key();
+      return roleWrite(who, `${cid}__${k}`, roleDoc(who, cid, k, over), { create: true, ...opts });
+    };
+    const editRole = (who, rid, data, opts) => roleWrite(who, rid, { ...data, ...stamp(who) }, opts);
+    const SEED = `${M}__seed_role`;
+
+    it('создают: супер своей клиники, владелец в чужой, управляющий из своих кодов — да', async () => {
+      await assertSucceeds(createRole('p5d_super', M, { permissions: ['cash.adjust', 'analyses.approve', 'staff.manage'] }));
+      await assertSucceeds(createRole('p5d_owner', M));
+      await assertSucceeds(createRole('p5d_mgr', M, {
+        permissions: MGR_CODES.filter((c) => c !== 'staff.manage' && c !== 'settings.manage'),
+      }));
+      await assertSucceeds(createRole('p5d_mgrN', M, { permissions: ['patients.read', 'reports.view'], base_role: null }));
+    });
+
+    it('неизвестный код; больше 45 кодов; не список — отказ; известные — да', async () => {
+      await assertFails(createRole('p5d_super', M, { permissions: ['patients.read', 'payments.refnd'] }));
+      await assertFails(createRole('p5d_super', M, { permissions: ['clinics.manage'] }));
+      await assertFails(createRole('p5d_super', M, { permissions: Array(46).fill('patients.read') }));
+      await assertFails(createRole('p5d_super', M, { permissions: 'patients.read' }));
+      await assertSucceeds(createRole('p5d_super', M, { permissions: Array(45).fill('patients.read') }));
+      await assertSucceeds(createRole('p5d_super', M, { permissions: [] }));
+    });
+
+    it('имя «Супер-админ», «Владелец платформы» (и с пробелами), пустое, длиннее 60 — отказ; обычное — да', async () => {
+      for (const n of ['Супер-админ', ' Супер-админ ', 'Владелец платформы', '   ', '', 'Я'.repeat(61), 7]) {
+        await assertFails(createRole('p5d_super', M, { name: n }), String(n));
+      }
+      await assertSucceeds(createRole('p5d_super', M, { name: 'Я'.repeat(60) }));
+      await assertSucceeds(createRole('p5d_super', M, { name: 'Супер-админ клиники' }));
+    });
+
+    it('id не своей клиники или не по ключу, ключ не по форме, лишний ключ, base_role и archived не того типа — отказ', async () => {
+      const k = key();
+      await assertFails(roleWrite('p5d_super', `${O}__${k}`, roleDoc('p5d_super', M, k), { create: true }));
+      await assertFails(roleWrite('p5d_super', `${M}__x${k}`, roleDoc('p5d_super', M, k), { create: true }));
+      await assertFails(roleWrite('p5d_super', `${M}__A_${k}`, roleDoc('p5d_super', M, `A_${k}`), { create: true }));
+      await assertFails(roleWrite('p5d_super', `${M}__x`, roleDoc('p5d_super', M, 'x'), { create: true }));
+      await assertFails(createRole('p5d_super', M, { color: 'red' }));
+      await assertFails(createRole('p5d_super', M, { base_role: 5 }));
+      await assertFails(createRole('p5d_super', M, { archived: 'нет' }));
+      await assertSucceeds(roleWrite('p5d_super', `${M}__${k}`, roleDoc('p5d_super', M, k), { create: true }));
+    });
+
+    it('чужая клиника: супер и управляющий — отказ; владелец и управляющий той клиники — да', async () => {
+      await assertFails(createRole('p5d_super', O));
+      await assertFails(createRole('p5d_mgr', O));
+      await assertFails(createRole('p5d_mgrO', M));
+      await assertSucceeds(createRole('p5d_mgrO', O));
+      await assertSucceeds(createRole('p5d_owner', O));
+    });
+
+    it('управляющий: staff.manage, settings.manage, cash.*, явный код, чужой код — отказ (каждый); свой — да', async () => {
+      for (const c of ['staff.manage', 'settings.manage', 'cash.adjust', 'cash.override', 'analyses.approve']) {
+        await assertFails(createRole('p5d_mgr', M, { permissions: ['patients.read', c] }), c);
+      }
+      await assertFails(createRole('p5d_mgrN', M, { permissions: ['patients.read', 'finance.view'] }));
+      await assertSucceeds(createRole('p5d_mgrN', M, { permissions: ['patients.read', 'services.manage'] }));
+      // Правка роли супера с cash.adjust управляющим — отказ, супером — да.
+      const k = key();
+      await assertSucceeds(roleWrite('p5d_super', `${M}__${k}`,
+        roleDoc('p5d_super', M, k, { permissions: ['cash.adjust'] }), { create: true }));
+      await assertFails(editRole('p5d_mgr', `${M}__${k}`, { name: 'Переименована' }));
+      await assertSucceeds(editRole('p5d_super', `${M}__${k}`, { name: 'Переименована' }));
+    });
+
+    it('правка: архив и права управляющим — да; без журнала, журнал не той роли/модуля/клиники, старый change_id — отказ', async () => {
+      await assertSucceeds(editRole('p5d_mgr', SEED, { archived: true }));
+      await assertSucceeds(editRole('p5d_mgr', SEED, { archived: false, permissions: ['patients.read', 'visits.read'] }));
+      await assertFails(editRole('p5d_mgr', SEED, { name: 'Без журнала' }, { noAudit: true }));
+      await assertFails(editRole('p5d_mgr', SEED, { name: 'Не та роль' }, { audit: { entity_id: `${M}__other` } }));
+      await assertFails(editRole('p5d_mgr', SEED, { name: 'Не тот модуль' }, { audit: { module: 'staff' } }));
+      await assertFails(editRole('p5d_owner', SEED, { name: 'Не та клиника' }, { audit: { clinic_id: O } }));
+      const old = newAuditId();
+      await assertSucceeds(editRole('p5d_mgr', SEED, { name: 'Роль 5д (1)' }, { auditId: old }));
+      await assertFails(editRole('p5d_mgr', SEED, { name: 'Роль 5д (2)' }, { auditId: old }));
+      // Тот же старый change_id без новой записи журнала: запись журнала уже
+      // есть и подходит по модулю, роли и клинике — отказ только по !exists.
+      await assertFails(editRole('p5d_mgr', SEED, { name: 'Роль 5д (3)' }, { auditId: old, noAudit: true }));
+      await assertFails(createRole('p5d_super', M, {}, { noAudit: true }));
+      await assertFails(createRole('p5d_super', M, {}, { audit: { module: 'clinics' } }));
+    });
+
+    it('правка: ключ, клиника, автор и время создания неизменны; кто и когда — вошедший и сервер', async () => {
+      await assertFails(editRole('p5d_super', SEED, { created_by: 'p5d_super' }));
+      await assertFails(editRole('p5d_super', SEED, { created_at: sv() }));
+      await assertFails(editRole('p5d_super', SEED, { key: 'other_key' }));
+      await assertFails(editRole('p5d_super', SEED, { clinic_id: O }));
+      await assertFails(roleWrite('p5d_super', SEED, { name: 'Х', updated_by: 'p5d_mgr', updated_at: sv() }));
+      await assertFails(roleWrite('p5d_super', SEED, {
+        name: 'Х', updated_by: 'p5d_super', updated_at: Timestamp.fromMillis(Date.now() - 60e3),
+      }));
+      await assertFails(roleWrite('p5d_super', SEED, { name: 'Х' }));
+      await assertSucceeds(editRole('p5d_super', SEED, { name: 'Роль 5д' }));
+      // Создание: автор — вошедший, время — сервер.
+      await assertFails(createRole('p5d_super', M, { created_by: 'p5d_mgr' }));
+      await assertFails(createRole('p5d_super', M, { created_at: Timestamp.fromMillis(Date.now() - 60e3) }));
+      await assertFails(createRole('p5d_super', M, { updated_by: 'p5d_mgr' }));
+      await assertSucceeds(createRole('p5d_super', M, { updated_by: undefined, updated_at: undefined }));
+    });
+
+    it('рядовой, держатель только settings.manage, управляющий в «только просмотр» — запись отказ', async () => {
+      await assertFails(createRole('p5d_rec', M));
+      await assertFails(createRole('p5d_setmgr', M));
+      await assertFails(createRole('p5d_mgrLate', LATE));
+      await assertFails(editRole('p5d_rec', SEED, { name: 'Х' }));
+      await assertSucceeds(createRole('p5d_mgr', M));
+    });
+
+    it('удаление — отказ всем', async () => {
+      for (const who of ['p5d_super', 'p5d_owner', 'p5d_mgr']) {
+        await assertFails(deleteDoc(doc(ctx(who), 'roles', SEED)), who);
+      }
+    });
+
+    it('чтение: супер, управляющий своей клиники, владелец — да; рядовой, чужая клиника, без фильтра — отказ', async () => {
+      const list = (who, cid) => getDocs(query(collection(ctx(who), 'roles'), where('clinic_id', '==', cid)));
+      await assertSucceeds(getDoc(doc(ctx('p5d_super'), 'roles', SEED)));
+      await assertSucceeds(getDoc(doc(ctx('p5d_mgr'), 'roles', SEED)));
+      await assertSucceeds(list('p5d_mgr', M));
+      await assertSucceeds(list('p5d_super', M));
+      await assertSucceeds(list('p5d_owner', M));
+      await assertSucceeds(getDoc(doc(ctx('p5d_owner'), 'roles', SEED)));
+      await assertFails(getDoc(doc(ctx('p5d_rec'), 'roles', SEED)));
+      await assertFails(list('p5d_rec', M));
+      await assertFails(getDoc(doc(ctx('p5d_mgr'), 'roles', `${O}__seed_role`)));
+      await assertFails(list('p5d_mgr', O));
+      await assertFails(getDocs(collection(ctx('p5d_mgr'), 'roles')));
+      await assertFails(getDoc(doc(ctx('p5d_mgrO'), 'roles', SEED)));
+    });
+  });
+
+  // ── clinic_settings: журнал и право settings.manage ──────────────────────
+
+  describe('настройки клиники: журнал на каждой записи, право settings.manage', () => {
+    const base = (who, cid, over = {}) => {
+      const d = {
+        clinic_id: cid, legal_name: 'ОсОО «Клиника»', address: 'Бишкек',
+        created_by: who, created_at: sv(), updated_by: who, updated_at: sv(), ...over,
+      };
+      for (const k of Object.keys(d)) if (d[k] === undefined) delete d[k];
+      return d;
+    };
+    const createS = (who, cid, over, opts = {}) =>
+      settingsWrite(who, cid, base(who, cid, over), { create: true, ...opts });
+    const edit = (who, cid, data, opts) => settingsWrite(who, cid, { ...data, ...stamp(who) }, opts);
+    const clearSettings = (cid) => testEnv.withSecurityRulesDisabled(async (c) => {
+      await deleteDoc(doc(c.firestore(), 'clinic_settings', cid));
+    });
+
+    it('settings.manage создаёт документ своей клиники без «четырёх глаз» с журналом — да; с four_eyes, без журнала, не тот модуль, чужая клиника — отказ', async () => {
+      await clearSettings(S1);
+      await assertFails(createS('p5d_setmgrS1', S1, { four_eyes: false }));
+      await assertFails(createS('p5d_setmgrS1', S1, { four_eyes: true }));
+      await assertFails(createS('p5d_setmgrS1', S1, { platform_medical_read_until: tsIn(3) }));
+      await assertFails(createS('p5d_setmgrS1', S1, {}, { noAudit: true }));
+      await assertFails(createS('p5d_setmgrS1', S1, {}, { audit: { module: 'clinics' } }));
+      await assertFails(createS('p5d_setmgr', S1));
+      await assertSucceeds(createS('p5d_setmgrS1', S1));
+      await clearSettings(S1);
+    });
+
+    it('settings.manage правит реквизиты своей клиники с журналом — да; four_eyes, без журнала, чужая — отказ', async () => {
+      await assertSucceeds(edit('p5d_setmgr', M, { legal_name: 'ОсОО «Клиника 5д» (правка)' }));
+      await assertSucceeds(edit('p5d_mgr', M, { phones: ['+996 555 000 001'] }));
+      await assertFails(edit('p5d_setmgr', M, { four_eyes: false }));
+      await assertFails(edit('p5d_setmgr', M, { legal_name: 'Х', four_eyes: null }));
+      await assertFails(edit('p5d_setmgr', M, { four_eyes: deleteField() }));
+      // Прежнее значение «четырёх глаз» в записи — не правка ключа (diff его
+      // не видит): клиент, пишущий документ целиком, не получает отказ.
+      await assertSucceeds(edit('p5d_setmgr', M, { legal_name: 'ОсОО «Клиника 5д»', four_eyes: true }));
+      await assertFails(edit('p5d_setmgr', M, { platform_medical_read_until: tsIn(3) }));
+      await assertFails(edit('p5d_setmgr', M, { legal_name: 'Без журнала' }, { noAudit: true }));
+      await assertFails(edit('p5d_setmgr', O, { legal_name: 'Чужая' }));
+      await assertFails(edit('p5d_mgrO', M, { legal_name: 'Чужая' }));
+      await assertSucceeds(edit('p5d_mgrO', O, { legal_name: 'ОсОО «Другая 5д»' }));
+    });
+
+    it('без settings.manage (рядовой, только staff.manage), в «только просмотр» — отказ', async () => {
+      await assertFails(edit('p5d_rec', M, { legal_name: 'Х' }));
+      await assertFails(edit('p5d_mgrN', M, { legal_name: 'Х' }));
+      await assertFails(createS('p5d_mgrLate', LATE));
+    });
+
+    it('супер и владелец: без журнала — отказ, с журналом — да (и «четыре глаза» супером); журнал не той клиники/модуля/id, старый — отказ', async () => {
+      await assertFails(edit('p5d_super', M, { four_eyes: false }, { noAudit: true }));
+      await assertSucceeds(edit('p5d_super', M, { four_eyes: false }));
+      await assertSucceeds(edit('p5d_super', M, { four_eyes: true }));
+      await assertFails(edit('p5d_owner', M, { receipt_footer: 'Х' }, { noAudit: true }));
+      await assertSucceeds(edit('p5d_owner', M, { receipt_footer: 'Спасибо!' }));
+      await assertFails(edit('p5d_super', M, { legal_name: 'Х' }, { audit: { module: 'clinics' } }));
+      await assertFails(edit('p5d_super', M, { legal_name: 'Х' }, { audit: { entity_id: O } }));
+      await assertFails(edit('p5d_owner', M, { legal_name: 'Х' }, { audit: { clinic_id: O } }));
+      const old = newAuditId();
+      await assertSucceeds(edit('p5d_super', M, { legal_name: 'ОсОО «Клиника 5д»' }, { auditId: old }));
+      await assertFails(edit('p5d_super', M, { legal_name: 'ОсОО «Клиника 5д» 2' }, { auditId: old }));
+      // Старый change_id без новой записи журнала (прежняя подходит по форме) — отказ.
+      await assertFails(edit('p5d_super', M, { legal_name: 'ОсОО «Клиника 5д» 3' }, { auditId: old, noAudit: true }));
+    });
+
+    it('создание супером и владельцем: без журнала — отказ, с журналом — да', async () => {
+      await clearSettings(S2);
+      await assertFails(createS('p5d_superS2', S2, { four_eyes: true }, { noAudit: true }));
+      await assertSucceeds(createS('p5d_superS2', S2, { four_eyes: true }));
+      await clearSettings(S2);
+      await assertFails(createS('p5d_owner', S2, {}, { noAudit: true }));
+      await assertSucceeds(createS('p5d_owner', S2));
+      await clearSettings(S2);
+    });
+  });
+
+  // ── Сведение 5д: ТОЧНАЯ форма записей клиента (разрешено) ────────────────
+  // Каждая запись — так, как её строит клиент: roles — clinicRoleCreateChange
+  // (пакет без чтения) и clinicRoleUpdateChange (транзакция с чтением);
+  // staff — writeStaffChange (транзакция: чтение профиля, профиль + журнал),
+  // createStaffProfile (пакет), зеркало specialists (set merge после пакета);
+  // clinic_settings — clinicSettingsChange в транзакции. Журнал — ключи
+  // auditDocData (автор, имя, сеанс, раздел, браузер, сборка, role_change_id).
+
+  describe('точная форма записей клиента 5д — разрешено', () => {
+    const AT = nowSec() - 90;
+    const meta = (uid, section = '/staff') => ({
+      created_by: uid, created_by_name: nameOf(uid) || uid, created_at: sv(),
+      session_id: `${uid}__${AT}`, section,
+      user_agent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)', build_id: '2026-12-09-p5d',
+    });
+    const db = (who) => ctxAt(who, AT);
+    const ROLE_SEED = `${M}__seed_role`;
+    /** writeStaffChange: транзакция «прочитать профиль — профиль + журнал». */
+    const txStaff = (who, uid, fieldsOf, auditOf) => {
+      const d = db(who);
+      const a = uniq('au');
+      return runTransaction(d, async (tx) => {
+        const snap = await tx.get(doc(d, 'staff', uid));
+        const before = snap.data();
+        const fields = fieldsOf(before);
+        tx.update(doc(d, 'staff', uid), {
+          ...fields, updated_by: who, updated_at: sv(), change_id: a,
+        });
+        tx.set(doc(d, 'audit', a), auditOf(before, fields));
+      });
+    };
+    /** auditDiff: пары изменённых ключей (служебные и время сервера — нет). */
+    const diff = (before, fields) => {
+      const out = {};
+      for (const [k, v] of Object.entries(fields)) {
+        if (v != null && typeof v === 'object' && !Array.isArray(v)) continue;
+        const was = before?.[k] ?? null;
+        if (JSON.stringify(was) === JSON.stringify(v ?? null)) continue;
+        out[k] = { from: was, to: v ?? null };
+      }
+      return out;
+    };
+    const staffEntry = (who, uid, action, summary, before, fields, extra = {}) => ({
+      clinic_id: before.clinic_id, module: 'staff', entity: 'staff', entity_id: uid,
+      action, summary, changes: diff(before, fields), ...extra, ...meta(who),
+    });
+    const mirror = (who, uid, data) => setDoc(doc(db(who), 'specialists', uid),
+      { ...data, updated_at: sv() }, { merge: true });
+
+    it('роль клиники: создание пакетом без чтения — супер, управляющий, владелец в чужой клинике; чтение несуществующей роли — отказ (поэтому клиент её не читает)', async () => {
+      const createRoleLikeClient = (who, cid, perms, baseRole) => {
+        const d = db(who);
+        const k = `r${uniq('k').replace(/[^a-z0-9]/g, '').slice(-9)}`;
+        const rid = `${cid}__${k}`;
+        const a = uniq('au');
+        const name = `Старший кассир ${k}`;
+        const b = writeBatch(d);
+        b.set(doc(d, 'roles', rid), {
+          clinic_id: cid, key: k, name, permissions: perms,
+          ...(baseRole ? { base_role: baseRole } : {}),
+          archived: false, created_by: who, created_at: sv(), updated_by: who, updated_at: sv(),
+          change_id: a,
+        });
+        b.set(doc(d, 'audit', a), {
+          clinic_id: cid, module: 'roles', entity: 'roles', entity_id: rid, action: 'create',
+          summary: `Создана роль клиники «${name}» (${perms.length} прав)`,
+          changes: { name: { from: null, to: name }, permissions: { from: null, to: perms } },
+          ...meta(who, '/staff/roles'),
+        });
+        return b.commit();
+      };
+      await assertSucceeds(createRoleLikeClient('p5d_super', M, [...CASHIER, 'cash.adjust'], 'Кассир'));
+      await assertSucceeds(createRoleLikeClient('p5d_mgr', M, CASHIER, 'Кассир'));
+      await assertSucceeds(createRoleLikeClient('p5d_mgrN', M, ['patients.read'], null));
+      await assertSucceeds(createRoleLikeClient('p5d_owner', M, ['patients.read', 'visits.read'], null));
+      // Транзакция «прочитать, потом создать» у супера и управляющего не
+      // прошла бы: правило чтения сверяет клинику по resource.data.
+      await assertFails(getDoc(doc(db('p5d_super'), 'roles', `${M}__nope_${RUN_5B}`)));
+      await assertFails(getDoc(doc(db('p5d_mgr'), 'roles', `${M}__nope_${RUN_5B}`)));
+    });
+
+    it('роль клиники: правка транзакцией (права; архив и обратно) — супер, управляющий, владелец; список ролей своей клиники', async () => {
+      const editRoleLikeClient = (who, fields, action) => {
+        const d = db(who);
+        const a = uniq('au');
+        return runTransaction(d, async (tx) => {
+          const snap = await tx.get(doc(d, 'roles', ROLE_SEED));
+          const was = snap.data();
+          tx.update(doc(d, 'roles', ROLE_SEED), {
+            ...fields, updated_by: who, updated_at: sv(), change_id: a,
+          });
+          tx.set(doc(d, 'audit', a), {
+            clinic_id: was.clinic_id, module: 'roles', entity: 'roles', entity_id: ROLE_SEED,
+            action, summary: `Изменена роль клиники «${was.name}»`, changes: diff(was, fields),
+            ...meta(who, '/staff/roles'),
+          });
+        });
+      };
+      await assertSucceeds(editRoleLikeClient('p5d_mgr', { name: 'Роль 5д', permissions: ['patients.read', 'visits.read'] }, 'update'));
+      await assertSucceeds(editRoleLikeClient('p5d_super', { permissions: ['patients.read', 'visits.read', 'cash.adjust'] }, 'update'));
+      await assertSucceeds(editRoleLikeClient('p5d_owner', { archived: true }, 'archive'));
+      await assertSucceeds(editRoleLikeClient('p5d_super', { archived: false }, 'unarchive'));
+      await assertSucceeds(editRoleLikeClient('p5d_super', { permissions: ['patients.read'] }, 'update'));
+      const list = (who) => getDocs(query(collection(db(who), 'roles'), where('clinic_id', '==', M)));
+      await assertSucceeds(list('p5d_mgr'));
+      await assertSucceeds(list('p5d_mgrN'));
+    });
+
+    it('сотрудник: смена ролей управляющим (role, permissions, is_superuser, role_ids — одним пакетом, причина при конфликте); профиль без флага — без is_superuser', async () => {
+      await reset('p5d_xRole', 'p5d_xNoFlag');
+      const roles = ['catalog:Кассир', 'catalog:Кладовщик'];
+      const union = [...new Set([...CASHIER, ...CATALOG_ROLES['Кладовщик']])];
+      await assertSucceeds(txStaff('p5d_mgr', 'p5d_xRole',
+        () => ({ role: 'Кассир', permissions: union, is_superuser: false, role_ids: roles }),
+        (b, f) => staffEntry('p5d_mgr', 'p5d_xRole', 'role_change',
+          'Роль сотрудника «Кассир сведение 5д»: «Кассир» → «Кассир, Кладовщик»', b, f,
+          { reason: 'совмещает кассу и склад' })));
+      // Роль клиники первой, затем одна роль каталога (role_ids уже лежит).
+      await assertSucceeds(txStaff('p5d_mgr', 'p5d_xRole',
+        () => ({ role: 'Роль 5д', permissions: ['patients.read'], is_superuser: false, role_ids: [ROLE_SEED] }),
+        (b, f) => staffEntry('p5d_mgr', 'p5d_xRole', 'role_change', 'Роль сотрудника', b, f)));
+      await assertSucceeds(txStaff('p5d_super', 'p5d_xRole',
+        () => ({ role: 'Кассир', permissions: CASHIER, is_superuser: false, role_ids: ['catalog:Кассир'] }),
+        (b, f) => staffEntry('p5d_super', 'p5d_xRole', 'role_change', 'Роль сотрудника', b, f)));
+      // Одна роль каталога у профиля без role_ids и без is_superuser: клиент
+      // пишет role и permissions (roleAssignmentFields, hadSuperFlag: false).
+      await assertSucceeds(txStaff('p5d_mgr', 'p5d_xNoFlag',
+        () => ({ role: 'Кладовщик', permissions: CATALOG_ROLES['Кладовщик'] }),
+        (b, f) => staffEntry('p5d_mgr', 'p5d_xNoFlag', 'role_change', 'Роль сотрудника', b, f)));
+      // Зеркало — после пакета.
+      await assertSucceeds(mirror('p5d_mgr', 'p5d_xNoFlag', { role: 'Кладовщик' }));
+      // Добавь клиент is_superuser: false — ветка управляющего откажет (ключа
+      // нет в перечне mgrUpdOk); поэтому клиент его не добавляет.
+      await assertFails(txStaff('p5d_mgr', 'p5d_xNoFlag',
+        () => ({ role: 'Кассир', permissions: CASHIER, is_superuser: false }),
+        (b, f) => staffEntry('p5d_mgr', 'p5d_xNoFlag', 'role_change', 'Роль сотрудника', b, f)));
+      await reset('p5d_xRole', 'p5d_xNoFlag');
+    });
+
+    it('сотрудник: «Привести к роли…» (rights_reset с причиной), правка прав с причиной конфликта, разнос правки роли (role_change_id) — управляющий и супер', async () => {
+      await reset('p5d_xRole', 'p5d_xHolder');
+      // Индивидуальный «+»: кассир + services.manage — с причиной (конфликт).
+      await assertSucceeds(txStaff('p5d_mgr', 'p5d_xRole',
+        () => ({ permissions: [...CASHIER, 'services.manage'] }),
+        (b, f) => staffEntry('p5d_mgr', 'p5d_xRole', 'update', 'Права сотрудника', b, f,
+          { reason: 'временно ведёт прайс' })));
+      await assertSucceeds(txStaff('p5d_mgr', 'p5d_xRole',
+        () => ({ permissions: CASHIER }),
+        (b, f) => staffEntry('p5d_mgr', 'p5d_xRole', 'rights_reset',
+          'Права сотрудника «Кассир сведение 5д» приведены к ролям', b, f,
+          { reason: 'прайс снова у ресепшена' })));
+      // Разнос: у носителя роли клиники права по новой версии роли,
+      // запись журнала ссылается на запись правки роли.
+      const roleChange = uniq('au-role');
+      for (const who of ['p5d_mgr', 'p5d_super']) {
+        await assertSucceeds(txStaff(who, 'p5d_xHolder',
+          (b) => ({ permissions: [...b.permissions.filter((c) => c !== 'visits.read'),
+            ...(who === 'p5d_mgr' ? ['inventory.read'] : ['visits.read'])] }),
+          (b, f) => staffEntry(who, 'p5d_xHolder', 'role_propagate',
+            'Права сотрудника «Носитель роли 5д» — по новой версии роли «Роль 5д»', b, f,
+            { role_change_id: roleChange })));
+      }
+      await reset('p5d_xRole', 'p5d_xHolder');
+    });
+
+    it('сотрудник: заведение управляющим (createStaffProfile; паролем и приглашением) и зеркало после пакета', async () => {
+      for (const invite of [false, true]) {
+        const uid = uniq('new');
+        const d = db('p5d_mgr');
+        const a = uniq('au');
+        const fields = {
+          full_name: 'Новая кассирша', email: `${uid}@clinic.kg`, role: 'Кассир',
+          permissions: CASHIER, is_superuser: false, disabled: false, clinic_id: M,
+          ...(invite ? { phone: '+996 555 123 456' } : {}),
+        };
+        const b = writeBatch(d);
+        b.set(doc(d, 'staff', uid), {
+          ...fields, ...(invite ? { invited_at: sv() } : {}),
+          created_at: sv(), created_by: 'p5d_mgr', change_id: a,
+        });
+        b.set(doc(d, 'audit', a), {
+          clinic_id: M, module: 'staff', entity: 'staff', entity_id: uid, action: 'create',
+          summary: `${invite ? 'Приглашён' : 'Заведён'} сотрудник «Новая кассирша», роль: Кассир`,
+          changes: diff(null, fields), ...meta('p5d_mgr'),
+        });
+        await assertSucceeds(b.commit());
+        await assertSucceeds(mirror('p5d_mgr', uid,
+          { full_name: 'Новая кассирша', role: 'Кассир', clinic_id: M, disabled: false }));
+      }
+    });
+
+    it('сотрудник: блокировка и разблокировка управляющим (поля блокировки, метка сеансов, причина) и зеркало', async () => {
+      await reset('p5d_xBlock');
+      await assertSucceeds(txStaff('p5d_mgr', 'p5d_xBlock',
+        () => ({
+          disabled: true, disabled_kind: 'blocked', blocked_reason: 'недостача в кассе',
+          blocked_at: sv(), blocked_by: 'p5d_mgr', blocked_by_name: nameOf('p5d_mgr'),
+          blocked_by_super: false,
+        }),
+        (b, f) => staffEntry('p5d_mgr', 'p5d_xBlock', 'block', 'Блокировка: «Блокируемый 5д»', b, f,
+          { reason: 'недостача в кассе' })));
+      await assertSucceeds(mirror('p5d_mgr', 'p5d_xBlock', { disabled: true }));
+      await assertSucceeds(txStaff('p5d_mgr', 'p5d_xBlock',
+        (b) => ({
+          disabled: false,
+          sessions_valid_after: Math.max(nowSec() - 1, (b.sessions_valid_after ?? 0) + 1),
+          sessions_valid_after_by: 'p5d_mgr',
+        }),
+        (b, f) => staffEntry('p5d_mgr', 'p5d_xBlock', 'unblock', 'Доступ восстановлен: «Блокируемый 5д»', b, f,
+          { reason: 'недостача не подтвердилась' })));
+      await assertSucceeds(mirror('p5d_mgr', 'p5d_xBlock', { disabled: false }));
+      await reset('p5d_xBlock');
+    });
+
+    it('сотрудники управляющего: список своей клиники (clinic_id ==) — да', async () => {
+      await assertSucceeds(getDocs(query(collection(db('p5d_mgr'), 'staff'), where('clinic_id', '==', M))));
+      await assertSucceeds(getDocs(query(collection(db('p5d_mgrN'), 'staff'), where('clinic_id', '==', M))));
+    });
+
+    it('настройки клиники: транзакция «прочитать — документ + журнал» — settings.manage создаёт и правит, супер и владелец правят (с «четырьмя глазами»)', async () => {
+      const txSettings = (who, cid, build) => {
+        const d = db(who);
+        const a = uniq('au');
+        return runTransaction(d, async (tx) => {
+          const snap = await tx.get(doc(d, 'clinic_settings', cid));
+          const before = snap.exists() ? snap.data() : null;
+          const { data, changes } = build(before);
+          if (before == null) {
+            tx.set(doc(d, 'clinic_settings', cid), { ...data, change_id: a });
+          } else {
+            tx.update(doc(d, 'clinic_settings', cid), { ...data, change_id: a });
+          }
+          tx.set(doc(d, 'audit', a), {
+            clinic_id: cid, module: 'clinic_settings', entity: 'clinic_settings', entity_id: cid,
+            action: before == null ? 'create' : 'update', summary: 'Настройки клиники',
+            changes, ...meta(who, '/clinic-settings'),
+          });
+        });
+      };
+      await testEnv.withSecurityRulesDisabled(async (c) => {
+        await deleteDoc(doc(c.firestore(), 'clinic_settings', S1));
+      });
+      await assertSucceeds(txSettings('p5d_setmgrS1', S1, () => ({
+        data: {
+          clinic_id: S1, legal_name: 'ОсОО «Без настроек»', phones: ['+996 312 000 000'],
+          created_by: 'p5d_setmgrS1', created_at: sv(), updated_by: 'p5d_setmgrS1', updated_at: sv(),
+        },
+        changes: {
+          legal_name: { from: null, to: 'ОсОО «Без настроек»' },
+          phones: { from: null, to: ['+996 312 000 000'] },
+        },
+      })));
+      await assertSucceeds(txSettings('p5d_setmgrS1', S1, (b) => ({
+        data: { legal_name: 'ОсОО «Без настроек» (правка)', phones: deleteField(),
+          updated_by: 'p5d_setmgrS1', updated_at: sv() },
+        changes: {
+          legal_name: { from: b.legal_name, to: 'ОсОО «Без настроек» (правка)' },
+          phones: { from: b.phones, to: null },
+        },
+      })));
+      await assertSucceeds(txSettings('p5d_setmgr', M, (b) => ({
+        data: { receipt_footer: 'Спасибо за визит', updated_by: 'p5d_setmgr', updated_at: sv() },
+        changes: { receipt_footer: { from: b.receipt_footer ?? null, to: 'Спасибо за визит' } },
+      })));
+      await assertSucceeds(txSettings('p5d_super', M, (b) => ({
+        data: { four_eyes: !(b.four_eyes === true), updated_by: 'p5d_super', updated_at: sv() },
+        changes: { four_eyes: { from: b.four_eyes ?? null, to: !(b.four_eyes === true) } },
+      })));
+      await assertSucceeds(txSettings('p5d_owner', M, (b) => ({
+        data: { four_eyes: true, updated_by: 'p5d_owner', updated_at: sv() },
+        changes: { four_eyes: { from: b.four_eyes ?? null, to: true } },
+      })));
+      await testEnv.withSecurityRulesDisabled(async (c) => {
+        await deleteDoc(doc(c.firestore(), 'clinic_settings', S1));
+      });
     });
   });
 });

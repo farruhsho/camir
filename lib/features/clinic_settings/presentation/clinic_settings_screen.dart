@@ -18,11 +18,23 @@ import '../data/clinic_settings_repository.dart';
 import '../domain/clinic_settings.dart';
 
 /// Кто может открыть «Настройки клиники»: супер-админ клиники (своей —
-/// другой у него в сессии не бывает) и владелец платформы (для клиники, в
-/// которой он сейчас). Те же два, кого пускают правила
-/// (`clinicSettingsWriter`).
+/// другой у него в сессии не бывает), владелец платформы (для клиники, в
+/// которой он сейчас) и с фазы 5д — держатель права на настройки клиники
+/// (`settings.manage`, своя клиника). Те же, кого
+/// пускают правила (`clinicSettingsWriter` и ветка `settings.manage`).
+/// Для супера `can` истинно всегда.
 bool clinicSettingsAllowed(AuthUser? user) =>
+    user != null &&
+    (user.isSuperuser || user.isPlatformAdmin || user.can('settings.manage'));
+
+/// «Двойную проверку» меняют только супер-админ и владелец платформы:
+/// ветка `settings.manage` в правилах `four_eyes` не пишет (ТЗ 4.5, 5д).
+bool fourEyesEditable(AuthUser? user) =>
     user != null && (user.isSuperuser || user.isPlatformAdmin);
+
+/// Честная подпись под закрытым переключателем у держателя settings.manage.
+const String kFourEyesSuperOnlyNote =
+    'Меняет только супер-админ клиники или владелец платформы.';
 
 /// Подпись «двойной проверки» — одна на экран и тесты.
 const String kFourEyesLabel =
@@ -96,8 +108,9 @@ class ClinicSettingsScreen extends ConsumerWidget {
           child: Padding(
             padding: EdgeInsets.all(24),
             child: Text(
-              'Настройки клиники ведёт супер-админ клиники или владелец '
-              'платформы.',
+              'Настройки клиники ведут супер-админ клиники, сотрудник с '
+              'правом на настройки клиники (его выдаёт супер-админ) или '
+              'владелец платформы.',
               textAlign: TextAlign.center,
               style: TextStyle(color: AppColors.sub),
             ),
@@ -509,19 +522,19 @@ class _SettingsFormState extends ConsumerState<_SettingsForm> {
       explicitValue: explicit ? _fourEyes : null,
     );
     final note = labOn ? kFourEyesNoteLab : kFourEyesNote;
+    final editable = fourEyesEditable(ref.watch(authControllerProvider).user);
+    final shown = explicit
+        ? note
+        : labOn
+        ? '$note $kFourEyesDefaultOnNote'
+        : '$note Не задано — запишется, только если переключить.';
     return SwitchListTile(
       key: const ValueKey('four_eyes_switch'),
       value: value,
       contentPadding: EdgeInsets.zero,
       title: const Text(kFourEyesLabel),
-      subtitle: Text(
-        explicit
-            ? note
-            : labOn
-            ? '$note $kFourEyesDefaultOnNote'
-            : '$note Не задано — запишется, только если переключить.',
-      ),
-      onChanged: _saving
+      subtitle: Text(editable ? shown : '$shown $kFourEyesSuperOnlyNote'),
+      onChanged: _saving || !editable
           ? null
           : (v) => setState(() {
               _fourEyes = v;

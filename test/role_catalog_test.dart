@@ -92,15 +92,21 @@ void main() {
       expect(kRolePermissions.keys.toSet(), kCadmirRoles.toSet());
     });
 
-    test('staff.manage не входит ни в одну роль', () {
-      for (final entry in kRolePermissions.entries) {
-        expect(
-          entry.value.contains('staff.manage'),
-          isFalse,
-          reason: 'роль ${entry.key} не должна управлять персоналом',
-        );
-      }
-    });
+    // Фаза 5д (PHASE5_TZ 3.5): раньше здесь стояло «staff.manage не входит
+    // ни в одну роль». Теперь он — и settings.manage — ровно в одной роли,
+    // «Управляющий клиникой»; ни одна рабочая роль их «попутно» не даёт.
+    test(
+      'staff.manage и settings.manage — только у «Управляющего клиникой»',
+      () {
+        for (final code in <String>['staff.manage', 'settings.manage']) {
+          final holders = <String>{
+            for (final entry in kRolePermissions.entries)
+              if (entry.value.contains(code)) entry.key,
+          };
+          expect(holders, <String>{roleClinicManager}, reason: code);
+        }
+      },
+    );
   });
 
   group('Роль «Директор» — владелец клиники', () {
@@ -341,7 +347,13 @@ void main() {
         for (final entry in kRolePermissions.entries)
           if (entry.value.contains('payroll.manage')) entry.key,
       };
-      expect(holders, <String>{roleDirector, roleChiefAccountant});
+      // Фаза 5д: и «Управляющий клиникой» (вся операционка клиники, кроме
+      // явных кодов утверждения и исключений кассы, PHASE5_TZ 3.5).
+      expect(holders, <String>{
+        roleDirector,
+        roleChiefAccountant,
+        roleClinicManager,
+      });
     });
 
     test('ККМ ведут те, кто стоит у кассы, и контроль', () {
@@ -484,6 +496,109 @@ void main() {
     test('каждая узкая роль непуста и попадает хотя бы на один экран', () {
       for (final r in narrow) {
         expect(permissionsForRole(r), isNotEmpty, reason: r);
+      }
+    });
+  });
+
+  group('Фаза 5д: новые роли каталога (PHASE5_TZ 3.5)', () {
+    test('обе роли — в каталоге, в конце, перед «Супер-админом»; старые '
+        'роли и их порядок не тронуты', () {
+      final n = kCadmirRoles.length;
+      expect(kCadmirRoles[n - 1], roleSuperadmin);
+      expect(kCadmirRoles[n - 2], roleClinicManager);
+      expect(kCadmirRoles[n - 3], roleExecutiveViewer);
+      expect(roleExecutiveViewer, 'Руководитель (просмотр)');
+      expect(roleClinicManager, 'Управляющий клиникой');
+    });
+
+    test('«Руководитель (просмотр)» — подмножество кодов Директора, только '
+        'чтение, без attachments.read', () {
+      final viewer = permissionsForRole(roleExecutiveViewer).toSet();
+      final director = permissionsForRole(roleDirector).toSet();
+      expect(
+        director.containsAll(viewer),
+        isTrue,
+        reason: '${viewer.difference(director)}',
+      );
+      expect(viewer, isNot(contains('attachments.read')));
+      expect(viewer, contains('orders.read'));
+      const write = <String>{
+        'patients.create',
+        'patients.update',
+        'visits.create',
+        'visits.update',
+        'orders.write',
+        'encounters.write',
+        'analyses.write',
+        'fibroscan.write',
+        'attachments.write',
+        'inventory.manage',
+        'inventory.write_off',
+        'payments.create',
+        'payments.refund',
+        'payments.discount',
+        'services.manage',
+        'catalog.manage',
+        'cash.adjust',
+        'cash.override',
+        'payroll.manage',
+        'kkm.manage',
+        'staff.manage',
+        'settings.manage',
+        'analyses.verify',
+        'analyses.approve',
+        'lab.refs.approve',
+      };
+      expect(viewer.intersection(write), isEmpty);
+      expect(viewer, hasLength(15));
+    });
+
+    test('«Управляющий клиникой» = мастер-список без явных кодов '
+        'утверждения и исключений кассы', () {
+      final mgr = permissionsForRole(roleClinicManager).toSet();
+      final expected = kAssignablePermissions.toSet().difference(<String>{
+        'lab.refs.approve',
+        'analyses.verify',
+        'analyses.approve',
+        'cash.adjust',
+        'cash.override',
+      });
+      expect(mgr, expected);
+      // Запрещённые управляющему коды (managerForbidden) он не держит —
+      // кроме своих staff.manage и settings.manage.
+      expect(mgr.intersection(kManagerForbiddenPermissions.toSet()), <String>{
+        'staff.manage',
+        'settings.manage',
+      });
+    });
+
+    test(
+      'ни одно имя роли не продолжает другое (метки разбора по префиксу)',
+      () {
+        for (final a in kCadmirRoles) {
+          for (final b in kCadmirRoles) {
+            if (a == b) continue;
+            expect(b.startsWith(a), isFalse, reason: '«$b» начинается с «$a»');
+          }
+        }
+      },
+    );
+
+    test('новые роли — в выборе роли и не «Администратор»', () {
+      expect(roleClinicManager.contains('Администратор'), isFalse);
+      expect(
+        kRoleChoices.keys,
+        containsAll(<String>[roleExecutiveViewer, roleClinicManager]),
+      );
+    });
+
+    test('пары конфликтов — из мастер-списка, без повторов', () {
+      final seen = <String>{};
+      for (final (a, b) in kRoleConflictPairs) {
+        expect(kAssignablePermissions, contains(a));
+        expect(kAssignablePermissions, contains(b));
+        expect(a, isNot(b));
+        expect(seen.add('$a|$b') && seen.add('$b|$a'), isTrue);
       }
     });
   });

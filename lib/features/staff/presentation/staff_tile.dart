@@ -13,12 +13,15 @@ import '../../../core/widgets/koz_widgets.dart';
 import '../../../core/widgets/reason_dialog.dart';
 import '../../auth/application/auth_controller.dart';
 import '../../lab_refs/domain/lab_workflow_gate.dart';
+import '../data/clinic_roles_repository.dart';
 import '../data/staff_repository.dart';
+import '../domain/clinic_roles.dart';
 import '../domain/staff_member.dart';
 import '../domain/staff_rights.dart';
 import '../domain/staff_status.dart';
 import 'staff_card_extras.dart';
 import 'staff_password_reset.dart';
+import 'staff_roles_ui.dart';
 import 'staff_sessions.dart';
 
 /// Значение роли в выпадашках → человеко-читаемая подпись. Пустая строка —
@@ -39,6 +42,8 @@ const Map<String, String> kRoleChoices = <String, String>{
   roleAdministrator: roleAdministrator,
   roleChiefAccountant: roleChiefAccountant,
   roleDirector: roleDirector,
+  roleExecutiveViewer: roleExecutiveViewer,
+  roleClinicManager: roleClinicManager,
   roleSuperadmin: roleSuperadmin,
 };
 
@@ -145,6 +150,11 @@ const Map<String, String> kPermissionLabels = <String, String>{
   'cash.override': 'Касса: оплата и возврат без открытой смены (с причиной)',
   'payroll.manage': 'Выработка: начисление и выплата процента',
   'kkm.manage': 'ККМ: фискальные смены и Z-отчёты',
+  // Фаза 5д: подпись говорит границу — управляющий раздаёт только свои
+  // коды и не трогает супер-админов (правила, PHASE5_TZ 4.5).
+  'staff.manage':
+      'Сотрудники: заведение, роли, права и блокировка (в пределах своих прав)',
+  'settings.manage': 'Настройки клиники: реквизиты, логотип и бланки',
 };
 
 /// Плитка сотрудника со всеми действиями владельца («Сменить роль», «Права»,
@@ -190,21 +200,33 @@ class StaffTile extends ConsumerWidget {
       kkmOn: ref.watch(kkmEnabledProvider),
       labWorkflowOn: ref.watch(labWorkflowOnProvider),
     );
-    final viewerIsPlatform =
-        ref.watch(authControllerProvider).user?.isPlatformAdmin ?? false;
-    final rightsLine = individualRightsLine(staff, hidden: hidden);
+    final viewer = StaffViewer.of(ref.watch(authControllerProvider).user);
+    final viewerIsPlatform = viewer.platformAdmin;
+    // Роли клиники — только сотруднику активной клиники (у чужой в
+    // смешанном списке владельца они не загружены).
+    final clinicRoles = staff.clinicId == ClinicScope.current
+        ? (ref.watch(clinicRolesProvider).valueOrNull ?? const <ClinicRole>[])
+        : const <ClinicRole>[];
+    final rightsLine = individualRightsLine(
+      staff,
+      hidden: hidden,
+      clinicRoles: clinicRoles,
+    );
+    // «Привести к роли» — только когда плитка сама называет отличие, и по
+    // тем же скрытым кодам (ревью 5д).
+    final canResetRights =
+        rightsLine != null &&
+        rolesUnionFor(staff, clinicRoles, hidden: hidden) != null;
+    final unblockLock = managerUnblockLock(staff, viewer);
     // Статус (фаза 5в, ТЗ 5.4) — по профилю; история входов читается только
     // в карточке (на плитке — лишние чтения на каждого сотрудника). Без
     // истории плитка «ещё не входил» не утверждает (historyRead: false).
-    final status = staffStatus(
-      staff,
-      now: DateTime.now(),
-      historyRead: false,
-    );
+    final status = staffStatus(staff, now: DateTime.now(), historyRead: false);
     final showActions = staffActionsAllowed(
       staff,
       isSelf: isSelf,
       viewerIsPlatformAdmin: viewerIsPlatform,
+      viewerIsManagerOnly: viewer.managerOnly,
     );
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
@@ -327,7 +349,9 @@ class StaffTile extends ConsumerWidget {
                 onSelected: (v) {
                   switch (v) {
                     case 'role':
-                      changeStaffRole(context, ref, staff);
+                      changeStaffRoles(context, ref, staff);
+                    case 'reset_rights':
+                      resetStaffRightsToRoles(context, ref, staff);
                     case 'permissions':
                       editStaffPermissions(context, ref, staff);
                     case 'percent':
@@ -355,7 +379,16 @@ class StaffTile extends ConsumerWidget {
                     value: 'permissions',
                     child: Text('Права'),
                   ),
-                  if (payrollOn)
+                  // Фаза 5д (ТЗ 5.3): «Привести к роли» — одному человеку,
+                  // когда его права отличаются от объединения ролей.
+                  if (canResetRights)
+                    const PopupMenuItem(
+                      value: 'reset_rights',
+                      child: Text('Привести к роли…'),
+                    ),
+                  // Ставку процента управляющий не меняет (правила, ветка
+                  // staff.manage).
+                  if (payrollOn && !viewer.managerOnly)
                     const PopupMenuItem(
                       value: 'percent',
                       child: Text('Ставка процента'),
@@ -382,11 +415,25 @@ class StaffTile extends ConsumerWidget {
                       value: 'end_sessions',
                       child: Text(kEndSessionsAction),
                     ),
+                  // Управляющий включает только того, кого заблокировал не
+                  // супер-админ (правила 5д) — иначе пункт закрыт и сказано
+                  // почему.
                   PopupMenuItem(
                     value: 'disabled',
-                    child: Text(
-                      staff.disabled ? 'Разблокировать…' : 'Отключить доступ…',
-                    ),
+                    enabled: unblockLock == null,
+                    child: unblockLock == null
+                        ? Text(
+                            staff.disabled
+                                ? 'Разблокировать…'
+                                : 'Отключить доступ…',
+                          )
+                        : Text(
+                            unblockLock,
+                            style: const TextStyle(
+                              fontSize: 12.5,
+                              color: AppColors.sub,
+                            ),
+                          ),
                   ),
                 ],
               ),
@@ -409,13 +456,24 @@ class StaffTile extends ConsumerWidget {
 /// профиль владельца — и тот теряет реестр клиник и персонал, а вернуть
 /// профиль можно только через консоль Firebase. Пункт, который заведомо
 /// кончится отказом «Недостаточно прав», хуже его отсутствия.
+///
+/// Управляющий клиникой ([viewerIsManagerOnly], фаза 5д) не трогает
+/// супер-админов и владельца платформы и сотрудников чужой клиники —
+/// правила ветки `staff.manage` такую запись не примут.
 bool staffActionsAllowed(
   StaffMember staff, {
   required bool isSelf,
   required bool viewerIsPlatformAdmin,
+  bool viewerIsManagerOnly = false,
 }) {
   if (isSelf) return false;
   if (staff.isPlatformAdmin && !viewerIsPlatformAdmin) return false;
+  if (viewerIsManagerOnly &&
+      (staff.isSuperuser ||
+          staff.isPlatformAdmin ||
+          staff.clinicId != ClinicScope.current)) {
+    return false;
+  }
   return true;
 }
 
@@ -521,226 +579,8 @@ Future<void> editSalaryPercent(
   }
 }
 
-/// «Сменить роль» — роль пересчитывает права по шаблону (см. `updateRole`).
-///
-/// Перед записью — окно «+X / −Y» (фаза 5а, ТЗ 5.3): смена роли
-/// перезаписывает список прав шаблоном, и права, выданные галочками сверх
-/// роли, уходят вместе со старой ролью. Раньше это происходило молча — а с
-/// 5а права из профиля и есть кнопки человека, так что «молча» значило бы
-/// «молча отнять у него работу».
-Future<void> changeStaffRole(
-  BuildContext context,
-  WidgetRef ref,
-  StaffMember s,
-) async {
-  var role = kRoleChoices.containsKey(s.role) ? s.role : '';
-  // «Супер-админ» назначает только владелец платформы (решение 07.12.2026).
-  // Супер клиники видит текущую роль чужого супера, может сменить её на
-  // обычную (понизить — как раньше), но не выбрать «Супер-админ» ни для
-  // кого: правила откажут.
-  final superOk =
-      ref.read(authControllerProvider).user?.isPlatformAdmin ?? false;
-  // Сотрудник ЧУЖОЙ клиники (владелец платформы) — список полный: модули
-  // той клиники здесь не загружены, а владельца они не ограничивают.
-  final choices = roleChoicesFor(
-    labWorkflowOn:
-        s.clinicId != ClinicScope.current || ref.read(labWorkflowOnProvider),
-    current: role,
-    superadminAllowed: superOk,
-  );
-  final ok = await showDialog<bool>(
-    context: context,
-    builder: (ctx) => StatefulBuilder(
-      builder: (ctx, setLocal) {
-        // Пока выбрана роль, которую правила этому человеку не дадут
-        // записать, «Сохранить» нечего: кнопка была бы отказом.
-        final canSave = roleChoiceEnabled(role, superadminAllowed: superOk);
-        return AlertDialog(
-          title: Text('Роль: ${s.fullName.isEmpty ? s.email : s.fullName}'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              DropdownButtonFormField<String>(
-                initialValue: role,
-                isExpanded: true,
-                decoration: const InputDecoration(labelText: 'Роль'),
-                items: [
-                  for (final e in choices.entries)
-                    DropdownMenuItem(
-                      value: e.key,
-                      enabled: roleChoiceEnabled(
-                        e.key,
-                        superadminAllowed: superOk,
-                      ),
-                      child: Text(e.value),
-                    ),
-                ],
-                onChanged: (v) => setLocal(() => role = v ?? ''),
-              ),
-              if (!superOk) ...[
-                const SizedBox(height: 8),
-                const Text(
-                  kSuperadminByOwnerNote,
-                  style: TextStyle(fontSize: 12, color: AppColors.sub),
-                ),
-              ],
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: const Text('Отмена'),
-            ),
-            FilledButton(
-              onPressed: canSave ? () => Navigator.pop(ctx, true) : null,
-              child: const Text('Сохранить'),
-            ),
-          ],
-        );
-      },
-    ),
-  );
-  if (ok != true || !context.mounted) return;
-  final confirmed = await confirmRoleChange(
-    context,
-    s,
-    role,
-    superadminAllowed: superOk,
-    hidden: hiddenStaffPermissions(
-      s,
-      kkmOn: ref.read(kkmEnabledProvider),
-      labWorkflowOn: ref.read(labWorkflowOnProvider),
-    ),
-  );
-  if (!confirmed || !context.mounted) return;
-  try {
-    await ref.read(staffRepositoryProvider).updateRole(s.uid, role);
-    if (context.mounted) ref.invalidate(staffListProvider);
-  } catch (e) {
-    if (context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(friendlyError(e)),
-          backgroundColor: AppColors.red,
-        ),
-      );
-    }
-  }
-}
-
-/// Окно подтверждения смены роли: первой строкой — супер-флаг, если он
-/// меняется; затем что начнёт и что перестанет действовать
-/// ([roleChangePreview], с учётом супер-флага до и после). `true` —
-/// подтвердили.
-///
-/// [superadminAllowed] — смотрящий может назначить «Супер-админ» (владелец
-/// платформы). Нет — при снятии супер-флага окно говорит, что вернуть его
-/// сможет только владелец ([kSuperDemoteByOwnerOnlyNote]).
-Future<bool> confirmRoleChange(
-  BuildContext context,
-  StaffMember s,
-  String newRole, {
-  required bool superadminAllowed,
-  Set<String> hidden = const <String>{},
-}) async {
-  final p = roleChangePreview(s, newRole, hidden: hidden);
-  String roleName(String r) => r.trim().isEmpty ? 'без роли' : r;
-  String labels(List<String> codes) =>
-      codes.map((c) => kPermissionLabels[c] ?? c).join(', ');
-  final who = s.fullName.isEmpty ? s.email : s.fullName;
-  final superLine = p.superLine;
-  final ok = await showDialog<bool>(
-    context: context,
-    builder: (ctx) => AlertDialog(
-      title: Text('Смена роли: $who'),
-      content: SizedBox(
-        width: 440,
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              // Супер-флаг — первой строкой: он меняет доступ целиком, и
-              // числа ниже без него читались бы неверно (ревью 5а).
-              if (superLine != null) ...[
-                Text(
-                  superLine,
-                  style: const TextStyle(
-                    fontWeight: FontWeight.w700,
-                    color: AppColors.amber,
-                  ),
-                ),
-                if (p.superChange == false && !superadminAllowed) ...[
-                  const SizedBox(height: 4),
-                  const Text(
-                    kSuperDemoteByOwnerOnlyNote,
-                    style: TextStyle(
-                      fontWeight: FontWeight.w700,
-                      color: AppColors.amber,
-                    ),
-                  ),
-                ],
-                const SizedBox(height: 8),
-              ],
-              // Числа и списки — что сотрудник СМОЖЕТ делать до и после
-              // (effectivePermissions), а не разница сохранённых списков.
-              Text(
-                '«${roleName(s.role)}» → «${roleName(newRole)}». Права станут '
-                'правами роли: ${p.diff.full} к действующим сейчас.',
-              ),
-              if (p.diff.added.isNotEmpty) ...[
-                const SizedBox(height: 8),
-                Text(
-                  'Добавится (${p.diff.added.length}): '
-                  '${labels(p.diff.added)}.',
-                  style: const TextStyle(fontSize: 12.5),
-                ),
-              ],
-              if (p.diff.removed.isNotEmpty) ...[
-                const SizedBox(height: 8),
-                Text(
-                  'Снимется (${p.diff.removed.length}): '
-                  '${labels(p.diff.removed)}.',
-                  style: const TextStyle(fontSize: 12.5, color: AppColors.red),
-                ),
-              ],
-              if (p.droppedForeign.isNotEmpty) ...[
-                const SizedBox(height: 8),
-                Text(
-                  'Снимутся и коды вне списка прав '
-                  '(${p.droppedForeign.length}): '
-                  '${p.droppedForeign.join(', ')}.',
-                  style: const TextStyle(fontSize: 12.5, color: AppColors.red),
-                ),
-              ],
-              if (p.diff.isEmpty &&
-                  p.droppedForeign.isEmpty &&
-                  superLine == null) ...[
-                const SizedBox(height: 8),
-                const Text(
-                  'Права не изменятся.',
-                  style: TextStyle(fontSize: 12.5, color: AppColors.sub),
-                ),
-              ],
-            ],
-          ),
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(ctx, false),
-          child: const Text('Отмена'),
-        ),
-        FilledButton(
-          onPressed: () => Navigator.pop(ctx, true),
-          child: const Text('Сменить роль'),
-        ),
-      ],
-    ),
-  );
-  return ok == true;
-}
+// «Сменить роль» и окно «+X / −Y» — с фазы 5д с несколькими ролями:
+// `changeStaffRoles` и `confirmRolesChange` (staff_roles_ui.dart).
 
 /// Права модулей, выключенных у клиники сотрудника: на экране их не
 /// показываем, но и не стираем.
@@ -841,13 +681,45 @@ Future<void> editStaffPermissions(
     kkmOn: ref.read(kkmEnabledProvider),
     labWorkflowOn: ref.read(labWorkflowOnProvider),
   );
+  final viewer = StaffViewer.of(ref.read(authControllerProvider).user);
+  final mine = viewer.managerPermissions;
+  // Управляющий (фаза 5д, ТЗ 5.3): галочки кодов, которых у него нет, и
+  // запрещённых кодов закрыты — правила `staff.manage` их не пропустят.
+  final locked = mine == null
+      ? const <String>{}
+      : <String>{
+          for (final c in kAssignablePermissions)
+            if (managerCodeLocked(c, mine)) c,
+        };
   final saved = await showDialog<List<String>>(
     context: context,
-    builder: (_) => _PermissionEditorDialog(staff: s, hidden: hidden),
+    builder: (_) =>
+        _PermissionEditorDialog(staff: s, hidden: hidden, locked: locked),
   );
-  if (saved == null) return; // отмена
+  if (saved == null || !context.mounted) return; // отмена
+  // Конфликты прав (ТЗ 5.8): любая опасная пара вне одной назначенной роли
+  // каталога — предупреждение с причиной в журнал, не запрет.
+  final clinicRoles =
+      ref.read(clinicRolesProvider).valueOrNull ?? const <ClinicRole>[];
+  final conflicts = s.isSuperuser
+      ? const <(String, String)>[]
+      : roleConflicts(
+          saved,
+          catalogRoles: catalogRoleNames(<RoleRef>[
+            for (final id in assignedRoleIds(s))
+              ?resolveRoleId(id, clinicRoles),
+          ]),
+        );
+  String? reason;
+  if (conflicts.isNotEmpty) {
+    reason = await askConflictReason(context, conflicts);
+    if (reason == null) return;
+  }
+  if (!context.mounted) return;
   try {
-    await ref.read(staffRepositoryProvider).updatePermissions(s.uid, saved);
+    await ref
+        .read(staffRepositoryProvider)
+        .updatePermissions(s.uid, saved, reason: reason);
     if (context.mounted) {
       ref.invalidate(staffListProvider);
       ScaffoldMessenger.of(context).showSnackBar(
@@ -1084,7 +956,9 @@ void showStaffDetail(
     ],
     // Фото, статус по истории входов, последнее действие, история входов
     // (фаза 5в) — внутри прокрутки: история длинная.
-    scrollable: [StaffCardExtrasSlot(staff: s, canManage: canManage && !s.disabled)],
+    scrollable: [
+      StaffCardExtrasSlot(staff: s, canManage: canManage && !s.disabled),
+    ],
   );
 }
 
@@ -1139,9 +1013,15 @@ class _PermissionEditorDialog extends StatefulWidget {
   const _PermissionEditorDialog({
     required this.staff,
     this.hidden = const <String>{},
+    this.locked = const <String>{},
   });
 
   final StaffMember staff;
+
+  /// Коды, которые смотрящий менять не может (управляющий клиникой, фаза
+  /// 5д): галочка закрыта, подпись «выдаёт супер-админ»; «Выбрать всё» и
+  /// «Снять всё» их не трогают.
+  final Set<String> locked;
 
   /// Права выключенных модулей ([hiddenStaffPermissions]): в списке их нет,
   /// «Выбрать всё» и «Снять всё» их не трогают, а сохранение оставляет как
@@ -1161,6 +1041,10 @@ class _PermissionEditorDialogState extends State<_PermissionEditorDialog> {
     ...widget.staff.permissions.where(kAssignablePermissions.contains),
   };
 
+  /// Вид редактора: список (по умолчанию) или матрица «раздел × действие»
+  /// (фаза 5д, ТЗ 5.8). Обе правят один и тот же набор.
+  bool _matrix = false;
+
   @override
   Widget build(BuildContext context) {
     final s = widget.staff;
@@ -1168,10 +1052,11 @@ class _PermissionEditorDialogState extends State<_PermissionEditorDialog> {
     final shown = kAssignablePermissions
         .where((c) => !widget.hidden.contains(c))
         .toList();
+    final free = shown.where((c) => !widget.locked.contains(c)).toList();
     return AlertDialog(
       title: Text('Права: $who'),
       content: SizedBox(
-        width: 420,
+        width: _matrix ? 900 : 420,
         child: SingleChildScrollView(
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -1192,39 +1077,72 @@ class _PermissionEditorDialogState extends State<_PermissionEditorDialog> {
                 'Смена роли позже перезапишет эти права шаблоном роли.',
                 style: TextStyle(fontSize: 12, color: AppColors.sub),
               ),
+              if (widget.locked.isNotEmpty)
+                const Text(
+                  'Закрытые галочки — права, которых нет у вас, и права, '
+                  'которые выдаёт и снимает только супер-админ.',
+                  style: TextStyle(fontSize: 12, color: AppColors.sub),
+                ),
               Row(
                 children: [
                   TextButton(
-                    onPressed: () => setState(() => _selected.addAll(shown)),
+                    onPressed: () => setState(() => _selected.addAll(free)),
                     child: const Text('Выбрать всё'),
                   ),
                   TextButton(
-                    onPressed: () => setState(() => _selected.removeAll(shown)),
+                    onPressed: () => setState(() => _selected.removeAll(free)),
                     child: const Text('Снять всё'),
+                  ),
+                  const Spacer(),
+                  TextButton.icon(
+                    key: const ValueKey('rights_matrix_toggle'),
+                    onPressed: () => setState(() => _matrix = !_matrix),
+                    icon: Icon(
+                      _matrix ? Icons.list : Icons.grid_on_outlined,
+                      size: 18,
+                    ),
+                    label: Text(_matrix ? 'Списком' : 'Матрицей'),
                   ),
                 ],
               ),
-              for (final code in shown)
-                CheckboxListTile(
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
-                  controlAffinity: ListTileControlAffinity.leading,
-                  title: Text(kPermissionLabels[code] ?? code),
-                  subtitle: kExplicitOnlyPermissions.contains(code)
-                      ? const Text(
-                          kExplicitPermissionHint,
-                          style: TextStyle(fontSize: 11.5),
-                        )
-                      : null,
-                  value: _selected.contains(code),
-                  onChanged: (on) => setState(() {
-                    if (on == true) {
-                      _selected.add(code);
-                    } else {
-                      _selected.remove(code);
-                    }
+              if (_matrix)
+                PermissionMatrixView(
+                  selected: _selected,
+                  locked: widget.locked,
+                  hidden: widget.hidden,
+                  onChanged: (code, on) => setState(() {
+                    on ? _selected.add(code) : _selected.remove(code);
                   }),
                 ),
+              if (!_matrix)
+                for (final code in shown)
+                  CheckboxListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    controlAffinity: ListTileControlAffinity.leading,
+                    title: Text(kPermissionLabels[code] ?? code),
+                    subtitle: widget.locked.contains(code)
+                        ? const Text(
+                            kManagerLockedCodeHint,
+                            style: TextStyle(fontSize: 11.5),
+                          )
+                        : kExplicitOnlyPermissions.contains(code)
+                        ? const Text(
+                            kExplicitPermissionHint,
+                            style: TextStyle(fontSize: 11.5),
+                          )
+                        : null,
+                    value: _selected.contains(code),
+                    onChanged: widget.locked.contains(code)
+                        ? null
+                        : (on) => setState(() {
+                            if (on == true) {
+                              _selected.add(code);
+                            } else {
+                              _selected.remove(code);
+                            }
+                          }),
+                  ),
             ],
           ),
         ),

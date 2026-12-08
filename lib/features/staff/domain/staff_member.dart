@@ -33,7 +33,19 @@ class StaffMember {
     this.sessionsValidAfter,
     this.sessionsValidAfterBy,
     this.sessionsMarkPresent = false,
+    this.roleIds,
+    this.blockedBySuper,
   });
+
+  /// Отключил супер-админ (`blocked_by_super`, фаза 5б). `null` — ключа нет
+  /// (отключён до 5б): такого включает только супер (правила 5д).
+  final bool? blockedBySuper;
+
+  /// Роли сотрудника (`role_ids`, фаза 5д): `catalog:<имя>` или
+  /// `<клиника>__<ключ>`, до 5 штук. `null` — ключа нет (профиль до 5д или
+  /// с одной ролью каталога — тогда роль одна, [role]). Правами не являются:
+  /// права — только [permissions].
+  final List<String>? roleIds;
 
   /// Телефон (фаза 5в, ≤ 40 знаков). `null` — не записан.
   final String? phone;
@@ -215,6 +227,12 @@ class StaffMember {
       sessionsMarkPresent: map.containsKey('sessions_valid_after'),
       sessionsValidAfterBy: map['sessions_valid_after_by'] is String
           ? map['sessions_valid_after_by'] as String
+          : null,
+      blockedBySuper: map['blocked_by_super'] is bool
+          ? map['blocked_by_super'] as bool
+          : null,
+      roleIds: map['role_ids'] is List
+          ? (map['role_ids'] as List).map((e) => e.toString()).toList()
           : null,
     );
   }

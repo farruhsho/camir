@@ -3,29 +3,42 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/auth/clinic_scope.dart';
 import '../../../core/auth/clinic_types.dart';
+import '../../../core/auth/module_access.dart';
 import '../../lab_refs/domain/lab_workflow_gate.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
 import '../../../core/widgets/async_value_widget.dart';
 import '../../auth/application/auth_controller.dart';
+import '../../auth/domain/auth_user.dart';
 import '../../clinics/data/clinics_repository.dart';
 import '../../clinics/domain/clinic.dart';
+import '../data/clinic_roles_repository.dart';
 import '../data/staff_repository.dart';
+import '../domain/clinic_roles.dart';
 import '../domain/staff_member.dart';
 import '../../auth/domain/password_reset.dart' show kPasswordResetMailboxNote;
+import 'clinic_roles_screen.dart';
 import 'staff_card_extras.dart' show inviteOutcomeText;
+import 'staff_roles_ui.dart';
 import 'staff_tile.dart';
 
-/// Экран «Сотрудники» — только для супер-админа: список персонала, заведение
-/// новых учёток (через вторичное Firebase-приложение), смена роли и
-/// отключение/включение доступа.
+/// Кто открывает «Сотрудников» (фаза 5д, ТЗ 5.3): держатель `staff.manage`
+/// — супер-админ (флагом), владелец платформы и управляющий клиникой.
+bool staffScreenAllowed(AuthUser? user) =>
+    user != null && (user.can('staff.manage') || user.isPlatformAdmin);
+
+/// Экран «Сотрудники»: список персонала, заведение новых учёток (через
+/// вторичное Firebase-приложение), роли, права и доступ. Супер-админ и
+/// владелец платформы — как раньше; управляющий клиникой (`staff.manage`,
+/// фаза 5д) — в пределах правил своей ветки: только своя клиника, только
+/// свои коды, супер-админов и владельца не трогает.
 class StaffScreen extends ConsumerWidget {
   const StaffScreen({super.key});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final user = ref.watch(authControllerProvider).user;
-    if (user == null || !user.isSuperuser) {
+    if (user == null || !staffScreenAllowed(user)) {
       return Scaffold(
         backgroundColor: AppColors.bg,
         appBar: AppBar(title: const Text('Сотрудники')),
@@ -33,13 +46,14 @@ class StaffScreen extends ConsumerWidget {
           child: Padding(
             padding: EdgeInsets.all(24),
             child: Text(
-              'Раздел доступен только супер-администратору.',
+              'Раздел доступен супер-администратору и управляющему клиникой.',
               style: TextStyle(color: AppColors.sub),
             ),
           ),
         ),
       );
     }
+    final viewer = StaffViewer.of(user);
 
     final staff = ref.watch(staffListProvider);
     // Платформенный админ видит сотрудников ВСЕХ клиник — подписываем каждую
@@ -62,6 +76,16 @@ class StaffScreen extends ConsumerWidget {
       appBar: AppBar(
         title: const Text('Сотрудники'),
         actions: [
+          // Роли клиники (фаза 5д, ТЗ 5.8): каталог и свои роли клиники.
+          TextButton.icon(
+            onPressed: () => Navigator.of(context).push(
+              MaterialPageRoute<void>(
+                builder: (_) => const ClinicRolesScreen(),
+              ),
+            ),
+            icon: const Icon(Icons.workspaces_outline, size: 18),
+            label: const Text('Роли клиники'),
+          ),
           IconButton(
             tooltip: 'Обновить',
             icon: const Icon(Icons.refresh, size: 20),
@@ -90,6 +114,17 @@ class StaffScreen extends ConsumerWidget {
                 ),
               );
             }
+            final clinicRoles =
+                ref.watch(clinicRolesProvider).valueOrNull ??
+                const <ClinicRole>[];
+            final kkmOn = ref.watch(kkmEnabledProvider);
+            final labOn = ref.watch(labWorkflowOnProvider);
+            final individual = individualRightsCount(
+              items.where((s) => s.clinicId == ClinicScope.current).toList(),
+              clinicRoles: clinicRoles,
+              hiddenOf: (s) =>
+                  hiddenStaffPermissions(s, kkmOn: kkmOn, labWorkflowOn: labOn),
+            );
             return ListView(
               padding: const EdgeInsets.fromLTRB(16, 16, 16, 96),
               children: [
@@ -98,6 +133,34 @@ class StaffScreen extends ConsumerWidget {
                     constraints: const BoxConstraints(maxWidth: 720),
                     child: Column(
                       children: [
+                        if (viewer.managerOnly)
+                          const Padding(
+                            padding: EdgeInsets.only(bottom: 10),
+                            child: Text(
+                              kManagerScreenNote,
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                color: AppColors.sub,
+                              ),
+                            ),
+                          ),
+                        // Сколько работающих сотрудников с правами не по
+                        // ролям (ТЗ 5.3; отключённые не считаются). Только
+                        // сведения: привести права к ролям — у каждого
+                        // отдельно, с причиной.
+                        if (individual > 0)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 10),
+                            child: Text(
+                              'Индивидуальные права (не как у ролей) — у '
+                              '$individual работающих сотрудников. Привести '
+                              'к ролям можно у каждого отдельно, с причиной.',
+                              style: const TextStyle(
+                                fontSize: 12.5,
+                                color: AppColors.sub,
+                              ),
+                            ),
+                          ),
                         // Здесь до фазы 5а стояла плашка «у N сотрудников
                         // права в базе расходятся с ролью» с кнопкой
                         // «Привести права к ролям». Её довод — «правила
@@ -141,6 +204,16 @@ class StaffScreen extends ConsumerWidget {
     }
   }
 }
+
+/// Плашка управляющего клиникой (фаза 5д): что ему можно — словами,
+/// ровно то, что держат правила ветки `staff.manage`.
+const String kManagerScreenNote =
+    'Вы управляете сотрудниками своей клиники в пределах своих прав: '
+    'выдаёте только те права, что есть у вас; управление персоналом и '
+    'настройками, утверждение результатов и норм и исключения кассы выдаёт '
+    'и снимает только супер-админ. Профили супер-админов и владельца '
+    'платформы меняет супер-админ или владелец. Включить обратно вы можете '
+    'только того, кого временно заблокировал не супер-админ.';
 
 /// Как сотрудник получит пароль (фаза 5в, ТЗ 5.5; вопрос 2 раздела 9).
 enum StaffSignUpMode {
@@ -194,6 +267,19 @@ class _AddStaffDialogState extends ConsumerState<_AddStaffDialog> {
   /// свой второй адрес и тем выдавал себе явные коды утверждения.
   bool get _superOk =>
       ref.watch(authControllerProvider).user?.isPlatformAdmin ?? false;
+
+  /// Права управляющего клиникой (фаза 5д) — `null` у супера и владельца.
+  /// Роль, в которой есть код не из них или запрещённый, управляющему
+  /// заводить нельзя: правила откажут созданию профиля.
+  Set<String>? get _managerPerms =>
+      StaffViewer.of(ref.watch(authControllerProvider).user).managerPermissions;
+
+  bool _roleAllowed(String role) {
+    final mine = _managerPerms;
+    if (mine == null || role.isEmpty) return true;
+    final r = catalogRoleRef(role);
+    return r != null && managerCanAssign(r, mine);
+  }
 
   @override
   void dispose() {
@@ -438,10 +524,24 @@ class _AddStaffDialogState extends ConsumerState<_AddStaffDialog> {
                     current: _role,
                     superadminAllowed: _superOk,
                   ).entries)
-                    DropdownMenuItem(value: e.key, child: Text(e.value)),
+                    DropdownMenuItem(
+                      value: e.key,
+                      enabled: _roleAllowed(e.key),
+                      child: Text(e.value),
+                    ),
                 ],
                 onChanged: (v) => setState(() => _role = v ?? ''),
               ),
+              if (_managerPerms != null) ...[
+                const SizedBox(height: 6),
+                const Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    kManagerRolesNote,
+                    style: TextStyle(fontSize: 12, color: AppColors.sub),
+                  ),
+                ),
+              ],
               // Супер-админа заводит только владелец платформы (решение
               // 07.12.2026): у супера клиники этой роли в списке нет —
               // говорим почему, иначе её искали бы.

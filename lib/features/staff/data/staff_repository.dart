@@ -13,6 +13,7 @@ import '../../../firebase_options.dart';
 import '../../audit/data/audit_repository.dart';
 import '../../auth/data/auth_repository.dart';
 import '../../auth/data/session_mark.dart';
+import '../domain/clinic_roles.dart';
 import '../domain/login_history.dart';
 import 'staff_invite.dart';
 import 'staff_media_repository.dart';
@@ -487,27 +488,161 @@ class StaffRepository {
   /// `is_superuser`) ставит только владелец платформы — супер клиники её
   /// не назначает никому (правила `staff`, решение владельца 07.12.2026).
   /// Понизить другого супера супер клиники может.
-  Future<void> updateRole(String uid, String role) async {
-    // Роль, права и супер-флаг — одним пакетом с журналом (фаза 5б);
-    // «было» — из профиля, прочитанного в той же транзакции.
+  Future<void> updateRole(String uid, String role) =>
+      updateRoles(uid, roleRefsForCatalogRole(role));
+
+  /// Назначает роли [roles] (фаза 5д, ТЗ 5.8): до [kRoleIdsMax], первая —
+  /// подпись `role`; права — объединение ролей; `role_ids` — тем же
+  /// пакетом с журналом ([roleAssignmentFields]). [reason] — причина, если
+  /// окно предупредило о конфликте прав (пишется в запись журнала).
+  ///
+  /// Управляющий клиникой (не супер, не владелец) — этой же записью: его
+  /// пределы проверяют правила (ветка `staff.manage`), а экран заранее не
+  /// предлагает ролей, которые они не пропустят.
+  Future<void> updateRoles(
+    String uid,
+    List<RoleRef> roles, {
+    String? reason,
+  }) async {
+    if (roles.length > kRoleIdsMax) {
+      throw const StaffException('Не больше $kRoleIdsMax ролей.');
+    }
+    final label = roles.isEmpty ? '' : roles.first.label;
+    final names = roles.isEmpty
+        ? 'без роли'
+        : roles.map((r) => r.label).join(', ');
     final written = await writeStaffChange(
       _db,
       uid: uid,
-      fields: <String, Object?>{
-        'role': role,
-        'permissions': permissionsForRole(role),
-        'is_superuser': isSuperRole(role),
-      },
+      fieldsFrom: (before) => roleAssignmentFields(
+        roles,
+        hadRoleIds: before.containsKey('role_ids'),
+        hadSuperFlag: before.containsKey('is_superuser'),
+      ),
       action: 'role_change',
       summary: (before) {
         final was = before['role']?.toString() ?? '';
         return 'Роль сотрудника «${_nameOf(before)}»: '
-            '«${was.isEmpty ? 'без роли' : was}» → '
-            '«${role.isEmpty ? 'без роли' : role}»';
+            '«${was.isEmpty ? 'без роли' : was}» → «$names»';
       },
+      reason: reason,
     );
-    if (written) await _mirrorSpecialist(uid, role: role);
+    if (written) await _mirrorSpecialist(uid, role: label);
   }
+
+  /// «Привести к роли» (ТЗ 5.3): права ОДНОГО сотрудника — ровно
+  /// объединение его ролей [permissions]; индивидуальные отличия снимаются.
+  /// С причиной в журнале.
+  Future<void> resetToRoles(
+    String uid,
+    List<String> permissions, {
+    required String reason,
+  }) async {
+    final why = reason.trim();
+    if (why.length < kBlockReasonMin || why.length > kBlockReasonMax) {
+      throw const StaffException(
+        'Причина — от $kBlockReasonMin до $kBlockReasonMax знаков.',
+      );
+    }
+    await writeStaffChange(
+      _db,
+      uid: uid,
+      fields: <String, Object?>{'permissions': permissions},
+      action: 'rights_reset',
+      summary: (before) =>
+          'Права сотрудника «${_nameOf(before)}» приведены к ролям',
+      reason: why,
+    );
+  }
+
+  /// Разносит правку роли клиники [roleId] носителям [holders] (ТЗ 5.8):
+  /// по ОДНОЙ паре «профиль + журнал» на пакет, у каждой записи журнала
+  /// `role_change_id` = [roleChangeId]. Индивидуальные «+» и «−» носителя
+  /// сохраняются ([propagatedPermissions]); права остальных его ролей берутся
+  /// из [clinicRoles].
+  ///
+  /// [managerPermissions] — права управляющего (не супер и не владелец):
+  /// носителю, чью правку правила ему не пропустят
+  /// ([managerRightsViolations]), запись не отправляется — он в
+  /// [RolePropagation.skipped] (их разносит супер-админ). Свой профиль
+  /// автора правки — тоже в [RolePropagation.skipped]: себе права не меняет
+  /// никто (правила 5а).
+  ///
+  /// Сбой одного носителя не останавливает остальных: он в
+  /// [RolePropagation.failed], и экран честно говорит «у N сотрудников права
+  /// ещё по прежней версии роли — Продолжить».
+  Future<RolePropagation> propagateRole({
+    required String roleId,
+    required String roleName,
+    required String roleChangeId,
+    required Set<String> oldPermissions,
+    required Set<String> newPermissions,
+    required List<StaffMember> holders,
+    required List<ClinicRole> clinicRoles,
+    Set<String>? managerPermissions,
+  }) async {
+    final done = <String>[];
+    final skipped = <String>[];
+    final failed = <String>[];
+    final me = _auth.currentUser?.uid;
+    for (final h in holders) {
+      var skip = false;
+      try {
+        await writeStaffChange(
+          _db,
+          uid: h.uid,
+          action: 'role_propagate',
+          roleChangeId: roleChangeId,
+          summary: (before) =>
+              'Права сотрудника «${_nameOf(before)}» — по новой версии роли '
+              '«$roleName»',
+          fieldsFrom: (before) {
+            final next = propagationFieldsFor(
+              before,
+              roleId: roleId,
+              oldPermissions: oldPermissions,
+              newPermissions: newPermissions,
+              clinicRoles: clinicRoles,
+            );
+            if (next == null) return null;
+            // Свои права не меняет никто (правила 5а: запрет «себе») — свой
+            // профиль разносит другой администратор. Без этой отсечки
+            // управляющий, сам носящий роль, получал бы отказ (сведение 5д).
+            if (h.uid == me) {
+              skip = true;
+              return null;
+            }
+            if (managerPermissions != null &&
+                managerRightsViolations(
+                  _permsOf(before),
+                  next['permissions']! as List<String>,
+                  managerPermissions,
+                ).isNotEmpty) {
+              skip = true;
+              return null;
+            }
+            return next;
+          },
+        );
+        if (skip) {
+          skipped.add(h.uid);
+        } else {
+          // Записано или писать было нечего (уже по новой версии) — носитель
+          // разнесён.
+          done.add(h.uid);
+        }
+      } catch (e) {
+        failed.add(h.uid);
+        await reportError(e, module: 'staff', operation: 'role_propagate');
+      }
+    }
+    return RolePropagation(done: done, skipped: skipped, failed: failed);
+  }
+
+  static List<String> _permsOf(Map<String, dynamic> d) =>
+      d['permissions'] is List
+      ? (d['permissions'] as List).map((e) => e.toString()).toList()
+      : const <String>[];
 
   /// Точечно переопределяет ГРАНУЛЯРНЫЕ права сотрудника, НЕ трогая его роль
   /// (роль остаётся прежней; смена роли позже пересчитает права заново — см.
@@ -535,11 +670,18 @@ class StaffRepository {
     );
   }
 
-  Future<void> updatePermissions(String uid, List<String> permissions) async {
+  /// [reason] — причина, если окно предупредило о конфликте прав (ТЗ 5.8):
+  /// пишется в запись журнала.
+  Future<void> updatePermissions(
+    String uid,
+    List<String> permissions, {
+    String? reason,
+  }) async {
     await writeStaffChange(
       _db,
       uid: uid,
       fields: <String, Object?>{'permissions': permissions},
+      reason: reason,
       action: 'update',
       summary: (before) {
         final was = before['permissions'] is List
@@ -833,6 +975,60 @@ const int kStaffPhoneMax = 40;
 String? normalizeStaffPhone(String? phone) {
   final t = phone?.trim() ?? '';
   return t.isEmpty ? null : t;
+}
+
+/// Новые поля носителя роли [roleId] при её правке или `null` — писать
+/// нечего (ТЗ 5.8). Чистая функция — по профилю [before], прочитанному в
+/// транзакции разноса.
+Map<String, Object?>? propagationFieldsFor(
+  Map<String, dynamic> before, {
+  required String roleId,
+  required Set<String> oldPermissions,
+  required Set<String> newPermissions,
+  required List<ClinicRole> clinicRoles,
+}) {
+  final ids = before['role_ids'] is List
+      ? (before['role_ids'] as List).map((e) => e.toString()).toList()
+      : const <String>[];
+  if (!ids.contains(roleId)) return null;
+  // Устаревший role_ids (ревью 5д): роль сменили прежним клиентом, ключ
+  // остался от снятой роли. Разнос выдал бы права по ней — пропускаем;
+  // плитка такого сотрудника просит назначить роль заново.
+  if (roleIdsStale(before['role']?.toString() ?? '', ids)) return null;
+  // Супер-админу права даёт флаг, а не список: разносить нечего.
+  if (before['is_superuser'] == true) return null;
+  final others = <String>{
+    for (final id in ids)
+      if (id != roleId) ...?resolveRoleId(id, clinicRoles)?.permissions,
+  };
+  final perms = before['permissions'] is List
+      ? (before['permissions'] as List).map((e) => e.toString()).toList()
+      : const <String>[];
+  final next = propagatedPermissions(
+    perms: perms,
+    others: others,
+    oldRole: oldPermissions,
+    newRole: newPermissions,
+  );
+  if (next == null) return null;
+  return <String, Object?>{'permissions': next};
+}
+
+/// Итог разноса правки роли: uid носителей — разнесено, пропущено (правку
+/// делает супер-админ), не удалось.
+class RolePropagation {
+  const RolePropagation({
+    required this.done,
+    required this.skipped,
+    required this.failed,
+  });
+
+  final List<String> done;
+  final List<String> skipped;
+  final List<String> failed;
+
+  /// Сколько носителей ещё по прежней версии роли.
+  int get pending => skipped.length + failed.length;
 }
 
 /// Понятная пользователю ошибка управления персоналом (RU-текст в [message]).

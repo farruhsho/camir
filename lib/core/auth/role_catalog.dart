@@ -143,6 +143,86 @@ const String roleStorekeeper = 'Кладовщик';
 /// Роль новая: существующие роли «Цадмир» она не меняет.
 const String roleLabHead = 'Заведующий лабораторией';
 
+/// «Руководитель (просмотр)» (фаза 5д «Ибн Сина», PHASE5_TZ 3.5) — коды
+/// «Директора», которые только ЧИТАЮТ и нужны отчётам и дашборду. Ни одного
+/// кода записи.
+///
+/// `attachments.read` не входит: вложения не читает ни отчёт, ни дашборд,
+/// ни финансы. `orders.read` входит: отчёт читает назначения.
+///
+/// Честно о границе: отчёты и дашборд читают карты, анализы, фиброскан и
+/// приёмы, а правила базы не умеют давать «только итоги». Руководитель видит
+/// эти записи ЦЕЛИКОМ; каждое открытие карты пишется в журнал доступа (5в).
+/// `dashboard.view` открывает и чтение профилей сотрудников со ставками
+/// процента.
+///
+/// Роль новая: никому не назначается сама, существующие роли не меняет.
+const String roleExecutiveViewer = 'Руководитель (просмотр)';
+
+/// «Управляющий клиникой» (фаза 5д, PHASE5_TZ 3.5, 4.5) — все назначаемые
+/// коды, КРОМЕ явных кодов утверждения (`lab.refs.approve`,
+/// `analyses.verify`, `analyses.approve`) и исключений кассы
+/// (`cash.adjust`, `cash.override` — решение D-1 оставило их Директору),
+/// плюс управление персоналом (`staff.manage`) и настройками клиники
+/// (`settings.manage`).
+///
+/// Что держат правила базы (ветка `staff.manage`): управляющий раздаёт
+/// только то, что есть у него самого; коды [kManagerForbiddenPermissions] не
+/// выдаёт и не снимает; супер-админов и владельца платформы не трогает; себя
+/// не правит; включает обратно только того, кого временно заблокировал не
+/// супер-админ. «Четыре глаза» в настройках клиники остаются у супер-админа.
+///
+/// Имя нарочно не похоже на «Администратор» ([roleAdministrator] — касса и
+/// приём): перепутав их при назначении, сотруднику стойки отдали бы
+/// управление персоналом. Старое имя не переименовываем: оно хранится в
+/// `staff.role`.
+///
+/// Широта роли — не прихоть: управляющий выдаёт только то, что есть у него
+/// самого, и узкий набор сделал бы его бесполезным.
+const String roleClinicManager = 'Управляющий клиникой';
+
+/// Коды, которые держатель `staff.manage` (не супер-админ и не владелец
+/// платформы) не выдаёт и не снимает ни сотруднику, ни роли клиники —
+/// функция правил `managerForbidden()` (PHASE5_TZ 4.5). Совпадение со
+/// списком в firestore.rules держит сторож
+/// test/permission_rules_coverage_test.dart: расхождение дало бы галочку, которой
+/// правила откажут, или наоборот — запрет, которого в базе нет.
+const List<String> kManagerForbiddenPermissions = <String>[
+  'staff.manage',
+  'settings.manage',
+  'clinics.manage',
+  'cash.adjust',
+  'cash.override',
+  'lab.refs.approve',
+  'analyses.verify',
+  'analyses.approve',
+];
+
+/// Опасные пары прав (PHASE5_TZ 5.8) — из обоснований каталога выше:
+/// * `cash.adjust` × `payments.create` — кто корректирует остаток, тот сам
+///   денег не принимает (главный бухгалтер);
+/// * `cash.adjust` × `cash.override` — обойти замок смены и «сверить» итог
+///   одним лицом — не контроль;
+/// * `services.manage` × `payments.create` — кто пробивает чеки, не правит
+///   цены под них (администратор);
+/// * `analyses.write` × `catalog.manage` — референсные границы задают не те,
+///   кто вносит по ним результаты (лаборант);
+/// * `analyses.write` × `analyses.approve` — кто вносит, тот не утверждает;
+/// * `catalog.manage` × `lab.refs.approve` — правка справочника и
+///   утверждение нормы разведены.
+///
+/// Пара внутри ОДНОЙ назначенной роли каталога заложена намеренно
+/// (Директор, Ресепшен, Заведующий) — о ней не предупреждаем
+/// (`roleConflicts`, lib/features/staff/domain/clinic_roles.dart).
+const List<(String, String)> kRoleConflictPairs = <(String, String)>[
+  ('cash.adjust', 'payments.create'),
+  ('cash.adjust', 'cash.override'),
+  ('services.manage', 'payments.create'),
+  ('analyses.write', 'catalog.manage'),
+  ('analyses.write', 'analyses.approve'),
+  ('catalog.manage', 'lab.refs.approve'),
+];
+
 /// Права, которые супер-админ НЕ получает флагом `isSuperuser` — ни в
 /// правилах Firestore, ни в клиенте. Проверять их — только
 /// [hasExplicitPermission], НЕ `AuthUser.can` (тот выдаёт супер-админу всё).
@@ -204,6 +284,10 @@ const List<String> kCadmirRoles = <String>[
   roleAdministrator,
   roleChiefAccountant,
   roleDirector,
+  // Фаза 5д: новые роли — в конце, перед супер-админом; существующие роли
+  // и их порядок не меняются.
+  roleExecutiveViewer,
+  roleClinicManager,
   roleSuperadmin,
 ];
 
@@ -228,8 +312,14 @@ const List<String> kFinancePermissions = <String>[
 /// Директор — чтение всего + финансы целиком, включая кассу (см.
 /// [roleDirector], решение D-1).
 ///
-/// ВАЖНО: право `staff.manage` НЕ должно входить ни в одну роль — экран
-/// «Сотрудники» намеренно доступен только супер-админу (через `isSuperuser`).
+/// Права `staff.manage` и `settings.manage` (фаза 5д) — ТОЛЬКО в роли
+/// [roleClinicManager]: управление персоналом и настройками клиники не
+/// выдаётся «попутно» ни с одной рабочей ролью (сторож —
+/// test/role_catalog_test.dart).
+///
+/// Списки — литералами: их разбирают test/rules/rules.test.js,
+/// test/rules/measure_budget.mjs, tool/staff_rights_dry_run.js и
+/// tool/migrate_finance_prod.js.
 const Map<String, List<String>> kRolePermissions = <String, List<String>>{
   roleSuperadmin: <String>[],
   roleReception: <String>[
@@ -479,6 +569,66 @@ const Map<String, List<String>> kRolePermissions = <String, List<String>>{
     'inventory.manage',
     'inventory.write_off',
   ],
+  // Руководитель (просмотр), фаза 5д: коды Директора, которые только читают
+  // (PHASE5_TZ 3.5). Без attachments.read и без единого кода записи.
+  roleExecutiveViewer: <String>[
+    'dashboard.view',
+    'reports.view',
+    'finance.view',
+    'finance.export',
+    'audit.read',
+    'followup.view',
+    'patients.read',
+    'visits.read',
+    'analyses.read',
+    'fibroscan.read',
+    'inventory.read',
+    'payments.read',
+    'services.read',
+    'orders.read',
+    'encounters.read',
+  ],
+  // Управляющий клиникой, фаза 5д: мастер-список без явных кодов
+  // утверждения и без cash.adjust/cash.override, плюс staff.manage и
+  // settings.manage (PHASE5_TZ 3.5).
+  roleClinicManager: <String>[
+    'dashboard.view',
+    'followup.view',
+    'orders.read',
+    'orders.write',
+    'encounters.read',
+    'encounters.write',
+    'reports.view',
+    'patients.read',
+    'patients.create',
+    'patients.update',
+    'visits.create',
+    'visits.read',
+    'visits.update',
+    'inventory.read',
+    'inventory.manage',
+    'inventory.write_off',
+    'analyses.read',
+    'analyses.write',
+    'fibroscan.read',
+    'fibroscan.write',
+    'payments.read',
+    'payments.create',
+    'payments.refund',
+    'payments.discount',
+    'services.read',
+    'services.manage',
+    'audit.read',
+    'catalog.manage',
+    'attachments.read',
+    'attachments.write',
+    'finance.view',
+    'finance.export',
+    'payroll.manage',
+    'kkm.manage',
+    'staff.manage',
+    'settings.manage',
+  ],
 };
 
 /// Мастер-список назначаемых прав для редактора «Права» — объединение всех
@@ -532,6 +682,11 @@ const List<String> kAssignablePermissions = <String>[
   'cash.override',
   'payroll.manage',
   'kkm.manage',
+  // Управление персоналом и настройками клиники (фаза 5д) — только роль
+  // «Управляющий клиникой». Правила проверяют оба постоянным кодом
+  // (`hasFixedPerm`): временными они не бывают (5е).
+  'staff.manage',
+  'settings.manage',
 ];
 
 /// Permission-коды для роли. Неизвестная роль → пустой список (нет прав).

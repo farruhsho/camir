@@ -385,7 +385,7 @@ test('без роли, но с правами — до 5а не входил, п
   assert.match(block(r.out, 'NoRole'), /КНОПКИ МЕНЯЮТСЯ: вход: нет \(нет роли\) → есть; \+patients\.read/);
 });
 
-test('staff.manage в списке не-супера — кнопка, которой база откажет; clinics.manage не-владельца клиент не берёт', () => {
+test('staff.manage в списке не-супера — смена кнопок, база (с 5д) согласна; clinics.manage не-владельца клиент не берёт', () => {
   const p = enabledProd();
   p.Cash01 = {
     role: s('Кассир'),
@@ -396,11 +396,14 @@ test('staff.manage в списке не-супера — кнопка, кото�
   const r = run(prodDb({ profiles: p }));
   assert.strictEqual(r.code, 2, r.out + r.err);
   const bl = block(r.out, 'Cash01');
-  // Пункт «Сотрудники» открывается по can('staff.manage'), а правила дают
-  // сотрудников только суперу и владельцу.
+  // Пункт «Сотрудники» открывается по can('staff.manage'). До 5д правила
+  // давали сотрудников только суперу и владельцу — была находка «кнопка,
+  // которой база откажет». С 5д staff.manage — код мастер-списка, правила
+  // проверяют его по списку (hasFixedPerm): база согласна, но смена кнопок
+  // — по-прежнему находка (откуда код у кассира — решает человек).
   assert.match(bl, /КНОПКИ МЕНЯЮТСЯ: \+staff\.manage$/m);
-  assert.match(bl, /после 5а клиент покажет то, что база откажет: staff\.manage$/m);
-  assert.match(r.out, /Cash01: кнопка, которой база откажет: staff\.manage$/m);
+  assert.doesNotMatch(bl, /база откажет: staff\.manage/);
+  assert.doesNotMatch(r.out, /Cash01: кнопка, которой база откажет: staff\.manage$/m);
   // clinics.manage из списка у не-владельца клиент 5а не берёт
   // (profilePermissions, ТЗ 4.0 п. 1) — «Клиник» у кассира нет и после 5а.
   assert.doesNotMatch(bl, /clinics\.manage/);
@@ -486,7 +489,7 @@ test('каждая роль каталога «как роль», клиника
   assert.doesNotMatch(r.out, /анализ без статуса/);
 });
 
-test('каждая роль каталога «как роль», «Цадмир» — меняются ровно Директор и Врач (кнопки анализа без статуса)', () => {
+test('каждая роль каталога «как роль», «Цадмир» — меняются ровно Директор, Врач и Руководитель (просмотр) (кнопки анализа без статуса)', () => {
   // ТЗ 5.1: actionsByRole уходит, «Изменить»/«Погасить» у записи без
   // статуса — только с analyses.write. Первая версия прогона сравнивала
   // одни коды и давала здесь код 0 — «ни у кого ничего не меняется».
@@ -495,7 +498,10 @@ test('каждая роль каталога «как роль», «Цадмир
   assert.strictEqual(r.code, 2, r.out + r.err);
   const found = r.out.split('Находки:\n')[1].split('\nКод выхода')[0].trim().split('\n').map((l) => l.trim());
   const changed = found.map((l) => roleOf[l.split(':')[0]]).sort();
-  assert.deepStrictEqual(changed, ['Врач', 'Директор'], r.out);
+  // Фаза 5д: «Руководитель (просмотр)» читает анализы без ввода — как
+  // Директор, до 5а кнопки у записи без статуса у него были бы, после — нет.
+  // Сотрудников с этой ролью до 5д нет (роль никому не назначается сама).
+  assert.deepStrictEqual(changed, ['Врач', 'Директор', 'Руководитель (просмотр)'], r.out);
   for (const l of found) {
     assert.match(l, /: кнопки меняются: −анализ без статуса: «Изменить»\/«Погасить»\/форма$/, l);
   }
@@ -622,11 +628,13 @@ test('перехватчик без подделки останавливает 
 
 // ── Чистые функции ──────────────────────────────────────────────────────────
 
-test('разбор каталога: 12 ролей, 39 кодов, 3 явных; «только интерфейс» — 3', () => {
+test('разбор каталога: 14 ролей, 41 код, 3 явных; «только интерфейс» — 3', () => {
+  // Фаза 5д: + «Руководитель (просмотр)», «Управляющий клиникой»;
+  // + staff.manage, settings.manage.
   const cat = dry.parseCatalog(fs.readFileSync(path.join(ROOT, 'lib/core/auth/role_catalog.dart'), 'utf8'));
   assert.deepStrictEqual(cat.problems, []);
-  assert.strictEqual(Object.keys(cat.roles).length, 12);
-  assert.strictEqual(cat.assignable.length, 39);
+  assert.strictEqual(Object.keys(cat.roles).length, 14);
+  assert.strictEqual(cat.assignable.length, 41);
   assert.deepStrictEqual([...cat.explicit].sort(), ['analyses.approve', 'analyses.verify', 'lab.refs.approve']);
   assert.deepStrictEqual(cat.roles['Супер-админ'], []);
   const ui = dry.parseUiOnly(fs.readFileSync(path.join(ROOT, 'lib/core/auth/ui_only_permissions.dart'), 'utf8'));

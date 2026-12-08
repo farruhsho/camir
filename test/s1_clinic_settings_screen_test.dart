@@ -139,7 +139,12 @@ void main() {
   testWidgets('кассиру — словами, без формы', (tester) async {
     await tester.pumpWidget(_app(_FakeRepo(), _cashier));
     await tester.pumpAndSettle();
-    expect(find.textContaining('ведёт супер-админ клиники'), findsOneWidget);
+    // Фаза 5д: ведут супер-админ, держатель settings.manage и владелец.
+    expect(find.textContaining('ведут супер-админ клиники'), findsOneWidget);
+    expect(
+      find.textContaining('с правом на настройки клиники'),
+      findsOneWidget,
+    );
     expect(find.byType(TextFormField), findsNothing);
   });
 

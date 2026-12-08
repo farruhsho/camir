@@ -4219,12 +4219,23 @@ service cloud.firestore {
       //    отражение профиля, поэтому его хозяина определяет профиль, а не
       //    то, что записано в самом зеркале.
       // Владелец платформы — как раньше: ведёт персонал любой клиники.
+      // Держатель staff.manage (фаза 5д, PHASE5_TZ 4.5) — зеркало сотрудника
+      // своей клиники, кроме супер-админа (и владельца платформы — у него
+      // тоже флаг супера): профили супера он не правит, значит, и их зеркала.
+      // Профиль staff/{uid} читается тем же get, что в mirrorOfMyStaff, —
+      // повтор обращением не считается.
       allow create: if isPlatform()
-        || (isSuper() && mirrorOfMyStaff(uid));
+        || (isSuper() && mirrorOfMyStaff(uid))
+        || (hasFixedPerm('staff.manage') && mirrorOfMyStaff(uid)
+            && mgrMirrorOk(uid, request.resource.data.keys()));
       allow update: if isPlatform()
         || (isSuper()
             && resource.data.get('clinic_id', myClinic()) == myClinic()
-            && mirrorOfMyStaff(uid));
+            && mirrorOfMyStaff(uid))
+        || (hasFixedPerm('staff.manage')
+            && resource.data.get('clinic_id', myClinic()) == myClinic()
+            && mirrorOfMyStaff(uid)
+            && mgrMirrorOk(uid, request.resource.data.diff(resource.data).affectedKeys()));
       // Удаление закрыто всем: зеркало — список исполнителей, по которому
       // отчёты «по врачам» и «по кассирам» называют людей. Уволенный
       // остаётся в нём с disabled: true.
@@ -4239,13 +4250,40 @@ service cloud.firestore {
       // отметка времени; включить обратно, переименовать или сменить роль
       // этим путём нельзя. Отдельный allow update: основная ветка выше идёт
       // через isSuper(), а он при истёкшей оплате ложен.
-      allow update: if staffOk()
+      //
+      // Фаза 5д (PHASE5_TZ 4.5): первым — не своё зеркало, как у staff (4.1):
+      // своего профиля супер этой веткой не отключает, значит, и зеркала.
+      allow update: if request.auth.uid != uid
+        && staffOk()
         && staffData().get('is_superuser', false) == true
         && clinicEnabled()
         && resource.data.get('clinic_id', '') == myClinic()
         && request.resource.data.get('disabled', false) == true
         && request.resource.data.diff(resource.data).affectedKeys()
              .hasOnly(['disabled', 'updated_at']);
+    }
+    // Ветка staff.manage зеркала (ревью 5д): зеркало — ОТРАЖЕНИЕ профиля, а
+    // не второй способ его править. Без этих сверок управляющий одним
+    // updateDoc ставил в зеркале disabled: false уволенному супером (в
+    // профиле разблокировку ему запрещает mgrUpdOk, Б9) и любую подпись
+    // роли: человек снова появлялся в списке исполнителей кассы. Теперь:
+    //  * только поля зеркала (кто, клиника, роль, работает ли, время);
+    //  * цель — не супер (и не владелец платформы — у него тот же флаг);
+    //  * disabled после записи — ВСЕГДА как в профиле (клиент пишет зеркало
+    //    после профиля, значит, они совпадают);
+    //  * роль и имя, если пишутся, — как в профиле; «Супер-админ» — никогда.
+    // Профиль — тот же get, что в mirrorOfMyStaff: повтор обращением не
+    // считается. [t] — ключи создания или изменённые ключи правки.
+    function mgrMirrorOk(uid, t) {
+      let p = get(/databases/$(database)/documents/staff/$(uid)).data;
+      let d = request.resource.data;
+      return t.hasOnly(['clinic_id', 'full_name', 'role', 'disabled', 'updated_at'])
+        && p.get('is_superuser', false) != true
+        && p.get('is_platform_admin', false) != true
+        && d.get('disabled', false) == p.get('disabled', false)
+        && d.get('role', '') != 'Супер-админ'
+        && (!t.hasAny(['role']) || d.get('role', '') == p.get('role', ''))
+        && (!t.hasAny(['full_name']) || d.get('full_name', '') == p.get('full_name', ''));
     }
     // Записываемое зеркало specialists/{uid} — своей клиники, и профиль
     // staff/{uid} — сотрудник этой же клиники. Профиля нет — ошибка
@@ -4812,6 +4850,8 @@ service cloud.firestore {
     //    прежний вход, и вход, сделанный ВО ВРЕМЯ блокировки (учётная
     //    запись Firebase Auth при блокировке жива). Пара «было/стало» метки
     //    в журнале — rightsPairsOk.
+    // 6) Фаза 5д (PHASE5_TZ 3.1): роли сотрудника role_ids — список строк не
+    //    длиннее 5 (roleIdsOk ниже); удалить ключ нельзя.
     //
     // o, d, t — let и аргументами (идиома «документ — аргументом»): форма,
     // где diff() считается заново в каждой паре, на ревью ТЗ стоила на 6–7
@@ -4826,6 +4866,7 @@ service cloud.firestore {
         && (!t.hasAny(['sessions_valid_after', 'sessions_valid_after_by']) || sessMarkOk(o, d))
         && (!t.hasAny(['invite_sent_at']) || d.invite_sent_at == request.time)
         && (!t.hasAny(['phone']) || staffPhoneOk(d))
+        && (!t.hasAny(['role_ids']) || roleIdsOk(d))
         && staffAuditedUpd(uid, o, d, t);
     }
     // Метка сеансов (фаза 5г, PHASE5_TZ 3.1, 4.4 шаг 3). o — профиль до
@@ -4983,6 +5024,96 @@ service cloud.firestore {
         'disabled_kind', 'blocked_reason', 'signature_png', 'invite_sent_at']);
     }
 
+    // ---- управляющий клиникой, роли клиники (фаза 5д, PHASE5_TZ 3.1, 3.2, 4.5) ----
+    // Роли сотрудника (role_ids, 5д): список строк, не больше 5 (kRoleIdsMax
+    // клиента). Элемент — 'catalog:<имя роли>' или '<клиника>__<ключ>'; форму
+    // элемента правила не проверяют (ТЗ 3.1: «список строк, длина»): права
+    // правила берут только из permissions (4.0 п. 1), а role_ids — подпись
+    // для экрана. Удалить ключ или записать null нельзя: «ролей нет» —
+    // пустой список. Проверяется только там, где ключ тронут (правка) или
+    // есть (создание), — старые профили без ключа правятся как прежде.
+    function roleIdsOk(d) {
+      let l = d.role_ids;
+      return l is list && l.size() <= 5
+        && (l.size() < 1 || l[0] is string) && (l.size() < 2 || l[1] is string)
+        && (l.size() < 3 || l[2] is string) && (l.size() < 4 || l[3] is string)
+        && (l.size() < 5 || l[4] is string);
+    }
+    // Коды, которые держатель staff.manage не выдаёт и не снимает (ни
+    // профилю, ни роли клиники): управление персоналом и настройками,
+    // клиники, исключения кассы (решение D-1 оставило их Директору) и явные
+    // коды утверждения. Список сверяет test/permission_rules_coverage_test.dart.
+    function managerForbidden() {
+      return ['staff.manage', 'settings.manage', 'clinics.manage', 'cash.adjust',
+              'cash.override', 'lab.refs.approve', 'analyses.verify', 'analyses.approve'];
+    }
+    // Назначаемые коды — ровно kAssignablePermissions (role_catalog.dart):
+    // роль клиники не несёт кода, которого не выдать в редакторе «Права»
+    // (опечатка дала бы роль, которая молча ничего не даёт). Совпадение
+    // списков держит test/permission_rules_coverage_test.dart (проверен
+    // поломкой: убрать код из копии правил — красный).
+    function knownPermissionCodes() {
+      return ['dashboard.view', 'followup.view', 'orders.read', 'orders.write',
+              'encounters.read', 'encounters.write', 'reports.view', 'patients.read',
+              'patients.create', 'patients.update', 'visits.create', 'visits.read',
+              'visits.update', 'inventory.read', 'inventory.manage', 'inventory.write_off',
+              'analyses.read', 'analyses.write', 'fibroscan.read', 'fibroscan.write',
+              'payments.read', 'payments.create', 'payments.refund', 'payments.discount',
+              'services.read', 'services.manage', 'audit.read', 'catalog.manage',
+              'lab.refs.approve', 'analyses.verify', 'analyses.approve', 'attachments.read',
+              'attachments.write', 'finance.view', 'finance.export', 'cash.adjust',
+              'cash.override', 'payroll.manage', 'kkm.manage', 'staff.manage',
+              'settings.manage'];
+    }
+    // Правка профиля держателем staff.manage (ветка 2) в match /staff ниже).
+    // Супер и владелец сюда не доходят: их отсекает начало ветки. o, d, t —
+    // let и аргументами (один diff()).
+    // * ПЕРЕЧЕНЬ разрешённых ключей, а не список запретов (ревью ТЗ, Б8):
+    //   ставка процента, клиника, флаги супера и владельца, факсимиле,
+    //   последний вход, временные права (5е — своей веткой), invited_at этой
+    //   веткой не пишутся вовсе;
+    // * цель — сотрудник своей клиники, не супер и не владелец платформы (ни
+    //   до записи, ни после: флаги в перечень не входят) и не «Супер-админ»
+    //   ролью-подписью после записи (решение владельца 07.12.2026);
+    // * права: проверяются только ИЗМЕНЁННЫЕ коды — добавленные ⊆ своих
+    //   постоянных кодов, добавленные и снятые — вне managerForbidden().
+    //   Иначе управляющий не смог бы даже переименовать заведующего с
+    //   analyses.approve или снять свой код у профиля с cash.adjust;
+    // * блокировка — как в главной ветке (blockOk: вид, причина, автор, время,
+    //   имя, blocked_by_super == false); разблокировка — со свежей меткой
+    //   (unblockMarkOk) и причиной в журнале (staffAuditedUpd) и ТОЛЬКО того,
+    //   кого заблокировал не супер и не «деактивацией»: профиль без
+    //   blocked_by_super (отключён до 5б) включает только супер;
+    // * метка сеансов — sessMarkOk, телефон и «письмо ушло» — как в главной
+    //   ветке; роли — roleIdsOk; журнал — staffAuditedUpd.
+    function mgrUpdOk(uid) {
+      let o = resource.data;
+      let d = request.resource.data;
+      let t = d.diff(o).affectedKeys();
+      let before = o.get('permissions', []).toSet();
+      let after = d.get('permissions', []).toSet();
+      let added = after.difference(before);
+      return t.hasOnly(['full_name', 'position', 'phone', 'permissions', 'role', 'role_ids',
+                        'disabled', 'disabled_kind', 'blocked_reason', 'blocked_at', 'blocked_by',
+                        'blocked_by_name', 'blocked_by_super', 'change_id', 'updated_at',
+                        'updated_by', 'sessions_valid_after', 'sessions_valid_after_by',
+                        'invite_sent_at'])
+        && o.clinic_id == myClinic()
+        && o.get('is_superuser', false) != true && o.get('is_platform_admin', false) != true
+        && d.get('role', '') != 'Супер-админ'
+        && added.hasOnly(staffData().get('permissions', []))
+        && !added.union(before.difference(after)).hasAny(managerForbidden())
+        && blockOk(o, d, t) && unblockMarkOk(o, d, t)
+        && (o.get('disabled', false) != true || d.get('disabled', false) == true
+            || (o.get('blocked_by_super', true) != true
+                && o.get('disabled_kind', '') == 'blocked'))
+        && (!t.hasAny(['sessions_valid_after', 'sessions_valid_after_by']) || sessMarkOk(o, d))
+        && (!t.hasAny(['role_ids']) || roleIdsOk(d))
+        && (!t.hasAny(['invite_sent_at']) || d.invite_sent_at == request.time)
+        && (!t.hasAny(['phone']) || staffPhoneOk(d))
+        && staffAuditedUpd(uid, o, d, t);
+    }
+
     // ---- сотрудники ----
     // Читать свой профиль может сам сотрудник; ВСЕ профили — платформенный
     // админ; клинический супер-админ — только сотрудников СВОЕЙ клиники.
@@ -5020,7 +5151,13 @@ service cloud.firestore {
         // payroll.manage — то же чтение для того, кто ведёт выплаты:
         // главный бухгалтер не держит dashboard.view, а «Выработка» без
         // ставок из staff не открывается вовсе.
-        || ((hasPerm('dashboard.view') || hasPerm('payroll.manage'))
+        //
+        // staff.manage (фаза 5д, PHASE5_TZ 4.5) — управляющий клиникой видит
+        // сотрудников своей клиники: экран «Сотрудники» открывается ему по
+        // этому праву. Постоянным кодом (hasFixedPerm): временная карта (5е)
+        // этого права не даёт. Запрос обязан фильтровать clinic_id.
+        || ((hasPerm('dashboard.view') || hasPerm('payroll.manage')
+             || hasFixedPerm('staff.manage'))
             && resource.data.clinic_id == myClinic());
       // Платформенный админ заводит кого угодно; клинический супер-админ —
       // только в свою клинику, без платформенного флага и (решение владельца
@@ -5048,6 +5185,29 @@ service cloud.firestore {
             && request.resource.data.get('role', '') != 'Супер-админ'))
         && createServiceKeysFree(request.resource.data)
         && createInviteOk(request.resource.data)
+        && (!('role_ids' in request.resource.data) || roleIdsOk(request.resource.data))
+        && staffAuditedNew(uid, request.resource.data);
+      // Заведение держателем staff.manage (фаза 5д, PHASE5_TZ 4.5) —
+      // отдельный оператор ПОСЛЕ ветки владельца и супера: их создание
+      // проходит первым оператором и эту ветку не вычисляет. Супер и
+      // владелец здесь отсекаются первыми дешёвыми условиями. Только в свою
+      // клинику; не супер-админ (ни флагом, ни ролью-подписью) и не владелец
+      // платформы; права — только из своих постоянных кодов и вне
+      // managerForbidden(); без ставки процента; служебные ключи, приглашение
+      // и телефон — как у супера; журнал — обязателен.
+      allow create: if hasStaff() && staffData().get('is_superuser', false) != true
+        && staffData().get('is_platform_admin', false) != true
+        && hasFixedPerm('staff.manage')
+        && request.resource.data.clinic_id == myClinic()
+        && request.resource.data.get('is_superuser', false) != true
+        && request.resource.data.get('is_platform_admin', false) != true
+        && request.resource.data.get('role', '') != 'Супер-админ'
+        && request.resource.data.get('permissions', []).hasOnly(staffData().get('permissions', []))
+        && !request.resource.data.get('permissions', []).hasAny(managerForbidden())
+        && !request.resource.data.keys().hasAny(['salary_percent'])
+        && createServiceKeysFree(request.resource.data)
+        && createInviteOk(request.resource.data)
+        && (!('role_ids' in request.resource.data) || roleIdsOk(request.resource.data))
         && staffAuditedNew(uid, request.resource.data);
       // 1) СВОЯ подпись и должность.
       // Сотрудник заводит СЕБЕ факсимиле подписи и должность для бланка.
@@ -5143,6 +5303,21 @@ service cloud.firestore {
       // нового тут ничего не решалось. Клиент повышения и не предлагает:
       // «Супер-админ» в выборе роли — только у владельца платформы
       // (roleChoicesFor, staff_tile.dart).
+      // 2а) Управляющий клиникой — держатель staff.manage постоянным кодом
+      // (фаза 5д, PHASE5_TZ 4.5, 4.8 «Итоговая форма»). Стоит ДО ветки
+      // владельца и супера, а супер и владелец отсекаются первыми дешёвыми
+      // условиями (флаги своего профиля): у супера hasFixedPerm истинно, и
+      // без отсечки дорогая проверка управляющего вычислялась бы у него до
+      // конца, съедая общий на все allow предел в 1000 выражений (ревью ТЗ
+      // воспроизвело отказ законной записи супера). Правке СВОЕГО профиля
+      // ветка стоит одно сравнение. Равенство temp_until — различитель для
+      // будущей узкой ветки временных прав (5е): запись, меняющая карту,
+      // отсекается здесь сразу. Остальное — mgrUpdOk выше.
+      allow update: if request.auth.uid != uid
+        && hasStaff() && staffData().get('is_superuser', false) != true
+        && staffData().get('is_platform_admin', false) != true
+        && request.resource.data.get('temp_until', {}) == resource.data.get('temp_until', {})
+        && hasFixedPerm('staff.manage') && mgrUpdOk(uid);
       allow update: if (isPlatform()
         || (isSuper()
             && resource.data.clinic_id == myClinic()
@@ -5311,6 +5486,73 @@ service cloud.firestore {
         && (d.get('photo_png', null) == null || (d.photo_png is string && d.photo_png.size() <= 150000))
         && (d.get('signature_png', null) == null
             || (d.signature_png is string && d.signature_png.size() < 262144));
+    }
+
+    // ---- роли клиники (фаза 5д «Ибн Сина», PHASE5_TZ 3.2, 4.5, 5.8) ----
+    // Своя роль клиники: id — '<клиника>__<ключ>', права — список кодов из
+    // мастер-списка (knownPermissionCodes). Права правила берут только из
+    // staff.permissions (4.0 п. 1): роль в момент запроса не читается,
+    // объединение ролей записывается в профиль при назначении — отдельными
+    // пакетами «профиль + журнал» по одному носителю (5.8). Поэтому подделка
+    // роли сама прав не даёт; держится она, чтобы роль нельзя было составить
+    // из чужих кодов (управляющий) или назвать «Супер-админом».
+    //
+    // Читают супер-админ и держатель staff.manage своей клиники, владелец
+    // платформы — любой. Пишут супер своей клиники, владелец и держатель
+    // staff.manage — только из своих постоянных кодов и вне managerForbidden().
+    // Каждая запись — с записью журнала ТОГО ЖЕ пакета (roleAudited, форма
+    // staffAuditedNew: module 'roles', entity_id — id роли, журнал клиники
+    // роли). Удаления нет: архив — archived: true. В коллекции один allow
+    // update — отказ по общему пределу выражений ей не грозит.
+    match /roles/{rid} {
+      allow read: if (isSuper() || hasFixedPerm('staff.manage'))
+        && (sameClinic() || isPlatform());
+      allow create: if roleDocOk(rid)
+        && request.resource.data.created_by == request.auth.uid
+        && request.resource.data.created_at == request.time
+        && request.resource.data.get('updated_by', request.auth.uid) == request.auth.uid
+        && request.resource.data.get('updated_at', request.time) == request.time
+        && roleWriter() && roleAudited(rid);
+      allow update: if roleDocOk(rid)
+        && !touched().hasAny(['clinic_id', 'key', 'created_by', 'created_at'])
+        && request.resource.data.updated_by == request.auth.uid
+        && request.resource.data.updated_at == request.time
+        && roleWriter() && roleAudited(rid);
+      allow delete: if false;
+    }
+    // Документ роли после записи: закрытый набор ключей; id — ровно
+    // '<clinic_id>__<key>' (подложить роль чужой клинике нельзя), ключ —
+    // латиница, цифры, «_», 2–40; имя 1–60 знаков, не «Супер-админ» и не
+    // «Владелец платформы» (обрезанное); права — список не длиннее 45 кодов
+    // мастер-списка; base_role — имя роли каталога, с которой скопирована,
+    // или null; archived — bool.
+    function roleDocOk(rid) {
+      let d = request.resource.data;
+      return d.keys().hasOnly(['clinic_id', 'key', 'name', 'permissions', 'base_role',
+                               'archived', 'change_id', 'created_by', 'created_at',
+                               'updated_by', 'updated_at'])
+        && d.key is string && d.key.matches('^[a-z0-9_]{2,40}$')
+        && rid == d.clinic_id + '__' + d.key
+        && d.name is string && d.name.trim().size() >= 1 && d.name.size() <= 60
+        && !(d.name.trim() in ['Супер-админ', 'Владелец платформы'])
+        && d.permissions is list && d.permissions.size() <= 45
+        && d.permissions.hasOnly(knownPermissionCodes())
+        && (d.get('base_role', null) == null
+            || (d.base_role is string && d.base_role.size() <= 60))
+        && d.get('archived', false) is bool;
+    }
+    function roleWriter() {
+      let d = request.resource.data;
+      return (isSuper() && d.clinic_id == myClinic()) || isPlatform()
+        || (hasFixedPerm('staff.manage') && d.clinic_id == myClinic()
+            && d.permissions.hasOnly(staffData().get('permissions', []))
+            && !d.permissions.hasAny(managerForbidden()));
+    }
+    function roleAudited(rid) {
+      let d = request.resource.data;
+      let a = getAfter(/databases/$(database)/documents/audit/$(d.change_id)).data;
+      return !exists(/databases/$(database)/documents/audit/$(d.change_id))
+        && a.module == 'roles' && a.entity_id == rid && a.clinic_id == d.clinic_id;
     }
 
     // ---- аудит (append-only) ----
@@ -5858,6 +6100,8 @@ service cloud.firestore {
     // документу: клиника без настроек получает «документа нет», а не отказ —
     // экран говорит «реквизиты не заданы», а не «недостаточно прав». Пишут
     // супер-админ ЭТОЙ клиники и владелец платформы; чужой супер-админ — нет.
+    // С фазы 5д — и держатель settings.manage своей клиники (без «четырёх
+    // глаз»), и каждая запись — с записью журнала (settingsAudited ниже).
     // Удаления нет: реквизиты на уже выданных чеках должны были откуда-то
     // взяться, правят их правкой.
     //
@@ -5870,7 +6114,7 @@ service cloud.firestore {
       return ['clinic_id', 'legal_name', 'inn', 'license_no', 'address',
               'phones', 'email', 'logo_png', 'head_name', 'director_name',
               'lab_name', 'short_code', 'four_eyes', 'receipt_footer',
-              'created_by', 'created_at', 'updated_by', 'updated_at'];
+              'created_by', 'created_at', 'updated_by', 'updated_at', 'change_id'];
     }
     // Текстовое поле: нет его (или null) — «не задано», иначе строка не
     // длиннее max. Пустую строку клиент пишет, когда поле стёрли в форме;
@@ -5913,18 +6157,63 @@ service cloud.firestore {
     function clinicSettingsWriter(cid) {
       return (isSuper() && cid == myClinic()) || isPlatform();
     }
+    // Запись журнала настроек клиники cid, созданная этим пакетом (фаза 5д,
+    // PHASE5_TZ 3.4, 4.5; форма staffAuditedNew): change_id документа — её
+    // id, module 'clinic_settings', entity_id и clinic_id — cid. Обязательна
+    // на КАЖДОЙ записи настроек, у всех веток: «четыре глаза» и реквизиты
+    // меняют печать и маршрут утверждения. Клиент пишет её той же
+    // транзакцией, что и настройки; старая вкладка без журнала получает отказ.
+    function settingsAudited(cid) {
+      let d = request.resource.data;
+      let a = getAfter(/databases/$(database)/documents/audit/$(d.change_id)).data;
+      return !exists(/databases/$(database)/documents/audit/$(d.change_id))
+        && a.module == 'clinic_settings' && a.entity_id == cid && a.clinic_id == cid;
+    }
     match /clinic_settings/{cid} {
       allow get: if (isActive() && cid == myClinic()) || isPlatform();
       allow list: if (isActive()
                       && resource.data.get('clinic_id', '') == myClinic())
         || isPlatform();
-      allow create: if clinicSettingsOk(cid)
+      // Право «управление настройками» (settings.manage, фаза 5д, PHASE5_TZ
+      // 4.5) — постоянным кодом (hasFixedPerm: временным не бывает), только
+      // своя клиника, с журналом. «Четыре глаза» (кто утверждает результаты)
+      // и разрешение владельцу на медданные (5ж) остаются у супера: этой
+      // веткой их не ставят ни при создании, ни правкой. Создание нужно:
+      // клиент заводит документ транзакцией при первом сохранении, а у новой
+      // клиники его нет.
+      // Порядок (замер 5д, budget.md): ветки settings.manage стоят ПЕРВЫМИ, а
+      // супер и владелец отсекаются в них дешёвыми флагами своего профиля —
+      // как ветка staff.manage в staff. Стоя после ветки супера, запись
+      // управляющего платила за провал isSuper() и isPlatform() (полная
+      // проверка клиники) и имела запас 29 при пороге 60; суперу и владельцу
+      // отсечка стоит несколько выражений.
+      allow create: if hasStaff() && staffData().get('is_superuser', false) != true
+        && staffData().get('is_platform_admin', false) != true
+        && hasFixedPerm('settings.manage') && cid == myClinic()
+        && !request.resource.data.keys().hasAny(['four_eyes', 'platform_medical_read_until'])
+        && clinicSettingsOk(cid)
         && request.resource.data.get('created_by', '') == request.auth.uid
         && request.resource.data.get('created_at', null) == request.time
-        && clinicSettingsWriter(cid);
-      allow update: if clinicSettingsOk(cid)
+        && settingsAudited(cid);
+      allow update: if hasStaff() && staffData().get('is_superuser', false) != true
+        && staffData().get('is_platform_admin', false) != true
+        && hasFixedPerm('settings.manage') && cid == myClinic()
+        && !touched().hasAny(['clinic_id', 'created_by', 'created_at', 'four_eyes',
+                              'platform_medical_read_until'])
+        && clinicSettingsOk(cid)
+        && settingsAudited(cid);
+      // Супер-админ своей клиники и владелец платформы — как раньше, с
+      // фазы 5д с журналом. Автор — первым условием: чужая запись не платит
+      // здесь за полную проверку документа (clinicSettingsOk).
+      allow create: if clinicSettingsWriter(cid)
+        && clinicSettingsOk(cid)
+        && request.resource.data.get('created_by', '') == request.auth.uid
+        && request.resource.data.get('created_at', null) == request.time
+        && settingsAudited(cid);
+      allow update: if clinicSettingsWriter(cid)
+        && clinicSettingsOk(cid)
         && !touched().hasAny(['clinic_id', 'created_by', 'created_at'])
-        && clinicSettingsWriter(cid);
+        && settingsAudited(cid);
       allow delete: if false;
     }
 

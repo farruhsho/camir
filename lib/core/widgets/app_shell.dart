@@ -325,9 +325,9 @@ const kAppDestinations = <AppDestination>[
     '/directions',
     permissions: ['services.manage'],
   ),
-  // Сотрудники — только супер-админ. Право staff.manage нет ни у одной обычной
-  // роли (нет в role_catalog), поэтому пункт виден лишь тем, у кого isSuperuser
-  // (AuthUser.can(...) для супера истинно всегда).
+  // Сотрудники — супер-админ и с фазы 5д держатель staff.manage («Управляющий
+  // клиникой»: эту роль назначает только супер-админ). Для супера
+  // AuthUser.can(...) истинно всегда.
   AppDestination(
     Icons.badge_outlined,
     Icons.badge,
@@ -336,15 +336,16 @@ const kAppDestinations = <AppDestination>[
     permissions: ['staff.manage'],
   ),
   // Настройки клиники — реквизиты, логотип и параметры бланков ЭТОЙ
-  // клиники. staff.manage нет ни у одной роли — пункт видит супер-админ
-  // клиники; clinics.manage — владелец платформы (для клиники, в которой он
-  // сейчас). Ровно те, кому правила `clinic_settings` дают запись.
+  // клиники. Пункт видит супер-админ клиники, держатель settings.manage
+  // (фаза 5д) и владелец платформы (clinics.manage — для клиники, в которой
+  // он сейчас). Ровно те, кому правила `clinic_settings` дают запись.
+  // staff.manage сюда больше не пускает: настройки — своё право.
   AppDestination(
     Icons.tune_outlined,
     Icons.tune,
     'Настройки клиники',
     '/clinic-settings',
-    permissions: ['staff.manage', 'clinics.manage'],
+    permissions: ['settings.manage', 'clinics.manage'],
   ),
   // Клиники — только платформенный админ. Право clinics.manage AUTH выдаёт
   // лишь платформенным админам, поэтому пункт скрыт от обычного клинического

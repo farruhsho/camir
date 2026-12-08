@@ -59,6 +59,12 @@
 // Новые пути: «завершить все сеансы» администратором (супер, владелец), своя
 // метка «выйти на всех устройствах», разблокировка со свежей меткой, срок
 // сеанса клиники владельцем.
+//
+// С фазы 5д (ТЗ 4.5, 4.8, 4.9 «Замер») — ветка staff.manage (управляющий:
+// коды, тяжёлый профиль, блокировка, своя разблокировка, роли, сеансы,
+// заведение), роли сотрудника role_ids у супера, роли клиники (roles) и
+// настройки клиники с обязательным журналом (супер, владелец, держатель
+// settings.manage): MEASURE_ONLY='^(Сотрудники|Журнал|Клиники|Настройки|Роли)'.
 
 import { readFileSync } from 'node:fs';
 import { initializeTestEnvironment } from '@firebase/rules-unit-testing';
@@ -157,6 +163,10 @@ const ALL_CODES = (() => {
 })();
 const LATE = 'gt-late';
 const OTHER = 'gt-other';
+// Фаза 5д: управляющий клиникой (PHASE5_TZ 3.5) — мастер-список без явных
+// кодов утверждения и без cash.adjust/cash.override.
+const MGR_CODES = ALL_CODES.filter((c) => !['lab.refs.approve', 'analyses.verify',
+  'analyses.approve', 'cash.adjust', 'cash.override'].includes(c));
 const staffProfile = (clinic, role, permissions, extra = {}) => ({
   clinic_id: clinic, role, full_name: `${role} ${clinic}`, email: 'x@clinic.kg',
   permissions, is_superuser: role === 'Супер-админ', disabled: false,
@@ -182,6 +192,17 @@ const STAFF_5A = {
   // Фаза 5в: врач с фото и факсимиле в staff_media — правка своей подписи
   // и фото поверх подписи супером.
   st_doc: staffProfile(C, 'Врач', ['patients.read', 'analyses.read']),
+  // Фаза 5д: управляющий клиникой — мастер-список без явных кодов и cash.*
+  // (с staff.manage и settings.manage, роль «Управляющий клиникой»); его
+  // двойник в другой клинике — заводит там настройки; заблокированный
+  // управляющим — цель «своей» разблокировки.
+  st_mgr: staffProfile(C, 'Управляющий клиникой', MGR_CODES),
+  st_mgrOther: staffProfile(OTHER, 'Управляющий клиникой', MGR_CODES),
+  st_blkMgr: staffProfile(C, 'Кассир', ROLE_CASHIER, {
+    disabled: true, disabled_kind: 'blocked', blocked_reason: 'проверка',
+    blocked_at: Timestamp.now(), blocked_by: 'st_mgr', blocked_by_name: 'Управляющий клиникой gt-v1paid',
+    blocked_by_super: false,
+  }),
 };
 async function seedStaff(db) {
   await setDoc(doc(db, 'clinics', LATE), {
@@ -195,6 +216,16 @@ async function seedStaff(db) {
   await setDoc(doc(db, 'staff_media', 'st_doc'), {
     clinic_id: C, photo_png: MEDIA_PNG, signature_png: MEDIA_PNG, updated_by: 'st_doc',
     updated_at: Timestamp.now(),
+  });
+  // Ревью 5д: зеркало исполнителя — путь «Сотрудники: зеркало …».
+  await setDoc(doc(db, 'specialists', 'st_rec'), {
+    clinic_id: C, full_name: STAFF_5A.st_rec.full_name, role: STAFF_5A.st_rec.role,
+    disabled: false, updated_at: Timestamp.now(),
+  });
+  // Фаза 5д: роль клиники — путь «Роли: управляющий правит».
+  await setDoc(doc(db, 'roles', `${C}__seed_role`), {
+    clinic_id: C, key: 'seed_role', name: 'Роль', permissions: ROLE_CASHIER, base_role: 'Кассир',
+    archived: false, change_id: 'seed', created_by: 'seed', created_at: Timestamp.now(),
   });
   // Фаза 5б: реквизиты клиники — путь «Настройки: супер правит реквизиты».
   await setDoc(doc(db, 'clinic_settings', C), {
@@ -281,6 +312,41 @@ const clinicChange = (db, who, cid, data) => {
     clinic_id: cid, module: 'clinics', entity: 'clinic', entity_id: cid, action: 'update',
     summary: 'Правка клиники', created_by: who, created_by_name: STAFF_5A[who].full_name,
     created_at: serverTimestamp(), section: '/clinics',
+  });
+  return b.commit();
+};
+
+// Фаза 5д (ТЗ 3.4, 4.5): настройки клиники — с записью журнала настроек
+// того же пакета (module 'clinic_settings'); роль клиники — с записью журнала
+// ролей (module 'roles').
+const settingsDoc = (who, cid) => ({
+  clinic_id: cid, legal_name: 'ОсОО «Клиника»', inn: '01234567890123', address: 'Бишкек',
+  phones: ['+996 555 000 000'], short_code: 'GT', created_by: who, created_at: serverTimestamp(),
+  updated_by: who, updated_at: serverTimestamp(),
+});
+const settingsChange = (db, who, cid, data, create = false) => {
+  const b = writeBatch(db);
+  const au = `au-settings-${cid}-${who}`;
+  if (create) b.set(doc(db, 'clinic_settings', cid), { ...data, change_id: au });
+  else b.update(doc(db, 'clinic_settings', cid), { ...data, change_id: au });
+  b.set(doc(db, 'audit', au), {
+    clinic_id: cid, module: 'clinic_settings', entity: 'clinic_settings', entity_id: cid,
+    action: create ? 'create' : 'update', summary: 'Реквизиты клиники',
+    created_by: who, created_by_name: STAFF_5A[who].full_name, created_at: serverTimestamp(),
+    section: '/clinic-settings', session_id: `${who}__${AUTH_TIME}`,
+  });
+  return b.commit();
+};
+const roleChange = (db, who, rid, data, create = false) => {
+  const b = writeBatch(db);
+  const au = `au-role-${rid}-${who}`;
+  if (create) b.set(doc(db, 'roles', rid), { ...data, change_id: au });
+  else b.update(doc(db, 'roles', rid), { ...data, change_id: au });
+  b.set(doc(db, 'audit', au), {
+    clinic_id: C, module: 'roles', entity: 'role', entity_id: rid,
+    action: create ? 'create' : 'update', summary: 'Роль клиники',
+    created_by: who, created_by_name: STAFF_5A[who].full_name, created_at: serverTimestamp(),
+    section: '/staff/roles',
   });
   return b.commit();
 };
@@ -1288,10 +1354,67 @@ const PATHS = {
     register_priced_when_cash_closed: true,
   }),
   clinicRename: (db) => updateDoc(doc(db, 'clinics', OTHER), { name: 'Другая клиника' }),
-  // Настройки клиники (журнал — 5д; меряется как точка отсчёта).
-  settingsSave: (db) => updateDoc(doc(db, 'clinic_settings', C), {
+  // Настройки клиники: с 5д — пакетом с записью журнала настроек
+  // (settingsChange); на правилах до 5д журнал не требуется и не мешает.
+  settingsSave: (db) => settingsChange(db, 'st_super', C, {
     legal_name: 'ОсОО «Клиника-2»', address: 'Бишкек', updated_by: 'st_super',
     updated_at: serverTimestamp(),
+  }),
+  // Фаза 5д (ТЗ 4.5): настройки — владелец заводит в чужой, держатель
+  // settings.manage правит и заводит в своей; ветка staff.manage; роли.
+  settingsOwnerCreate: (db) => settingsChange(db, 'st_owner', OTHER, settingsDoc('st_owner', OTHER), true),
+  settingsMgrSave: (db) => settingsChange(db, 'st_mgr', C, {
+    legal_name: 'ОсОО «Клиника-3»', phones: ['+996 555 000 000', '+996 312 000 000'],
+    updated_by: 'st_mgr', updated_at: serverTimestamp(),
+  }),
+  settingsMgrCreate: (db) => settingsChange(db, 'st_mgrOther', OTHER, settingsDoc('st_mgrOther', OTHER), true),
+  staffMgrAddCode: (db) => staffChange(db, 'st_mgr', 'st_rec', {
+    permissions: [...ROLE_RECEPTION, 'finance.view'], ...staffStamp('st_mgr'),
+  }),
+  staffMgrRole: (db) => staffChange(db, 'st_mgr', 'st_rec', {
+    role: 'Кассир', role_ids: ['catalog:Кассир', `${C}__seed_role`], permissions: ROLE_CASHIER,
+    ...staffStamp('st_mgr'),
+  }),
+  staffMgrHeavy: (db) => staffChange(db, 'st_mgr', 'st_heavy', {
+    permissions: ALL_CODES.filter((c) => c !== 'patients.read'), ...staffStamp('st_mgr'),
+  }),
+  staffMgrBlock: (db) => staffChange(db, 'st_mgr', 'st_rec', {
+    ...blockOf('st_mgr'), ...staffStamp('st_mgr'),
+  }, { reason: 'нарушение порядка работы' }),
+  staffMgrUnblock: (db) => staffChange(db, 'st_mgr', 'st_blkMgr', {
+    disabled: false, ...freshMark('st_mgr'), ...staffStamp('st_mgr'),
+  }, { reason: 'ошибочная блокировка' }),
+  staffMgrEndSessions: (db) => staffChange(db, 'st_mgr', 'st_heavy', {
+    ...freshMark('st_mgr'), ...staffStamp('st_mgr'),
+  }),
+  staffMgrCreate: (db) => staffCreate(db, 'st_mgr', 'st_new4', {
+    full_name: 'Новый', email: 'n4@clinic.kg', phone: '+996 555 000 000', role: 'Кассир',
+    role_ids: ['catalog:Кассир'], permissions: ROLE_CASHIER, is_superuser: false, disabled: false,
+    clinic_id: C, created_at: serverTimestamp(), created_by: 'st_mgr', invited_at: serverTimestamp(),
+  }),
+  // Ревью 5д: зеркало specialists — запись самолечения «Сотрудников» (все
+  // четыре поля, слиянием) управляющим и супером; создание управляющим.
+  mirrorMgrUpdate: (db) => mirrorWrite(db, 'st_rec'),
+  mirrorSuperUpdate: (db) => mirrorWrite(db, 'st_rec'),
+  mirrorMgrCreate: (db) => mirrorWrite(db, 'st_heavy'),
+  staffSuperRoleIds: (db) => staffChange(db, 'st_super', 'st_rec', {
+    role: 'Кассир', role_ids: ['catalog:Кассир', 'catalog:Регистратор', `${C}__seed_role`,
+      'catalog:Медсестра', 'catalog:Врач'], permissions: ROLE_CASHIER, ...staffStamp('st_super'),
+  }),
+  rolesSuperCreate: (db) => roleChange(db, 'st_super', `${C}__r_super`, {
+    clinic_id: C, key: 'r_super', name: 'Роль супера', permissions: ALL_CODES, base_role: 'Директор',
+    archived: false, created_by: 'st_super', created_at: serverTimestamp(),
+    updated_by: 'st_super', updated_at: serverTimestamp(),
+  }, true),
+  rolesMgrCreate: (db) => roleChange(db, 'st_mgr', `${C}__r_mgr`, {
+    clinic_id: C, key: 'r_mgr', name: 'Роль управляющего',
+    permissions: MGR_CODES.filter((c) => c !== 'staff.manage' && c !== 'settings.manage'),
+    base_role: null, archived: false, created_by: 'st_mgr', created_at: serverTimestamp(),
+    updated_by: 'st_mgr', updated_at: serverTimestamp(),
+  }, true),
+  rolesMgrUpdate: (db) => roleChange(db, 'st_mgr', `${C}__seed_role`, {
+    name: 'Роль (правка)', permissions: [...ROLE_CASHIER, 'reports.view'], archived: true,
+    updated_by: 'st_mgr', updated_at: serverTimestamp(),
   }),
   // Фаза 5в (ТЗ 4.3): вход и попытка заблокированного; свой последний вход;
   // фото и факсимиле — сам и супер, создание и правка; приглашение.
@@ -1381,6 +1504,24 @@ const PATH_UID = {
   staffSuperCreateInvite: 'st_super',
   staffSuperInviteSent: 'st_super',
   staffSuperPhone: 'st_super',
+  // Фаза 5д.
+  settingsOwnerCreate: 'st_owner',
+  settingsMgrSave: 'st_mgr',
+  settingsMgrCreate: 'st_mgrOther',
+  staffMgrAddCode: 'st_mgr',
+  staffMgrRole: 'st_mgr',
+  staffMgrHeavy: 'st_mgr',
+  staffMgrBlock: 'st_mgr',
+  staffMgrUnblock: 'st_mgr',
+  staffMgrEndSessions: 'st_mgr',
+  staffMgrCreate: 'st_mgr',
+  staffSuperRoleIds: 'st_super',
+  mirrorMgrUpdate: 'st_mgr',
+  mirrorSuperUpdate: 'st_super',
+  mirrorMgrCreate: 'st_mgr',
+  rolesSuperCreate: 'st_super',
+  rolesMgrCreate: 'st_mgr',
+  rolesMgrUpdate: 'st_mgr',
 };
 
 // Куда вставляется набивка: начало оператора allow, который пропускает
@@ -1477,12 +1618,32 @@ const ANCHORS = {
   // ||, этих операторов нет: замер напишет «пути нет в этих правилах».
   staffMain: 'allow update: if (isPlatform()\n        || (isSuper()\n            && resource.data.clinic_id == myClinic()',
   staffOwn: 'allow update: if request.auth.uid == uid\n        && isActive()',
-  staffReadOnly: 'allow update: if request.auth.uid != uid\n        && staffOk()',
+  // 5д: зеркало specialists тоже начинается с `request.auth.uid != uid &&
+  // staffOk()` — якорь длиннее (ветка staff проверяет is_platform_admin
+  // цели); короткий — для правил до 5д.
+  staffReadOnly: ["allow update: if request.auth.uid != uid\n        && staffOk()\n        && staffData().get('is_superuser', false) == true\n        && clinicEnabled()\n        && resource.data.get('clinic_id', '') == myClinic()\n        && resource.data.get('is_platform_admin', false) != true",
+    'allow update: if request.auth.uid != uid\n        && staffOk()'],
   staffCreate: 'allow create: if (isPlatform()\n        || (isSuper()\n            && request.resource.data.clinic_id == myClinic()',
   // Фаза 5б: запись журнала, клиники и настроек.
   auditCreate: 'allow create: if clinicOpen()\n        && request.resource.data.created_by == request.auth.uid',
   clinicUpdate: 'allow update: if isPlatform() && clinicFieldsOk()',
-  settingsUpdate: 'allow update: if clinicSettingsOk(cid)',
+  // Фаза 5д: автор первым (clinicSettingsWriter); второй якорь — до 5д.
+  settingsUpdate: ['allow update: if clinicSettingsWriter(cid)', 'allow update: if clinicSettingsOk(cid)'],
+  settingsCreate: ['allow create: if clinicSettingsWriter(cid)', 'allow create: if clinicSettingsOk(cid)'],
+  // 5д: ветки settings.manage — первыми, с отсечкой супера и владельца.
+  settingsMgrUpdate: ["allow update: if hasStaff() && staffData().get('is_superuser', false) != true\n        && staffData().get('is_platform_admin', false) != true\n        && hasFixedPerm('settings.manage')",
+    "allow update: if hasFixedPerm('settings.manage')"],
+  settingsMgrCreate: ["allow create: if hasStaff() && staffData().get('is_superuser', false) != true\n        && staffData().get('is_platform_admin', false) != true\n        && hasFixedPerm('settings.manage')",
+    "allow create: if hasFixedPerm('settings.manage')"],
+  // Ревью 5д: зеркало specialists — набивка перед всем условием оператора
+  // (ветки владельца, супера и управляющего через ||).
+  mirrorUpdate: "allow update: if isPlatform()\n        || (isSuper()\n            && resource.data.get('clinic_id', myClinic()) == myClinic()\n            && mirrorOfMyStaff(uid))",
+  mirrorCreate: 'allow create: if isPlatform()\n        || (isSuper() && mirrorOfMyStaff(uid))',
+  // Фаза 5д: ветка staff.manage (правка и заведение), роли клиники.
+  staffMgr: "allow update: if request.auth.uid != uid\n        && hasStaff() && staffData().get('is_superuser', false) != true",
+  staffMgrCreate: "allow create: if hasStaff() && staffData().get('is_superuser', false) != true\n        && staffData().get('is_platform_admin', false) != true\n        && hasFixedPerm('staff.manage')",
+  rolesCreate: 'allow create: if roleDocOk(rid)',
+  rolesUpdate: 'allow update: if roleDocOk(rid)',
   // Фаза 5в. До 5в этих операторов нет — «пути нет».
   loginCreate: 'allow create: if loginEventOk(id, request.resource.data)',
   staffLastLogin: "allow update: if request.auth.uid == uid\n        && touched().hasOnly(['last_login_at'])",
@@ -1651,7 +1812,37 @@ const CASES = [
   ['Сотрудники: выйти на всех устройствах (своя метка)', 'профиль', 'staffOwnEndSessions', 'staffOwnMark', 'staff'],
   ['Сотрудники: выйти на всех устройствах (своя метка)', 'журнал', 'staffOwnEndSessions', 'auditCreate', 'staff'],
   ['Клиники: владелец задаёт срок сеанса', 'клиника', 'clinicSessionHours', 'clinicUpdate', 'staff'],
+  // Фаза 5д «Ибн Сина» (ТЗ 4.5, 4.8): staff.manage, роли, настройки с журналом.
+  ['Сотрудники: управляющий, +1 код', 'профиль', 'staffMgrAddCode', 'staffMgr', 'staff'],
+  ['Сотрудники: управляющий, роль и роли (role_ids)', 'профиль', 'staffMgrRole', 'staffMgr', 'staff'],
+  ['Сотрудники: управляющий, −1 код у тяжёлого профиля', 'профиль', 'staffMgrHeavy', 'staffMgr', 'staff'],
+  ['Сотрудники: управляющий блокирует', 'профиль', 'staffMgrBlock', 'staffMgr', 'staff'],
+  ['Сотрудники: управляющий снимает свою блокировку', 'профиль', 'staffMgrUnblock', 'staffMgr', 'staff'],
+  ['Сотрудники: управляющий завершает сеансы, тяжёлый профиль', 'профиль', 'staffMgrEndSessions', 'staffMgr', 'staff'],
+  ['Сотрудники: управляющий заводит', 'профиль', 'staffMgrCreate', 'staffMgrCreate', 'staff'],
+  ['Сотрудники: управляющий, +1 код', 'журнал', 'staffMgrAddCode', 'auditCreate', 'staff'],
+  ['Сотрудники: супер, роль и 5 ролей (role_ids)', 'профиль', 'staffSuperRoleIds', 'staffMain', 'staff'],
+  ['Сотрудники: зеркало, управляющий правит', 'зеркало', 'mirrorMgrUpdate', 'mirrorUpdate', 'staff'],
+  ['Сотрудники: зеркало, супер правит', 'зеркало', 'mirrorSuperUpdate', 'mirrorUpdate', 'staff'],
+  ['Сотрудники: зеркало, управляющий заводит', 'зеркало', 'mirrorMgrCreate', 'mirrorCreate', 'staff'],
+  ['Роли: супер заводит (все коды)', 'роль', 'rolesSuperCreate', 'rolesCreate', 'staff'],
+  ['Роли: управляющий заводит (34 кода)', 'роль', 'rolesMgrCreate', 'rolesCreate', 'staff'],
+  ['Роли: управляющий правит и архивирует', 'роль', 'rolesMgrUpdate', 'rolesUpdate', 'staff'],
+  ['Роли: управляющий правит', 'журнал', 'rolesMgrUpdate', 'auditCreate', 'staff'],
+  ['Настройки: владелец заводит в чужой', 'настройки', 'settingsOwnerCreate', 'settingsCreate', 'staff'],
+  ['Настройки: управляющий правит реквизиты', 'настройки', 'settingsMgrSave', 'settingsMgrUpdate', 'staff'],
+  ['Настройки: управляющий заводит', 'настройки', 'settingsMgrCreate', 'settingsMgrCreate', 'staff'],
+  ['Настройки: супер правит реквизиты', 'журнал', 'settingsSave', 'auditCreate', 'staff'],
 ];
+
+/** Запись зеркала specialists/{uid} — как writeSpecialistMirror клиента. */
+function mirrorWrite(db, uid) {
+  const p = STAFF_5A[uid];
+  return setDoc(doc(db, 'specialists', uid), {
+    clinic_id: p.clinic_id, full_name: p.full_name, role: p.role, disabled: p.disabled,
+    updated_at: serverTimestamp(),
+  }, { merge: true });
+}
 
 function pad(n) {
   if (n === 1) return '1 == 1';
