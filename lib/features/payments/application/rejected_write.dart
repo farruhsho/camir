@@ -38,6 +38,7 @@ library;
 import 'dart:async';
 
 import '../../../core/utils/error_reporter.dart';
+import '../../../core/utils/unconfirmed_money.dart';
 import '../../../core/utils/formatters.dart';
 import '../../audit/data/audit_repository.dart';
 
@@ -79,6 +80,11 @@ const String kAuditActionRejected = 'rejected';
 /// [clinicId] берётся В МОМЕНТ ЗАПИСИ, а не при отказе: отказ приходит
 /// позже, когда сотрудник мог уже выйти или переключить клинику, и запись
 /// журнала ушла бы не в ту клинику.
+///
+/// Обработчик помечен как денежный ([tagMoneyHandler]) подписью [exitLabel]
+/// (по умолчанию — вид записи и сумма из [changes]): если подтверждение не
+/// пришло вовремя, `awaitWriteConfirmed` вносит запись в реестр
+/// неподтверждённых, и экран выхода назовёт её (фаза 5г, ТЗ 5.12).
 void Function(Object error) rejectedMoneyWrite({
   required String operation,
   required String entity,
@@ -86,12 +92,13 @@ void Function(Object error) rejectedMoneyWrite({
   required String? clinicId,
   String module = 'payments',
   Map<String, dynamic>? changes,
+  String? exitLabel,
   RejectedErrorSink report = reportError,
   RejectedAuditSink audit = logAudit,
 }) {
   // Оба журнала best-effort (сами глотают свои сбои): отказ приходит в
   // фоне, когда экрана операции уже нет, и ронять ему нечего.
-  return (Object error) {
+  return tagMoneyHandler((Object error) {
     unawaited(report(error, module: module, operation: operation));
     unawaited(
       audit(
@@ -103,7 +110,32 @@ void Function(Object error) rejectedMoneyWrite({
         clinicId: clinicId,
       ),
     );
+  }, exitLabel ?? moneyExitLabel(entity: entity, amount: changes?['amount']));
+}
+
+/// Подпись денежной записи для экрана выхода: «Платёж · Иванов · 1 500 сом».
+/// [patientName] пустое — без пациента; [amount] не число — без суммы.
+String moneyExitLabel({
+  required String entity,
+  Object? amount,
+  String? patientName,
+}) {
+  final kind = switch (entity) {
+    'payment' => 'Платёж',
+    'refund' || 'payment_refund' => 'Возврат',
+    'withdrawal' || 'cash_withdrawal' => 'Изъятие',
+    'expense' || 'cash_expense' => 'Расход',
+    'invoice' => 'Счёт',
+    'cash_adjustment' => 'Корректировка кассы',
+    'payout' || 'salary_payout' => 'Выплата процента',
+    _ => 'Денежная запись',
   };
+  final who = (patientName ?? '').trim();
+  return <String>[
+    kind,
+    if (who.isNotEmpty) who,
+    if (amount is num) formatMoney(amount.toString()),
+  ].join(' · ');
 }
 
 /// Что сказать в журнале действий, когда сервер ПОЗЖЕ отклонил платёж,

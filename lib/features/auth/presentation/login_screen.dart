@@ -7,6 +7,7 @@ import '../../../core/widgets/cadmir_logo.dart';
 import '../../desktop/desktop_install.dart';
 import '../application/auth_controller.dart';
 import 'password_reset_dialog.dart';
+import '../../../core/utils/unconfirmed_money.dart';
 
 /// Экран входа «Цадмир». Только вход по email + паролю — аккаунты создаёт
 /// владелец платформы через «Сотрудники»/«Клиники»; саморегистрации и
@@ -98,6 +99,10 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
     // поэтому и после перезапуска; пропадает, когда очередь ушла. Видна и
     // во время ошибки входа: это не про попытку входа, а про данные.
     final unsentNote = ref.watch(unsentWritesNoteProvider).valueOrNull;
+    // Денежные записи, которые сервер не подтвердил, — суммой и пациентом
+    // (фаза 5г, ТЗ 5.12): сеанс мог закончиться посреди очереди. Из реестра
+    // этой вкладки; после перезагрузки его нет — тогда говорит заметка выше.
+    final money = UnconfirmedMoneyWrites.entries;
     return Scaffold(
       body: Center(
         child: SingleChildScrollView(
@@ -156,6 +161,38 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                           child: Text(
                             unsentNote,
                             style: TextStyle(color: scheme.onTertiaryContainer),
+                          ),
+                        ),
+                        const SizedBox(height: 16),
+                      ],
+                      if (money.isNotEmpty) ...[
+                        Container(
+                          key: const Key('login-unconfirmed-money'),
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: scheme.errorContainer,
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                kUnconfirmedMoneyTitle,
+                                style: TextStyle(
+                                  color: scheme.onErrorContainer,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                              for (final e in money) ...[
+                                const SizedBox(height: 6),
+                                Text(
+                                  unconfirmedMoneyLine(e),
+                                  style: TextStyle(
+                                    color: scheme.onErrorContainer,
+                                  ),
+                                ),
+                              ],
+                            ],
                           ),
                         ),
                         const SizedBox(height: 16),

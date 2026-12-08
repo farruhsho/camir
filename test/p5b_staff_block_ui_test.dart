@@ -1,4 +1,5 @@
 import 'package:cadmir/core/auth/clinic_types.dart';
+import 'package:cadmir/core/auth/session_checks.dart';
 import 'package:cadmir/features/auth/application/auth_controller.dart';
 import 'package:cadmir/features/auth/domain/auth_user.dart';
 import 'package:cadmir/features/clinics/data/clinics_repository.dart';
@@ -148,6 +149,11 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Разблокировать…'));
     await tester.pumpAndSettle();
+    // Фаза 5г: текст окна — по итогу проверки V1 (session_checks.dart), без
+    // твёрдого «не оживут», пока V1 не «держит».
+    expect(find.text(unblockEffectText()), findsOneWidget);
+    expect(find.textContaining('не оживут'), findsNothing);
+    expect(find.textContaining('может снова заработать'), findsOneWidget);
     await tester.enterText(find.byType(TextField), 'разобрались');
     await tester.pumpAndSettle();
     await tester.tap(find.widgetWithText(FilledButton, 'Разблокировать'));

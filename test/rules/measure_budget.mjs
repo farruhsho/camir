@@ -47,6 +47,18 @@
 // ветка последнего входа, фото и факсимиле (staff_media: сам и супер,
 // создание и правка), заведение с приглашением и телефоном, отметка «письмо
 // ушло»: MEASURE_ONLY='^(Сотрудники|Журнал|Клиники|Настройки|Входы|Медиа)'.
+//
+// С фазы 5г (ТЗ 4.4, 4.9 «Замер») — СОСТОЯНИЯ, а не только пути:
+//   MEASURE_SVA — метка сеансов sessions_valid_after во ВСЕХ профилях
+//     (сейчас − 3600 с, вход токена — позже неё). По умолчанию — ЗАДАНА: после
+//     первого «Завершить все сеансы» метка лежит в профиле навсегда, и это
+//     худший реалистичный случай. MEASURE_SVA=0 — профили без метки (как до 5г).
+//   MEASURE_MAXH — срок сеанса session_max_hours во ВСЕХ документах клиник
+//     (например, 14 — ответ владельца на вопрос 1 для «Ибн Сина»). Не задан —
+//     срока нет.
+// Новые пути: «завершить все сеансы» администратором (супер, владелец), своя
+// метка «выйти на всех устройствах», разблокировка со свежей меткой, срок
+// сеанса клиники владельцем.
 
 import { readFileSync } from 'node:fs';
 import { initializeTestEnvironment } from '@firebase/rules-unit-testing';
@@ -59,6 +71,8 @@ import {
   writeBatch,
   setLogLevel,
   arrayUnion,
+  collection,
+  getDocs,
 } from 'firebase/firestore';
 
 setLogLevel('silent');
@@ -209,12 +223,24 @@ const loginEvent = (uid, outcome) => ({
 // Токен — с auth_time = сейчас − 60 с (ТЗ 4.9, «Замер»): session_id записи
 // журнала сверяется с ним. Остальным путям клейм ничего не стоит.
 const AUTH_TIME = Math.floor(Date.now() / 1000) - 60;
+// Фаза 5г: состояние замера (см. заголовок файла).
+const SVA_ON = process.env.MEASURE_SVA !== '0';
+const SEED_MARK = AUTH_TIME - 3600;
+const MAXH = process.env.MEASURE_MAXH ? Number(process.env.MEASURE_MAXH) : null;
+/** Профиль, как он лежит в базе замера (с меткой, если состояние её задаёт). */
+const storedStaff = (id) => ({
+  ...STAFF_5A[id], ...(SVA_ON ? { sessions_valid_after: SEED_MARK } : {}),
+});
+/** Свежая метка сеансов (5г): «сейчас» в целых секундах и автор. */
+const freshMark = (who) => ({
+  sessions_valid_after: Math.floor(Date.now() / 1000) - 1, sessions_valid_after_by: who,
+});
 const PAIR_KEYS = ['permissions', 'is_superuser', 'is_platform_admin', 'disabled', 'role_ids',
   'clinic_id', 'salary_percent', 'sessions_valid_after', 'disabled_kind'];
 const pairsOf = (prev, data) => Object.fromEntries(PAIR_KEYS.filter((k) => k in data)
   .map((k) => [k, { from: prev?.[k] ?? null, to: data[k] }]));
 const staffChange = (db, who, id, data, { reason, sessionId = false } = {}) => {
-  const prev = STAFF_5A[id];
+  const prev = storedStaff(id);
   const b = writeBatch(db);
   const au = `au-${id}-${who}`;
   b.update(doc(db, 'staff', id), { ...data, change_id: au });
@@ -1207,9 +1233,26 @@ const PATHS = {
   // самая дорогая сверка пар (четыре ключа пар и блокировка одной записью,
   // тяжёлый профиль: список из всех кодов мастер-списка в обеих половинах
   // пары permissions).
+  // С 5г — со свежей меткой сеансов (unblockMarkOk); на правилах до 5г метка
+  // правкой не пишется вовсе, там путь — «без набивки отказ».
   staffSuperUnblock: (db) => staffChange(db, 'st_super', 'st_blocked', {
-    disabled: false, ...staffStamp('st_super'),
+    disabled: false, ...freshMark('st_super'), ...staffStamp('st_super'),
   }, { reason: 'ошибочная блокировка' }),
+  // Фаза 5г: «Завершить все сеансы» администратором; своя метка «выйти на
+  // всех устройствах» (своя ветка, с журналом); срок сеанса клиники.
+  staffSuperEndSessions: (db) => staffChange(db, 'st_super', 'st_rec', {
+    ...freshMark('st_super'), ...staffStamp('st_super'),
+  }),
+  staffSuperEndSessionsHeavy: (db) => staffChange(db, 'st_super', 'st_heavy', {
+    ...freshMark('st_super'), ...staffStamp('st_super'),
+  }),
+  staffOwnerEndSessions: (db) => staffChange(db, 'st_owner', 'st_otherRec', {
+    ...freshMark('st_owner'), ...staffStamp('st_owner'),
+  }),
+  staffOwnEndSessions: (db) => staffChange(db, 'st_rec', 'st_rec', {
+    ...freshMark('st_rec'), ...staffStamp('st_rec'),
+  }, { sessionId: true }),
+  clinicSessionHours: (db) => clinicChange(db, 'st_owner', OTHER, { session_max_hours: 14 }),
   staffOwnerTransfer: (db) => staffChange(db, 'st_owner', 'st_otherRec', {
     clinic_id: C, ...staffStamp('st_owner'),
   }),
@@ -1316,6 +1359,11 @@ const PATH_UID = {
   staffOwnerPromote: 'st_owner',
   // Фаза 5б.
   staffSuperUnblock: 'st_super',
+  staffSuperEndSessions: 'st_super',
+  staffSuperEndSessionsHeavy: 'st_super',
+  staffOwnerEndSessions: 'st_owner',
+  staffOwnEndSessions: 'st_rec',
+  clinicSessionHours: 'st_owner',
   staffOwnerTransfer: 'st_owner',
   staffSuperAllPairs: 'st_super',
   clinicPaid: 'st_owner',
@@ -1372,7 +1420,11 @@ const ANCHORS = {
     "allow create: if !labWorkflowListed(myClinic())\n        && hasPerm('orders.write')",
     "allow create: if hasPerm('orders.write') && moduleOn('orders')\n        && request.resource.data.status == 'ordered'",
   ],
-  orderUpdateLab: "allow update: if hasPerm('orders.write') && moduleOn('orders')\n        && clinicHasModule(myClinic(), 'lab_workflow')",
+  // Фаза 5г: первым в ветке лаборатории — различитель cancel_refund_id.
+  orderUpdateLab: [
+    "allow update: if !('cancel_refund_id' in request.resource.data)\n        && hasPerm('orders.write')",
+    "allow update: if hasPerm('orders.write') && moduleOn('orders')\n        && clinicHasModule(myClinic(), 'lab_workflow')",
+  ],
   orderUpdateOld: [
     "allow update: if !labWorkflowListed(myClinic())\n        && hasPerm('orders.write')",
     "allow update: if hasPerm('orders.write') && moduleOn('orders')\n        && sameClinic() && createSameClinic()",
@@ -1439,6 +1491,8 @@ const ANCHORS = {
   // якорь — правила 5в до правки ревью.
   mediaCreate: ['allow create: if mediaCreate(uid, get(', 'allow create: if mediaOk(uid)'],
   mediaUpdate: ['allow update: if mediaUpdate(uid, get(', 'allow update: if mediaOk(uid)'],
+  // Фаза 5г: своя метка сеансов. До 5г оператора нет — «пути нет».
+  staffOwnMark: "allow update: if request.auth.uid == uid\n        && touched().hasOnly(['sessions_valid_after',",
 };
 
 // [путь, документ, пакет, якорь, вариант клиники]. Первые семь — ровно
@@ -1590,6 +1644,13 @@ const CASES = [
   ['Сотрудники: супер заводит с приглашением и телефоном', 'профиль', 'staffSuperCreateInvite', 'staffCreate', 'staff'],
   ['Сотрудники: супер отмечает письмо (invite_sent_at)', 'профиль', 'staffSuperInviteSent', 'staffMain', 'staff'],
   ['Сотрудники: супер, телефон чужому', 'профиль', 'staffSuperPhone', 'staffMain', 'staff'],
+  // Фаза 5г «Ибн Сина» (ТЗ 4.4, 4.8): метка сеансов и срок сеанса.
+  ['Сотрудники: супер завершает сеансы чужому', 'профиль', 'staffSuperEndSessions', 'staffMain', 'staff'],
+  ['Сотрудники: супер завершает сеансы, тяжёлый профиль', 'профиль', 'staffSuperEndSessionsHeavy', 'staffMain', 'staff'],
+  ['Сотрудники: владелец завершает сеансы в чужой клинике', 'профиль', 'staffOwnerEndSessions', 'staffMain', 'staff'],
+  ['Сотрудники: выйти на всех устройствах (своя метка)', 'профиль', 'staffOwnEndSessions', 'staffOwnMark', 'staff'],
+  ['Сотрудники: выйти на всех устройствах (своя метка)', 'журнал', 'staffOwnEndSessions', 'auditCreate', 'staff'],
+  ['Клиники: владелец задаёт срок сеанса', 'клиника', 'clinicSessionHours', 'clinicUpdate', 'staff'],
 ];
 
 function pad(n) {
@@ -1619,6 +1680,22 @@ async function attempt(rules, pathKey, variant) {
   try {
     await env.clearFirestore();
     await env.withSecurityRulesDisabled((c) => seed(c.firestore(), variant));
+    // Фаза 5г: состояние — метка сеансов в профилях, срок сеанса клиник.
+    if (SVA_ON || MAXH != null) {
+      await env.withSecurityRulesDisabled(async (c) => {
+        const db = c.firestore();
+        if (SVA_ON) {
+          for (const s of (await getDocs(collection(db, 'staff'))).docs) {
+            await updateDoc(s.ref, { sessions_valid_after: SEED_MARK });
+          }
+        }
+        if (MAXH != null) {
+          for (const s of (await getDocs(collection(db, 'clinics'))).docs) {
+            await updateDoc(s.ref, { session_max_hours: MAXH });
+          }
+        }
+      });
+    }
     try {
       const uid = PATH_UID[pathKey] ?? 'gt_rec_v1paid';
       // auth_time — для session_id журнала (фаза 5б); правилам других

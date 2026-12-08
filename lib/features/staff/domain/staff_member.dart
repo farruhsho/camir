@@ -30,6 +30,9 @@ class StaffMember {
     this.invitedAt,
     this.inviteSentAt,
     this.lastLoginAt,
+    this.sessionsValidAfter,
+    this.sessionsValidAfterBy,
+    this.sessionsMarkPresent = false,
   });
 
   /// Телефон (фаза 5в, ≤ 40 знаков). `null` — не записан.
@@ -45,6 +48,25 @@ class StaffMember {
   /// Последний вход, записанный приложением (фаза 5в, без гарантии:
   /// пишется своей веткой при настоящем входе, сбой входу не мешает).
   final DateTime? lastLoginAt;
+
+  /// Метка «сеансы до этого момента недействительны» (`sessions_valid_after`,
+  /// фаза 5г) КАК ЗАПИСАНА: целые секунды Unix, `null` — ключа нет. Не
+  /// число (в обход приложения) — тоже как есть: правила на ней падают, и
+  /// экран это говорит, а не прячет.
+  final Object? sessionsValidAfter;
+
+  /// Кто поставил метку (uid).
+  final String? sessionsValidAfterBy;
+
+  /// Ключ `sessions_valid_after` в профиле есть (даже `null`: для правил
+  /// это не «нет метки», а метка, на которой они падают).
+  final bool sessionsMarkPresent;
+
+  /// Метка секундами или `null` (ключа нет или не число).
+  int? get sessionsValidAfterSec {
+    final v = sessionsValidAfter;
+    return v is num ? v.toInt() : null;
+  }
 
   /// Вид отключения (фаза 5б): `blocked` | `deactivated`; `null` — не
   /// записан (отключён до 5б или включён).
@@ -189,6 +211,11 @@ class StaffMember {
       invitedAt: readTs(map['invited_at']),
       inviteSentAt: readTs(map['invite_sent_at']),
       lastLoginAt: readTs(map['last_login_at']),
+      sessionsValidAfter: map['sessions_valid_after'],
+      sessionsMarkPresent: map.containsKey('sessions_valid_after'),
+      sessionsValidAfterBy: map['sessions_valid_after_by'] is String
+          ? map['sessions_valid_after_by'] as String
+          : null,
     );
   }
 }

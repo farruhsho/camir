@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/auth/session_checks.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../audit/data/audit_repository.dart';
 import '../../auth/data/auth_repository.dart';
@@ -28,8 +29,17 @@ String staffPasswordResetPrompt(StaffMember s) {
   return 'Письмо со ссылкой уйдёт на e-mail сотрудника «$who»: '
       '${s.email.trim()}. Новый пароль задаст тот, у кого есть доступ к этой '
       'почте, — вы его не увидите, и прежний пароль продолжит работать, пока '
-      'по ссылке не зададут новый. $kPasswordResetMailboxNote';
+      'по ссылке не зададут новый. $kPasswordResetMailboxNote '
+      '${passwordResetOpenSessionsNote()}';
 }
+
+/// Строка окна сброса пароля об уже открытых входах (фаза 5г, ТЗ 5.5).
+/// Пока не сделана проверка V2, обрыв чужих входов сменой пароля — «по
+/// документации», а не обещание.
+String passwordResetOpenSessionsNote() =>
+    'Уже открытые сеансы могут продолжать работать '
+    '(${passwordChangeEndsSessionsText()}) — завершите их кнопкой '
+    '«Завершить все сеансы».';
 
 /// «Отправить ссылку для сброса пароля» сотруднику [s] — тот же запрос,
 /// что «Забыли пароль?» на экране входа (`AuthRepository

@@ -5,7 +5,9 @@ import 'package:flutter/widgets.dart' show AppLifecycleListener;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/auth/clinic_session.dart';
+import '../../../core/auth/session_clock.dart';
 import '../../../core/auth/session_verdict.dart';
+import '../../../core/utils/unconfirmed_money.dart';
 import '../../clinics/data/clinics_repository.dart';
 import '../data/auth_repository.dart';
 import '../domain/auth_user.dart';
@@ -231,7 +233,12 @@ class AuthController extends Notifier<AuthState> {
         state = user != null
             ? AuthState(AuthStatus.authenticated, user)
             : const AuthState(AuthStatus.unauthenticated);
-        if (user != null) unawaited(_forgetIfQueueSettled(user.id));
+        if (user != null) {
+          unawaited(_forgetIfQueueSettled(user.id));
+          // Время входа восстановленного сеанса — из токена в браузере
+          // (5г). Не свежий: поправку часов он не даёт.
+          unawaited(_noteSessionToken(user.id, fresh: false));
+        }
       }
     } on AuthException catch (e) {
       // Профиль не пускает (отключён, нет роли и прав…): причина — на
@@ -409,15 +416,75 @@ class AuthController extends Notifier<AuthState> {
           unawaited(_endSession(kOtherUserSignedInText, signedInHere: false));
           return;
         }
-        final verdict = sessionVerdict(data);
+        // Время своего входа (5г) — если уже узнали его у токена ЭТОГО
+        // входа; иначе метку не судим (решают правила), а узнаём и судим
+        // снова ниже.
+        final authTime = SessionClock.uid == uid
+            ? SessionClock.authTimeSec
+            : null;
+        final verdict = sessionVerdict(data, authTimeSec: authTime, uid: uid);
         if (verdict is SessionDisabled) {
           if (!fromCache) unawaited(_endSession(sessionEndText(verdict)));
           return;
+        }
+        // Вход раньше метки «сеансы до этого момента недействительны» (5г):
+        // администратор завершил сеансы или сам «Выйти на всех
+        // устройствах». Как и отключение — только по снимку, который
+        // подтвердил сервер.
+        if (verdict is SessionEnded) {
+          if (!fromCache) unawaited(_endSession(sessionEndedText(verdict)));
+          return;
+        }
+        if (authTime == null &&
+            !fromCache &&
+            data != null &&
+            data.containsKey('sessions_valid_after')) {
+          unawaited(_judgeMarkAfterToken(event));
         }
         final next = authUserFromProfile(uid, data!, fallbackEmail: authEmail);
         if (next == session) return;
         state = AuthState(AuthStatus.authenticated, next);
     }
+  }
+
+  /// Метка в профиле есть, а время своего входа ещё не узнано (сеанс
+  /// восстановлен без связи, токен не ответил): узнаём у токена и судим тот
+  /// же снимок снова. Не узнали — решают правила (граница всё равно там).
+  Future<void> _judgeMarkAfterToken(OwnProfileSnapshot event) async {
+    await _noteSessionToken(event.uid, fresh: false);
+    if (SessionClock.uid != event.uid || SessionClock.authTimeSec == null) {
+      return;
+    }
+    _onOwnProfile(event);
+  }
+
+  /// Время входа (и, если токен [fresh], поправка часов) — в [SessionClock]
+  /// (фаза 5г). Без таймера: ответ токена без связи может не прийти вовсе,
+  /// а вход и работа его не ждут; опоздавший ответ другого сотрудника не
+  /// применяется.
+  Future<void> _noteSessionToken(String uid, {required bool fresh}) async {
+    try {
+      final t = await _repo.currentTokenClaims();
+      if (t == null || t.uid != uid || state.user?.id != uid) return;
+      SessionClock.note(t.claims, forUid: uid, fresh: fresh, newLogin: fresh);
+    } catch (_) {
+      // Сведения о входе — для вердикта и полосы срока; без них клиент
+      // просто не выходит сам, а правила решают, как прежде.
+    }
+  }
+
+  /// Срок сеанса клиники вышел (5г) — выход с причиной. Зовёт полоса
+  /// сеанса оболочки ([SessionExpired] она считает по серверному «сейчас»).
+  Future<void> endExpiredSession(SessionExpired v) {
+    if (!state.isAuthenticated) return Future<void>.value();
+    return _endSession(sessionExpiredText(v));
+  }
+
+  /// Сеанс продлён паролем (5г): у токена новое время входа и свежий `iat`.
+  void noteRenewedToken(Map<String, dynamic>? claims) {
+    final uid = state.user?.id;
+    if (uid == null) return;
+    SessionClock.note(claims, forUid: uid, fresh: true, newLogin: true);
   }
 
   /// Закрыть сессию не по кнопке, а по вердикту: тот же путь, что
@@ -436,8 +503,9 @@ class AuthController extends Notifier<AuthState> {
   /// Что с очередью — экран входа говорит заметкой из запомненного на
   /// компьютере ([unsentWritesNoteProvider]), а не хвостом причины: так та
   /// же заметка видна и после перезапуска, и пропадает, когда очередь ушла.
-  /// Какие именно ДЕНЕЖНЫЕ записи не дошли (список «НЕ записан: проведите
-  /// заново») — подэтап 5г; клиент 5а этого не знает и не придумывает.
+  /// Какие именно ДЕНЕЖНЫЕ записи не подтвердил сервер (список «НЕ
+  /// записан: проведите заново») — с 5г экран входа берёт из
+  /// [UnconfirmedMoneyWrites].
   Future<void> _endSession(String reason, {bool signedInHere = true}) {
     final running = _exitRun;
     if (running != null) return running;
@@ -450,6 +518,7 @@ class AuthController extends Notifier<AuthState> {
     // Причина прошлого выхода к новой попытке входа не относится: отказ
     // правил теперь — снова «недостаточно прав», а не «доступ закрыт».
     SessionEnd.reason = null;
+    SessionClock.clear();
     final AuthUser user;
     try {
       user = await _repo.login(email, password);
@@ -463,9 +532,15 @@ class AuthController extends Notifier<AuthState> {
     // закрытой вкладки, к нему не относится (иначе следующий старт
     // закончил бы тот выход и выкинул бы вошедшего).
     await clearExitRequested(user.id);
+    // Список неподтверждённых денежных записей прошлого сеанса показан на
+    // экране входа; отвергнутые больше не нужны, ждущие отправки остаются
+    // до ответа сервера (5г, ТЗ 5.12).
+    UnconfirmedMoneyWrites.clearResolved();
     state = AuthState(AuthStatus.authenticated, user);
     _resetSessionScope();
     unawaited(_forgetIfQueueSettled(user.id));
+    // Токен только что выдан сервером входа: время входа и поправка часов.
+    unawaited(_noteSessionToken(user.id, fresh: true));
   }
 
   /// «Выйти» (меню, экран приостановленной клиники).
@@ -674,6 +749,9 @@ class AuthController extends Notifier<AuthState> {
           // ушедшей очереди: очистка стирает её вместе с кэшем.
           await markCacheClearPending();
         }
+        // Сведения о входе и срок — прежней сессии (5г).
+        SessionClock.clear();
+        SessionGuard.deadline = null;
         // Состояние — после записей о кэше: экран входа читает заметку о
         // неотправленных при показе, и она не должна быть устаревшей.
         state = AuthState(AuthStatus.unauthenticated, null, shown);

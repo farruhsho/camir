@@ -32,6 +32,7 @@ const Map<String, String> kAuditFieldLabels = <String, String>{
   'blocked_by_super': 'Отключил супер-админ',
   'salary_percent': 'Ставка процента',
   'sessions_valid_after': 'Сеансы до',
+  'sessions_valid_after_by': 'Кто завершил сеансы (uid)',
   'full_name': 'ФИО',
   'email': 'Email',
   'position': 'Должность',
@@ -50,6 +51,7 @@ const Map<String, String> kAuditFieldLabels = <String, String>{
   'reception_auto_pay': 'Оплата без подтверждений',
   'cash_override_allowed': 'Деньги без открытой смены',
   'register_priced_when_cash_closed': 'Платная запись при закрытой кассе',
+  'session_max_hours': 'Срок сеанса, ч',
   // Карта пациента.
   'last_name': 'Фамилия',
   'first_name': 'Имя',
@@ -189,6 +191,12 @@ String _scalar(String key, Object? v) {
     };
   }
   if (key == 'salary_percent' && v is num) return '$v%';
+  // Метка сеансов (5г) — целые секунды Unix: на экране — дата и время.
+  if (key == 'sessions_valid_after' && v is num) {
+    final d = DateTime.fromMillisecondsSinceEpoch(v.toInt() * 1000);
+    return '${_two(d.day)}.${_two(d.month)}.${d.year} '
+        '${_two(d.hour)}:${_two(d.minute)}';
+  }
   if (v is List) return v.isEmpty ? 'пусто' : v.map((e) => '$e').join(', ');
   if (v is Map) {
     return v.entries.map((e) => '${e.key}: ${e.value}').join(', ');

@@ -36,7 +36,11 @@ service firebase.storage {
       return signedIn()
         && firestore.exists(
              /databases/(default)/documents/staff/$(request.auth.uid))
-        && staffData().get('disabled', false) == false;
+        && staffData().get('disabled', false) == false
+        // Фаза 5г (PHASE5_TZ 4.4 шаг 5): вход не завершён меткой сеансов —
+        // ровно sessOk из firestore.rules (поля нет → −1, строгое `>`).
+        && request.auth.token.get('auth_time', 0)
+             > staffData().get('sessions_valid_after', -1);
     }
 
     function isSuper() {

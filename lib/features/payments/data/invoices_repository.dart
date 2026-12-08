@@ -6,6 +6,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/utils/error_reporter.dart';
 import '../../../core/utils/server_ack.dart';
+import '../../../core/utils/unconfirmed_money.dart' show tagMoneyHandler;
+import '../application/rejected_write.dart' show moneyExitLabel;
 import '../../../core/auth/clinic_scope.dart';
 import '../../audit/data/audit_repository.dart';
 import '../domain/invoice.dart';
@@ -142,7 +144,9 @@ class InvoicesRepository {
         // а пациент ушёл с «долгом», которого в учёте нет. Теперь отказ
         // уходит в журнал ошибок и в журнал аудита — с суммой, чтобы
         // руководитель увидел, какой долг надо выставить заново.
-        onRejected: (e) {
+        // Денежная метка (5г): не подтверждённый вовремя счёт — в реестре
+        // для экрана выхода, с пациентом и суммой.
+        onRejected: tagMoneyHandler((Object e) {
           unawaited(
             reportError(e, module: 'payments', operation: 'invoice_rejected'),
           );
@@ -157,7 +161,7 @@ class InvoicesRepository {
               changes: changes,
             ),
           );
-        },
+        }, moneyExitLabel(entity: 'invoice', amount: total, patientName: name)),
       );
     } on WriteNotConfirmed {
       // Счёт в очереди и уйдёт сам — запись журнала должна уйти следом, как

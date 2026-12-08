@@ -159,12 +159,12 @@ before(async () => {
   testEnv = await initializeTestEnvironment({
     projectId: 'cadmir-rules-test',
     firestore: {
-      rules: readFileSync('../../firestore.rules', 'utf8'),
+      rules: readFileSync(process.env.CADMIR_RULES || '../../firestore.rules', 'utf8'),
       host: '127.0.0.1',
       port: 8080,
     },
     storage: {
-      rules: readFileSync('../../storage.rules', 'utf8'),
+      rules: readFileSync(process.env.CADMIR_STORAGE_RULES || '../../storage.rules', 'utf8'),
       host: '127.0.0.1',
       port: 9199,
     },
@@ -388,5 +388,42 @@ describe('Storage: модуль «Вложения», приостановка �
 
   it('владелец платформы не блокируется приостановкой своей клиники', async () => {
     await assertSucceeds(getBytes(fileOf('st_platform_off', 'st-off')));
+  });
+});
+
+// Фаза 5г «Ибн Сина» (PHASE5_TZ 4.4, шаг 5): метка сеансов — и в Storage.
+// activeStaff() повторяет sessOk из firestore.rules: вход не позже метки
+// sessions_valid_after (целые секунды) файла не читает и не загружает; поля
+// нет — проходит любой токен, в том числе тестовый без auth_time.
+describe('Фаза 5г: метка сеансов закрывает файлы завершённому входу', () => {
+  const MARK = Math.floor(Date.now() / 1000) - 600;
+  // Имена файлов — свои на каждый прогон: повторная загрузка того же пути —
+  // уже перезапись (прогон мутантов в одном эмуляторе).
+  const RUN = Date.now().toString(36);
+  const storageAt = (uid, authTime) =>
+    testEnv.authenticatedContext(uid, { auth_time: authTime }).storage();
+  const fileAt = (uid, authTime, id = 'att-r') =>
+    ref(storageAt(uid, authTime), pathOf('st-paid', 'pat-1', id));
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      await setDoc(doc(c.firestore(), 'staff', 'st_doc_marked'), {
+        ...STAFF.st_doc_paid, sessions_valid_after: MARK,
+      });
+    });
+  });
+
+  it('вход раньше метки и в ту же секунду — ни чтения, ни загрузки; вход после метки — да', async () => {
+    await assertFails(getBytes(fileAt('st_doc_marked', MARK - 60)));
+    await assertFails(getBytes(fileAt('st_doc_marked', MARK)));
+    await assertFails(uploadBytes(fileAt('st_doc_marked', MARK - 60, `att-5g-1-${RUN}`), pdf, meta));
+    // Зеркало: тот же профиль, вход после метки.
+    await assertSucceeds(getBytes(fileAt('st_doc_marked', MARK + 1)));
+    await assertSucceeds(uploadBytes(fileAt('st_doc_marked', MARK + 1, `att-5g-2-${RUN}`), pdf, meta));
+  });
+
+  it('метки нет — проходит и тестовый токен без auth_time, и auth_time = 0', async () => {
+    await assertSucceeds(getBytes(ref(storageOf('st_doc_paid'), pathOf('st-paid', 'pat-1', 'att-r'))));
+    await assertSucceeds(getBytes(fileAt('st_doc_paid', 0)));
   });
 });

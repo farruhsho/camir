@@ -62,8 +62,34 @@ service cloud.firestore {
     // чтение своего профиля и своего документа клиники (оттуда экран «Доступ
     // клиники приостановлен» берёт причину) и отчёт о сбое. Всё остальное —
     // через isActive(), который смотрит ещё и клинику.
+    //
+    // Фаза 5г (PHASE5_TZ 4.0 п. 2, 4.4): и вход НЕ ЗАВЕРШЁН меткой сеансов
+    // (sessOk ниже). Проверка стоит и здесь, и в workingAs: только в
+    // workingAs мало — печать номерного бланка (hasPermOpen), журнал и
+    // журнал доступа (clinicOpen), чтение документа клиники и всё, что
+    // делает владелец платформы (isPlatform), шли бы мимо неё. Открытым
+    // завершённому сеансу остаётся только чтение СВОЕГО профиля (`uid ==
+    // uid` в match /staff): оттуда приложение узнаёт причину и выходит само.
     function staffOk() {
-      return hasStaff() && staffData().get('disabled', false) != true;
+      return hasStaff() && staffData().get('disabled', false) != true
+        && sessOk(staffData());
+    }
+    // МЕТКА СЕАНСОВ (фаза 5г, PHASE5_TZ 3.1, 4.0 п. 3–4, 4.4). s — профиль.
+    // sessions_valid_after — целые секунды Unix: входы НЕ ПОЗЖЕ метки
+    // завершены («Завершить все сеансы», «Выйти на всех устройствах»,
+    // разблокировка). auth_time токена — время входа, целые секунды.
+    // * Поля нет → −1: проходит любой токен, в том числе тестовый
+    //   (auth_time = 0) и токен без клейма. Форма `… > s.get(…, 0)` дала бы
+    //   0 > 0 и заперла бы всех без метки (проба P2в, вариант G).
+    // * Строгое `>`: вход в ту же секунду, что метка, тоже завершён.
+    // * Метка — int, не Timestamp: Timestamp стоил бы ещё единицу на КАЖДОМ
+    //   запросе, а при ошибке типа сравнение int с Timestamp — ошибка
+    //   вычисления, то есть отказ навсегда, и новый вход не помог бы.
+    //   Поэтому каждая ветка записи staff проверяет тип метки
+    //   (sessMarkOk), а удалить ключ нельзя. Метку неверного типа,
+    //   заложенную в обход приложения (консоль), чинит запись целым числом.
+    function sessOk(s) {
+      return request.auth.token.get('auth_time', 0) > s.get('sessions_valid_after', -1);
     }
     // ПОЧЕМУ ДАННЫЕ ПЕРЕДАЮТСЯ АРГУМЕНТОМ (activeAs(staffData()) и т.п.).
     // У правил есть предел — 1000 вычисленных выражений на запрос, и каждый
@@ -95,8 +121,9 @@ service cloud.firestore {
     function isActive() {
       return hasStaff() && workingAs(staffData());
     }
+    // Фаза 5г: и вход не завершён меткой сеансов (sessOk; staffOk выше).
     function workingAs(s) {
-      return s.get('disabled', false) != true && activeAs(s);
+      return s.get('disabled', false) != true && sessOk(s) && activeAs(s);
     }
     function activeAs(s) {
       return s.get('is_platform_admin', false) == true
@@ -226,11 +253,29 @@ service cloud.firestore {
     // Окно нужно не только для вежливости: платёж, принятый офлайн ДО конца
     // оплаты, долетает до сервера позже, и без окна он был бы отвергнут при
     // синхронизации — деньги в ящике, а записи нет (то же окно у isCurrentDay).
+    //
+    // СРОК СЕАНСА (фаза 5г, PHASE5_TZ 3.4, 4.0 п. 6, 4.4 шаг 4):
+    // session_max_hours — целые часы 8–72 (clinicFieldsOk), пишет только
+    // владелец платформы, с журналом. Нет поля (или null) — проверки нет.
+    // Есть — вход старше N часов не работает: ни запись, ни чтение, ни
+    // печать (clinicStateOk стоит и в activeAs, и в openAs). Смотрится
+    // auth_time — время ВХОДА, а не iat (время выдачи токена, которое
+    // обновляется само каждый час): токен с входом 13 ч назад и свежим iat
+    // получает отказ (проба P7). Продление — повторный ввод пароля
+    // (reauthenticateWithCredential): он обновляет auth_time без выхода.
+    // Владельца платформы срок не ограничивает: activeAs/openAs отвечают
+    // ему раньше, сюда он не доходит (решение ТЗ 4.0 п. 6). Проверка
+    // действует задним числом — задавать и уменьшать срок только при
+    // закрытой клинике (5.7). Токен без auth_time — 0, то есть вход «в
+    // 1970-м»: у клиники со сроком такой токен не работает.
     function clinicStateOk(d, needPaid) {
       return d.get('active', true) != false
         && (!needPaid
             || d.get('paid_until', null) == null
-            || request.time < d.get('paid_until', null) + duration.value(3, 'd'));
+            || request.time < d.get('paid_until', null) + duration.value(3, 'd'))
+        && (d.get('session_max_hours', null) == null
+            || request.time < timestamp.value(request.auth.token.get('auth_time', 0) * 1000)
+                                + duration.value(d.session_max_hours, 'h'));
     }
     // Клиника сотрудника не приостановлена (оплату не смотрит).
     function clinicEnabled() {
@@ -1116,7 +1161,9 @@ service cloud.firestore {
         && request.resource.data.status == 'ordered'
         && request.resource.data.patient_id is string
         && request.resource.data.patient_id != ''
-        && !request.resource.data.keys().hasAny(labOrderKeys())
+        // Фаза 5г: и без ключей отмены возвратом (как labOrderBornOk ниже).
+        && !request.resource.data.keys().hasAny(labOrderKeys()
+             .concat(['cancel_refund_id', 'cancel_refund_line']))
         && createSameClinic();
       allow create: if hasPerm('orders.write') && moduleOn('orders')
         && clinicHasModule(myClinic(), 'lab_workflow')
@@ -1133,7 +1180,21 @@ service cloud.firestore {
                               'study_no', 'study_year', 'collected_at',
                               'collected_by', 'collected_by_name'])
         && orderStepOk(resource.data.status, request.resource.data.status);
-      allow update: if hasPerm('orders.write') && moduleOn('orders')
+      // РАЗЛИЧИТЕЛЬ (фаза 5г, PHASE5_TZ 4.4 шаг 1): документ с ключом
+      // cancel_refund_id — отмена назначения возвратом строки, её пропускает
+      // ветка ниже. Эта ветка (лаборатория) на нём отказывала бы, но лишь
+      // ПОСЛЕ hasPerm('orders.write') — и платила бы за каждую проверку
+      // сеанса в workingAs/permAs на самом узком денежном пути («Возврат
+      // строки | назначение»): со всеми проверками фазы 5 запас падал до 1.
+      // С различителем первым она отказывает за одно сравнение.
+      // Законное не теряется: ключ ставит только отмена возвратом
+      // (назначение после неё — «отменено»), рождаться с ним назначение не
+      // может (create выше, labOrderBornOk), а из «отменено» маршрут
+      // лаборатории (labOrderStepOk) пускает только смену замка result_id,
+      // которую делает лишь новый результат, а он рождается только у
+      // назначения «взято / в работе / результат внесён» (orderGivesResult).
+      allow update: if !('cancel_refund_id' in request.resource.data)
+        && hasPerm('orders.write') && moduleOn('orders')
         && clinicHasModule(myClinic(), 'lab_workflow')
         && sameClinic() && createSameClinic()
         && !touched().hasAny(['patient_id', 'day', 'analysis_type_name',
@@ -1215,8 +1276,15 @@ service cloud.firestore {
     // без результата. Автор и время, если есть, — вошедший и сервер. Приём
     // (visit_id) — создаётся этим же пакетом (до пакета его нет), своей
     // клиники и того же пациента: правило читает его ПОСЛЕ пакета.
+    //
+    // Фаза 5г: и без ключей отмены возвратом (cancel_refund_id,
+    // cancel_refund_line). Их пишет только переход «отменено возвратом»;
+    // назначение, рождённое с ними прямым запросом держателя orders.write,
+    // после различителя ветки лаборатории (allow update выше) не прошло бы
+    // ни одного перехода и навсегда осталось бы «назначено».
     function labOrderBornOk(d) {
-      return !d.keys().hasAny(labOrderKeys().concat(['result_id']))
+      return !d.keys().hasAny(labOrderKeys().concat(['result_id', 'cancel_refund_id',
+                                                     'cancel_refund_line']))
         && d.get('created_by', request.auth.uid) == request.auth.uid
         && d.get('created_at', request.time) == request.time
         && (d.get('visit_id', null) == null || orderVisitBorn(d.visit_id, d));
@@ -4708,15 +4776,11 @@ service cloud.firestore {
     //      и владелец; подменить подпись теперь может только сам врач — своей
     //      веткой ниже;
     //    * last_login_at — пишет только сам сотрудник своей веткой (5в);
-    //    * sessions_valid_after, sessions_valid_after_by — метка «сеансы до
-    //      этого момента недействительны» (5г). До 5г её не пишет никто.
-    //      Сначала (ТЗ 4.1) она была закрыта только при создании, и супер
-    //      или владелец ставили ДРУГОМУ sessions_valid_after = 2100 этой
-    //      веткой (ревью безопасности 5а, воспроизведено на эмуляторе). С 5г
-    //      метка «только растёт» и удалить её нельзя (sessMarkOk) — такая
-    //      метка запирала бы сотрудника навсегда, и исправить её можно было
-    //      бы только консолью Firebase. 5г снимает метку с этого списка
-    //      вместе с тем, как вводит её проверку (ТЗ 4.4, шаг 3).
+    //    (sessions_valid_after и sessions_valid_after_by — метка сеансов —
+    //    стояли здесь с ревью 5а до 5г: до 5г её не писал никто, иначе
+    //    супер или владелец ставили ДРУГОМУ метку 2100, и с 5г она запирала
+    //    бы сотрудника навсегда. С 5г метку пишет эта ветка, но только
+    //    sessMarkOk — см. п. 5.)
     //    * invited_at — «когда заведён приглашением» (5в): пишется только
     //      при создании (createInviteOk ниже); правкой его не ставит, не
     //      меняет и не стирает никто, иначе статус «Приглашён» в карточке
@@ -4737,6 +4801,17 @@ service cloud.firestore {
     //    журналом; телефон — строка до 40 знаков (или null — стереть).
     //    Проверки — только когда ключ тронут: профиль, где эти поля когда-то
     //    легли в обход приложения, правится как прежде.
+    // 5) Фаза 5г (PHASE5_TZ 4.4 шаг 3): метка сеансов («Завершить все
+    //    сеансы» администратором) — только sessMarkOk: целое, не позже
+    //    «сейчас» и не раньше чем за 300 с, не меньше прежней, автор —
+    //    вошедший; удалить нельзя. Тронут хоть один из двух ключей метки —
+    //    проверяется вся метка: автором без свежей метки не подписаться
+    //    (ту же метку в пределах 300 с от неё вошедший может переподписать
+    //    собой — значение и сеансы те же, автор записи — в журнале). Разблокировка
+    //    — только со свежей меткой (unblockMarkOk): иначе оживал бы и
+    //    прежний вход, и вход, сделанный ВО ВРЕМЯ блокировки (учётная
+    //    запись Firebase Auth при блокировке жива). Пара «было/стало» метки
+    //    в журнале — rightsPairsOk.
     //
     // o, d, t — let и аргументами (идиома «документ — аргументом»): форма,
     // где diff() считается заново в каждой паре, на ревью ТЗ стоила на 6–7
@@ -4745,13 +4820,44 @@ service cloud.firestore {
       let o = resource.data;
       let d = request.resource.data;
       let t = d.diff(o).affectedKeys();
-      return !t.hasAny(['temp_until', 'signature_png', 'last_login_at', 'invited_at',
-                        'sessions_valid_after', 'sessions_valid_after_by'])
+      return !t.hasAny(['temp_until', 'signature_png', 'last_login_at', 'invited_at'])
         && (request.auth.uid != uid || !t.hasAny(staffRightsKeys()))
-        && blockOk(o, d, t)
+        && blockOk(o, d, t) && unblockMarkOk(o, d, t)
+        && (!t.hasAny(['sessions_valid_after', 'sessions_valid_after_by']) || sessMarkOk(o, d))
         && (!t.hasAny(['invite_sent_at']) || d.invite_sent_at == request.time)
         && (!t.hasAny(['phone']) || staffPhoneOk(d))
         && staffAuditedUpd(uid, o, d, t);
+    }
+    // Метка сеансов (фаза 5г, PHASE5_TZ 3.1, 4.4 шаг 3). o — профиль до
+    // записи, d — после. Значение — целые секунды Unix ВРЕМЕНИ СЕРВЕРА:
+    // клиент берёт его из клейма iat свежего токена
+    // (getIdTokenResult(forceRefresh: true)), а не из часов компьютера.
+    // * `v is int` и чтение без умолчания: удалить ключ нельзя (ошибка
+    //   вычисления — отказ), Timestamp, строка, null и дробное — отказ;
+    // * `v <= now`: метка из будущего завершала бы и входы, которых ещё нет,
+    //   — то есть запирала бы сотрудника до этого будущего;
+    // * `v > now − 300`: окно на задержку записи (проба probe_r2) — старая
+    //   метка не выдать за новую;
+    // * метка только растёт; прежнее значение неверного типа (консоль)
+    //   можно починить целым числом;
+    // * автор — вошедший.
+    // now — request.time в целых секундах (деление целых — целое).
+    function sessMarkOk(o, d) {
+      let now = request.time.toMillis() / 1000;
+      let v = d.sessions_valid_after;
+      return v is int && v <= now && v > now - 300
+        && (!(o.get('sessions_valid_after', 0) is int)
+            || v >= o.get('sessions_valid_after', 0))
+        && d.get('sessions_valid_after_by', '') == request.auth.uid;
+    }
+    // Разблокировка (disabled true → false) — только вместе со свежей
+    // меткой (её значение держит sessMarkOk): иначе после разблокировки
+    // заработал бы и вход, сделанный ВО ВРЕМЯ блокировки. Сама блокировка
+    // метку не пишет: пока профиль отключён, его закрывает disabled, и от
+    // часов компьютера блокировка не зависит.
+    function unblockMarkOk(o, d, t) {
+      return o.get('disabled', false) != true || d.get('disabled', false) == true
+        || t.hasAny(['sessions_valid_after']);
     }
     // Телефон сотрудника (5в): строка до 40 знаков; null — «не указан».
     function staffPhoneOk(d) {
@@ -4807,9 +4913,12 @@ service cloud.firestore {
       return !t.hasAny([k]) || ch.get(k, null) == {'from': o.get(k, null), 'to': d.get(k, null)};
     }
     // temp_until в парах нет: его меняет только узкая ветка 5е, и та сверяет
-    // пару сама. role_ids и sessions_valid_after — ключи 5д и 5г: до них их
-    // не пишет никто (role_ids себе закрыт staffRightsKeys, чужому пишется
-    // только с парой), так что пара заложена заранее.
+    // пару сама. role_ids — ключ 5д: до него его не пишет никто (себе
+    // закрыт staffRightsKeys, чужому пишется только с парой), так что пара
+    // заложена заранее. sessions_valid_after (5г) пишут главная ветка
+    // (администратор) и своя ветка «выйти на всех устройствах» — обе с
+    // парой; sessions_valid_after_by пары не требует: он равен автору записи
+    // журнала (sessMarkOk), то есть created_by.
     function rightsPairsOk(ch, t, o, d) {
       return pairOk(ch, t, o, d, 'permissions') && pairOk(ch, t, o, d, 'is_superuser')
         && pairOk(ch, t, o, d, 'is_platform_admin') && pairOk(ch, t, o, d, 'disabled')
@@ -4887,8 +4996,9 @@ service cloud.firestore {
     // это закрывает самоэскалацию и межклиничные вмешательства. Удалить
     // профиль не может никто (см. allow delete ниже): увольнение — disabled.
     //
-    // С фазы 5а правка — три отдельных оператора (несколько allow update —
-    // это ИЛИ): своя подпись, владелец и супер, «только просмотр». До 5а это
+    // С фазы 5а правка — отдельные операторы (несколько allow update —
+    // это ИЛИ): своя подпись, (5в) свой последний вход, (5г) своя метка
+    // сеансов, владелец и супер, «только просмотр». До 5а это
     // было одно условие через ||; порядок тот же, что в итоговой форме фазы 5
     // (PHASE5_TZ 4.8): своя ветка первой — с дешёвого `uid == uid`.
     match /staff/{uid} {
@@ -4983,6 +5093,25 @@ service cloud.firestore {
         && touched().hasOnly(['last_login_at'])
         && request.resource.data.last_login_at == request.time
         && clinicOpen();
+      // 1б) СВОЯ метка сеансов: «Выйти на всех устройствах, включая это»
+      // (фаза 5г, PHASE5_TZ 4.4 шаг 3, 5.7). Сотрудник завершает все свои
+      // входы — и тот, с которого пишет: свою метку нельзя сделать такой,
+      // чтобы выжил «только этот» вход (вход, сделанный позже на другом
+      // компьютере, пережил бы её), поэтому самообслуживание — «на всех,
+      // включая это». Ключи — метка, автор, журнал и отметка правки; метку
+      // держит sessMarkOk, журнал — staffAuditedUpd (пара «было/стало»
+      // метки, журнал клиники профиля). Ключей прав здесь нет вовсе. Порядок
+      // — как у ветки выше: `uid == uid` и набор ключей первыми (чужой и
+      // прочей своей правке ветка стоит два-три выражения), clinicOpen() и
+      // журнал — последними. clinicOpen(): и в режиме «только просмотр»
+      // (истекла оплата) выйти на всех устройствах можно.
+      allow update: if request.auth.uid == uid
+        && touched().hasOnly(['sessions_valid_after', 'sessions_valid_after_by', 'change_id',
+                              'updated_at', 'updated_by'])
+        && sessMarkOk(resource.data, request.resource.data)
+        && clinicOpen()
+        && staffAuditedUpd(uid, resource.data, request.resource.data,
+                           request.resource.data.diff(resource.data).affectedKeys());
       // 2) Владелец платформы и супер своей клиники.
       // Правка супером: только своя клиника; платформенный флаг и клиника
       // сотрудника при этом НЕ меняются (get с дефолтом — поля могло не быть).
@@ -5643,7 +5772,15 @@ service cloud.firestore {
              in ['at_registration', 'cashier']
         && request.resource.data.get('cash_override_allowed', true) is bool
         && request.resource.data.get('register_priced_when_cash_closed', false)
-             is bool;
+             is bool
+        // Срок сеанса (5г): нет поля или null — «без срока»; иначе целые
+        // часы 8–72. Дробное или строка дали бы ошибку вычисления в
+        // clinicStateOk на КАЖДОМ запросе клиники, 0 — мгновенный выход
+        // всех, а 1000 — фактически «без срока» с видом срока.
+        && (request.resource.data.get('session_max_hours', null) == null
+            || (request.resource.data.session_max_hours is int
+                && request.resource.data.session_max_hours >= 8
+                && request.resource.data.session_max_hours <= 72));
     }
     // diff() — один раз (let).
     function clinicUpdOk(id) {

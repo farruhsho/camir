@@ -14,6 +14,7 @@ import '../../../core/utils/formatters.dart';
 import '../../../core/utils/server_ack.dart';
 import '../../audit/data/audit_repository.dart';
 import '../../finance/domain/payment_refund.dart';
+import '../../../core/utils/unconfirmed_money.dart' show tagMoneyHandler;
 import '../application/rejected_write.dart';
 import '../domain/fiscal.dart';
 import '../domain/invoice.dart';
@@ -375,10 +376,12 @@ class PaymentsRepository {
           if (lock.isOverride) 'override_reason': lock.overrideReason,
         },
       );
-      return (Object error) {
+      // Денежная метка (5г, экран выхода) — на ТОТ обработчик, что уходит в
+      // awaitWriteConfirmed, с пациентом и суммой.
+      return tagMoneyHandler((Object error) {
         log(error);
         onRejectedLater?.call(error);
-      };
+      }, moneyExitLabel(entity: 'payment', amount: total, patientName: name));
     }
 
     Future<void> commit(CashLock lock) => awaitWriteConfirmed(

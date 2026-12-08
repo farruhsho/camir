@@ -8,9 +8,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/auth/clinic_scope.dart';
 import '../../../core/auth/clinic_types.dart';
 import '../../../core/auth/role_catalog.dart';
+import '../../../core/auth/session_checks.dart' show kUnblockAuditTail;
 import '../../../firebase_options.dart';
 import '../../audit/data/audit_repository.dart';
 import '../../auth/data/auth_repository.dart';
+import '../../auth/data/session_mark.dart';
 import '../domain/login_history.dart';
 import 'staff_invite.dart';
 import 'staff_media_repository.dart';
@@ -640,6 +642,13 @@ class StaffRepository {
   /// Возвращает доступ — с причиной в записи журнала (правила требуют её
   /// при `disabled: true → false`). Поля `blocked_*` не трогаются: они
   /// остаются «последней блокировкой», история — в журнале.
+  ///
+  /// С 5г — и со свежей меткой «сеансы до этого момента недействительны»
+  /// (правило `unblockMarkOk` без неё разблокировку не примет): учётная
+  /// запись входа при блокировке жива, и без метки ожили бы и прежний вход,
+  /// и вход, сделанный ВО ВРЕМЯ блокировки. Метка — `iat` своего свежего
+  /// токена ([freshSessionMarkSec]); без связи — отказ словами, ничего не
+  /// записано.
   Future<void> unblock(String uid, {required String reason}) async {
     final why = reason.trim();
     if (why.length < kBlockReasonMin || why.length > kBlockReasonMax) {
@@ -647,15 +656,85 @@ class StaffRepository {
         'Причина — от $kBlockReasonMin до $kBlockReasonMax знаков.',
       );
     }
+    final me = _auth.currentUser;
+    final iat = await freshSessionMarkSec(me);
     final written = await writeStaffChange(
       _db,
       uid: uid,
       fields: const <String, Object?>{'disabled': false},
+      fieldsOf: (before) => sessionMarkFields(
+        iat: iat,
+        before: before,
+        actorUid: me?.uid,
+        mustChange: true,
+      ),
       action: 'unblock',
-      summary: (before) => 'Доступ восстановлен: «${_nameOf(before)}»',
+      summary: (before) =>
+          'Доступ восстановлен: «${_nameOf(before)}»; $kUnblockAuditTail',
       reason: why,
     );
     if (written) await _mirrorSpecialist(uid, disabled: false);
+  }
+
+  /// «Завершить все сеансы» сотрудника [uid] (фаза 5г, ТЗ 4.4, 5.7) —
+  /// администратор на карточке. Одна запись: метка = `iat` своего свежего
+  /// токена (серверное время), кто поставил, журнал — пакетом
+  /// ([writeStaffChange]). После неё правила отказывают каждому входу
+  /// сотрудника, сделанному не позже метки; открытая вкладка сотрудника на
+  /// связи выходит сама по подписке на свой профиль.
+  Future<void> endSessionsOf(String uid) async {
+    final me = _auth.currentUser;
+    final iat = await freshSessionMarkSec(me);
+    await writeStaffChange(
+      _db,
+      uid: uid,
+      fields: const <String, Object?>{},
+      fieldsOf: (before) =>
+          sessionMarkFields(iat: iat, before: before, actorUid: me?.uid),
+      action: 'sessions_end',
+      summary: (before) =>
+          'Завершены все сеансы сотрудника «${_nameOf(before)}»',
+    );
+  }
+
+  /// «Выйти на всех устройствах, включая это» (фаза 5г, ТЗ 4.4, 5.7) —
+  /// СВОЯ метка, своей узкой веткой правил (ключи метки, `change_id`,
+  /// `updated_*`; журнал о себе — в журнал своей клиники). Своя метка не
+  /// может оставить в живых «только этот» вход: вход, сделанный позже на
+  /// другом компьютере, пережил бы её. Поэтому — и этот тоже.
+  Future<void> endMySessions() async {
+    final me = _auth.currentUser;
+    if (me == null) throw const StaffException('Не выполнен вход.');
+    final iat = await freshSessionMarkSec(me);
+    await writeStaffChange(
+      _db,
+      uid: me.uid,
+      fields: const <String, Object?>{},
+      fieldsOf: (before) =>
+          sessionMarkFields(iat: iat, before: before, actorUid: me.uid),
+      action: 'sessions_end',
+      summary: (before) =>
+          'Выход на всех устройствах: «${_nameOf(before)}» завершил все свои '
+          'сеансы',
+    );
+  }
+
+  /// Входы клиники [clinicId] из истории — для окна «Срок сеанса» в
+  /// «Клиниках» (ТЗ 5.7: «по истории входов: K»). Последние [limit], новые
+  /// сверху; индекс `login_events (clinic_id ↑, at ↓)`.
+  Future<List<LoginEvent>> clinicLoginHistory(
+    String clinicId, {
+    int limit = kClinicLoginScanLimit,
+  }) async {
+    final snap = await _db
+        .collection('login_events')
+        .where('clinic_id', isEqualTo: clinicId)
+        .orderBy('at', descending: true)
+        .limit(limit)
+        .get();
+    return <LoginEvent>[
+      for (final d in snap.docs) LoginEvent.fromMap(d.id, d.data()),
+    ];
   }
 
   /// ФИО (или email) сотрудника из профиля — для строки журнала.

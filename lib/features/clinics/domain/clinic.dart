@@ -1,6 +1,7 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 
 import '../../../core/auth/clinic_types.dart';
+import '../../../core/auth/session_verdict.dart' show sessionMaxHoursOf;
 
 /// Регистратура: регистрация платного приёма сразу проводит оплату тем же
 /// шагом — без отдельного «Оплатить» (так хочет главная клиника).
@@ -24,6 +25,9 @@ String receptionPaymentLabel(String mode) =>
 /// Поле «Оплата без подтверждений» в `clinics/{id}` (ведёт ТОЛЬКО владелец
 /// платформы, см. [Clinic.receptionAutoPay]).
 const String kReceptionAutoPayField = 'reception_auto_pay';
+
+/// Поле срока сеанса в `clinics/{id}` (фаза 5г, ТЗ 3.4).
+const String kSessionMaxHoursField = 'session_max_hours';
 
 /// «включено» / «выключено» — для экрана и журнала.
 String receptionAutoPayWord(bool on) => on ? 'включено' : 'выключено';
@@ -66,6 +70,7 @@ class Clinic {
     this.cashOverrideAllowed = true,
     this.registerPricedWhenCashClosed = false,
     this.receptionAutoPay = false,
+    this.sessionMaxHours,
   }) : storedModules = storedModules ?? modules;
 
   /// Id документа `clinics/{id}` — он же `clinic_id` в данных этой клиники.
@@ -174,6 +179,12 @@ class Clinic {
   /// Действует только вместе с [payAtRegistration].
   final bool receptionAutoPay;
 
+  /// Срок сеанса сотрудника в часах (`session_max_hours`, фаза 5г, ТЗ 3.4):
+  /// вход старше срока правила не пускают (`clinicStateOk`), владельца
+  /// платформы — пускают. `null` — срока нет (так у «Цадмир»: решение
+  /// владельца 06.12.2026, вопрос 1). Пишет только владелец платформы.
+  final int? sessionMaxHours;
+
   /// Справочный профиль клиники (метка, шаблон модулей и т.п.).
   ClinicType get typeInfo => clinicTypeFor(type);
 
@@ -266,6 +277,7 @@ class Clinic {
       registerPricedWhenCashClosed:
           map['register_priced_when_cash_closed'] == true,
       receptionAutoPay: map[kReceptionAutoPayField] == true,
+      sessionMaxHours: sessionMaxHoursOf(map[kSessionMaxHoursField]),
     );
   }
 }

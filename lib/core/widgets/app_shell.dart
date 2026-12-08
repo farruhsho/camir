@@ -21,6 +21,7 @@ import 'confirm_dialog.dart';
 import 'koz_icons.dart';
 import 'koz_widgets.dart';
 import 'logout_progress.dart';
+import 'session_expiry_bar.dart';
 
 /// Maps a shell route to the prototype line-icon key (KozIcons). Unmapped
 /// routes fall back to the destination's Material icon.
@@ -769,6 +770,8 @@ class _AppShellState extends ConsumerState<AppShell> {
     final body = Column(
       children: [
         _AccessBanner(notice),
+        // Срок сеанса клиники (5г): пусто, если срока нет (у «Цадмир»).
+        if (location != '/board') const SessionExpiryBar(),
         Expanded(
           child: MediaQuery.removePadding(
             context: context,

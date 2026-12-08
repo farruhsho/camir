@@ -17076,41 +17076,39 @@ describe('Фаза 5а «Ибн Сина»: никто не меняет себ�
     }
   });
 
-  // Метка сеансов (5г) до 5г не пишется НИ ОДНОЙ веткой — ни чужому, ни
-  // себе (ревью безопасности 5а, 07.12.2026). До этого главная ветка
-  // закрывала её только при создании (createServiceKeysFree): супер или
-  // владелец ставили ДРУГОМУ sessions_valid_after = 2100 правкой. Сегодня
-  // правила метку не читают, но с 5г метка «только растёт» (sessMarkOk:
-  // `v >= прежнего`, и удалить ключ нельзя) — заложенная 2100 запирала бы
-  // сотрудника навсегда: новую метку не поставить (она не может быть позже
-  // «сейчас»), стереть нельзя, исправить — только консолью Firebase. Тот же
-  // класс дыры ТЗ закрыло для temp_until «с 5а».
-  describe('метка сеансов: sessions_valid_after и _by до 5г не пишет никто', () => {
+  // Метка сеансов. До 5г её не писала НИ ОДНА ветка — ни чужому, ни себе
+  // (ревью безопасности 5а, 07.12.2026): главная ветка закрывала её только
+  // при создании, и супер или владелец ставили ДРУГОМУ sessions_valid_after
+  // = 2100 правкой. С 5г метка «только растёт» и удалить её нельзя, так что
+  // заложенная 2100 запирала бы сотрудника навсегда. Фаза 5г сняла оба ключа
+  // с первого конъюнкта staffUpdCommon и пускает метку ТОЛЬКО через
+  // sessMarkOk (целое, не позже «сейчас», не раньше чем за 300 с, не меньше
+  // прежней, автор — вошедший). Полная проверка sessMarkOk — блок «Фаза 5г»;
+  // здесь — что запреты 5а (2100, null, строка, автор без метки) остались.
+  describe('метка сеансов: 2100, null, строка, автор без метки — никому; с 5г верная — да', () => {
     const FAR = 4102444800; // 01.01.2100 00:00 UTC, целые секунды
     const MARKS = [
       ['sessions_valid_after', () => FAR],
       ['sessions_valid_after', () => null],
       ['sessions_valid_after', () => '2100-01-01'],
-      // И «правдоподобная» — минуту назад: до 5г её ставить незачем, а
-      // после 5г её ставит только ветка со своей проверкой (sessMarkOk).
-      ['sessions_valid_after', () => Math.floor(Date.now() / 1000) - 60],
       ['sessions_valid_after_by', (who) => who],
     ];
+    const fresh = (who) => ({
+      sessions_valid_after: Math.floor(Date.now() / 1000) - 5, sessions_valid_after_by: who,
+    });
     for (const who of ['p5a_super', 'p5a_owner']) {
-      it(`${who}: чужому врачу метку — нет (2100, null, строка, минуту назад, автор); должность — да`, async () => {
+      it(`${who}: чужому врачу метку 2100, null, строкой, автора без метки — нет; верную — да`, async () => {
         for (const [k, v] of MARKS) {
           await reset(who, 'p5a_doc');
           await assertFails(upd(who, 'p5a_doc', { [k]: v(who), ...stamp(who) }));
         }
-        // Зеркало: тот же автор, тот же профиль, ключ — не служебный.
+        // Зеркало (5г): тот же автор, тот же профиль, верная метка.
         await reset(who, 'p5a_doc');
-        await assertSucceeds(upd(who, 'p5a_doc', {
-          position: 'заведующий отделением', ...stamp(who),
-        }));
+        await assertSucceeds(upd(who, 'p5a_doc', { ...fresh(who), ...stamp(who) }));
         await reset('p5a_doc');
       });
 
-      it(`${who}: себе метку — нет; себе ФИО — да`, async () => {
+      it(`${who}: себе метку 2100, null, строкой — нет; себе ФИО — да`, async () => {
         for (const [k, v] of MARKS) {
           await reset(who);
           await assertFails(upd(who, who, { [k]: v(who), ...stamp(who) }));
@@ -17127,10 +17125,10 @@ describe('Фаза 5а «Ибн Сина»: никто не меняет себ�
       assert.ok(m, 'в firestore.rules нет function staffUpdCommon(uid) с первым конъюнктом');
       const inRules = [...m[1].matchAll(/'([^']+)'/g)].map((x) => x[1]);
       // invited_at — с фазы 5в: «заведён приглашением» пишется только при
-      // создании (блок «Фаза 5в»).
+      // создании (блок «Фаза 5в»). Метка сеансов — с 5г не здесь, а в
+      // sessMarkOk (блок «Фаза 5г»).
       assert.deepEqual([...new Set(inRules)].sort(), [
-        'invited_at', 'last_login_at', 'sessions_valid_after', 'sessions_valid_after_by',
-        'signature_png', 'temp_until',
+        'invited_at', 'last_login_at', 'signature_png', 'temp_until',
       ]);
     });
   });
@@ -17445,6 +17443,11 @@ describe('Фаза 5б «Ибн Сина»: журнал прав, блокир�
     ...blockFields(who, nameOf(who), PROFILES[who].is_superuser === true), ...over,
   });
   const pair = (from, to) => ({ from, to });
+  // С 5г разблокировка — только со свежей меткой сеансов (unblockMarkOk,
+  // sessMarkOk): «сейчас» в целых секундах и автор метки.
+  const sessMark = (who) => ({
+    sessions_valid_after: Math.floor(Date.now() / 1000) - 2, sessions_valid_after_by: who,
+  });
 
   it('список ключей пар в тесте — ровно rightsPairsOk() правил', () => {
     const t = RULES_SRC.replace(/\r\n/g, '\n');
@@ -17537,10 +17540,11 @@ describe('Фаза 5б «Ибн Сина»: журнал прав, блокир�
   });
 
   describe('«было/стало» ключей прав — из профиля, а не со слов клиента', () => {
-    // [ключ, автор, цель, новое значение]. sessions_valid_after до 5г не
-    // пишет никто (первый конъюнкт staffUpdCommon) — его пару проверить
-    // записью нельзя; она заложена в правила заранее.
+    // [ключ, автор, цель, новое значение]. sessions_valid_after с 5г пишется
+    // (sessMarkOk) — его пара проверяется, как остальные; значение — «сейчас»
+    // в целых секундах, с автором метки (sessions_valid_after_by).
     const CASES = [
+      ['sessions_valid_after', 'p5b_super', 'p5b_rec', () => Math.floor(Date.now() / 1000) - 5],
       ['permissions', 'p5b_super', 'p5b_rec', () => [...CATALOG_ROLES['Ресепшен'], 'lab.refs.approve']],
       ['is_superuser', 'p5b_owner', 'p5b_otherRec', () => true],
       ['is_platform_admin', 'p5b_owner', 'p5b_otherRec', () => true],
@@ -17550,16 +17554,18 @@ describe('Фаза 5б «Ибн Сина»: журнал прав, блокир�
       ['salary_percent', 'p5b_super', 'p5b_rec', () => 25],
       ['disabled_kind', 'p5b_super', 'p5b_rec', () => 'deactivated'],
     ];
-    it('ключи случаев — все ключи пар, кроме sessions_valid_after (до 5г не пишется)', () => {
-      assert.deepEqual(CASES.map(([k]) => k).sort(),
-        PAIR_KEYS_5B.filter((k) => k !== 'sessions_valid_after').sort());
+    it('ключи случаев — все ключи пар (с 5г — и sessions_valid_after)', () => {
+      assert.deepEqual(CASES.map(([k]) => k).sort(), [...PAIR_KEYS_5B].sort());
     });
     for (const [k, who, target, val] of CASES) {
       it(`${k}: без пары, с подложным «было», с подложным «стало» — отказ; верная пара — да`, async () => {
         const prev = PROFILES[target][k] ?? null;
-        // disabled_kind пишется только вместе с блокировкой (blockOk, ревью 5б).
+        // disabled_kind пишется только вместе с блокировкой (blockOk, ревью 5б);
+        // метка сеансов — только с автором (sessMarkOk, 5г).
         const data = {
-          ...(k === 'disabled' || k === 'disabled_kind' ? blk(who) : {}), [k]: val(), ...stamp(who),
+          ...(k === 'disabled' || k === 'disabled_kind' ? blk(who) : {}),
+          ...(k === 'sessions_valid_after' ? { sessions_valid_after_by: who } : {}),
+          [k]: val(), ...stamp(who),
         };
         const right = pairsOf(PROFILES[target], data);
         const fakeFrom = prev === true || prev === false ? !prev : 'подлог';
@@ -17650,7 +17656,7 @@ describe('Фаза 5б «Ибн Сина»: журнал прав, блокир�
   describe('разблокировка — с причиной в записи журнала', () => {
     for (const who of ['p5b_owner', 'p5b_super']) {
       it(`${who}: без причины, с причиной из 2 знаков или не строкой — отказ; с причиной — да`, async () => {
-        const data = { disabled: false, ...stamp(who) };
+        const data = { disabled: false, ...sessMark(who), ...stamp(who) };
         // Список из трёх элементов: size() у него тоже 3 — держит только «is string».
         for (const audit of [{}, { reason: 'аб' }, { reason: '' }, { reason: ['о', 'ш', 'и'] }]) {
           await reset(who, 'p5b_blocked');
@@ -17669,12 +17675,12 @@ describe('Фаза 5б «Ибн Сина»: журнал прав, блокир�
     it('веткой «только просмотр» разблокировать нельзя — и с причиной', async () => {
       await reset('p5b_lateSuper', 'p5b_lateBlocked');
       await assertFails(staffWrite('p5b_lateSuper', 'p5b_lateBlocked', {
-        disabled: false, ...stamp('p5b_lateSuper'),
+        disabled: false, ...sessMark('p5b_lateSuper'), ...stamp('p5b_lateSuper'),
       }, { audit: { reason: 'ошибочная блокировка' } }));
       // Зеркало: тот же супер у оплаченной клиники — главной веткой.
       await reset('p5b_super', 'p5b_blocked');
       await assertSucceeds(staffWrite('p5b_super', 'p5b_blocked', {
-        disabled: false, ...stamp('p5b_super'),
+        disabled: false, ...sessMark('p5b_super'), ...stamp('p5b_super'),
       }, { audit: { reason: 'ошибочная блокировка' } }));
       await reset('p5b_lateBlocked', 'p5b_blocked');
     });
@@ -17732,10 +17738,14 @@ describe('Фаза 5б «Ибн Сина»: журнал прав, блокир�
         const audit = { reason: 'ошибочная блокировка' };
         for (const [, over] of FORGE) {
           await reset(who, 'p5b_blocked');
-          await assertFails(staffWrite(who, 'p5b_blocked', { disabled: false, ...over, ...stamp(who) }, { audit }));
+          await assertFails(staffWrite(who, 'p5b_blocked', {
+            disabled: false, ...sessMark(who), ...over, ...stamp(who),
+          }, { audit }));
         }
         await reset(who, 'p5b_blocked');
-        await assertSucceeds(staffWrite(who, 'p5b_blocked', { disabled: false, ...stamp(who) }, { audit }));
+        await assertSucceeds(staffWrite(who, 'p5b_blocked', {
+          disabled: false, ...sessMark(who), ...stamp(who),
+        }, { audit }));
         await reset('p5b_blocked');
       });
     }
@@ -18035,10 +18045,15 @@ describe('Фаза 5б «Ибн Сина»: журнал прав, блокир�
     it('повторная блокировка после разблокировки — пары от прежней блокировки', async () => {
       await reset('p5b_super', 'p5b_blocked');
       const prev = await storedDoc('staff', 'p5b_blocked');
+      // С 5г разблокировка — со свежей меткой и её парой (форма клиента 5г).
+      const m1 = sessMark('p5b_super');
       await assertSucceeds(pack('p5b_super', 'staff', 'p5b_blocked',
-        { disabled: false, ...stamp('p5b_super') },
+        { disabled: false, ...m1, ...stamp('p5b_super') },
         staffEntry('p5b_super', 'p5b_blocked', PAID, 'unblock', 'Доступ восстановлен: «…»',
-          { disabled: pair(true, false) }, { reason: 'ошибочная блокировка' })));
+          {
+            disabled: pair(true, false),
+            sessions_valid_after: pair(prev.sessions_valid_after ?? null, m1.sessions_valid_after),
+          }, { reason: 'ошибочная блокировка' })));
       const mid = await storedDoc('staff', 'p5b_blocked');
       const reason = 'повторное нарушение';
       await assertSucceeds(pack('p5b_super', 'staff', 'p5b_blocked',
@@ -18054,10 +18069,14 @@ describe('Фаза 5б «Ибн Сина»: журнал прав, блокир�
     it('разблокировка (StaffRepository.unblock) — владелец и супер', async () => {
       for (const who of ['p5b_owner', 'p5b_super']) {
         await reset(who, 'p5b_blocked');
+        // С 5г — со свежей меткой и её парой (форма клиента 5г).
+        const m = sessMark(who);
         await assertSucceeds(pack(who, 'staff', 'p5b_blocked',
-          { disabled: false, ...stamp(who) },
-          staffEntry(who, 'p5b_blocked', PAID, 'unblock', 'Доступ восстановлен: «…»',
-            { disabled: pair(true, false) }, { reason: 'ошибочная блокировка' })));
+          { disabled: false, ...m, ...stamp(who) },
+          staffEntry(who, 'p5b_blocked', PAID, 'unblock', 'Доступ восстановлен: «…»', {
+            disabled: pair(true, false),
+            sessions_valid_after: pair(null, m.sessions_valid_after),
+          }, { reason: 'ошибочная блокировка' })));
       }
       await reset('p5b_blocked');
     });
@@ -18795,6 +18814,675 @@ describe('Фаза 5в «Ибн Сина»: входы, последний вх�
         await assertSucceeds(getDocs(query(collection(ctx(who), 'login_events'),
           where('uid', '==', who), orderBy('at', 'desc'), limit(30))));
       }
+    });
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Фаза 5г «Ибн Сина» (docs/ibn_sina/PHASE5_TZ.md, 3.1, 3.4, 4.0 п. 2–4 и 6,
+// 4.4, 4.9 «5г»): метка сеансов sessions_valid_after (целые секунды Unix) и
+// проверка sessOk на КАЖДОМ обращении — в workingAs (права) и в staffOk
+// (клиника, журнал, журнал доступа, номер бланка, владелец платформы);
+// запись метки (sessMarkOk) — администратором главной веткой и самим
+// сотрудником своей узкой веткой; разблокировка только со свежей меткой;
+// срок сеанса клиники session_max_hours (8–72 ч) по auth_time; различитель
+// cancel_refund_id в ветке лаборатории orders и запрет ключей отмены
+// возвратом при рождении назначения.
+//
+// Каждое «запрещено» — с зеркальным «разрешено» в том же тесте. Отказ записи
+// staff на эмуляторе часто приходит пределом 1000 выражений (вычисляются все
+// ветки), поэтому ключевые условия доказаны мутантами (budget.md, «Фаза 5г»).
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Фаза 5г «Ибн Сина»: сеансы, метка, срок сеанса, различитель', () => {
+  const G = 'p5g-a'; // клиника без срока сеанса (как «Цадмир»)
+  const H = 'p5g-h'; // клиника со сроком сеанса 14 ч (как «Ибн Сина» по ответу на вопрос 1)
+  const LATE = 'p5g-late'; // оплата истекла — режим «только просмотр»
+  const B = 'p5g-b'; // другая клиника — действия владельца платформы
+  const LW = 'p5g-lw'; // лаборатория (lab_workflow) — различитель назначений
+  const CW = 'p5g-cw'; // клиника, документ которой правит владелец (срок сеанса)
+  const sv = serverTimestamp;
+  const Y = new Date().getUTCFullYear();
+  const nowSec = () => Math.floor(Date.now() / 1000);
+  // Метка в профилях «с меткой» и входы относительно неё.
+  const MARK = nowSec() - 1000;
+  const BEFORE = MARK - 60;
+  const AFTER = MARK + 60;
+  const HOUR = 3600;
+  const WITH_LW = [...new Set([...ALL_MODULE_KEYS, 'lab_workflow'])];
+
+  const PROFILES = {
+    p5g_rec: catalogStaff(G, 'Ресепшен', { sessions_valid_after: MARK }),
+    p5g_recFree: catalogStaff(G, 'Ресепшен'),
+    p5g_lab: catalogStaff(G, 'Лаборант', { sessions_valid_after: MARK }),
+    // Касса — в clinic-a: там общая открытая смена файла (moneyPay).
+    p5g_cash: catalogStaff(CLINIC_A, 'Кассир', { sessions_valid_after: MARK }),
+    p5g_owner: catalogStaff(G, 'Супер-админ', {
+      is_platform_admin: true, permissions: ['clinics.manage'], full_name: 'Владелец 5г',
+      sessions_valid_after: MARK,
+    }),
+    p5g_owner2: catalogStaff(G, 'Супер-админ', {
+      is_platform_admin: true, permissions: ['clinics.manage'], full_name: 'Владелец 5г №2',
+    }),
+    p5g_super: catalogStaff(G, 'Супер-админ', { is_platform_admin: false, full_name: 'Супер 5г' }),
+    p5g_doc: catalogStaff(G, 'Врач', { full_name: 'Врач 5г' }),
+    p5g_doc2: catalogStaff(G, 'Врач', { full_name: 'Врач 5г №2' }),
+    // Метка неверного типа, заложенная в обход приложения (консоль): такой
+    // сотрудник заперт — сравнение int с Timestamp/строкой — ошибка.
+    p5g_docTs: catalogStaff(G, 'Врач', { sessions_valid_after: Timestamp.fromMillis(MARK * 1000) }),
+    p5g_docStr: catalogStaff(G, 'Врач', { sessions_valid_after: String(MARK) }),
+    p5g_blocked: catalogStaff(G, 'Ресепшен', {
+      disabled: true, disabled_kind: 'blocked', blocked_reason: 'прежняя блокировка',
+      blocked_at: Timestamp.now(), blocked_by: 'p5g_super', blocked_by_name: 'Супер 5г',
+      blocked_by_super: true,
+    }),
+    p5g_victim: catalogStaff(G, 'Ресепшен', { full_name: 'Ресепшен под блокировкой' }),
+    p5g_lateRec: catalogStaff(LATE, 'Ресепшен'),
+    p5g_hrec: catalogStaff(H, 'Ресепшен'),
+    p5g_hown: catalogStaff(H, 'Супер-админ', {
+      is_platform_admin: true, permissions: ['clinics.manage'], full_name: 'Владелец дома в H',
+    }),
+    p5g_bRec: catalogStaff(B, 'Ресепшен'),
+    p5g_lwlab: catalogStaff(LW, 'Лаборант'),
+  };
+  const CLINICS = {
+    [G]: { name: 'Клиника 5г', active: true, paid_until: tsIn(30) },
+    [H]: { name: 'Клиника 5г со сроком', active: true, paid_until: tsIn(30), session_max_hours: 14 },
+    [LATE]: { name: 'Просрочена 5г', active: true, paid_until: tsIn(-10) },
+    [B]: { name: 'Другая 5г', active: true, paid_until: tsIn(30) },
+    [LW]: { name: 'Лаборатория 5г', active: true, paid_until: tsIn(30), modules_v: 2, modules: WITH_LW },
+    [CW]: { name: 'Клиника 5г (правка)', active: true, paid_until: tsIn(30) },
+  };
+  const reset = (...uids) => testEnv.withSecurityRulesDisabled(async (c) => {
+    for (const u of uids) await setDoc(doc(c.firestore(), 'staff', u), PROFILES[u]);
+  });
+  const resetClinic = (c) => testEnv.withSecurityRulesDisabled(async (x) => {
+    await setDoc(doc(x.firestore(), 'clinics', c), CLINICS[c]);
+  });
+  /** Профиль в обход правил с поправкой (метка «только что» и т.п.). */
+  const put = (uid, over) => testEnv.withSecurityRulesDisabled(async (c) => {
+    await setDoc(doc(c.firestore(), 'staff', uid), { ...PROFILES[uid], ...over });
+  });
+  const stamp = (who) => ({ updated_by: who, updated_at: sv() });
+  const nameOf = (who) => (PROFILES[who].full_name ?? '').trim();
+  const blk = (who) => blockFields(who, nameOf(who), PROFILES[who].is_superuser === true);
+  /** Верная метка: «сейчас» в целых секундах (чуть раньше — запас) и автор. */
+  const mark = (who, over = {}) => ({
+    sessions_valid_after: nowSec() - 2, sessions_valid_after_by: who, ...over,
+  });
+  let seq = 0;
+  const uniq = (tag) => { seq += 1; return `p5g-${tag}-${RUN_5B}-${seq}`; };
+  const readChart = (uid, t, pat = 'p5g-pat') => getDoc(doc(ctxAt(uid, t), 'patients', pat));
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      for (const [id, d] of Object.entries(CLINICS)) await setDoc(doc(db, 'clinics', id), d);
+      for (const [id, cl] of [['p5g-pat', G], ['p5g-hpat', H], ['p5g-bpat', B], ['p5g-latepat', LATE]]) {
+        await setDoc(doc(db, 'patients', id), { clinic_id: cl, mrn: '5', last_name: 'Петров' });
+      }
+      // Счётчик бланков клиники G — заново: шаг «номер 1» в тесте ниже.
+      await deleteDoc(doc(db, 'counters', `${G}__docs-${Y}`));
+      // Назначения лаборатории: обычное и «подложное» — с ключом отмены
+      // возвратом, но всё ещё «назначено» (заложено в обход приложения).
+      const order = (over) => ({
+        clinic_id: LW, status: 'ordered', patient_id: 'p5g-lwpat', patient_name: 'Петров',
+        analysis_type_name: 'Глюкоза', kind: 'analysis', day: dayKey(),
+        created_by: 'p5g_lwlab', created_at: Timestamp.now(), ...over,
+      });
+      await setDoc(doc(db, 'orders', 'p5g-o-plain'), order({}));
+      await setDoc(doc(db, 'orders', 'p5g-o-forged'), order({ cancel_refund_id: 'p5g-r-x', cancel_refund_line: 0 }));
+    });
+    await reset(...Object.keys(PROFILES));
+  });
+
+  // ── проверка sessOk: вход не позже метки — отказ на КАЖДОМ типе пути ───────
+
+  describe('вход раньше метки и в ту же секунду — отказ на каждом типе пути; после метки — да', () => {
+    it('чтение карты (hasPerm → workingAs): раньше и в ту же секунду — отказ; после — да', async () => {
+      await assertFails(readChart('p5g_rec', BEFORE));
+      // Строгое `>`: вход в ту же секунду, что метка, тоже завершён.
+      await assertFails(readChart('p5g_rec', MARK));
+      await assertSucceeds(readChart('p5g_rec', MARK + 1));
+      await assertSucceeds(readChart('p5g_rec', AFTER));
+    });
+
+    it('создание платежа (workingAs): раньше метки — отказ; после — да', async () => {
+      const pay = () => moneyPay({ created_by: 'p5g_cash' });
+      await assertFails(setDoc(doc(ctxAt('p5g_cash', BEFORE), 'payments', uniq('pay')), pay()));
+      await assertSucceeds(setDoc(doc(ctxAt('p5g_cash', AFTER), 'payments', uniq('pay')), pay()));
+    });
+
+    it('чтение документа своей клиники (staffOk): раньше метки — отказ; после — да', async () => {
+      await assertFails(getDoc(doc(ctxAt('p5g_rec', BEFORE), 'clinics', G)));
+      await assertSucceeds(getDoc(doc(ctxAt('p5g_rec', AFTER), 'clinics', G)));
+    });
+
+    it('журнал доступа и журнал (clinicOpen): раньше метки — отказ; после — да', async () => {
+      const al = () => ({ clinic_id: G, uid: 'p5g_rec', patient_id: 'p5g-pat', action: 'view', at: sv() });
+      await assertFails(setDoc(doc(ctxAt('p5g_rec', BEFORE), 'access_log', uniq('al')), al()));
+      await assertSucceeds(setDoc(doc(ctxAt('p5g_rec', AFTER), 'access_log', uniq('al')), al()));
+      const au = () => ({
+        clinic_id: G, module: 'patients', entity: 'patient', entity_id: 'p5g-pat', action: 'update',
+        summary: 'Правка карты', created_by: 'p5g_rec', created_at: sv(),
+      });
+      await assertFails(setDoc(doc(ctxAt('p5g_rec', BEFORE), 'audit', uniq('au')), au()));
+      await assertSucceeds(setDoc(doc(ctxAt('p5g_rec', AFTER), 'audit', uniq('au')), au()));
+    });
+
+    it('номер бланка (hasPermOpen): раньше метки — отказ; после — да', async () => {
+      const ref = (t) => doc(ctxAt('p5g_lab', t), 'counters', `${G}__docs-${Y}`);
+      await assertFails(setDoc(ref(BEFORE), { seq: 1 }));
+      await assertSucceeds(setDoc(ref(AFTER), { seq: 1 }));
+    });
+
+    it('владелец платформы (isPlatform): раньше метки — отказ (чужая клиника, её сотрудник, правка клиники); после — да', async () => {
+      for (const [t, check] of [[BEFORE, assertFails], [AFTER, assertSucceeds]]) {
+        const db = ctxAt('p5g_owner', t);
+        await check(getDoc(doc(db, 'clinics', B)));
+        await check(getDoc(doc(db, 'staff', 'p5g_bRec')));
+        await check(getDoc(doc(db, 'patients', 'p5g-bpat')));
+        await check(updateDoc(doc(db, 'clinics', B), { name: `Другая 5г (${t})` }));
+      }
+      await resetClinic(B);
+    });
+
+    it('свой профиль при метке читается (оттуда приложение узнаёт причину и выходит); чужой — нет', async () => {
+      await assertSucceeds(getDoc(doc(ctxAt('p5g_rec', BEFORE), 'staff', 'p5g_rec')));
+      await assertSucceeds(getDoc(doc(ctxAt('p5g_owner', BEFORE), 'staff', 'p5g_owner')));
+      // Зеркало: тот же вход, профиль другого сотрудника (владелец — isPlatform).
+      await assertFails(getDoc(doc(ctxAt('p5g_owner', BEFORE), 'staff', 'p5g_doc')));
+      await assertSucceeds(getDoc(doc(ctxAt('p5g_owner', AFTER), 'staff', 'p5g_doc')));
+    });
+
+    it('метки нет: проходит тестовый токен без auth_time и с auth_time = 0; с меткой такой токен — отказ', async () => {
+      await assertSucceeds(getDoc(doc(ctx('p5g_recFree'), 'patients', 'p5g-pat')));
+      await assertSucceeds(readChart('p5g_recFree', 0));
+      await assertFails(getDoc(doc(ctx('p5g_rec'), 'patients', 'p5g-pat')));
+      await assertFails(readChart('p5g_rec', 0));
+    });
+
+    it('метка неверного типа (Timestamp, строка, в обход приложения) запирает; починка целым — снова работает', async () => {
+      for (const target of ['p5g_docTs', 'p5g_docStr']) {
+        await reset(target, 'p5g_super');
+        await assertFails(readChart(target, nowSec() - 5));
+        await assertSucceeds(staffWrite('p5g_super', target, { ...mark('p5g_super'), ...stamp('p5g_super') }));
+        // Вход после новой метки — работает; вход до неё — нет.
+        await assertSucceeds(readChart(target, nowSec() + 1));
+        await assertFails(readChart(target, nowSec() - 30));
+        await reset(target);
+      }
+    });
+  });
+
+  // ── запись метки администратором (главная ветка) ─────────────────────────
+
+  describe('запись метки администратором — только sessMarkOk', () => {
+    const BAD = (who) => [
+      ['Timestamp', { sessions_valid_after: Timestamp.now(), sessions_valid_after_by: who }],
+      ['строка', { sessions_valid_after: String(nowSec()), sessions_valid_after_by: who }],
+      ['null', { sessions_valid_after: null, sessions_valid_after_by: who }],
+      ['дробное', { sessions_valid_after: nowSec() - 2.5, sessions_valid_after_by: who }],
+      ['будущее (+120 с)', { sessions_valid_after: nowSec() + 120, sessions_valid_after_by: who }],
+      ['старше 300 с', { sessions_valid_after: nowSec() - 400, sessions_valid_after_by: who }],
+      ['чужой автор', { sessions_valid_after: nowSec() - 2, sessions_valid_after_by: 'p5g_doc2' }],
+      ['без автора', { sessions_valid_after: nowSec() - 2 }],
+      ['автор без метки', { sessions_valid_after_by: who }],
+    ];
+    for (const who of ['p5g_super', 'p5g_owner2']) {
+      it(`${who}: метка чужому Timestamp, строкой, null, дробная, будущая, старая, с чужим автором, автор без метки — отказ (каждое); верная — да`, async () => {
+        for (const [, over] of BAD(who)) {
+          await reset(who, 'p5g_doc');
+          await assertFails(staffWrite(who, 'p5g_doc', { ...over, ...stamp(who) }));
+        }
+        await reset(who, 'p5g_doc');
+        await assertSucceeds(staffWrite(who, 'p5g_doc', { ...mark(who), ...stamp(who) }));
+        const after = await storedDoc('staff', 'p5g_doc');
+        assert.equal(Number.isInteger(after.sessions_valid_after), true);
+        assert.equal(after.sessions_valid_after_by, who);
+        await reset('p5g_doc');
+      });
+
+      it(`${who}: метку меньше прежней и удаление метки — отказ; новая не меньше прежней — да`, async () => {
+        const prev = nowSec() - 10;
+        await reset(who);
+        await put('p5g_doc', { sessions_valid_after: prev, sessions_valid_after_by: 'p5g_super' });
+        await assertFails(staffWrite(who, 'p5g_doc', {
+          sessions_valid_after: prev - 60, sessions_valid_after_by: who, ...stamp(who),
+        }));
+        await assertFails(staffWrite(who, 'p5g_doc', {
+          sessions_valid_after: deleteField(), sessions_valid_after_by: who, ...stamp(who),
+        }));
+        await assertFails(staffWrite(who, 'p5g_doc', {
+          sessions_valid_after: deleteField(), sessions_valid_after_by: deleteField(), ...stamp(who),
+        }));
+        // Зеркало: та же цель, метка больше прежней на секунду (ровно
+        // прежняя выпала бы из affectedKeys и не проверяла бы ничего).
+        await assertSucceeds(staffWrite(who, 'p5g_doc', {
+          sessions_valid_after: prev + 1, sessions_valid_after_by: who, ...stamp(who),
+        }));
+        await put('p5g_doc', { sessions_valid_after: prev, sessions_valid_after_by: 'p5g_super' });
+        await assertSucceeds(staffWrite(who, 'p5g_doc', { ...mark(who), ...stamp(who) }));
+        await reset('p5g_doc');
+      });
+
+      it(`${who}: метка без пары в журнале или с подложной парой — отказ; с верной — да`, async () => {
+        await reset(who, 'p5g_doc');
+        const data = { ...mark(who), ...stamp(who) };
+        await assertFails(staffWrite(who, 'p5g_doc', data, { audit: { changes: {} } }));
+        await assertFails(staffWrite(who, 'p5g_doc', data, {
+          audit: { changes: { sessions_valid_after: { from: null, to: data.sessions_valid_after - 1 } } },
+        }));
+        await assertFails(staffWrite(who, 'p5g_doc', data, { noAudit: true }));
+        await assertSucceeds(staffWrite(who, 'p5g_doc', data));
+        await reset('p5g_doc');
+      });
+    }
+
+    it('завершённый админом вход: прежний токен — отказ; новый вход после метки — да', async () => {
+      await reset('p5g_super', 'p5g_doc');
+      const old = nowSec() - 120;
+      await assertSucceeds(readChart('p5g_doc', old));
+      const m = mark('p5g_super');
+      await assertSucceeds(staffWrite('p5g_super', 'p5g_doc', { ...m, ...stamp('p5g_super') }));
+      await assertFails(readChart('p5g_doc', old));
+      await assertFails(readChart('p5g_doc', m.sessions_valid_after));
+      await assertSucceeds(readChart('p5g_doc', m.sessions_valid_after + 1));
+      await reset('p5g_doc');
+    });
+
+    it('«только просмотр» метку не пишет: блокировка с меткой — отказ; без неё — да', async () => {
+      await testEnv.withSecurityRulesDisabled(async (c) => {
+        await setDoc(doc(c.firestore(), 'staff', 'p5g_lateSuper'), catalogStaff(LATE, 'Супер-админ', {
+          is_platform_admin: false, full_name: 'Супер просрочки 5г',
+        }));
+      });
+      const lb = blockFields('p5g_lateSuper', 'Супер просрочки 5г', true);
+      await reset('p5g_lateRec');
+      await assertFails(staffWrite('p5g_lateSuper', 'p5g_lateRec', {
+        ...lb, ...mark('p5g_lateSuper'), ...stamp('p5g_lateSuper'),
+      }));
+      await reset('p5g_lateRec');
+      await assertSucceeds(staffWrite('p5g_lateSuper', 'p5g_lateRec', { ...lb, ...stamp('p5g_lateSuper') }));
+      await reset('p5g_lateRec');
+    });
+
+    it('создание профиля с меткой — отказ (как с 5а); без неё — да', async () => {
+      await reset('p5g_super');
+      const fresh = {
+        full_name: 'Новый 5г', email: 'n5g@clinic.kg', role: 'Кассир',
+        permissions: CATALOG_ROLES['Кассир'], is_superuser: false, disabled: false, clinic_id: G,
+        created_at: sv(), created_by: 'p5g_super',
+      };
+      await assertFails(staffWrite('p5g_super', uniq('new'), { ...fresh, ...mark('p5g_super') }, { create: true }));
+      await assertSucceeds(staffWrite('p5g_super', uniq('new'), fresh, { create: true }));
+    });
+  });
+
+  // ── своя ветка: «Выйти на всех устройствах, включая это» ──────────────────
+
+  describe('своя метка — «выйти на всех устройствах»', () => {
+    /** Своя запись метки: пакет с журналом, токен входа t. */
+    const own = (who, data, t = nowSec() - 60, opts = {}) =>
+      staffWrite(who, who, { ...data, ...stamp(who) }, { db: ctxAt(who, t), ...opts });
+
+    it('своя верная метка — да; этот же вход после неё — отказ; новый вход — да', async () => {
+      await reset('p5g_doc');
+      const t = nowSec() - 60;
+      const m = mark('p5g_doc');
+      await assertSucceeds(own('p5g_doc', m, t));
+      const after = await storedDoc('staff', 'p5g_doc');
+      assert.equal(after.sessions_valid_after, m.sessions_valid_after);
+      assert.equal(after.sessions_valid_after_by, 'p5g_doc');
+      // «Включая это»: вход, с которого писали, тоже завершён.
+      await assertFails(readChart('p5g_doc', t));
+      await assertSucceeds(readChart('p5g_doc', m.sessions_valid_after + 1));
+      await reset('p5g_doc');
+    });
+
+    it('своя метка Timestamp, строкой, null, дробная, будущая, старая, меньше прежней, удаление, чужой автор — отказ (каждое); верная — да', async () => {
+      const me = 'p5g_doc';
+      const prev = nowSec() - 20;
+      const BAD = [
+        { sessions_valid_after: Timestamp.now(), sessions_valid_after_by: me },
+        { sessions_valid_after: String(nowSec()), sessions_valid_after_by: me },
+        { sessions_valid_after: null, sessions_valid_after_by: me },
+        { sessions_valid_after: nowSec() - 2.5, sessions_valid_after_by: me },
+        { sessions_valid_after: nowSec() + 120, sessions_valid_after_by: me },
+        { sessions_valid_after: nowSec() - 400, sessions_valid_after_by: me },
+        { sessions_valid_after: prev - 30, sessions_valid_after_by: me },
+        { sessions_valid_after: deleteField(), sessions_valid_after_by: me },
+        { sessions_valid_after: nowSec() - 2, sessions_valid_after_by: 'p5g_super' },
+      ];
+      for (const data of BAD) {
+        await put(me, { sessions_valid_after: prev, sessions_valid_after_by: 'p5g_super' });
+        await assertFails(own(me, data, prev + 5));
+      }
+      await put(me, { sessions_valid_after: prev, sessions_valid_after_by: 'p5g_super' });
+      await assertSucceeds(own(me, mark(me), prev + 5));
+      // Автор без метки у профиля без метки — отказ (метку читает sessMarkOk
+      // без умолчания); с меткой — да.
+      await reset(me);
+      await assertFails(own(me, { sessions_valid_after_by: me }));
+      await assertSucceeds(own(me, mark(me)));
+      await reset(me);
+    });
+
+    // Принятый остаток (форма ТЗ 4.4: «не меньше прежней», равная — можно):
+    // ровно ту же метку, что уже стоит, в пределах 300 с от неё можно
+    // переподписать СОБОЙ — значение метки не меняется, сеансы те же; автор
+    // записи остаётся в журнале (created_by). Тест фиксирует это поведение,
+    // чтобы его смена была осознанной.
+    it('та же метка в пределах 300 с — переподписать собой можно (значение не меняется); старше 300 с — нет', async () => {
+      const me = 'p5g_doc';
+      const prev = nowSec() - 20;
+      await put(me, { sessions_valid_after: prev, sessions_valid_after_by: 'p5g_super' });
+      await assertSucceeds(own(me, { sessions_valid_after_by: me }, prev + 5));
+      const after = await storedDoc('staff', me);
+      assert.equal(after.sessions_valid_after, prev);
+      await put(me, { sessions_valid_after: nowSec() - 400, sessions_valid_after_by: 'p5g_super' });
+      await assertFails(own(me, { sessions_valid_after_by: me }));
+      await reset(me);
+    });
+
+    it('своя метка с другим ключом (ФИО, должность, права), без журнала, без пары — отказ; ровно метка с журналом — да', async () => {
+      const me = 'p5g_doc';
+      for (const [extra, opts] of [
+        [{ full_name: 'Врач 5г (новое)' }, {}],
+        [{ position: 'заведующий' }, {}],
+        [{ permissions: [...CATALOG_ROLES['Врач'], 'lab.refs.approve'] }, {}],
+        [{ last_login_at: sv() }, {}],
+        [{}, { noAudit: true }],
+        [{}, { audit: { changes: {} } }],
+        [{}, { audit: { clinic_id: B } }],
+      ]) {
+        await reset(me);
+        await assertFails(own(me, { ...mark(me), ...extra }, nowSec() - 60, opts));
+      }
+      await reset(me);
+      await assertSucceeds(own(me, mark(me)));
+      await reset(me);
+    });
+
+    it('чужую метку своей веткой (не администратор) — отказ; свою — да', async () => {
+      await reset('p5g_doc', 'p5g_doc2');
+      await assertFails(staffWrite('p5g_doc', 'p5g_doc2', { ...mark('p5g_doc'), ...stamp('p5g_doc') }));
+      await assertFails(staffWrite('p5g_doc', 'p5g_doc2', { ...mark('p5g_doc2'), ...stamp('p5g_doc') }));
+      await assertSucceeds(staffWrite('p5g_doc2', 'p5g_doc2', { ...mark('p5g_doc2'), ...stamp('p5g_doc2') }));
+      await reset('p5g_doc', 'p5g_doc2');
+    });
+
+    it('отключённый — своей метки не пишет; «только просмотр» (оплата истекла) — пишет', async () => {
+      await reset('p5g_blocked', 'p5g_lateRec');
+      await assertFails(own('p5g_blocked', mark('p5g_blocked')));
+      await assertSucceeds(own('p5g_lateRec', mark('p5g_lateRec')));
+      await reset('p5g_blocked', 'p5g_lateRec');
+    });
+  });
+
+  // ── разблокировка — только со свежей меткой ──────────────────────────────
+
+  describe('разблокировка — только со свежей меткой', () => {
+    const REASON = { reason: 'ошибочная блокировка' };
+    for (const who of ['p5g_super', 'p5g_owner2']) {
+      it(`${who}: без метки, со старой или чужой меткой, без причины — отказ; с меткой и причиной — да`, async () => {
+        const bad = [
+          [{ disabled: false }, REASON],
+          [{ disabled: false, ...mark(who, { sessions_valid_after: nowSec() - 400 }) }, REASON],
+          [{ disabled: false, ...mark(who, { sessions_valid_after_by: 'p5g_doc' }) }, REASON],
+          [{ disabled: false, sessions_valid_after_by: who }, REASON],
+          [{ disabled: false, ...mark(who) }, {}],
+        ];
+        for (const [data, audit] of bad) {
+          await reset(who, 'p5g_blocked');
+          await assertFails(staffWrite(who, 'p5g_blocked', { ...data, ...stamp(who) }, { audit }));
+        }
+        await reset(who, 'p5g_blocked');
+        await assertSucceeds(staffWrite(who, 'p5g_blocked', {
+          disabled: false, ...mark(who), ...stamp(who),
+        }, { audit: REASON }));
+        await reset('p5g_blocked');
+      });
+    }
+
+    it('сценарий: блокировка → вход во время блокировки → разблокировка с меткой → этот вход — отказ; новый вход — да', async () => {
+      await reset('p5g_super', 'p5g_victim');
+      const before = nowSec() - 300;
+      await assertSucceeds(readChart('p5g_victim', before));
+      await assertSucceeds(staffWrite('p5g_super', 'p5g_victim', { ...blk('p5g_super'), ...stamp('p5g_super') }));
+      // Учётная запись Firebase Auth при блокировке жива: вход во время
+      // блокировки даёт токен, но правила его не пускают (disabled).
+      const during = nowSec() - 20;
+      await assertFails(readChart('p5g_victim', during));
+      await assertFails(readChart('p5g_victim', before));
+      // Разблокировка без метки — отказ: иначе оба входа ожили бы.
+      await assertFails(staffWrite('p5g_super', 'p5g_victim', {
+        disabled: false, ...stamp('p5g_super'),
+      }, { audit: REASON }));
+      const m = mark('p5g_super');
+      await assertSucceeds(staffWrite('p5g_super', 'p5g_victim', {
+        disabled: false, ...m, ...stamp('p5g_super'),
+      }, { audit: REASON }));
+      await assertFails(readChart('p5g_victim', during));
+      await assertFails(readChart('p5g_victim', before));
+      await assertSucceeds(readChart('p5g_victim', m.sessions_valid_after + 1));
+      await reset('p5g_victim');
+    });
+
+    it('блокировка метку не требует (её ставит разблокировка): блокировка без метки — да', async () => {
+      await reset('p5g_super', 'p5g_victim');
+      await assertSucceeds(staffWrite('p5g_super', 'p5g_victim', { ...blk('p5g_super'), ...stamp('p5g_super') }));
+      await reset('p5g_victim');
+    });
+  });
+
+  // ── срок сеанса клиники (session_max_hours) ──────────────────────────────
+
+  describe('срок сеанса клиники', () => {
+    it('вход старше срока — отказ (чтение, запись, журнал доступа); в пределах срока — да', async () => {
+      const old = nowSec() - 15 * HOUR;
+      const ok = nowSec() - 13 * HOUR;
+      await assertFails(readChart('p5g_hrec', old, 'p5g-hpat'));
+      await assertFails(setDoc(doc(ctxAt('p5g_hrec', old), 'patients', uniq('hp')), {
+        clinic_id: H, last_name: 'Новый',
+      }));
+      const al = () => ({ clinic_id: H, uid: 'p5g_hrec', patient_id: 'p5g-hpat', action: 'view', at: sv() });
+      await assertFails(setDoc(doc(ctxAt('p5g_hrec', old), 'access_log', uniq('al')), al()));
+      await assertSucceeds(readChart('p5g_hrec', ok, 'p5g-hpat'));
+      await assertSucceeds(setDoc(doc(ctxAt('p5g_hrec', ok), 'patients', uniq('hp')), {
+        clinic_id: H, last_name: 'Новый',
+      }));
+      await assertSucceeds(setDoc(doc(ctxAt('p5g_hrec', ok), 'access_log', uniq('al')), al()));
+      // Токен без auth_time — вход «в 1970-м»: у клиники со сроком — отказ.
+      await assertFails(getDoc(doc(ctx('p5g_hrec'), 'patients', 'p5g-hpat')));
+    });
+
+    it('документ своей клиники истёкший вход читает (экран говорит причину); свой профиль — тоже', async () => {
+      const old = nowSec() - 15 * HOUR;
+      await assertSucceeds(getDoc(doc(ctxAt('p5g_hrec', old), 'clinics', H)));
+      await assertSucceeds(getDoc(doc(ctxAt('p5g_hrec', old), 'staff', 'p5g_hrec')));
+      await assertFails(readChart('p5g_hrec', old, 'p5g-hpat'));
+    });
+
+    it('срока нет — вход любой давности работает', async () => {
+      await assertSucceeds(readChart('p5g_recFree', nowSec() - 100 * HOUR));
+      await assertFails(readChart('p5g_hrec', nowSec() - 100 * HOUR, 'p5g-hpat'));
+    });
+
+    it('владелец платформы срок не ограничивает — даже в своей домашней клинике со сроком', async () => {
+      const old = nowSec() - 30 * HOUR;
+      await assertSucceeds(readChart('p5g_hown', old, 'p5g-hpat'));
+      await assertSucceeds(setDoc(doc(ctxAt('p5g_hown', old), 'patients', uniq('hp')), {
+        clinic_id: H, last_name: 'Владелец',
+      }));
+      // Зеркало: тот же вход у сотрудника этой клиники — отказ.
+      await assertFails(readChart('p5g_hrec', old, 'p5g-hpat'));
+    });
+
+    it('запись session_max_hours: не целое, вне 8–72, строка, bool — отказ; 8, 14, 72, null и удаление — да', async () => {
+      for (const bad of [7, 73, 0, 14.5, '14', true, -1]) {
+        await resetClinic(CW);
+        await assertFails(clinicWrite('p5g_owner2', CW, { session_max_hours: bad }));
+      }
+      for (const good of [8, 14, 72, null]) {
+        await resetClinic(CW);
+        await assertSucceeds(clinicWrite('p5g_owner2', CW, { session_max_hours: good }));
+      }
+      await testEnv.withSecurityRulesDisabled(async (c) => {
+        await setDoc(doc(c.firestore(), 'clinics', CW), { ...CLINICS[CW], session_max_hours: 14 });
+      });
+      await assertSucceeds(clinicWrite('p5g_owner2', CW, { session_max_hours: deleteField() }));
+      // Супер клиники срок не пишет и с журналом (ключ работы клиники, 5б).
+      await resetClinic(G);
+      await assertFails(clinicWrite('p5g_super', G, { session_max_hours: 14 }));
+      await resetClinic(G);
+      await resetClinic(CW);
+    });
+
+    it('создание клиники: session_max_hours вне 8–72 — отказ; 14 — да', async () => {
+      const mk = (v) => ({ name: 'Новая 5г', active: true, session_max_hours: v });
+      await assertFails(setDoc(doc(ctx('p5g_owner2'), 'clinics', uniq('cl')), mk(100)));
+      await assertFails(setDoc(doc(ctx('p5g_owner2'), 'clinics', uniq('cl')), mk(12.5)));
+      await assertSucceeds(setDoc(doc(ctx('p5g_owner2'), 'clinics', uniq('cl')), mk(14)));
+    });
+  });
+
+  // ── различитель назначений (шаг 1) ───────────────────────────────────────
+
+  describe('различитель cancel_refund_id и ключи отмены при рождении назначения', () => {
+    const born = (clinic, uid, over = {}) => ({
+      clinic_id: clinic, status: 'ordered', patient_id: clinic === LW ? 'p5g-lwpat' : 'p5g-pat',
+      patient_name: 'Петров', analysis_type_name: 'Глюкоза', kind: 'analysis', day: dayKey(),
+      created_by: uid, created_at: sv(), ...over,
+    });
+
+    it('лаборатория: рождение с cancel_refund_id или cancel_refund_line — отказ; без них — да', async () => {
+      await assertFails(setDoc(doc(ctx('p5g_lwlab'), 'orders', uniq('o')),
+        born(LW, 'p5g_lwlab', { cancel_refund_id: 'p5g-r-1' })));
+      await assertFails(setDoc(doc(ctx('p5g_lwlab'), 'orders', uniq('o')),
+        born(LW, 'p5g_lwlab', { cancel_refund_line: 0 })));
+      await assertSucceeds(setDoc(doc(ctx('p5g_lwlab'), 'orders', uniq('o')), born(LW, 'p5g_lwlab')));
+    });
+
+    it('клиника без лабораторного процесса (прежняя ветка): то же', async () => {
+      await assertFails(setDoc(doc(ctx('p5g_recFree'), 'orders', uniq('o')),
+        born(G, 'p5g_recFree', { cancel_refund_id: 'p5g-r-1' })));
+      await assertFails(setDoc(doc(ctx('p5g_recFree'), 'orders', uniq('o')),
+        born(G, 'p5g_recFree', { cancel_refund_line: 0 })));
+      await assertSucceeds(setDoc(doc(ctx('p5g_recFree'), 'orders', uniq('o')), born(G, 'p5g_recFree')));
+    });
+
+    it('ветка лаборатории не правит назначение с cancel_refund_id; то же без ключа — да', async () => {
+      const cancel = { status: 'cancelled', cancel_reason: 'ошибка', ...stamp('p5g_lwlab') };
+      await assertFails(updateDoc(doc(ctx('p5g_lwlab'), 'orders', 'p5g-o-forged'), cancel));
+      await assertSucceeds(updateDoc(doc(ctx('p5g_lwlab'), 'orders', 'p5g-o-plain'), cancel));
+    });
+  });
+
+  // ── точная форма записей клиента 5г — разрешено ──────────────────────────
+
+  describe('точная форма записей клиента 5г — разрешено', () => {
+    const AT = nowSec() - 90;
+    const meta = (uid) => ({
+      created_by: uid, created_by_name: nameOf(uid) || uid, created_at: sv(),
+      session_id: `${uid}__${AT}`, section: '/staff',
+      user_agent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)', build_id: '2026-12-08-p5g',
+    });
+    const pack = (who, uid, data, entry) => {
+      const d = ctxAt(who, AT);
+      const a = uniq('au');
+      const b = writeBatch(d);
+      b.update(doc(d, 'staff', uid), { ...data, change_id: a });
+      b.set(doc(d, 'audit', a), entry);
+      return b.commit();
+    };
+    const entry = (who, uid, action, summary, changes, extra = {}) => ({
+      clinic_id: PROFILES[uid].clinic_id, module: 'staff', entity: 'staff', entity_id: uid,
+      action, summary, changes, ...extra, ...meta(who),
+    });
+
+    it('«Завершить все сеансы» администратором: метка, автор, пара метки (и автора) в журнале', async () => {
+      for (const who of ['p5g_super', 'p5g_owner2']) {
+        await reset(who, 'p5g_doc');
+        const v = nowSec() - 1;
+        await assertSucceeds(pack(who, 'p5g_doc',
+          { sessions_valid_after: v, sessions_valid_after_by: who, ...stamp(who) },
+          entry(who, 'p5g_doc', 'sessions_end', 'Завершены все сеансы', {
+            sessions_valid_after: { from: null, to: v },
+            sessions_valid_after_by: { from: null, to: who },
+          })));
+      }
+      // Повторное «завершить» поверх прежней метки — пара «было» = прежняя.
+      const prev = (await storedDoc('staff', 'p5g_doc')).sessions_valid_after;
+      const v2 = Math.max(prev, nowSec() - 1);
+      await assertSucceeds(pack('p5g_super', 'p5g_doc',
+        { sessions_valid_after: v2, sessions_valid_after_by: 'p5g_super', ...stamp('p5g_super') },
+        entry('p5g_super', 'p5g_doc', 'sessions_end', 'Завершены все сеансы', {
+          sessions_valid_after: { from: prev, to: v2 },
+          sessions_valid_after_by: { from: 'p5g_owner2', to: 'p5g_super' },
+        })));
+      // Лежащая метка не меньше iat писателя (sessionMarkFields): пишется
+      // ТА ЖЕ метка, меняется только автор — в журнале одна пара автора.
+      await assertSucceeds(pack('p5g_owner2', 'p5g_doc',
+        { sessions_valid_after: v2, sessions_valid_after_by: 'p5g_owner2', ...stamp('p5g_owner2') },
+        entry('p5g_owner2', 'p5g_doc', 'sessions_end', 'Завершены все сеансы', {
+          sessions_valid_after_by: { from: 'p5g_super', to: 'p5g_owner2' },
+        })));
+      await reset('p5g_doc');
+    });
+
+    it('«Выйти на всех устройствах» самим сотрудником: та же форма, своей веткой', async () => {
+      await reset('p5g_doc');
+      const v = nowSec() - 1;
+      await assertSucceeds(pack('p5g_doc', 'p5g_doc',
+        { sessions_valid_after: v, sessions_valid_after_by: 'p5g_doc', ...stamp('p5g_doc') },
+        entry('p5g_doc', 'p5g_doc', 'sessions_end', 'Выход на всех устройствах', {
+          sessions_valid_after: { from: null, to: v },
+          sessions_valid_after_by: { from: null, to: 'p5g_doc' },
+        })));
+      await reset('p5g_doc');
+    });
+
+    it('разблокировка (5г): disabled, метка и автор; пары disabled и метки; причина', async () => {
+      for (const who of ['p5g_super', 'p5g_owner2']) {
+        await reset(who, 'p5g_blocked');
+        const v = nowSec() - 1;
+        await assertSucceeds(pack(who, 'p5g_blocked',
+          { disabled: false, sessions_valid_after: v, sessions_valid_after_by: who, ...stamp(who) },
+          entry(who, 'p5g_blocked', 'unblock', 'Доступ восстановлен: «…»', {
+            disabled: { from: true, to: false },
+            sessions_valid_after: { from: null, to: v },
+            sessions_valid_after_by: { from: null, to: who },
+          }, { reason: 'ошибочная блокировка' })));
+      }
+      await reset('p5g_blocked');
+    });
+
+    it('срок сеанса клиники владельцем: ключ и журнал клиники; входы клиники для окна «Клиники»', async () => {
+      await resetClinic(CW);
+      await assertSucceeds(clinicWrite('p5g_owner2', CW, { session_max_hours: 14, ...stamp('p5g_owner2') }, {
+        db: ctxAt('p5g_owner2', AT),
+        audit: {
+          action: 'update', summary: 'Срок сеанса: 14 ч',
+          changes: { session_max_hours: { from: null, to: 14 } }, ...meta('p5g_owner2'), section: '/clinics',
+        },
+      }));
+      // Снять срок — поле удаляется (FieldValue.delete), пара «14 → null».
+      await assertSucceeds(clinicWrite('p5g_owner2', CW, { session_max_hours: deleteField(), ...stamp('p5g_owner2') }, {
+        db: ctxAt('p5g_owner2', AT),
+        audit: {
+          action: 'update', summary: 'Срок сеанса: без срока',
+          changes: { session_max_hours: { from: 14, to: null } }, ...meta('p5g_owner2'), section: '/clinics',
+        },
+      }));
+      await resetClinic(CW);
+      // «По истории входов: K» — входы клиники (индекс login_events
+      // (clinic_id ↑, at ↓)): владелец — да; запрос без клиники — только
+      // владельцу; рядовой сотрудник — отказ.
+      const q = (who, ...parts) => getDocs(query(collection(ctx(who), 'login_events'), ...parts));
+      await assertSucceeds(q('p5g_owner2', where('clinic_id', '==', H), orderBy('at', 'desc'), limit(500)));
+      await assertSucceeds(q('p5g_owner2', where('clinic_id', '==', H),
+        where('at', '>=', Timestamp.fromMillis(Date.now() - 72 * HOUR * 1000)), orderBy('at', 'desc')));
+      await assertFails(q('p5g_hrec', where('clinic_id', '==', H), orderBy('at', 'desc'), limit(500)));
     });
   });
 });

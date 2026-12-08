@@ -147,3 +147,97 @@ List<Set<LoginHint>> loginHints(List<LoginEvent> events) {
   }
   return out;
 }
+
+// ---- Фаза 5г: «Входы, которые ещё могут действовать» (ТЗ 5.7, 5.12) ----
+
+/// Сколько последних входов клиники читает окно «Срок сеанса» в
+/// «Клиниках», чтобы назвать число входов старше срока.
+const int kClinicLoginScanLimit = 500;
+
+/// Входы с исходом `ok`, которые ещё могут действовать: время входа позже
+/// метки «сеансы до этого момента недействительны» ([markSec]; `null` —
+/// метки нет) и, если у клиники есть срок ([maxHours]), не старше срока на
+/// [now] (серверное «сейчас»; `null` — по сроку не отсекаем).
+///
+/// Метка не числом ([markBroken]) — правила не пускают ни один вход: список
+/// пуст.
+///
+/// ЧЕГО СПИСОК НЕ ЗНАЕТ (экран говорит это словами,
+/// [activeLoginsNotes]): входы, не записанные приложением; добровольные
+/// выходы; что все вкладки одного браузера — один вход.
+List<LoginEvent> possiblyActiveLogins(
+  List<LoginEvent> events, {
+  int? markSec,
+  bool markBroken = false,
+  int? maxHours,
+  DateTime? now,
+}) {
+  if (markBroken) return const <LoginEvent>[];
+  return <LoginEvent>[
+    for (final e in events)
+      if (!e.blocked &&
+          e.outcome == 'ok' &&
+          e.authTime != null &&
+          (markSec == null || e.authTime! > markSec) &&
+          (maxHours == null ||
+              now == null ||
+              now.isBefore(
+                DateTime.fromMillisecondsSinceEpoch(
+                  (e.authTime! + maxHours * 3600) * 1000,
+                ),
+              )))
+        e,
+  ];
+}
+
+/// Нужна ли полоса «Список неполный» (ТЗ 5.7): метки нет или она раньше
+/// начала записи входов — входы до [trackingSince] не записывались и могут
+/// действовать.
+bool activeLoginsIncomplete({
+  required int? markSec,
+  DateTime? trackingSince,
+}) {
+  if (markSec == null) return true;
+  final since = trackingSince ?? kLoginTrackingSince;
+  return markSec * 1000 < since.millisecondsSinceEpoch;
+}
+
+/// Полоса «Список неполный» (ТЗ 5.7, 5.12).
+String activeLoginsIncompleteText({DateTime? trackingSince}) =>
+    'Список неполный: входы до '
+    '${staffDate(trackingSince ?? kLoginTrackingSince)} не записывались и '
+    'могут действовать. Чтобы список стал полным, нажмите «Завершить все '
+    'сеансы».';
+
+/// Подписи под списком «Входы, которые ещё могут действовать» — всегда.
+List<String> activeLoginsNotes({
+  required String? authTimeCaveat,
+  required String passwordChangeText,
+}) => <String>[
+  'Входы, записанные приложением; вход в обход приложения или вход, запись '
+      'которого не дошла, сюда не попадает.',
+  'Добровольные выходы не учитываются; все вкладки одного браузера — один '
+      'вход.',
+  '${passwordChangeText[0].toUpperCase()}${passwordChangeText.substring(1)}.',
+  ?authTimeCaveat,
+];
+
+/// Сколько входов клиники старше [hours] часов на [now] — для
+/// подтверждения срока сеанса в «Клиниках» (ТЗ 5.7). По истории: только
+/// записанные приложением входы `ok`, добровольные выходы не учитываются.
+int loginsOlderThan(
+  List<LoginEvent> events, {
+  required int hours,
+  required DateTime now,
+}) {
+  final edge = now.subtract(Duration(hours: hours));
+  var n = 0;
+  for (final e in events) {
+    if (e.blocked || e.outcome != 'ok') continue;
+    final at = e.authTime == null
+        ? e.at
+        : DateTime.fromMillisecondsSinceEpoch(e.authTime! * 1000);
+    if (at != null && at.isBefore(edge)) n++;
+  }
+  return n;
+}

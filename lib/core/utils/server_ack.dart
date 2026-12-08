@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 
+import 'unconfirmed_money.dart';
+
 /// Сколько ждать подтверждения от сервера, прежде чем сказать кассиру правду.
 ///
 /// Десять секунд — компромисс: на медленном мобильном интернете запись успевает
@@ -114,6 +116,11 @@ Future<void> awaitWriteConfirmed(
   try {
     await write.timeout(timeout);
   } on TimeoutException {
+    // Денежная запись (обработчик помечен `rejectedMoneyWrite`) — в реестр
+    // неподтверждённых: экран выхода назовёт её суммой и пациентом, если
+    // сеанс закончится раньше ответа сервера (фаза 5г, ТЗ 5.12).
+    final money = moneyLabelOf(onRejected);
+    if (money != null) UnconfirmedMoneyWrites.track(write, money);
     // Запись осталась в очереди. Если сервер отвергнет её ПОЗЖЕ, когда связь
     // появится, ошибка не должна пропасть необработанной — она уходит в
     // onRejected (обычно в журнал ошибок), иначе документ исчез бы молча.

@@ -8,9 +8,9 @@ import 'package:cloud_firestore/cloud_firestore.dart' show Timestamp;
 /// прав» без объяснения. Правила (`staffOk`, `workingAs`) отказывают
 /// отключённому сразу, поэтому клиент обязан выйти сам и сказать почему.
 ///
-/// В 5а вердиктов два: [SessionOk] и [SessionDisabled]. Завершённые
-/// сеансы и срок сеанса (`ended`, `expired`) — подэтап 5г: они требуют
-/// метки `sessions_valid_after` и серверного времени, которых в 5а нет.
+/// Вердикты: [SessionOk], [SessionDisabled] (5а), [SessionEnded] — вход
+/// раньше метки «сеансы до этого момента недействительны» и
+/// [SessionExpired] — вышел срок сеанса клиники (5г).
 sealed class SessionVerdict {
   const SessionVerdict();
 }
@@ -44,22 +44,134 @@ final class SessionDisabled extends SessionVerdict {
   final bool profileMissing;
 }
 
+/// Сеанс завершён меткой `sessions_valid_after` (5г): время текущего входа
+/// не позже неё.
+final class SessionEnded extends SessionVerdict {
+  const SessionEnded({this.markSec, this.bySelf = false, this.broken = false});
+
+  /// Метка, целые секунды Unix (`null` — метка не число, см. [broken]).
+  final int? markSec;
+
+  /// Метку поставил сам сотрудник («Выйти на всех устройствах»).
+  final bool bySelf;
+
+  /// Метка записана не числом (`null`, строка, отметка времени — в обход
+  /// приложения): правила на ней падают ошибкой и не пускают НИ ОДИН вход,
+  /// в том числе новый. Сказать это словами — честнее, чем «Недостаточно
+  /// прав» на каждом экране.
+  final bool broken;
+}
+
+/// Вышел срок сеанса клиники (5г): от входа прошло [hours] часов.
+final class SessionExpired extends SessionVerdict {
+  const SessionExpired({required this.loginAt, required this.hours});
+
+  final DateTime loginAt;
+  final int hours;
+}
+
 /// Вердикт по профилю [profile] (`null` — документа нет).
 ///
-/// Повторяет формулу правил: `s.get('disabled', false) != true` — значит,
-/// отключён ТОЛЬКО профиль с `disabled == true`; строка `'true'` или `1`
-/// правилами за отключение не считаются, и клиент не выкидывает того, кого
-/// правила пускают.
-SessionVerdict sessionVerdict(Map<String, dynamic>? profile) {
+/// Повторяет формулу правил:
+/// * `s.get('disabled', false) != true` — отключён ТОЛЬКО профиль с
+///   `disabled == true`; строка `'true'` или `1` правилами за отключение не
+///   считаются, и клиент не выкидывает того, кого правила пускают;
+/// * `sessOk`: `auth_time > s.get('sessions_valid_after', -1)` — строгое
+///   `>`: вход в ту же секунду, что метка, тоже завершён. Нет ключа —
+///   проверки нет. Ключ есть, но не число — правила падают ошибкой, то есть
+///   отказ ([SessionEnded.broken]);
+/// * срок сеанса (`clinicStateOk`): `request.time < auth_time + N ч`;
+///   владельца платформы не ограничивает (ТЗ 4.0 п. 6 — его пускают
+///   раньше).
+///
+/// [authTimeSec] — время текущего входа (`null` — неизвестно: метку и срок
+/// тогда не судим, решают правила). [uid] — чей вход (метку поставил он
+/// сам — другой текст). [sessionMaxHours] — срок клиники сеанса;
+/// [serverNow] — серверное «сейчас» (часы компьютера с поправкой из
+/// токена); без него по сроку клиент НЕ выходит (ТЗ 5.2): компьютер с
+/// неверной датой выкидывало бы сразу после входа, хотя правила его
+/// пускают.
+SessionVerdict sessionVerdict(
+  Map<String, dynamic>? profile, {
+  int? authTimeSec,
+  String? uid,
+  int? sessionMaxHours,
+  DateTime? serverNow,
+}) {
   if (profile == null) return const SessionDisabled(profileMissing: true);
-  if (profile['disabled'] != true) return const SessionOk();
-  return SessionDisabled(
-    kind: _text(profile['disabled_kind']),
-    reason: _text(profile['blocked_reason']),
-    byName: _text(profile['blocked_by_name']),
-    at: _time(profile['blocked_at']),
-  );
+  if (profile['disabled'] == true) {
+    return SessionDisabled(
+      kind: _text(profile['disabled_kind']),
+      reason: _text(profile['blocked_reason']),
+      byName: _text(profile['blocked_by_name']),
+      at: _time(profile['blocked_at']),
+    );
+  }
+  if (authTimeSec == null) return const SessionOk();
+  if (profile.containsKey('sessions_valid_after')) {
+    final mark = profile['sessions_valid_after'];
+    final by = profile['sessions_valid_after_by'];
+    final self = uid != null && by is String && by == uid;
+    if (mark is! num) return SessionEnded(bySelf: self, broken: true);
+    if (!(authTimeSec > mark)) {
+      return SessionEnded(markSec: mark.toInt(), bySelf: self);
+    }
+  }
+  if (profile['is_platform_admin'] != true &&
+      sessionMaxHours != null &&
+      serverNow != null) {
+    final deadline = DateTime.fromMillisecondsSinceEpoch(
+      (authTimeSec + sessionMaxHours * 3600) * 1000,
+    );
+    if (!serverNow.isBefore(deadline)) {
+      return SessionExpired(
+        loginAt: DateTime.fromMillisecondsSinceEpoch(authTimeSec * 1000),
+        hours: sessionMaxHours,
+      );
+    }
+  }
+  return const SessionOk();
 }
+
+/// Срок сеанса клиники из документа `clinics/{id}` (`session_max_hours`)
+/// или `null`: нет поля, `null`, не целое число. Значение вне 8–72 правила
+/// при записи не пропустят; уже лежащее — читается как есть (правила
+/// считают с ним).
+int? sessionMaxHoursOf(Object? raw) {
+  if (raw is int) return raw > 0 ? raw : null;
+  if (raw is num && raw == raw.roundToDouble() && raw > 0) return raw.toInt();
+  return null;
+}
+
+/// Текст экрана выхода по вердикту «не ok» (ТЗ 5.12).
+String sessionVerdictText(SessionVerdict v) => switch (v) {
+  SessionOk() => '',
+  SessionDisabled() => sessionEndText(v),
+  SessionEnded() => sessionEndedText(v),
+  SessionExpired() => sessionExpiredText(v),
+};
+
+/// «Сеанс завершён администратором ДД.ММ ЧЧ:ММ» / «Вы вышли на всех
+/// устройствах ДД.ММ ЧЧ:ММ» (ТЗ 5.12).
+String sessionEndedText(SessionEnded v) {
+  if (v.broken) {
+    return 'Сеанс закрыт: отметка «сеансы завершены» в вашем профиле '
+        'записана неверно, и база не пускает ни один вход. Обратитесь к '
+        'администратору.';
+  }
+  final sec = v.markSec;
+  final when = sec == null
+      ? ''
+      : ' ${_ddMmHhMm(DateTime.fromMillisecondsSinceEpoch(sec * 1000))}';
+  return v.bySelf
+      ? 'Вы вышли на всех устройствах$when. Войдите заново.'
+      : 'Сеанс завершён администратором$when. Войдите заново.';
+}
+
+/// «Сеанс истёк: вход был ДД.ММ ЧЧ:ММ, срок сеанса клиники — N ч» (ТЗ 5.12).
+String sessionExpiredText(SessionExpired v) =>
+    'Сеанс истёк: вход был ${_ddMmHhMm(v.loginAt)}, срок сеанса клиники — '
+    '${v.hours} ч. Войдите заново.';
 
 /// Текст экрана выхода по вердикту (ТЗ 5.12, «Выкинуло: заблокирован»).
 ///

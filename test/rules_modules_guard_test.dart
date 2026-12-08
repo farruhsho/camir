@@ -1,6 +1,8 @@
 import 'dart:io';
 
 import 'package:cadmir/core/auth/clinic_types.dart';
+import 'package:cadmir/core/auth/session_clock.dart'
+    show kSessionMaxHoursMax, kSessionMaxHoursMin;
 import 'package:flutter_test/flutter_test.dart';
 
 /// Сторож модулей, оплаты и приостановки клиники в правилах Firestore/Storage.
@@ -79,6 +81,48 @@ void main() {
         );
       }
     }
+  });
+
+  // Фаза 5г (PHASE5_TZ 3.4, 4.4): срок сеанса клиники — целые часы в тех же
+  // пределах, что принимает окно «Клиники»; метка сеансов в Storage — той же
+  // формулой, что sessOk в firestore.rules (иначе файл по прямой ссылке
+  // открывался бы завершённому входу или закрывался бы живому).
+  test('срок сеанса: пределы в правилах — kSessionMaxHoursMin/Max; '
+      'метка сеансов в Storage — формула sessOk', () {
+    final (lo, hi) = _sessionHoursBounds(rules);
+    expect(
+      lo,
+      kSessionMaxHoursMin,
+      reason:
+          'clinicFieldsOk: нижний предел $lo ч, клиент — $kSessionMaxHoursMin ч',
+    );
+    expect(
+      hi,
+      kSessionMaxHoursMax,
+      reason:
+          'clinicFieldsOk: верхний предел $hi ч, клиент — $kSessionMaxHoursMax ч',
+    );
+    const sess =
+        "request.auth.token.get('auth_time', 0) > s.get('sessions_valid_after', -1)";
+    expect(
+      rules,
+      contains(sess),
+      reason: 'firestore.rules: sessOk не той формы',
+    );
+    expect(
+      storage.replaceAll(RegExp(r'\s+'), ' '),
+      contains(
+        "request.auth.token.get('auth_time', 0) > "
+        "staffData().get('sessions_valid_after', -1)",
+      ),
+      reason: 'storage.rules: activeStaff() без метки сеансов той же формы',
+    );
+    // Сторож видит то, что охраняет: испорченная копия правил.
+    final spoiled = rules.replaceFirst(
+      'request.resource.data.session_max_hours <= $hi',
+      'request.resource.data.session_max_hours <= 100',
+    );
+    expect(_sessionHoursBounds(spoiled).$2, isNot(kSessionMaxHoursMax));
   });
 
   test('Storage проверяет модуль «Вложения» тем же ключом', () {
@@ -2299,4 +2343,21 @@ List<String> _topLevelConjuncts(String cond) {
   }
   parts.add(buf.toString().trim());
   return parts;
+}
+
+/// Пределы `session_max_hours` из `clinicFieldsOk` (фаза 5г): `>= N` и `<= M`.
+(int, int) _sessionHoursBounds(String rules) {
+  final lo = RegExp(r'session_max_hours >= (\d+)').firstMatch(rules);
+  final hi = RegExp(r'session_max_hours <= (\d+)').firstMatch(rules);
+  expect(
+    lo,
+    isNotNull,
+    reason: 'В clinicFieldsOk нет нижнего предела срока сеанса.',
+  );
+  expect(
+    hi,
+    isNotNull,
+    reason: 'В clinicFieldsOk нет верхнего предела срока сеанса.',
+  );
+  return (int.parse(lo!.group(1)!), int.parse(hi!.group(1)!));
 }

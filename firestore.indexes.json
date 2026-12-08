@@ -417,6 +417,20 @@
       ]
     },
     {
+      "collectionGroup": "login_events",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "clinic_id",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "at",
+          "order": "DESCENDING"
+        }
+      ]
+    },
+    {
       "collectionGroup": "analysis_types",
       "queryScope": "COLLECTION",
       "fields": [

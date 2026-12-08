@@ -5,6 +5,7 @@ import '../../../core/auth/clinic_scope.dart';
 import '../../../core/auth/clinic_types.dart';
 import '../../../core/auth/module_access.dart';
 import '../../../core/auth/role_catalog.dart';
+import '../../../core/auth/session_checks.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
 import '../../../core/widgets/detail_sheet.dart';
@@ -18,6 +19,7 @@ import '../domain/staff_rights.dart';
 import '../domain/staff_status.dart';
 import 'staff_card_extras.dart';
 import 'staff_password_reset.dart';
+import 'staff_sessions.dart';
 
 /// Значение роли в выпадашках → человеко-читаемая подпись. Пустая строка —
 /// сотрудник без роли (нет доступа, пока супер-админ не назначит). Общий для
@@ -214,6 +216,7 @@ class StaffTile extends ConsumerWidget {
           isSelf: isSelf,
           clinicLabel: clinicLabel,
           hiddenPermissions: hidden,
+          canManage: showActions,
         ),
         child: Row(
           children: [
@@ -339,6 +342,8 @@ class StaffTile extends ConsumerWidget {
                       editStaffPhone(context, ref, staff);
                     case 'photo':
                       editStaffPhoto(context, ref, staff);
+                    case 'end_sessions':
+                      endStaffSessions(context, ref, staff);
                   }
                 },
                 itemBuilder: (_) => [
@@ -369,6 +374,13 @@ class StaffTile extends ConsumerWidget {
                     const PopupMenuItem(
                       value: 'reset_password',
                       child: Text(kStaffPasswordResetAction),
+                    ),
+                  // Фаза 5г: у отключённого входы и так закрыты, а
+                  // разблокировка сама ставит метку сеансов.
+                  if (!staff.disabled)
+                    const PopupMenuItem(
+                      value: 'end_sessions',
+                      child: Text(kEndSessionsAction),
                     ),
                   PopupMenuItem(
                     value: 'disabled',
@@ -907,9 +919,11 @@ Future<void> toggleStaffDisabled(
       // время блокировки). Письмо — ПОСЛЕ успешной разблокировки: отказ
       // правил не должен оставить в почте ссылку от отключённой учётной
       // записи.
-      const message =
-          'Сотрудник снова сможет входить в приложение с прежними правами. '
-          'Причина попадёт в журнал изменений.';
+      // Фаза 5г: разблокировка всегда ставит метку «сеансы до этого
+      // момента недействительны» (правила иначе её не примут) — база
+      // отказывает входам до неё. Оживут ли они после нового входа
+      // сотрудника, зависит от проверки V1: текст — из session_checks.dart.
+      final message = unblockEffectText();
       const hint = 'разобрались, вернулся из отпуска…';
       String? reason;
       var sendReset = false;
@@ -1040,6 +1054,7 @@ void showStaffDetail(
   required bool isSelf,
   String? clinicLabel,
   Set<String> hiddenPermissions = const <String>{},
+  bool canManage = false,
 }) {
   showDetailSheet(
     context,
@@ -1069,7 +1084,7 @@ void showStaffDetail(
     ],
     // Фото, статус по истории входов, последнее действие, история входов
     // (фаза 5в) — внутри прокрутки: история длинная.
-    scrollable: [StaffCardExtrasSlot(staff: s)],
+    scrollable: [StaffCardExtrasSlot(staff: s, canManage: canManage && !s.disabled)],
   );
 }
 

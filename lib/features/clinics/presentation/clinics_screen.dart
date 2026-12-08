@@ -16,6 +16,7 @@ import '../../staff/domain/staff_member.dart';
 import '../data/clinics_repository.dart';
 import '../domain/clinic.dart';
 import 'clinic_staff_screen.dart';
+import 'session_max_hours_dialog.dart';
 
 /// Экран «Клиники» — ТОЛЬКО для платформенного администратора: реестр клиник,
 /// заведение новой клиники с её первым (клиническим) супер-админом, модули
@@ -133,6 +134,8 @@ class ClinicsScreen extends ConsumerWidget {
                                 _editAutoPay(context, ref, r.clinic),
                             onEditCashFlags: () =>
                                 _editCashFlags(context, ref, r.clinic),
+                            onEditSessionLimit: () =>
+                                _editSessionLimit(context, ref, r.clinic),
                             onEdit: () => _editClinic(context, ref, r.clinic),
                           ),
                       ],
@@ -318,6 +321,31 @@ class ClinicsScreen extends ConsumerWidget {
     );
   }
 
+  /// «Срок сеанса» (фаза 5г): часы от входа или без срока. Подтверждение с
+  /// числом входов — в самом окне.
+  Future<void> _editSessionLimit(
+    BuildContext context,
+    WidgetRef ref,
+    Clinic c,
+  ) async {
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (_) => SessionMaxHoursDialog(clinic: c),
+    );
+    if (saved == null || !context.mounted) return;
+    if (saved) _refreshAfterChange(ref, c);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          saved
+              ? 'Срок сеанса клиники «${c.name}»: сохранено.'
+              : 'Срок сеанса клиники «${c.name}»: изменений нет — ничего не '
+                    'записано.',
+        ),
+      ),
+    );
+  }
+
   /// Перечитать реестр, а если правили СВОЮ клинику — и её документ: по нему
   /// сайдбар строит меню, а оболочка — баннер оплаты.
   void _refreshAfterChange(WidgetRef ref, Clinic c) {
@@ -401,6 +429,7 @@ class _ClinicTile extends StatelessWidget {
     required this.onEditReceptionPayment,
     required this.onEditAutoPay,
     required this.onEditCashFlags,
+    required this.onEditSessionLimit,
     required this.onEdit,
     required this.onViewStaff,
     this.staffCount,
@@ -421,6 +450,7 @@ class _ClinicTile extends StatelessWidget {
   final VoidCallback onEditReceptionPayment;
   final VoidCallback onEditAutoPay;
   final VoidCallback onEditCashFlags;
+  final VoidCallback onEditSessionLimit;
   final VoidCallback onEdit;
   final VoidCallback onViewStaff;
 
@@ -509,6 +539,8 @@ class _ClinicTile extends StatelessWidget {
                         const Pill(label: 'Без смены: запрещено'),
                       if (clinic.registerPricedWhenCashClosed)
                         const Pill(label: 'Запись при закрытой кассе'),
+                      if (clinic.sessionMaxHours != null)
+                        Pill(label: 'Срок сеанса: ${clinic.sessionMaxHours} ч'),
                     ],
                   ),
                 ],
@@ -524,6 +556,7 @@ class _ClinicTile extends StatelessWidget {
                 if (v == 'reception_payment') onEditReceptionPayment();
                 if (v == 'auto_pay') onEditAutoPay();
                 if (v == 'cash_flags') onEditCashFlags();
+                if (v == 'session_limit') onEditSessionLimit();
                 if (v == 'edit') onEdit();
                 if (v == 'active') onToggleActive();
               },
@@ -546,6 +579,10 @@ class _ClinicTile extends StatelessWidget {
                 const PopupMenuItem(
                   value: 'cash_flags',
                   child: Text('Касса: исключения'),
+                ),
+                const PopupMenuItem(
+                  value: 'session_limit',
+                  child: Text('Срок сеанса'),
                 ),
                 const PopupMenuItem(
                   value: 'edit',

@@ -311,6 +311,11 @@ class RefundsRepository {
           operation: 'refund_rejected',
           entity: 'payment_refund',
           clinicId: clinic,
+          exitLabel: moneyExitLabel(
+            entity: 'payment_refund',
+            amount: amounts.total,
+            patientName: fresh.patientName,
+          ),
           summary: rejectedRefundSummary(
             patientName: fresh.patientName,
             amount: amounts.total,

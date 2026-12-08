@@ -153,6 +153,43 @@ class AuthRepository {
     return authTimeSecFromClaims(token.claims);
   }
 
+  /// Клеймы токена текущего входа (`auth_time`, `iat` …) или `null`, если
+  /// никто не вошёл (фаза 5г: вердикт сеанса и серверное «сейчас»).
+  ///
+  /// [forceRefresh] — сначала получить свежий токен у сервера: тогда `iat`
+  /// — «сейчас» сервера, и из него берётся поправка часов
+  /// (`SessionClock`). Без связи такой вызов не отвечает — зовущий решает,
+  /// сколько ждать.
+  Future<({String uid, Map<String, dynamic>? claims})?> currentTokenClaims({
+    bool forceRefresh = false,
+  }) async {
+    final u = _auth.currentUser;
+    if (u == null) return null;
+    final token = await u.getIdTokenResult(forceRefresh);
+    return (uid: u.uid, claims: token.claims);
+  }
+
+  /// Продление сеанса повторным вводом пароля (фаза 5г, ТЗ 4.4, 5.7):
+  /// `reauthenticateWithCredential` обновляет `auth_time` без выхода и без
+  /// потери введённого на экране (проверено на эмуляторе, P8). Возвращает
+  /// клеймы нового токена. Неверный пароль — [AuthException] словами.
+  Future<Map<String, dynamic>?> reauthenticate(String password) async {
+    final u = _auth.currentUser;
+    final email = u?.email;
+    if (u == null || email == null || email.isEmpty) {
+      throw const AuthException('Не выполнен вход — продлевать нечего.');
+    }
+    try {
+      await u.reauthenticateWithCredential(
+        EmailAuthProvider.credential(email: email, password: password),
+      );
+    } on FirebaseAuthException catch (e) {
+      throw _mapAuthError(e);
+    }
+    final token = await u.getIdTokenResult(true);
+    return token.claims;
+  }
+
   /// uid текущего входа Firebase в этом браузере (`null` — никто не вошёл).
   ///
   /// Вход у вкладок одного браузера общий: пока эта вкладка ждала очередь

@@ -14,6 +14,7 @@ import '../data/staff_repository.dart';
 import '../domain/login_history.dart';
 import '../domain/staff_member.dart';
 import '../domain/staff_status.dart';
+import 'staff_sessions.dart';
 
 /// Карточка сотрудника, фаза 5в (ТЗ 5.3, 5.4, 5.5, 5.7, 5.12): фото,
 /// статус по истории входов, последнее действие в журнале, история входов
@@ -112,9 +113,17 @@ String loginEventLine(LoginEvent e) {
 /// там блока нет, строки карточки остаются как были. В приложении
 /// `ProviderScope` есть всегда, и блок виден.
 class StaffCardExtrasSlot extends StatelessWidget {
-  const StaffCardExtrasSlot({super.key, required this.staff});
+  const StaffCardExtrasSlot({
+    super.key,
+    required this.staff,
+    this.canManage = false,
+  });
 
   final StaffMember staff;
+
+  /// Смотрящий управляет этим сотрудником (меню действий плитки) — в
+  /// карточке есть «Завершить все сеансы» (5г).
+  final bool canManage;
 
   @override
   Widget build(BuildContext context) {
@@ -124,15 +133,21 @@ class StaffCardExtrasSlot extends StatelessWidget {
               UncontrolledProviderScope
             >() !=
         null;
-    return scoped ? StaffCardExtras(staff: staff) : const SizedBox.shrink();
+    return scoped
+        ? StaffCardExtras(staff: staff, canManage: canManage)
+        : const SizedBox.shrink();
   }
 }
 
 /// Блок карточки сотрудника под строками.
 class StaffCardExtras extends ConsumerWidget {
-  const StaffCardExtras({super.key, required this.staff});
+  const StaffCardExtras({super.key, required this.staff, this.canManage = false});
 
   final StaffMember staff;
+
+  /// «Завершить все сеансы» в карточке (5г) — тому, кто управляет
+  /// сотрудником.
+  final bool canManage;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -187,6 +202,31 @@ class StaffCardExtras extends ConsumerWidget {
         const _SectionTitle('История входов'),
         const SizedBox(height: 4),
         LoginHistoryBlock(history: history),
+        const SizedBox(height: 14),
+        // Фаза 5г (ТЗ 5.7): что из записанных входов ещё может действовать,
+        // и «Завершить все сеансы» у администратора.
+        const _SectionTitle(kActiveLoginsTitle),
+        const SizedBox(height: 4),
+        ActiveLoginsBlock(
+          history: history,
+          markSec: staff.sessionsValidAfterSec,
+          markBroken:
+              staff.sessionsMarkPresent && staff.sessionsValidAfterSec == null,
+          maxHours: knownSessionMaxHours(ref, staff.clinicId),
+          platformAdmin: staff.isPlatformAdmin,
+        ),
+        if (canManage) ...[
+          const SizedBox(height: 6),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: OutlinedButton.icon(
+              key: const Key('card-end-sessions'),
+              onPressed: () => endStaffSessions(context, ref, staff),
+              icon: const Icon(Icons.logout, size: 18),
+              label: const Text(kEndSessionsAction),
+            ),
+          ),
+        ],
         const SizedBox(height: 14),
         const _SectionTitle('История изменений'),
         const SizedBox(height: 4),

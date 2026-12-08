@@ -6,6 +6,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/auth/clinic_scope.dart';
 import '../../../core/auth/clinic_types.dart';
 import '../../../core/auth/role_catalog.dart';
+import '../../../core/auth/session_clock.dart'
+    show kSessionMaxHoursMax, kSessionMaxHoursMin;
+import '../../../core/auth/session_verdict.dart' show sessionMaxHoursOf;
 import '../../../firebase_options.dart';
 import '../../audit/data/audit_repository.dart';
 import '../../audit/data/audit_writer.dart';
@@ -562,6 +565,58 @@ class ClinicsRepository {
         kCashOverrideAllowedField: was.overrideAllowed,
         kRegisterPricedField: was.registerPriced,
       }, data),
+    );
+    return true;
+  }
+
+  /// Срок сеанса клиники как ЗАПИСАН: `null` — поля нет (срока нет).
+  Future<int?> readSessionMaxHours(String clinicId) async {
+    final data = (await _clinics.doc(clinicId).get()).data();
+    return sessionMaxHoursOf(data?[kSessionMaxHoursField]);
+  }
+
+  /// Срок сеанса клиники в часах (фаза 5г, ТЗ 3.4, 5.7) — ведёт ТОЛЬКО
+  /// владелец платформы; `null` — снять срок (поле удаляется: правила
+  /// принимают «нет поля или целое 8–72»). Одним пакетом с журналом клиники
+  /// (`change_id`, правила требуют его при правке этого ключа).
+  ///
+  /// Задать или уменьшить — только при закрытой клинике: проверка действует
+  /// задним числом и сразу завершает все входы старше срока, в том числе
+  /// посреди очереди. Подтверждение с числом входов — окно «Клиники».
+  ///
+  /// Возвращает `false`, если записывать нечего (то же значение).
+  Future<bool> setSessionMaxHours(String clinicId, int? hours) async {
+    if (hours != null &&
+        (hours < kSessionMaxHoursMin || hours > kSessionMaxHoursMax)) {
+      throw ArgumentError.value(
+        hours,
+        'hours',
+        'Срок сеанса — от $kSessionMaxHoursMin до $kSessionMaxHoursMax ч',
+      );
+    }
+    final snap = await _clinics.doc(clinicId).get();
+    final current = snap.data();
+    final was = sessionMaxHoursOf(current?[kSessionMaxHoursField]);
+    final present = current?.containsKey(kSessionMaxHoursField) ?? false;
+    if (was == hours && (hours != null || !present)) return false;
+    String word(int? h) => h == null ? 'без срока' : '$h ч';
+    await _writeClinicAudited(
+      clinicId: clinicId,
+      data: <String, dynamic>{
+        kSessionMaxHoursField: hours ?? FieldValue.delete(),
+        'updated_by': _auth.currentUser?.uid,
+        'updated_at': FieldValue.serverTimestamp(),
+      },
+      action: 'update',
+      summary:
+          'Срок сеанса клиники${_nameOf(current)}: ${word(hours)} '
+          '(было: ${word(was)})',
+      changes: <String, dynamic>{
+        kSessionMaxHoursField: <String, Object?>{
+          'from': current?[kSessionMaxHoursField],
+          'to': hours,
+        },
+      },
     );
     return true;
   }

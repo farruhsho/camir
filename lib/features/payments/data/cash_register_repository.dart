@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/auth/clinic_scope.dart';
 import '../../../core/auth/clinic_types.dart';
 import '../../../core/auth/module_access.dart';
+import '../../../core/auth/session_clock.dart' show ensureSessionAllowsMoney;
 import '../../../core/constants/period_scan.dart';
 import '../../../core/utils/error_reporter.dart';
 import '../../../core/utils/server_ack.dart';
@@ -849,6 +850,12 @@ class CashRegisterRepository {
     String? overrideReason,
     bool fromServer = false,
   }) async {
+    // Фаза 5г (ТЗ 5.7): за 5 минут до конца сеанса денежная операция не
+    // начинается — запись, долетевшая после срока, правила отклонят. Здесь,
+    // а не в каждом экране: через этот замок идёт КАЖДАЯ денежная запись
+    // (платёж, возврат, счёт, изъятие, расход, корректировка, выплата). Без
+    // срока сеанса у клиники проверка ничего не делает.
+    ensureSessionAllowsMoney();
     final clinic = _clinic();
     var cash = await readOpenCash(
       _db,

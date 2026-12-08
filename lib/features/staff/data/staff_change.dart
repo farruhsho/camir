@@ -106,6 +106,9 @@ AuditedChange staffChange({
 /// `false`. Профиля нет — тоже `false`.
 ///
 /// [summary] получает профиль «до» — описание строится по нему.
+///
+/// [fieldsOf] — поля, которые зависят от профиля «до» (метка сеансов 5г
+/// только растёт: новая считается по лежащей); добавляются к [fields].
 Future<bool> writeStaffChange(
   FirebaseFirestore db, {
   required String uid,
@@ -113,6 +116,7 @@ Future<bool> writeStaffChange(
   required String action,
   required String Function(Map<String, dynamic> before) summary,
   String? reason,
+  Map<String, Object?> Function(Map<String, dynamic> before)? fieldsOf,
 }) {
   final actor = FirebaseAuth.instance.currentUser?.uid;
   return commitAuditedTransaction(
@@ -124,7 +128,7 @@ Future<bool> writeStaffChange(
       final change = staffChange(
         uid: uid,
         before: current,
-        fields: fields,
+        fields: <String, Object?>{...fields, ...?fieldsOf?.call(current)},
         action: action,
         summary: summary(current),
         reason: reason,
@@ -193,7 +197,8 @@ enum StaffDisableKind {
 /// Поля блокировки — одним набором (правило `blockFieldsOk`): вид,
 /// причина 3–500, кто (uid, ФИО и супер-флаг из СВОЕГО профиля — правила
 /// сверяют их с ним), время сервера. Метка сеансов сюда НЕ входит: её
-/// ставит разблокировка (5г), и блокировка не зависит от часов компьютера.
+/// ставит разблокировка (5г, `StaffRepository.unblock`), и блокировка не
+/// зависит ни от часов компьютера, ни от связи с сервером входа.
 Map<String, Object?> staffBlockFields({
   required StaffDisableKind kind,
   required String reason,

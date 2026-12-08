@@ -13,6 +13,7 @@ import '../data/staff_repository.dart';
 import '../domain/staff_member.dart';
 import 'staff_card_extras.dart'
     show LoginHistoryBlock, editStaffPhoto, myLoginHistoryProvider;
+import 'staff_sessions.dart';
 
 /// «Моя подпись» — реквизиты СОБСТВЕННОГО профиля для печатных бланков.
 ///
@@ -236,6 +237,32 @@ class _MySignatureScreenState extends ConsumerState<MySignatureScreen> {
                           label: const Text('Обновить сведения о входе'),
                         ),
                       ),
+                      // Фаза 5г (ТЗ 4.4, 5.7): своя метка — «на всех
+                      // устройствах, включая это»; «только этот» вход
+                      // оставить в живых своей меткой нельзя.
+                      if (user != null) ...[
+                        const SizedBox(height: 16),
+                        const Text(
+                          kActiveLoginsTitle,
+                          style: TextStyle(
+                            fontWeight: FontWeight.w700,
+                            fontSize: 12.5,
+                            color: AppColors.sub,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        _MyActiveLogins(uid: user.id),
+                        const SizedBox(height: 8),
+                        Align(
+                          alignment: Alignment.centerLeft,
+                          child: OutlinedButton.icon(
+                            key: const Key('end-my-sessions'),
+                            onPressed: () => endMySessionsFlow(context, ref),
+                            icon: const Icon(Icons.logout, size: 18),
+                            label: const Text(kEndMySessionsAction),
+                          ),
+                        ),
+                      ],
                       // Свои входы (фаза 5в, ТЗ 5.7). Первая запись «вход»
                       // на проде — проверка V0 владельца (ТЗ раздел 6).
                       if (user != null) ...[
@@ -295,5 +322,31 @@ class _MySignatureScreenState extends ConsumerState<MySignatureScreen> {
     } finally {
       if (mounted) setState(() => _saving = false);
     }
+  }
+}
+
+/// Свои «входы, которые ещё могут действовать» (5г): своя история входов,
+/// своя метка — из живой подписки на свой профиль, срок — своей клиники.
+class _MyActiveLogins extends ConsumerWidget {
+  const _MyActiveLogins({required this.uid});
+
+  final String uid;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final event = ref.watch(ownStaffProvider).valueOrNull;
+    final data = event is OwnProfileSnapshot && event.uid == uid
+        ? event.data
+        : null;
+    final raw = data?['sessions_valid_after'];
+    final home = ClinicScope.homeClinic ?? ClinicScope.current ?? '';
+    return ActiveLoginsBlock(
+      history: ref.watch(myLoginHistoryProvider(uid)),
+      markSec: raw is num ? raw.toInt() : null,
+      markBroken:
+          (data?.containsKey('sessions_valid_after') ?? false) && raw is! num,
+      maxHours: knownSessionMaxHours(ref, home),
+      platformAdmin: data?['is_platform_admin'] == true,
+    );
   }
 }
