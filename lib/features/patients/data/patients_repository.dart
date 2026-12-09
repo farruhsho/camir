@@ -11,6 +11,7 @@ import '../domain/patient.dart';
 import '../domain/patient_duplicates.dart';
 import '../domain/patient_pin.dart';
 import '../../../core/utils/error_reporter.dart';
+import '../../../core/auth/platform_med_access.dart';
 
 /// Результат поиска по картотеке.
 class PatientSearchResult {
@@ -135,7 +136,7 @@ class PatientsRepository {
   final FirebaseFirestore _db;
 
   CollectionReference<Map<String, dynamic>> get _col =>
-      _db.collection('patients');
+      platformMedDb(_db).collection('patients');
 
   /// Список пациентов, свежие сверху. [q] — необязательный поиск по ФИО / №
   /// карты / телефону (фильтр на клиенте, т.к. Firestore не умеет подстроку).

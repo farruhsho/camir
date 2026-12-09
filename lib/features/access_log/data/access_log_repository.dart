@@ -9,6 +9,7 @@ import '../../../core/utils/error_reporter.dart';
 import '../../auth/application/auth_controller.dart';
 import '../../audit/data/audit_writer.dart';
 import '../domain/access_log_entry.dart';
+import '../../../core/auth/platform_med_access.dart';
 
 /// Журнал доступа к медданным. Обычный `Provider` (не keep-alive с данными
 /// клиники): в нём лишь отметки «когда писали просмотр», и ключ отметки
@@ -91,7 +92,7 @@ class AccessLogRepository {
   final AccessLogThrottle _throttle;
 
   CollectionReference<Map<String, dynamic>> get _col =>
-      _db.collection('access_log');
+      platformMedDb(_db).collection('access_log');
 
   Future<void> _add(Map<String, dynamic> e) =>
       _addOverride?.call(e) ?? _col.add(e).then<void>((_) {});

@@ -15,6 +15,7 @@ import '../../staff/data/staff_repository.dart';
 import '../../staff/domain/staff_member.dart';
 import '../application/cash_providers.dart';
 import '../data/cash_adjustments_repository.dart';
+import '../data/cash_register_repository.dart' show kShiftInvoicesMedClosedNote;
 import '../domain/cash_shift.dart';
 import '../domain/payment.dart';
 import 'cash_dialogs.dart';
@@ -110,7 +111,11 @@ CashReportMeta shiftReportMeta(ShiftDetails d, Map<String, String> names) {
     postCloseLabel: postCloseLabel(d.postClose),
     drift: d.load.isComplete ? driftLabel(d.drift) : null,
     // Снимок печатается как есть; неполнота пересчёта на него не влияет.
-    warnings: d.isSnapshot ? const <String>[] : d.load.problems,
+    warnings: <String>[
+      if (!d.isSnapshot) ...d.load.problems,
+      if (!d.isSnapshot && d.load.invoicesMedClosed)
+        kShiftInvoicesMedClosedNote,
+    ],
   );
 }
 
@@ -426,6 +431,8 @@ class _ShiftBody extends ConsumerWidget {
               'Пересчёт и список операций могут быть неполными — это не ноль.',
         ),
       if (drift != null) CashNote(tone: CashTone.error, text: drift),
+      if (d.load.invoicesMedClosed)
+        const CashNote(tone: CashTone.info, text: kShiftInvoicesMedClosedNote),
     ];
 
     return ListView(

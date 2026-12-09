@@ -24,6 +24,7 @@ import '../../payments/data/open_shift.dart';
 import '../../payments/domain/payment.dart';
 import '../domain/visit.dart';
 import '../../../core/constants/period_scan.dart';
+import '../../../core/auth/platform_med_access.dart';
 
 /// Почему операция с приёмом не прошла — для экрана: решение принимается по
 /// ТИПУ, а не по началу текста.
@@ -324,7 +325,7 @@ class VisitRepository {
   static bool _never(String _) => false;
 
   CollectionReference<Map<String, dynamic>> get _col =>
-      _db.collection('visits');
+      platformMedDb(_db).collection('visits');
 
   /// День приёма `YYYY-MM-DD` — «сегодня» ПО БИШКЕКУ ([clinicTodayIso]).
   ///

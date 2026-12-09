@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/auth/platform_med_access.dart';
 import '../../../core/pdf/pdf_signature.dart' show decodeFacsimile;
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
@@ -49,12 +50,21 @@ final myLoginHistoryProvider = FutureProvider.autoDispose
     );
 
 /// История изменений сотрудника — журнал его клиники по `entity_id` (ТЗ 5.3).
+///
+/// Владелец платформы в клинике без разрешения на медданные (фаза 5ж): тот
+/// же журнал, но только записи модуля `staff` (правило чтения `audit`
+/// отдаёт ему без разрешения лишь записи о сотрудниках, ролях, клинике и
+/// настройках) — [AuditRepository.staffHistoryOf].
 final staffChangeHistoryProvider = FutureProvider.autoDispose
-    .family<List<AuditEntry>, StaffKey>(
-      (ref, k) => ref
-          .watch(auditRepositoryProvider)
-          .historyOf(clinicId: k.clinicId, entityId: k.uid),
-    );
+    .family<List<AuditEntry>, StaffKey>((ref, k) async {
+      final repo = ref.watch(auditRepositoryProvider);
+      final open = await ref.watch(
+        platformMedReadableProvider(k.clinicId).future,
+      );
+      return open
+          ? repo.historyOf(clinicId: k.clinicId, entityId: k.uid)
+          : repo.staffHistoryOf(clinicId: k.clinicId, entityId: k.uid);
+    });
 
 /// Строка истории изменений: «что: кратко · когда · кто».
 String staffChangeLine(AuditEntry e) {
@@ -69,11 +79,24 @@ String staffChangeLine(AuditEntry e) {
 
 /// Последнее действие сотрудника в журнале изменений его клиники.
 final staffLastActionProvider = FutureProvider.autoDispose
-    .family<AuditEntry?, StaffKey>(
-      (ref, k) => ref
-          .watch(auditRepositoryProvider)
-          .lastByAuthor(clinicId: k.clinicId, uid: k.uid),
-    );
+    .family<AuditEntry?, StaffKey>((ref, k) async {
+      // Владелец платформы без разрешения клиники на медданные (5ж):
+      // последнее действие сотрудника может быть медицинским — правила его
+      // не отдадут, и запрос не делается (текст — [staffLastActionText]).
+      final open = await ref.watch(
+        platformMedReadableProvider(k.clinicId).future,
+      );
+      if (!open) throw const PlatformMedClosed();
+      return ref
+          .read(auditRepositoryProvider)
+          .lastByAuthor(clinicId: k.clinicId, uid: k.uid);
+    });
+
+/// Последнее действие у владельца платформы без разрешения клиники на
+/// медданные (фаза 5ж): не «действий нет» — его просто не показали.
+const String kStaffLastActionMedClosed =
+    'Последнее действие: не показано — медданные этой клиники закрыты для '
+    'владельца платформы, а последнее действие может быть медицинским';
 
 /// Последнее действие словами (ТЗ 5.12): нет права — так и сказано, нет
 /// записей — «действий нет (просмотры не записываются)», а не «не работал».
@@ -84,7 +107,9 @@ String staffLastActionText(AsyncValue<AuditEntry?> v) => v.when(
             '${(e.summary ?? '').trim().isEmpty ? '' : ': ${e.summary!.trim()}'}'
             ' · ${e.whenDisplay}',
   loading: () => 'читаю журнал…',
-  error: (e, _) => isPermissionDenied(e)
+  error: (e, _) => e is PlatformMedClosed
+      ? kStaffLastActionMedClosed
+      : isPermissionDenied(e)
       ? 'Последнее действие: нет права на журнал'
       : 'Последнее действие: не прочитано (${friendlyError(e)})',
 );
@@ -141,7 +166,11 @@ class StaffCardExtrasSlot extends StatelessWidget {
 
 /// Блок карточки сотрудника под строками.
 class StaffCardExtras extends ConsumerWidget {
-  const StaffCardExtras({super.key, required this.staff, this.canManage = false});
+  const StaffCardExtras({
+    super.key,
+    required this.staff,
+    this.canManage = false,
+  });
 
   final StaffMember staff;
 

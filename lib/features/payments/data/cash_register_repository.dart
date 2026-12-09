@@ -27,6 +27,12 @@ import '../domain/payment.dart';
 import 'cash_docs.dart';
 import 'open_shift.dart';
 
+/// Пометка карточки смены, если счета закрыты вместе с медданными (5ж).
+const String kShiftInvoicesMedClosedNote =
+    'Счета смены (в долг) не показаны — медданные клиники закрыты для '
+    'владельца платформы. Платежи, возвраты, расходы и остаток — полностью. '
+    'Доступ открывает супер-админ клиники в «Настройках клиники».';
+
 final cashRegisterRepositoryProvider = Provider<CashRegisterRepository>(
   (ref) => CashRegisterRepository(
     FirebaseFirestore.instance,
@@ -125,6 +131,7 @@ class ShiftDocsLoad {
     this.postClose = const <CashAdjustment>[],
     this.completeness = const LedgerCompleteness(),
     this.fromCache = false,
+    this.invoicesMedClosed = false,
   });
 
   /// Документы смены (по ссылке на смену и старые без ссылки — из окна её
@@ -138,6 +145,11 @@ class ShiftDocsLoad {
 
   /// Хоть один раздел пришёл из кэша устройства.
   final bool fromCache;
+
+  /// Счета смены не запрашивались: владелец платформы в клинике без её
+  /// разрешения на медданные (фаза 5ж, ревью 5ж) — счета закрыты вместе с
+  /// медданными. Не сбой: пометка [kShiftInvoicesMedClosedNote].
+  final bool invoicesMedClosed;
 
   bool get isComplete => completeness.isComplete && !fromCache;
 
@@ -440,7 +452,10 @@ class CashRegisterRepository {
     final sid = shift.id;
     final opt = fromServer ? _server : null;
     final acc = _Accumulator(ceiling);
-    final debts = _debtsOn();
+    // Счета — медданные (5ж): владельцу платформы без разрешения клиники не
+    // запрашиваются вовсе (правила откажут, а отказ выглядел бы сбоем).
+    final medClosed = ClinicScope.medicalClosed;
+    final debts = _debtsOn() && !medClosed;
 
     final endDay = shift.closedAt != null
         ? localTodayIso(shift.closedAt)
@@ -482,10 +497,13 @@ class CashRegisterRepository {
         .collection('cash_adjustments')
         .where('clinic_id', isEqualTo: c)
         .where('target_shift_id', isEqualTo: sid);
-    final linkedInvoices = _db
-        .collection('invoices')
-        .where('clinic_id', isEqualTo: c)
-        .where('shift_id', isEqualTo: sid);
+    // Счета — только при [debts]: и запрос не строится (5ж).
+    final linkedInvoices = debts
+        ? _db
+              .collection('invoices')
+              .where('clinic_id', isEqualTo: c)
+              .where('shift_id', isEqualTo: sid)
+        : null;
 
     // 2. Без ссылки — за дни смены.
     final dayPayments = _db
@@ -525,11 +543,13 @@ class CashRegisterRepository {
         .where('day', isGreaterThanOrEqualTo: fromDay)
         .where('day', isLessThanOrEqualTo: toDay)
         .orderBy('day', descending: true);
-    final dayInvoices = _db
-        .collection('invoices')
-        .where('clinic_id', isEqualTo: c)
-        .where('day', isGreaterThanOrEqualTo: fromDay)
-        .where('day', isLessThanOrEqualTo: toDay);
+    final dayInvoices = debts
+        ? _db
+              .collection('invoices')
+              .where('clinic_id', isEqualTo: c)
+              .where('day', isGreaterThanOrEqualTo: fromDay)
+              .where('day', isLessThanOrEqualTo: toDay)
+        : null;
 
     final payments = <String, Payment>{};
     final legacyRefunds = <String, Payment>{};
@@ -575,7 +595,7 @@ class CashRegisterRepository {
         CashAdjustment.fromMap,
         (a) => postClose[a.id] = a,
       ),
-      if (debts)
+      if (linkedInvoices != null)
         acc.load(kSecInvoices, linkedInvoices, opt, Invoice.fromMap, (i) {
           invoices[i.id] = i;
         }),
@@ -605,7 +625,7 @@ class CashRegisterRepository {
           adjustments.putIfAbsent(a.id, () => a);
         }
       }),
-      if (debts)
+      if (dayInvoices != null)
         acc.load(kSecInvoices, dayInvoices, opt, Invoice.fromMap, (i) {
           if (i.shiftId == null) invoices.putIfAbsent(i.id, () => i);
         }),
@@ -624,6 +644,7 @@ class CashRegisterRepository {
       postClose: postClose.values.toList(),
       completeness: acc.completeness,
       fromCache: acc.fromCache,
+      invoicesMedClosed: medClosed && _debtsOn(),
     );
   }
 
@@ -642,7 +663,9 @@ class CashRegisterRepository {
     if (c == null || c.isEmpty) {
       return Stream.value(const ShiftDocsLoad(docs: ShiftDocs()));
     }
-    final debts = _debtsOn();
+    // См. loadShiftDocs: счета закрыты вместе с медданными (5ж).
+    final medClosed = ClinicScope.medicalClosed;
+    final debts = _debtsOn() && !medClosed;
     final payments = _db
         .collection('payments')
         .where('clinic_id', isEqualTo: c)
@@ -667,10 +690,12 @@ class CashRegisterRepository {
         .collection('cash_adjustments')
         .where('clinic_id', isEqualTo: c)
         .where('shift_id', isEqualTo: shiftId);
-    final invoices = _db
-        .collection('invoices')
-        .where('clinic_id', isEqualTo: c)
-        .where('shift_id', isEqualTo: shiftId);
+    final invoices = debts
+        ? _db
+              .collection('invoices')
+              .where('clinic_id', isEqualTo: c)
+              .where('shift_id', isEqualTo: shiftId)
+        : null;
 
     final sections = <Stream<_LiveSection>>[
       _live(kSecPayments, payments),
@@ -679,7 +704,7 @@ class CashRegisterRepository {
       _live(kSecExpenses, expenses),
       _live(kSecWithdrawals, withdrawals),
       _live(kSecAdjustments, adjustments),
-      if (debts) _live(kSecInvoices, invoices),
+      if (invoices != null) _live(kSecInvoices, invoices),
     ];
     return combineLatestList(sections).map((s) {
       final acc = _Accumulator(1 << 30);
@@ -707,6 +732,7 @@ class CashRegisterRepository {
         ),
         completeness: acc.completeness,
         fromCache: acc.fromCache,
+        invoicesMedClosed: medClosed && _debtsOn(),
       );
     });
   }

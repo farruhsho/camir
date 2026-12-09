@@ -10,6 +10,7 @@ import '../../../core/search/patient_search_index.dart';
 import '../../../core/utils/error_reporter.dart';
 import '../../audit/data/audit_repository.dart';
 import '../domain/fibroscan_record.dart';
+import '../../../core/auth/platform_med_access.dart';
 
 final fibroscanRepositoryProvider = Provider<FibroscanRepository>(
   (ref) => FibroscanRepository(FirebaseFirestore.instance),
@@ -77,7 +78,7 @@ class FibroscanRepository {
   final FirebaseFirestore _db;
 
   CollectionReference<Map<String, dynamic>> get _col =>
-      _db.collection('fibroscan');
+      platformMedDb(_db).collection('fibroscan');
 
   /// Последние [limit] исследований для журнала экрана, свежие сверху.
   ///

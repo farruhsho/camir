@@ -193,10 +193,7 @@ List<LoginEvent> possiblyActiveLogins(
 /// Нужна ли полоса «Список неполный» (ТЗ 5.7): метки нет или она раньше
 /// начала записи входов — входы до [trackingSince] не записывались и могут
 /// действовать.
-bool activeLoginsIncomplete({
-  required int? markSec,
-  DateTime? trackingSince,
-}) {
+bool activeLoginsIncomplete({required int? markSec, DateTime? trackingSince}) {
   if (markSec == null) return true;
   final since = trackingSince ?? kLoginTrackingSince;
   return markSec * 1000 < since.millisecondsSinceEpoch;

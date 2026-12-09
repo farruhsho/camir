@@ -68,11 +68,9 @@ Future<void> endStaffSessions(
     await ref.read(staffRepositoryProvider).endSessionsOf(s.uid);
     ref.invalidate(staffListProvider);
     if (!context.mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(endSessionsDoneText(who)),
-      ),
-    );
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text(endSessionsDoneText(who))));
     if (answer.sendReset && context.mounted) {
       await sendStaffPasswordResetNow(context, ref, s);
     }

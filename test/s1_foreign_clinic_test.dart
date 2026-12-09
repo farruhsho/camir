@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:cadmir/core/auth/clinic_scope.dart';
 import 'package:cadmir/core/auth/clinic_types.dart';
+import 'package:cadmir/core/auth/platform_med_access.dart';
 import 'package:cadmir/core/utils/error_messages.dart';
 import 'package:cadmir/core/widgets/app_shell.dart';
 import 'package:cadmir/core/widgets/koz_widgets.dart' show BadgeKind;
@@ -108,11 +109,25 @@ void main() {
       ClinicScope.isPlatformAdmin = true;
       ClinicScope.homeClinic = 'default';
       ClinicScope.current = 'ibs';
+      // Клиника открыла владельцу медданные (5ж) — причина только «чужая
+      // клиника».
+      ClinicScope.medGrantClinic = 'ibs';
+      ClinicScope.medGrantUntil = DateTime.now().add(const Duration(hours: 1));
       expect(friendlyError(_denied()), kForeignClinicDeniedMessage);
       // Нетипизированная ошибка веба — тот же текст.
       expect(
         friendlyError(Exception('[cloud_firestore/permission-denied] x')),
         kForeignClinicDeniedMessage,
+      );
+    });
+
+    test('медданные клиники закрыты (5ж) — сказано и это', () {
+      ClinicScope.isPlatformAdmin = true;
+      ClinicScope.homeClinic = 'default';
+      ClinicScope.current = 'ibs';
+      expect(
+        friendlyError(_denied()),
+        '$kForeignClinicDeniedMessage $kPlatformMedClosedText',
       );
     });
 

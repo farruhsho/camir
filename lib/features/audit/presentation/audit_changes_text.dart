@@ -18,6 +18,9 @@ import '../../staff/presentation/staff_tile.dart' show kPermissionLabels;
 /// Русские названия полей записей журнала. Нет в словаре — ключ как есть
 /// (код хотя бы поддаётся расследованию).
 const Map<String, String> kAuditFieldLabels = <String, String>{
+  // Настройки клиники, фаза 5ж: разрешение владельцу платформы на медданные
+  // (было/стало — срок строкой «ДД.ММ.ГГГГ ЧЧ:ММ», null — закрыто).
+  'platform_medical_read_until': 'Доступ владельца платформы к медданным до',
   // Сотрудники.
   'permissions': 'Права',
   'role': 'Роль',

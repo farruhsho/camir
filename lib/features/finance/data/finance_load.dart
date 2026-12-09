@@ -171,6 +171,7 @@ class ClinicRaw {
     this.shifts = RawSection.empty,
     this.visits,
     this.visitsDenied = false,
+    this.medClosed = false,
     this.openCash,
     this.openCashError,
     this.openShifts,
@@ -211,6 +212,10 @@ class ClinicRaw {
 
   /// Приёмы не запрашивались, потому что у сотрудника нет права их читать.
   final bool visitsDenied;
+
+  /// Приёмы и счета не запрашивались: владелец платформы без разрешения
+  /// клиники на медданные (фаза 5ж).
+  final bool medClosed;
 
   /// Касса и её открытая смена так, как их читает касса (`readOpenCash`):
   /// `null` — не читали (или чтение упало — тогда [openCashError]).
@@ -289,6 +294,18 @@ bool canReadStaffNames(bool Function(String perm) can) =>
     can('payroll.manage');
 
 /// Текст для ответа, взятого из памяти устройства.
+/// Пометка клиники, чьи приёмы и счета закрыты для владельца платформы
+/// (фаза 5ж): что не посчитано и что посчитано полностью.
+String financeMedClosedNote(String? clinicName) {
+  final name = (clinicName ?? '').trim();
+  final who = name.isEmpty ? 'Этой клиники' : 'Клиники «$name»';
+  return '$who приёмы и счета закрыты для владельца платформы (нет '
+      'разрешения клиники на медданные): число пациентов, счета и '
+      'задолженность не посчитаны. Платежи, возвраты, расходы и смены — '
+      'полностью. Доступ открывает супер-админ клиники в «Настройках '
+      'клиники».';
+}
+
 const String kFromCacheNote =
     'Нет связи с сервером: часть данных взята из памяти устройства и может '
     'быть устаревшей. Обновите, когда связь появится.';
@@ -511,7 +528,12 @@ ClinicLoad buildClinicLoad(
   );
   final refunds = take(raw.refunds, kSecRefunds, PaymentRefund.fromMap);
   final invoices = take(raw.invoices, kSecInvoices, Invoice.fromMap);
-  if (raw.invoices == null) {
+  if (raw.medClosed) {
+    // Счета закрыты вместе с медданными (фаза 5ж) и не запрашивались: это
+    // не выключенные «Долги» (ревью 5ж) и не ноль — раздел помечен
+    // непосчитанным, причина — одна пометка financeMedClosedNote ниже.
+    failed.add(kSecInvoices);
+  } else if (raw.invoices == null) {
     info.add('«Долги» выключены: счета в долг не учитываются.');
   }
   final expenses = take(raw.expenses, kSecExpenses, CashExpense.fromMap);
@@ -591,6 +613,9 @@ ClinicLoad buildClinicLoad(
         final ex = parseDocs(w.expenses.docs, CashExpense.fromMap);
         final wd = parseDocs(w.withdrawals.docs, CashWithdrawal.fromMap);
         final ad = parseDocs(w.adjustments.docs, CashAdjustment.fromMap);
+        // Счета окна: `null` — «Долги» выключены или (фаза 5ж) счета
+        // закрыты вместе с медданными; на остаток наличных счета не влияют,
+        // а «счета не посчитаны» уже сказано пометкой financeMedClosedNote.
         final iv = parseDocs(
           w.invoices?.docs ?? const <RawDoc>[],
           Invoice.fromMap,
@@ -637,7 +662,11 @@ ClinicLoad buildClinicLoad(
   // ── Задолженность ───────────────────────────────────────────────────────
   ReceivablesSnapshot? receivables;
   final rr = raw.receivables;
-  if (rr == null) {
+  if (raw.medClosed) {
+    failed.add(kSecVisits);
+    failed.add(kSecReceivables);
+    notes.add(financeMedClosedNote(raw.clinicName));
+  } else if (rr == null) {
     info.add(
       'Дебиторская задолженность не ведётся: у клиники выключены «Долги» и '
       '«Регистратура».',

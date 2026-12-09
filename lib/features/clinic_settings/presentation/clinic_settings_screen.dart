@@ -16,6 +16,7 @@ import '../../clinics/domain/clinic.dart';
 import '../../lab_refs/domain/lab_workflow_gate.dart';
 import '../data/clinic_settings_repository.dart';
 import '../domain/clinic_settings.dart';
+import 'platform_med_access_card.dart';
 
 /// Кто может открыть «Настройки клиники»: супер-админ клиники (своей —
 /// другой у него в сессии не бывает), владелец платформы (для клиники, в
@@ -416,6 +417,10 @@ class _SettingsFormState extends ConsumerState<_SettingsForm> {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   _intro(saved, clinic),
+                  const SizedBox(height: 12),
+                  // Фаза 5ж: разрешение владельцу платформы на медданные —
+                  // своей записью с журналом, не через «Сохранить».
+                  PlatformMedAccessCard(clinicId: widget.clinicId),
                   const SizedBox(height: 12),
                   _section('Реквизиты', [
                     _field('legal_name', 'Юридическое лицо', hint: 'ОсОО «…»'),

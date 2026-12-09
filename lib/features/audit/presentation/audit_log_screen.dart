@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/auth/platform_med_access.dart';
 import '../../../core/search/patient_search_index.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/widgets/async_value_widget.dart';
@@ -63,12 +64,21 @@ class _AuditLogScreenState extends ConsumerState<AuditLogScreen> {
         ]);
       } else {
         final clinics = await ref.read(clinicsProvider.future);
-        feeds = await Future.wait([
+        // Разрешение каждой клиники на медданные (5ж): без него — только
+        // записи о сотрудниках, ролях, клинике и настройках.
+        final open = await Future.wait([
           for (final c in clinics)
+            ref.read(platformMedReadableProvider(c.id).future),
+        ]);
+        feeds = await Future.wait([
+          for (var i = 0; i < clinics.length; i++)
             repo.clinicPage(
               ClinicAuditFeed(
-                clinicId: c.id,
-                clinicName: c.name.trim().isEmpty ? c.id : c.name.trim(),
+                clinicId: clinics[i].id,
+                clinicName: clinics[i].name.trim().isEmpty
+                    ? clinics[i].id
+                    : clinics[i].name.trim(),
+                medClosed: !open[i],
               ),
               range,
             ),
@@ -136,7 +146,7 @@ class _AuditLogScreenState extends ConsumerState<AuditLogScreen> {
         child: AsyncValueWidget<AuditPage>(
           value: log,
           onRetry: () => ref.invalidate(auditForPeriodProvider(_range)),
-          builder: (page) {
+          builder: (page) => _withMedNote(page, () {
             final items = _applyFilters(page.entries);
             if (items.isEmpty) {
               final filtered =
@@ -259,9 +269,34 @@ class _AuditLogScreenState extends ConsumerState<AuditLogScreen> {
                 ),
               ],
             );
-          },
+          }),
         ),
       ),
+    );
+  }
+
+  /// Пометка над журналом клиники, где владельцу платформы видны только
+  /// записи о сотрудниках, ролях, клинике и настройках (5ж, ТЗ 5.10): иначе
+  /// пустой журнал медицинских действий читался бы как «действий не было».
+  Widget _withMedNote(AuditPage page, Widget Function() body) {
+    if (!page.medClosed) return body();
+    return Column(
+      children: [
+        Container(
+          width: double.infinity,
+          margin: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: AppColors.amberBg,
+            borderRadius: BorderRadius.circular(AppColors.rField),
+          ),
+          child: const Text(
+            kPlatformMedAuditNote,
+            style: TextStyle(fontSize: 12, color: AppColors.amber),
+          ),
+        ),
+        Expanded(child: body()),
+      ],
     );
   }
 

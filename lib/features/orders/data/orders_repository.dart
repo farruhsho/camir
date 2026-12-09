@@ -17,6 +17,7 @@ import '../domain/study_number.dart';
 import '../../../core/utils/error_reporter.dart';
 import '../../../core/constants/period_scan.dart';
 import '../../../core/utils/error_messages.dart';
+import '../../../core/auth/platform_med_access.dart';
 
 final ordersRepositoryProvider = Provider<OrdersRepository>(
   (ref) => OrdersRepository(FirebaseFirestore.instance, ref),
@@ -42,7 +43,7 @@ class OrdersRepository {
   final Ref _ref;
 
   CollectionReference<Map<String, dynamic>> get _col =>
-      _db.collection('orders');
+      platformMedDb(_db).collection('orders');
 
   static String? get _uid => FirebaseAuth.instance.currentUser?.uid;
 

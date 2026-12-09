@@ -15,6 +15,7 @@ import '../auth/clinic_scope.dart';
 import '../auth/clinic_session.dart';
 import '../auth/clinic_types.dart';
 import '../auth/module_access.dart';
+import '../auth/platform_med_access.dart';
 import '../auth/role_catalog.dart';
 import '../theme/app_colors.dart';
 import '../theme/app_typography.dart';
@@ -739,6 +740,9 @@ class _AppShellState extends ConsumerState<AppShell> {
     final clinic = sessionClinicOf(clinicAsync);
     final access = ref.watch(clinicAccessProvider);
     final platformAdmin = user?.isPlatformAdmin ?? false;
+    // Доступ к медданным клиники (5ж): у всех, кроме владельца платформы в
+    // чужой клинике, — «не касается», и гейт ниже раздел не трогает.
+    final medAccess = ref.watch(platformMedAccessProvider);
 
     final destinations = allowedDestinations(user, clinic?.modules);
 
@@ -787,7 +791,11 @@ class _AppShellState extends ConsumerState<AppShell> {
             // Отступ под системную строку забирает полоса — иначе AppBar
             // экрана добавил бы его второй раз.
             removeTop: notice != null,
-            child: child,
+            // Медданные чужой клиники без разрешения её супер-админа (5ж):
+            // раздел с картами, приёмами, анализами, счетами НЕ строится —
+            // его запросы не уходят на сервер, — на его месте «закрыто».
+            // Своя клиника и сотрудники клиник — всегда сам раздел.
+            child: platformMedGateFor(location, medAccess) ?? child,
           ),
         ),
       ],

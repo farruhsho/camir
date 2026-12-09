@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/auth/clinic_scope.dart';
 import '../../audit/data/audit_repository.dart';
 import '../domain/emergency_notice.dart';
+import '../../../core/auth/platform_med_access.dart';
 
 final noticesRepositoryProvider = Provider<NoticesRepository>(
   (ref) => NoticesRepository(FirebaseFirestore.instance),
@@ -41,7 +42,7 @@ class NoticesRepository {
   final FirebaseFirestore _db;
 
   CollectionReference<Map<String, dynamic>> get _col =>
-      _db.collection('emergency_notices');
+      platformMedDb(_db).collection('emergency_notices');
 
   /// Журнал: ВСЕ неотправленные плюс последние [limit] по дате выявления.
   ///

@@ -2,6 +2,8 @@ import 'package:firebase_auth/firebase_auth.dart';
 
 import '../auth/clinic_scope.dart';
 import '../auth/clinic_types.dart';
+import '../auth/platform_med_access.dart'
+    show PlatformMedClosed, kPlatformMedClosedText;
 import '../auth/session_verdict.dart';
 import '../auth/temp_rights.dart' show TempRightEndingSoon;
 import 'server_ack.dart';
@@ -24,6 +26,9 @@ String friendlyError(Object? error) {
   if (error is WriteNotConfirmed) return error.toString();
   // Временное право кончается (5е): свой текст, ничего не записано.
   if (error is TempRightEndingSoon) return error.toString();
+  // Медданные чужой клиники закрыты для владельца платформы (5ж): запрос
+  // не делался, причина — словами, не «Недостаточно прав».
+  if (error is PlatformMedClosed) return error.toString();
 
   if (error is FirebaseAuthException) {
     return switch (error.code) {
@@ -132,8 +137,14 @@ const String kForeignClinicDeniedMessage =
     'вносятся только в вашей домашней клинике; сотрудников, настройки '
     'клиники и реестр клиник можно вести и отсюда.';
 
-String? _foreignClinicMessage() =>
-    ClinicScope.isForeign ? kForeignClinicDeniedMessage : null;
+String? _foreignClinicMessage() {
+  if (!ClinicScope.isForeign) return null;
+  // Медданные этой клиники закрыты для владельца (5ж): отказ чтения —
+  // скорее всего, из-за этого; сказано обе причины.
+  return ClinicScope.medicalClosed
+      ? '$kForeignClinicDeniedMessage $kPlatformMedClosedText'
+      : kForeignClinicDeniedMessage;
+}
 
 /// Причина отказа правил, если клиника закрыта на запись целиком.
 ///

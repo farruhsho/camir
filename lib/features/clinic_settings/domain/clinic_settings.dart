@@ -37,6 +37,7 @@ class ClinicSettings {
     this.createdAt,
     this.updatedBy,
     this.updatedAt,
+    this.platformMedicalReadUntil,
   });
 
   /// Клиника — id документа.
@@ -81,6 +82,17 @@ class ClinicSettings {
   final String? updatedBy;
   final DateTime? updatedAt;
 
+  /// Разрешение владельцу платформы читать медданные клиники до этого
+  /// момента (фаза 5ж, `platform_medical_read_until`); `null` — закрыто
+  /// (нет поля, `null` или не Timestamp — как в правилах: отказ).
+  ///
+  /// В [fields] НЕ входит: форма настроек его не пишет (общие ветки правил
+  /// этот ключ запрещают), пишет только `setPlatformMedGrant` супер-админа
+  /// клиники. И сверка «настройки изменились, пока форма была открыта» его
+  /// не видит: выданное в это время разрешение не делает правку реквизитов
+  /// устаревшей.
+  final DateTime? platformMedicalReadUntil;
+
   /// Документ из Firestore. [id] — id документа (он же клиника).
   ///
   /// Пустые строки — «не задано» (`null`): так их и печатает бланк. Телефон
@@ -124,6 +136,7 @@ class ClinicSettings {
       createdAt: ts(m['created_at']),
       updatedBy: str(m['updated_by']),
       updatedAt: ts(m['updated_at']),
+      platformMedicalReadUntil: ts(m['platform_medical_read_until']),
     );
   }
 
@@ -207,6 +220,10 @@ const Set<String> kClinicSettingsKeys = <String>{
   // Фаза 5д: запись настроек — парой с журналом (commitAuditedTransaction
   // ставит id записи журнала), правила (`settingsAudited`) её требуют.
   'change_id',
+  // Фаза 5ж: разрешение владельцу платформы на медданные. Пишет ТОЛЬКО
+  // `ClinicSettingsRepository.setPlatformMedGrant` (супер-админ клиники);
+  // форма настроек его не пишет — его нет в `ClinicSettings.fields`.
+  'platform_medical_read_until',
 };
 
 /// Подписи полей — для формы и журнала.

@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/auth/clinic_scope.dart';
 import '../../audit/data/audit_repository.dart';
 import '../domain/attachment.dart';
+import '../../../core/auth/platform_med_access.dart';
 
 final attachmentsRepositoryProvider = Provider<AttachmentsRepository>(
   (ref) => AttachmentsRepository(FirebaseFirestore.instance),
@@ -31,7 +32,7 @@ class AttachmentsRepository {
   final FirebaseFirestore _db;
 
   CollectionReference<Map<String, dynamic>> get _col =>
-      _db.collection('attachments');
+      platformMedDb(_db).collection('attachments');
 
   /// Все вложения пациента, свежие сверху. Скрытые (`deleted`) отфильтрованы на
   /// КЛИЕНТЕ — иначе документы без этого поля выпали бы из выборки.

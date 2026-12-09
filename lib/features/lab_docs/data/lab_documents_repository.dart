@@ -11,6 +11,7 @@ import '../domain/lab_issue_plan.dart' show LabBlankIssueStep;
 import '../domain/lab_issue_record.dart';
 import '../domain/lab_issue_writes.dart';
 import '../../staff/data/staff_media_repository.dart';
+import '../../../core/auth/platform_med_access.dart';
 
 final labDocumentsRepositoryProvider = Provider<LabDocumentsRepository>(
   (ref) => LabDocumentsRepository(FirebaseFirestore.instance),
@@ -97,7 +98,7 @@ class LabDocumentsRepository {
   final FirebaseFirestore _db;
 
   CollectionReference<Map<String, dynamic>> get _col =>
-      _db.collection('document_issues');
+      platformMedDb(_db).collection('document_issues');
 
   /// Сколько записей реестра читается за период. Двести выдач — несколько
   /// дней работы лаборатории; больше — экран говорит «сузьте период».

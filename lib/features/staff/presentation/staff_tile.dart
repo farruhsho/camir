@@ -24,6 +24,7 @@ import 'staff_password_reset.dart';
 import 'staff_roles_ui.dart';
 import 'staff_sessions.dart';
 import 'temp_rights_ui.dart';
+import 'platform_marks_ui.dart';
 
 /// Значение роли в выпадашках → человеко-читаемая подпись. Пустая строка —
 /// сотрудник без роли (нет доступа, пока супер-админ не назначит). Общий для
@@ -313,6 +314,9 @@ class StaffTile extends ConsumerWidget {
                         Pill(label: clinicLabel!),
                     ],
                   ),
+                  // Профиль завёл или повысил владелец платформы (5ж, ТЗ
+                  // 5.11) — по журналу клиники, только у её супер-админа.
+                  PlatformOwnerMarkBand(uid: staff.uid),
                   // Статус словами: причина блокировки, «ещё не входил»,
                   // последний вход (фаза 5в, ТЗ 5.3, 5.4, 5.12).
                   if (status.detail.isNotEmpty) ...[

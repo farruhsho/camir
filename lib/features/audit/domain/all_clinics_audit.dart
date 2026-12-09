@@ -22,6 +22,7 @@ class ClinicAuditFeed {
     this.hasMore = false,
     this.cursor,
     this.failed = false,
+    this.medClosed = false,
   });
 
   final String clinicId;
@@ -39,6 +40,10 @@ class ClinicAuditFeed {
   /// Чтение не удалось (нет связи, отказ правил).
   final bool failed;
 
+  /// Нет разрешения клиники на медданные (фаза 5ж): читаются только записи
+  /// о сотрудниках, ролях, клинике и настройках (`module in`).
+  final bool medClosed;
+
   /// Следующая порция дописана к прочитанному.
   ClinicAuditFeed append(
     List<AuditEntry> more, {
@@ -50,6 +55,7 @@ class ClinicAuditFeed {
     entries: <AuditEntry>[...entries, ...more],
     hasMore: hasMore,
     cursor: cursor,
+    medClosed: medClosed,
   );
 
   /// Самая старая прочитанная запись (по времени сервера).
@@ -120,6 +126,12 @@ bool clinicFeedWantsMore(ClinicAuditFeed f) => f.hasMore || f.failed;
 /// дальше чтение не удалось (ревью 5б: раньше над 200 строками «Цадмир»
 /// стояло «записей этой клиники в ленте нет»).
 List<String> allClinicsNotes(List<ClinicAuditFeed> feeds) => <String>[
+  // Фаза 5ж (ТЗ 5.10): клиника без разрешения на медданные — показаны
+  // только записи о сотрудниках, ролях, клинике и настройках.
+  for (final f in feeds)
+    if (f.medClosed)
+      '«${f.clinicName}»: нет разрешения клиники на медданные — показаны '
+          'только записи о сотрудниках, ролях, клинике и настройках клиники.',
   for (final f in feeds)
     if (f.failed && f.entries.isEmpty)
       '«${f.clinicName}»: журнал не прочитан — нет связи или доступа. '

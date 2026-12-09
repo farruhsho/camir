@@ -2,6 +2,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/auth/clinic_scope.dart';
 import '../../../core/auth/clinic_types.dart';
+import '../../../core/auth/platform_med_access.dart';
 import '../../../core/utils/period_presets.dart';
 import '../../auth/application/auth_controller.dart';
 import '../../clinics/data/clinics_repository.dart';
@@ -61,7 +62,12 @@ final financeClinicsProvider = FutureProvider.autoDispose<List<FinanceSources>>(
     // Справочник имён — только тем, кому его откроют правила (K7): иначе
     // запрос получил бы отказ, а отказ ушёл бы в журнал ошибок как сбой.
     final staffNames = canReadStaffNames(user.can);
-    FinanceSources of(Clinic c) => FinanceSources(
+    // Приёмы и счета клиники, закрытые для владельца платформы без её
+    // разрешения на медданные (фаза 5ж), не запрашиваются: суммы платежей,
+    // возвратов и смен — как обычно. Сотрудникам клиник — всегда `true`.
+    Future<bool> medOpen(String id) =>
+        ref.watch(platformMedReadableProvider(id).future);
+    FinanceSources of(Clinic c, bool medReadable) => FinanceSources(
       clinicId: c.id,
       clinicName: c.name,
       payments: c.has(kModPayments),
@@ -69,13 +75,17 @@ final financeClinicsProvider = FutureProvider.autoDispose<List<FinanceSources>>(
       reception: c.has(kModReception),
       visitsRead: visitsRead,
       staffNames: staffNames,
+      medClosed: !medReadable,
     );
     if (user.isPlatformAdmin && all) {
       final clinics = await ref.watch(clinicsProvider.future);
-      final list = <FinanceSources>[for (final c in clinics) of(c)]
-        ..sort((a, b) => (a.clinicName ?? '').compareTo(b.clinicName ?? ''));
+      final open = await Future.wait([for (final c in clinics) medOpen(c.id)]);
+      final list = <FinanceSources>[
+        for (var i = 0; i < clinics.length; i++) of(clinics[i], open[i]),
+      ]..sort((a, b) => (a.clinicName ?? '').compareTo(b.clinicName ?? ''));
       if (list.isNotEmpty) return list;
     }
+    final currentOpen = await medOpen(current);
     Clinic? clinic;
     try {
       clinic = await ref.watch(currentClinicProvider.future);
@@ -86,13 +96,14 @@ final financeClinicsProvider = FutureProvider.autoDispose<List<FinanceSources>>(
       clinic = null;
     }
     if (clinic != null && clinic.id == current) {
-      return <FinanceSources>[of(clinic)];
+      return <FinanceSources>[of(clinic, currentOpen)];
     }
     return <FinanceSources>[
       FinanceSources(
         clinicId: current,
         visitsRead: visitsRead,
         staffNames: staffNames,
+        medClosed: !currentOpen,
       ),
     ];
   },

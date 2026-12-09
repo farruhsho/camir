@@ -17,6 +17,7 @@ import 'cash_register_repository.dart';
 import 'payments_repository.dart';
 import '../../../core/constants/period_scan.dart';
 import '../../../core/utils/date_range.dart';
+import '../../../core/auth/platform_med_access.dart';
 
 final invoicesRepositoryProvider = Provider<InvoicesRepository>(
   (ref) => InvoicesRepository(
@@ -73,7 +74,7 @@ class InvoicesRepository {
   final CashRegisterRepository _registers;
 
   CollectionReference<Map<String, dynamic>> get _col =>
-      _db.collection('invoices');
+      platformMedDb(_db).collection('invoices');
 
   /// Выставляет счёт. Оплата проводится отдельно — счёт сам по себе денег в
   /// кассу не приносит и в выручку не попадает.

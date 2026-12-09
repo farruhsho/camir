@@ -21,6 +21,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/auth/clinic_scope.dart';
 import '../../../core/utils/date_range.dart';
 import '../../visits/domain/visit.dart';
+import '../../../core/auth/platform_med_access.dart';
 
 /// Сколько посещений периода читается за раз. Обычный день «Ибн Сина» —
 /// десятки посещений; месяц укладывается.
@@ -103,7 +104,8 @@ class AwaitingVisitsRepository {
 
   Query<Map<String, dynamic>> _query(DateRange range, int limit) {
     final r = range.normalized();
-    return _db
+    // Медданные чужой клиники без разрешения (5ж) — запрос не делается.
+    return platformMedDb(_db)
         .collection('visits')
         .where('clinic_id', isEqualTo: ClinicScope.current)
         .where('day', isGreaterThanOrEqualTo: r.fromIso)

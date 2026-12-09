@@ -2,6 +2,7 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/auth/clinic_scope.dart';
+import '../../../core/auth/platform_med_access.dart';
 import '../domain/all_clinics_audit.dart';
 import '../domain/audit_entry.dart';
 import 'audit_writer.dart';
@@ -20,7 +21,9 @@ final auditRepositoryProvider = Provider<AuditRepository>(
 /// незачем перечитывать при каждом входе на экран. Обновление — через
 /// `ref.invalidate(auditLogProvider)` (кнопка «Обновить» на экране).
 final auditLogProvider = FutureProvider<AuditPage>(
-  (ref) => ref.watch(auditRepositoryProvider).recent(),
+  (ref) => ref
+      .watch(auditRepositoryProvider)
+      .recent(medClosed: !ref.watch(platformMedAccessProvider).readable),
 );
 
 /// Журнал за ВЫБРАННЫЙ период — то, по чему идёт настоящий разбор.
@@ -34,7 +37,15 @@ final auditLogProvider = FutureProvider<AuditPage>(
 /// Riverpod мгновенно.
 final auditForPeriodProvider = FutureProvider.autoDispose
     .family<AuditPage, DateRange>(
-      (ref, range) => ref.watch(auditRepositoryProvider).forPeriod(range),
+      (ref, range) => ref
+          .watch(auditRepositoryProvider)
+          .forPeriod(
+            range,
+            // Владелец платформы в чужой клинике без разрешения на медданные
+            // (или пока оно не узнано) — только записи о сотрудниках, ролях,
+            // клинике и настройках (5ж). Открыли доступ — перечитается сам.
+            medClosed: !ref.watch(platformMedAccessProvider).readable,
+          ),
     );
 
 /// Страница журнала вместе с признаком «показаны не все».
@@ -44,12 +55,20 @@ final auditForPeriodProvider = FutureProvider.autoDispose
 /// счёт; прокрутив до конца и не найдя записи, он заключал, что операции не
 /// было. На деле она просто не поместилась в последние триста.
 class AuditPage {
-  const AuditPage({required this.entries, required this.truncated});
+  const AuditPage({
+    required this.entries,
+    required this.truncated,
+    this.medClosed = false,
+  });
 
   final List<AuditEntry> entries;
 
   /// Записей в журнале больше, чем загружено.
   final bool truncated;
+
+  /// Прочитаны только записи модулей [kPlatformAuditAlwaysModules]:
+  /// владелец платформы без разрешения клиники на медданные (фаза 5ж).
+  final bool medClosed;
 }
 
 /// Доступ к журналу аудита в **Firestore** (коллекция `audit`) — только чтение
@@ -67,17 +86,41 @@ class AuditRepository {
   /// Фильтр по `created_at` (серверное время записи) — именно по нему человек
   /// и ищет: «что происходило во вторник». Границы включительно: `to` берётся
   /// концом дня, иначе записи последнего дня периода выпадали бы.
-  Future<AuditPage> forPeriod(DateRange range, {int limit = 1500}) async {
+  ///
+  /// [medClosed] (фаза 5ж) — владелец платформы без разрешения клиники на
+  /// медданные: только записи о сотрудниках, ролях, клинике и настройках
+  /// (`module in`, индекс `audit (clinic_id, module, created_at ↓)`). Без
+  /// фильтра правила такой запрос отклоняют целиком.
+  Future<AuditPage> forPeriod(
+    DateRange range, {
+    int limit = 1500,
+    bool medClosed = false,
+  }) async {
     final r = range.normalized();
     final from = DateTime.parse('${r.fromIso}T00:00:00');
     final to = DateTime.parse('${r.toIso}T23:59:59');
-    final snap = await _col
-        .where('clinic_id', isEqualTo: ClinicScope.current)
-        .where('created_at', isGreaterThanOrEqualTo: Timestamp.fromDate(from))
-        .where('created_at', isLessThanOrEqualTo: Timestamp.fromDate(to))
-        .orderBy('created_at', descending: true)
-        .limit(limit + 1)
-        .get();
+    final snap = medClosed
+        ? await _col
+              .where('clinic_id', isEqualTo: ClinicScope.current)
+              .where('module', whereIn: kPlatformAuditAlwaysModules)
+              .where(
+                'created_at',
+                isGreaterThanOrEqualTo: Timestamp.fromDate(from),
+              )
+              .where('created_at', isLessThanOrEqualTo: Timestamp.fromDate(to))
+              .orderBy('created_at', descending: true)
+              .limit(limit + 1)
+              .get()
+        : await _col
+              .where('clinic_id', isEqualTo: ClinicScope.current)
+              .where(
+                'created_at',
+                isGreaterThanOrEqualTo: Timestamp.fromDate(from),
+              )
+              .where('created_at', isLessThanOrEqualTo: Timestamp.fromDate(to))
+              .orderBy('created_at', descending: true)
+              .limit(limit + 1)
+              .get();
     final truncated = snap.docs.length > limit;
     final docs = truncated ? snap.docs.sublist(0, limit) : snap.docs;
     return AuditPage(
@@ -85,6 +128,7 @@ class AuditRepository {
           .map((d) => AuditEntry.fromMap({...d.data(), 'id': d.id}))
           .toList(),
       truncated: truncated,
+      medClosed: medClosed,
     );
   }
 
@@ -100,11 +144,32 @@ class AuditRepository {
     final from = DateTime.parse('${r.fromIso}T00:00:00');
     final to = DateTime.parse('${r.toIso}T23:59:59');
     try {
-      var q = _col
-          .where('clinic_id', isEqualTo: feed.clinicId)
-          .where('created_at', isGreaterThanOrEqualTo: Timestamp.fromDate(from))
-          .where('created_at', isLessThanOrEqualTo: Timestamp.fromDate(to))
-          .orderBy('created_at', descending: true);
+      // Клиника без разрешения на медданные (5ж) — только записи о
+      // сотрудниках, ролях, клинике и настройках: `module in`.
+      var q = feed.medClosed
+          ? _col
+                .where('clinic_id', isEqualTo: feed.clinicId)
+                .where('module', whereIn: kPlatformAuditAlwaysModules)
+                .where(
+                  'created_at',
+                  isGreaterThanOrEqualTo: Timestamp.fromDate(from),
+                )
+                .where(
+                  'created_at',
+                  isLessThanOrEqualTo: Timestamp.fromDate(to),
+                )
+                .orderBy('created_at', descending: true)
+          : _col
+                .where('clinic_id', isEqualTo: feed.clinicId)
+                .where(
+                  'created_at',
+                  isGreaterThanOrEqualTo: Timestamp.fromDate(from),
+                )
+                .where(
+                  'created_at',
+                  isLessThanOrEqualTo: Timestamp.fromDate(to),
+                )
+                .orderBy('created_at', descending: true);
       final cursor = feed.cursor;
       if (cursor is DocumentSnapshot) q = q.startAfterDocument(cursor);
       final snap = await q.limit(limit + 1).get();
@@ -125,6 +190,7 @@ class AuditRepository {
         hasMore: feed.hasMore,
         cursor: feed.cursor,
         failed: true,
+        medClosed: feed.medClosed,
       );
     }
   }
@@ -167,18 +233,77 @@ class AuditRepository {
     ];
   }
 
+  /// Последние [limit] записей журнала клиники [clinicId] о сотрудниках
+  /// (модуль `staff`), свежие сверху — для отметок «создан или повышен
+  /// владельцем платформы» у супер-админа клиники (фаза 5ж, ТЗ 5.11).
+  /// Индекс `audit (clinic_id, module, created_at ↓)`.
+  Future<AuditPage> staffModuleRecent({
+    required String clinicId,
+    int limit = 300,
+  }) async {
+    final snap = await _col
+        .where('clinic_id', isEqualTo: clinicId)
+        .where('module', isEqualTo: 'staff')
+        .orderBy('created_at', descending: true)
+        .limit(limit + 1)
+        .get();
+    final truncated = snap.docs.length > limit;
+    final docs = truncated ? snap.docs.sublist(0, limit) : snap.docs;
+    return AuditPage(
+      entries: <AuditEntry>[
+        for (final d in docs)
+          AuditEntry.fromMap(<String, dynamic>{...d.data(), 'id': d.id}),
+      ],
+      truncated: truncated,
+    );
+  }
+
+  /// История сотрудника [entityId] для владельца платформы БЕЗ разрешения
+  /// клиники [clinicId] на медданные (фаза 5ж): только записи модуля
+  /// `staff`. Запрос — по индексу 5ж `audit (clinic_id, module,
+  /// created_at ↓)` (составного с `entity_id` нет): последние [scan] записей
+  /// о сотрудниках клиники, отбор по сотруднику в памяти. Карточку чужой
+  /// клиники владелец открывает редко; квота — не больше [scan] чтений.
+  Future<List<AuditEntry>> staffHistoryOf({
+    required String clinicId,
+    required String entityId,
+    int limit = 20,
+    int scan = 200,
+  }) async {
+    final snap = await _col
+        .where('clinic_id', isEqualTo: clinicId)
+        .where('module', isEqualTo: 'staff')
+        .orderBy('created_at', descending: true)
+        .limit(scan)
+        .get();
+    return <AuditEntry>[
+      for (final d in snap.docs)
+        if (d.data()['entity_id'] == entityId)
+          AuditEntry.fromMap(<String, dynamic>{...d.data(), 'id': d.id}),
+    ].take(limit).toList();
+  }
+
   /// Последние [limit] записей журнала, свежие сверху (по `created_at`).
   ///
   /// Берём на одну больше запрошенного, чтобы знать, есть ли ещё. Директор
   /// разбирается по этому журналу, кто неделю назад погасил результат или
   /// аннулировал счёт: прокрутив до конца и не найдя записи, он заключал, что
   /// операции не было — а она просто не поместилась в последние триста.
-  Future<AuditPage> recent({int limit = 300}) async {
-    final snap = await _col
-        .where('clinic_id', isEqualTo: ClinicScope.current)
-        .orderBy('created_at', descending: true)
-        .limit(limit + 1)
-        .get();
+  ///
+  /// [medClosed] — как у [forPeriod] (фаза 5ж).
+  Future<AuditPage> recent({int limit = 300, bool medClosed = false}) async {
+    final snap = medClosed
+        ? await _col
+              .where('clinic_id', isEqualTo: ClinicScope.current)
+              .where('module', whereIn: kPlatformAuditAlwaysModules)
+              .orderBy('created_at', descending: true)
+              .limit(limit + 1)
+              .get()
+        : await _col
+              .where('clinic_id', isEqualTo: ClinicScope.current)
+              .orderBy('created_at', descending: true)
+              .limit(limit + 1)
+              .get();
     final truncated = snap.docs.length > limit;
     final docs = truncated ? snap.docs.sublist(0, limit) : snap.docs;
     return AuditPage(
@@ -186,6 +311,7 @@ class AuditRepository {
           .map((d) => AuditEntry.fromMap({...d.data(), 'id': d.id}))
           .toList(),
       truncated: truncated,
+      medClosed: medClosed,
     );
   }
 }

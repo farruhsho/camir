@@ -1097,6 +1097,164 @@ void main() {
       isNotEmpty,
     );
   });
+
+  // ── Фаза 5ж «Ибн Сина» (PHASE5_TZ 4.7, 7): медданные владельцу платформы
+  // только по разрешению клиники ─────────────────────────────────────────
+  test(
+    'медицинская коллекция читается владельцем только через platformMedRead',
+    () {
+      final problems = medicalReadProblems(rules);
+      expect(problems, isEmpty, reason: problems.join('\n'));
+    },
+  );
+
+  test(
+    'модули журнала «владелец видит всегда»: правила = клиент (запрос module in)',
+    () {
+      // Клиент запрашивает журнал клиники без разрешения
+      // where(module, whereIn: kPlatformAuditAlwaysModules); правило
+      // доказывает такой список, только если каждый модуль запроса есть в
+      // его списке. Разойдутся — «Все клиники» у владельца получат отказ
+      // (лишний модуль у клиента) или правила начнут отдавать то, чего клиент
+      // не просит. Текстом, без импорта: файл клиента тянет интерфейс.
+      final dart = _lf(
+        File('lib/core/auth/platform_med_access.dart').readAsStringSync(),
+      );
+      final m = RegExp(
+        r'kPlatformAuditAlwaysModules\s*=\s*<String>\[(.*?)\]',
+        dotAll: true,
+      ).firstMatch(dart);
+      expect(m, isNotNull, reason: 'kPlatformAuditAlwaysModules не найден');
+      final client = RegExp(
+        r"'([a-z_]+)'",
+      ).allMatches(m!.group(1)!).map((e) => e.group(1)!).toSet();
+      final rm = RegExp(
+        r"isPlatform\(\)\s*&&\s*resource\.data\.get\('module', ''\)\s*in\s*\[([^\]]*)\]",
+      ).firstMatch(_stripComments(rules));
+      expect(rm, isNotNull, reason: 'В правилах audit нет ветки module in');
+      final inRules = RegExp(
+        r"'([a-z_]+)'",
+      ).allMatches(rm!.group(1)!).map((e) => e.group(1)!).toSet();
+      expect(client, equals(inRules));
+    },
+  );
+
+  test('сторож медданных видит то, что охраняет (испорченные копии правил)', () {
+    String spoil(String from, String to) {
+      expect(rules, contains(from), reason: 'Фрагмент для порчи не найден.');
+      return rules.replaceFirst(from, to);
+    }
+
+    const med = 'platformMedRead(resource.data.clinic_id)';
+    // 1) Карты снова читаются владельцем без разрешения.
+    expect(
+      medicalReadProblems(
+        spoil(
+          "allow read: if hasPerm('patients.read')\n        && (sameClinic() || $med);",
+          "allow read: if hasPerm('patients.read')\n        && (sameClinic() || isPlatform());",
+        ),
+      ),
+      isNotEmpty,
+    );
+    // 2) Отдельный оператор чтения с владельцем мимо разрешения.
+    expect(
+      medicalReadProblems(
+        spoil(
+          '    match /fibroscan/{id} {\n',
+          '    match /fibroscan/{id} {\n      allow get: if isPlatform();\n',
+        ),
+      ),
+      isNotEmpty,
+    );
+    // 3) Владелец через помощник, который зовёт isPlatform() (транзитивно).
+    expect(
+      medicalReadProblems(
+        spoil(
+          "allow read: if hasPerm('orders.read') && moduleOn('orders')\n        && (sameClinic() || $med);",
+          "allow read: if hasPerm('orders.read') && moduleOn('orders')\n        && (sameClinic() || clinicSettingsWriter(resource.data.clinic_id));",
+        ),
+      ),
+      isNotEmpty,
+    );
+    // 4) Разрешение проверяется по СВОЕЙ клинике владельца, а не документа.
+    expect(
+      medicalReadProblems(
+        spoil(
+          "allow read: if hasPerm('encounters.read') && moduleOn('notices')\n        && (sameClinic() || $med);",
+          "allow read: if hasPerm('encounters.read') && moduleOn('notices')\n        && (sameClinic() || platformMedRead(myClinic()));",
+        ),
+      ),
+      isNotEmpty,
+    );
+    // 5) Журнал: в ветку «всегда» попал медицинский модуль.
+    expect(
+      medicalReadProblems(
+        spoil(
+          "in ['staff', 'roles', 'clinics', 'clinic_settings']));",
+          "in ['staff', 'roles', 'clinics', 'clinic_settings', 'analyses']));",
+        ),
+      ),
+      isNotEmpty,
+    );
+    // 6) Помощник больше не читает разрешение.
+    expect(
+      medicalReadProblems(
+        spoil(
+          "        && request.time < get(/databases/\$(database)/documents/clinic_settings/\$(c)).data\n"
+              "                            .get('platform_medical_read_until', request.time)\n",
+          '        && true\n',
+        ),
+      ),
+      isNotEmpty,
+    );
+    // 7) Медицинская коллекция из списка сторожа пропала из правил.
+    expect(
+      medicalReadProblems(
+        spoil(
+          '    match /treatment_courses/{id} {',
+          '    match /therapy_courses/{id} {',
+        ),
+      ),
+      isNotEmpty,
+    );
+    // 8) Новая коллекция, которую владелец читает, не отнесена ни к
+    // медицинским, ни к «видны владельцу всегда».
+    expect(
+      medicalReadProblems(
+        spoil(
+          '    match /clinics/{id} {',
+          '    match /lab_notes/{id} {\n'
+              '      allow read: if isActive() && (sameClinic() || isPlatform());\n'
+              '    }\n'
+              '    match /clinics/{id} {',
+        ),
+      ),
+      isNotEmpty,
+    );
+    // 9) Разрешение владельцу пишет общая ветка настроек (ключ не исключён).
+    expect(
+      medicalReadProblems(
+        spoil(
+          "      allow update: if clinicSettingsWriter(cid)\n"
+              "        && !touched().hasAny(['clinic_id', 'created_by', 'created_at',\n"
+              "                              'platform_medical_read_until'])",
+          "      allow update: if clinicSettingsWriter(cid)\n"
+              "        && !touched().hasAny(['clinic_id', 'created_by', 'created_at'])",
+        ),
+      ),
+      isNotEmpty,
+    );
+    expect(
+      medicalReadProblems(
+        spoil(
+          "      allow create: if clinicSettingsWriter(cid)\n"
+              "        && !request.resource.data.keys().hasAny(['platform_medical_read_until'])\n",
+          "      allow create: if clinicSettingsWriter(cid)\n",
+        ),
+      ),
+      isNotEmpty,
+    );
+  });
 }
 
 /// Расхождение префикса причины «отмены назначения возвратом» между
@@ -2364,4 +2522,234 @@ List<String> _topLevelConjuncts(String cond) {
     reason: 'В clinicFieldsOk нет верхнего предела срока сеанса.',
   );
   return (int.parse(lo!.group(1)!), int.parse(hi!.group(1)!));
+}
+
+// ── Фаза 5ж: медданные владельцу платформы только по разрешению ─────────────
+
+/// Медицинские коллекции (PHASE5_TZ 4.7; решение владельца 6, вопрос 5 —
+/// приёмы и счета лаборатории закрыты вместе с медданными). Чужую клинику
+/// владелец платформы читает в них ТОЛЬКО через
+/// `platformMedRead(resource.data.clinic_id)` — разрешение её
+/// супер-админа в `clinic_settings`. Голый `isPlatform()` (или помощник,
+/// который его зовёт) в операторе чтения отдал бы их без разрешения.
+const Map<String, String> _medical = <String, String>{
+  'patients': 'карта пациента',
+  'visits': 'приём: ФИО и перечень анализов (вопрос 5)',
+  'encounters': 'врачебный приём',
+  'attachments': 'вложения к карте',
+  'orders': 'назначения',
+  'analyses': 'результаты анализов',
+  'fibroscan': 'фиброскан',
+  'emergency_notices': 'экстренные извещения ф.058/у',
+  'treatment_courses': 'курсы лечения',
+  'invoices': 'счёт: ФИО и перечень услуг (вопрос 5)',
+  'document_issues': 'снимки выданных бланков',
+  'access_log': 'журнал доступа к медданным',
+  'audit': 'журнал: ФИО и значения анализов (кроме записей о персонале)',
+};
+
+/// Коллекции, которые владелец платформы читает во ВСЕХ клиниках без
+/// разрешения — решение, а не забывчивость: деньги и склад для сводок по
+/// сети (фаза 6), персонал, справочники, реестр клиник. Новая коллекция,
+/// которую владелец читает через `isPlatform()`, обязана попасть сюда или в
+/// [_medical].
+const Set<String> _ownerReadsAlways = <String>{
+  'products', 'stock_movements', 'stock_batches', 'suppliers', 'devices',
+  'cabinets', 'payments', 'payment_refunds', 'payroll_runs', 'services',
+  'service_materials', 'cash_shifts', 'cash_registers', 'cash_adjustments',
+  'kkm_shifts', 'kkm_locks', 'cash_withdrawals', 'cash_expenses',
+  'specialists',
+  // Маркер «бланк по результату выдан»: id результата и номер бланка, без
+  // значений и ФИО.
+  'lab_issue_markers',
+  'client_errors', 'staff', 'login_events', 'staff_media', 'roles',
+  'analysis_types', 'analysis_type_versions', 'icd_codes', 'referral_kinds',
+  'fibroscan_refs', 'product_categories', 'expense_categories', 'clinics',
+  'clinic_settings',
+};
+
+/// Модули журнала, записи которых владелец видит всегда (требование 11.6).
+const Set<String> _auditAlwaysModules = <String>{
+  'staff',
+  'roles',
+  'clinics',
+  'clinic_settings',
+};
+
+/// Тела функций правил `function имя(…) { … }`.
+Map<String, String> _ruleFunctions(String text) {
+  final out = <String, String>{};
+  for (final m in RegExp(
+    r'function\s+(\w+)\s*\([^)]*\)\s*\{',
+  ).allMatches(text)) {
+    var depth = 1;
+    var i = m.end;
+    while (i < text.length && depth > 0) {
+      if (text[i] == '{') depth++;
+      if (text[i] == '}') depth--;
+      i++;
+    }
+    out[m.group(1)!] = text.substring(m.end, i - 1);
+  }
+  return out;
+}
+
+/// Нарушения «медданные владельцу только по разрешению» (пусто — в порядке).
+List<String> medicalReadProblems(String rulesText) {
+  final problems = <String>[];
+  final text = _stripComments(_lf(rulesText));
+  String norm(String s) => s.replaceAll(RegExp(r'\s+'), ' ');
+  final fns = _ruleFunctions(text);
+
+  // Помощник разрешения: владелец, и срок из clinic_settings/<клиника
+  // документа> ещё не прошёл.
+  final helper = fns['platformMedRead'];
+  if (helper == null) {
+    problems.add('В правилах нет function platformMedRead');
+  } else {
+    final h = norm(helper);
+    for (final need in <String>[
+      'isPlatform() &&',
+      "request.time < get(/databases/\$(database)/documents/clinic_settings/\$(c)).data "
+          ".get('platform_medical_read_until', request.time)",
+    ]) {
+      if (!h.contains(need)) {
+        problems.add(
+          'platformMedRead: нет «$need» — разрешение не проверяется',
+        );
+      }
+    }
+  }
+
+  // Функции, которые (транзитивно) зовут isPlatform(), — кроме
+  // platformMedRead: через них владелец прошёл бы мимо разрешения.
+  final platformish = <String>{'isPlatform'};
+  for (var changed = true; changed;) {
+    changed = false;
+    for (final MapEntry(key: name, value: body) in fns.entries) {
+      if (name == 'platformMedRead' || platformish.contains(name)) continue;
+      if (platformish.any((p) => RegExp('\\b$p\\(').hasMatch(body))) {
+        platformish.add(name);
+        changed = true;
+      }
+    }
+  }
+  final platformCall = RegExp(
+    '\\b(${platformish.map(RegExp.escape).join('|')})\\(',
+  );
+
+  final blocks = _matchBlocks(text);
+  if (blocks.length < 30) {
+    problems.add(
+      'Разобрано всего ${blocks.length} match-блоков — сломан разбор',
+    );
+  }
+  for (final name in _medical.keys) {
+    if (!blocks.containsKey(name)) {
+      problems.add('$name: в _medical есть, в правилах match нет');
+    }
+  }
+  for (final name in _ownerReadsAlways) {
+    if (!blocks.containsKey(name)) {
+      problems.add('$name: в _ownerReadsAlways есть, в правилах match нет');
+    }
+    if (_medical.containsKey(name)) {
+      problems.add('$name: и в _medical, и в _ownerReadsAlways');
+    }
+  }
+
+  const medCall = 'platformMedRead(resource.data.clinic_id)';
+  final auditAlways = RegExp(
+    r"\(isPlatform\(\) && resource\.data\.get\('module', ''\) in \[([^\]]*)\]\)",
+  );
+  for (final MapEntry(key: name, value: body) in blocks.entries) {
+    final reads = _allows(body).where(
+      (a) =>
+          a.condition.trim() != 'false' &&
+          a.ops.any((o) => o == 'read' || o == 'get' || o == 'list'),
+    );
+    if (_medical.containsKey(name)) {
+      var withMed = 0;
+      for (final a in reads) {
+        var cond = norm(a.condition);
+        if (name == 'audit') {
+          for (final m in auditAlways.allMatches(cond)) {
+            final mods = RegExp(
+              r"'([a-z_]+)'",
+            ).allMatches(m.group(1)!).map((e) => e.group(1)!).toSet();
+            if (mods.length != _auditAlwaysModules.length ||
+                !mods.containsAll(_auditAlwaysModules)) {
+              problems.add(
+                'audit: владелец видит без разрешения модули $mods, а можно '
+                'только $_auditAlwaysModules',
+              );
+            }
+          }
+          cond = cond.replaceAll(auditAlways, 'ALWAYS');
+        }
+        if (platformCall.hasMatch(cond)) {
+          problems.add(
+            '$name: allow ${a.ops.join(', ')} пускает владельца платформы '
+            '(${platformCall.firstMatch(cond)!.group(1)}()) мимо разрешения '
+            'клиники — нужен $medCall',
+          );
+        }
+        final calls = RegExp(r'platformMedRead\(').allMatches(cond).length;
+        final exact = medCall.allMatches(cond).length;
+        if (calls != exact) {
+          problems.add(
+            '$name: platformMedRead зовётся не с клиникой документа — нужен '
+            '$medCall',
+          );
+        }
+        if (exact > 0) withMed++;
+      }
+      if (withMed == 0) {
+        problems.add(
+          '$name: ни один оператор чтения не пускает владельца по разрешению '
+          '($medCall)',
+        );
+      }
+      continue;
+    }
+    // Не медицинская коллекция: владелец читает её всегда — только по
+    // решению (_ownerReadsAlways).
+    final ownerReads = reads.any(
+      (a) => platformCall.hasMatch(norm(a.condition)),
+    );
+    if (ownerReads && !_ownerReadsAlways.contains(name)) {
+      problems.add(
+        '$name: владелец платформы читает коллекцию во всех клиниках — '
+        'решите, медданные это (_medical, через platformMedRead) или нет '
+        '(_ownerReadsAlways), в test/rules_modules_guard_test.dart',
+      );
+    }
+  }
+
+  // Разрешение пишет только ветка супера клиники: общие ветки настроек
+  // (супер и владелец — clinicSettingsWriter) ключ не пишут ни правкой, ни
+  // созданием.
+  final settings = blocks['clinic_settings'];
+  if (settings != null) {
+    for (final a in _allows(settings)) {
+      final cond = norm(a.condition);
+      if (!cond.startsWith('clinicSettingsWriter(cid)')) continue;
+      final isCreate = a.ops.contains('create');
+      final ok = isCreate
+          ? cond.contains(
+              "!request.resource.data.keys().hasAny(['platform_medical_read_until'])",
+            )
+          : RegExp(
+              r"!touched\(\)\.hasAny\(\[[^\]]*'platform_medical_read_until'",
+            ).hasMatch(cond);
+      if (!ok) {
+        problems.add(
+          'clinic_settings: общая ветка allow ${a.ops.join(', ')} '
+          '(clinicSettingsWriter) может записать platform_medical_read_until — '
+          'владелец выдал бы разрешение сам себе',
+        );
+      }
+    }
+  }
+  return problems;
 }

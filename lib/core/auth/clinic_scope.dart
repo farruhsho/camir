@@ -69,6 +69,34 @@ class ClinicScope {
   /// истекла» отправило бы клинику платить то, что, возможно, оплачено.
   static bool paidUntilUnreadable = false;
 
+  /// Разрешение владельцу платформы читать медданные клиники (фаза 5ж,
+  /// `clinic_settings/{id}.platform_medical_read_until`): для какой клиники
+  /// оно узнано ([medGrantClinic]) и до какого момента ([medGrantUntil]).
+  /// Выставляет `platformMedAccessProvider` по живой подписке на настройки
+  /// клиники сессии.
+  ///
+  /// ЗАЧЕМ СТАТИК. Репозитории медицинских коллекций — без `ref`; по
+  /// [medicalClosed] они не запрашивают то, что правила владельцу без
+  /// разрешения всё равно не отдадут (ТЗ 5.11: «клиент такие коллекции в
+  /// этом случае не запрашивает»), а [friendlyError] называет причину.
+  static String? medGrantClinic;
+  static DateTime? medGrantUntil;
+
+  /// Медданные клиники сессии закрыты для вошедшего: он владелец платформы,
+  /// клиника ему ЧУЖАЯ ([isForeign]) и действующего разрешения её
+  /// супер-админа нет — или оно ещё не узнано (тогда тоже «закрыто»: не
+  /// спрашивать сервер о том, что он, скорее всего, не отдаст).
+  ///
+  /// Сотрудников клиник это не касается НИКОГДА: [isForeign] истинно только
+  /// у владельца платформы вне домашней клиники. Домашняя клиника владельца
+  /// («Цадмир») для него своя — правила отвечают ему `sameClinic()`.
+  static bool get medicalClosed {
+    if (!isForeign) return false;
+    final until = medGrantUntil;
+    if (medGrantClinic != current || until == null) return true;
+    return !DateTime.now().isBefore(until);
+  }
+
   /// Сброс при выходе.
   static void clear() {
     current = null;
@@ -76,6 +104,8 @@ class ClinicScope {
     homeClinic = null;
     accessLevel = null;
     paidUntilUnreadable = false;
+    medGrantClinic = null;
+    medGrantUntil = null;
   }
 }
 

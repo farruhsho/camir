@@ -34,6 +34,7 @@ class FinanceSources {
     this.reception = true,
     this.visitsRead = true,
     this.staffNames = true,
+    this.medClosed = false,
   });
 
   final String clinicId;
@@ -56,9 +57,16 @@ class FinanceSources {
   /// правил — не сбой, и писать его в журнал ошибок незачем.
   final bool staffNames;
 
+  /// Владелец платформы без разрешения клиники на медданные (фаза 5ж,
+  /// вопрос 5 ТЗ): её приёмы и счета правила ему не отдают — они НЕ
+  /// запрашиваются, а показатели по ним объясняются словами. Платежи,
+  /// возвраты, расходы и смены читаются как обычно.
+  final bool medClosed;
+
   @override
   bool operator ==(Object other) =>
       other is FinanceSources &&
+      other.medClosed == medClosed &&
       other.clinicId == clinicId &&
       other.clinicName == clinicName &&
       other.payments == payments &&
@@ -76,6 +84,7 @@ class FinanceSources {
     reception,
     visitsRead,
     staffNames,
+    medClosed,
   );
 
   @override
@@ -203,8 +212,12 @@ class FinanceRepository {
     final shiftsFrom = DateRange.iso(
       DateTime(r.from.year, r.from.month, r.from.day - kShiftLookbackDays),
     );
-    final visitsOn = src.reception && src.visitsRead;
-    final visitsDenied = src.reception && !src.visitsRead;
+    // Приёмы и счета клиники, закрытые для владельца платформы (5ж), не
+    // запрашиваются вовсе — ни выборкой периода, ни для задолженности.
+    final med = src.medClosed;
+    final visitsOn = src.reception && src.visitsRead && !med;
+    final visitsDenied = src.reception && !src.visitsRead && !med;
+    final debtsOn = src.debts && !med;
     final fetch = ceiling + 1;
 
     // ── Фаза 1: документы периода и состояние «сейчас» — одновременно ────
@@ -232,7 +245,7 @@ class FinanceRepository {
         .orderBy('refund_day', descending: true)
         .limit(fetch)
         .get();
-    final invoicesQ = src.debts
+    final invoicesQ = debtsOn
         ? _invoices
               .where('clinic_id', isEqualTo: c)
               .where('day', isGreaterThanOrEqualTo: from)
@@ -295,7 +308,7 @@ class FinanceRepository {
         : null;
     // Задолженность «на сейчас»: все открытые счета (это и есть долги — их
     // немного по природе) и все приёмы «ждёт оплаты».
-    final openInvoicesQ = src.debts
+    final openInvoicesQ = debtsOn
         ? _invoices
               .where('clinic_id', isEqualTo: c)
               .where('status', isEqualTo: kInvoiceOpen)
@@ -305,7 +318,7 @@ class FinanceRepository {
     // Возвраты за всё время — чтобы найти оплаченные счета, долг по которым
     // вернулся (см. receivableExtraInvoiceIds). Возвраты редки; свежие
     // первыми — при упоре в потолок за бортом останутся самые старые.
-    final legacyScanQ = src.debts
+    final legacyScanQ = debtsOn
         ? _payments
               .where('clinic_id', isEqualTo: c)
               .where('refund_day', isGreaterThan: '')
@@ -313,7 +326,7 @@ class FinanceRepository {
               .limit(fetch)
               .get()
         : null;
-    final refundScanQ = src.debts
+    final refundScanQ = debtsOn
         ? _refundDocs
               .where('clinic_id', isEqualTo: c)
               .where('refund_day', isGreaterThan: '')
@@ -323,7 +336,7 @@ class FinanceRepository {
         : null;
     // Задолженность на конец ПРОШЛОГО периода: счета, оплаченные после него,
     // тогда ещё были долгом. Их находим по платежам после конца периода.
-    final laterQ = (src.debts && !reachesToday)
+    final laterQ = (debtsOn && !reachesToday)
         ? _payments
               .where('clinic_id', isEqualTo: c)
               .where('day', isGreaterThan: to)
@@ -479,7 +492,7 @@ class FinanceRepository {
 
     // ── Фаза 3: счета дебиторки и платежи по ним ────────────────────────
     ReceivablesRaw? receivables;
-    if (src.debts || src.reception) {
+    if (!med && (src.debts || src.reception)) {
       RawSection? invoicesNow;
       var invoicePayments = RawSection.empty;
       final scans = <RawSection>[?ls, ?rs, ?lt];
@@ -537,6 +550,7 @@ class FinanceRepository {
       shifts: sh,
       visits: vis,
       visitsDenied: visitsDenied,
+      medClosed: med,
       openCash: cashRead.cash,
       openCashError: cashRead.error,
       openShifts: os,
@@ -668,7 +682,7 @@ class FinanceRepository {
         .orderBy('day', descending: true)
         .limit(fetch)
         .get();
-    final invoicesQ = src.debts
+    final invoicesQ = (src.debts && !src.medClosed)
         ? _invoices
               .where('clinic_id', isEqualTo: c)
               .where('day', isGreaterThanOrEqualTo: from)

@@ -7,6 +7,7 @@ import '../../../core/utils/error_reporter.dart';
 import '../../payments/domain/payment.dart';
 import '../../visits/domain/visit.dart';
 import '../domain/visit_journal_status.dart';
+import '../../../core/auth/platform_med_access.dart';
 
 /// Сколько посещений журнал берёт за одну страницу.
 ///
@@ -81,7 +82,7 @@ class VisitJournalRepository {
   final FirebaseFirestore _db;
 
   CollectionReference<Map<String, dynamic>> get _visits =>
-      _db.collection('visits');
+      platformMedDb(_db).collection('visits');
 
   CollectionReference<Map<String, dynamic>> get _payments =>
       _db.collection('payments');

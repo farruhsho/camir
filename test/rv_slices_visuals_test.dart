@@ -1607,6 +1607,33 @@ void main() {
       );
     });
 
+    test(
+      'владелец без разрешения клиники (5ж): «закрыто», а не «записей нет»',
+      () {
+        final ctx = _ctx(
+          audit: const AuditPage(
+            entries: <AuditEntry>[],
+            truncated: false,
+            medClosed: true,
+          ),
+        );
+        final data = kReportAudit.build(ctx, const <String, String?>{});
+        expect(data.isUnavailable, isTrue);
+        expect(data.unavailable, kAuditReportMedClosedText);
+        expect(data.unavailable, contains('закрыты'));
+        final input = visualInputFor(kReportAudit, ctx);
+        expect(reportVisualFor('audit')!.build(input), isNull);
+        // Без закрытия тот же пустой журнал — обычный пустой отчёт.
+        final open = kReportAudit.build(
+          _ctx(
+            audit: const AuditPage(entries: <AuditEntry>[], truncated: false),
+          ),
+          const <String, String?>{},
+        );
+        expect(open.isUnavailable, isFalse);
+      },
+    );
+
     test('журнал не загружен — наглядной части нет', () {
       final ctx = _ctx().withAudit(null);
       final input = visualInputFor(kReportAudit, ctx);

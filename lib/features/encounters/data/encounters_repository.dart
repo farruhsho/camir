@@ -9,6 +9,7 @@ import '../../../core/utils/date_range.dart';
 import '../../audit/data/audit_repository.dart';
 import '../domain/encounter.dart';
 import '../../../core/constants/period_scan.dart';
+import '../../../core/auth/platform_med_access.dart';
 
 final encountersRepositoryProvider = Provider<EncountersRepository>(
   (ref) => EncountersRepository(FirebaseFirestore.instance),
@@ -32,7 +33,7 @@ class EncountersRepository {
   final FirebaseFirestore _db;
 
   CollectionReference<Map<String, dynamic>> get _col =>
-      _db.collection('encounters');
+      platformMedDb(_db).collection('encounters');
 
   static String? get _uid => FirebaseAuth.instance.currentUser?.uid;
 

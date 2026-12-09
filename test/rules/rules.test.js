@@ -349,6 +349,31 @@ const settingsWrite = async (who, cid, data, opts = {}) => {
   if (!opts.noAudit) b.set(doc(db, 'audit', id), entry);
   return b.commit();
 };
+/**
+ * Фаза 5ж: разрешение владельцу платформы читать медданные клиники cid
+ * (clinic_settings.platform_medical_read_until, сутки вперёд) на время fn —
+ * в обход правил; прежний документ настроек (или его отсутствие)
+ * возвращается. Тесты до 5ж, где владелец читает медданные ЧУЖОЙ клиники,
+ * проверяют свою причину (метку сеансов, приостановку, …) при открытом
+ * разрешении, а отказ без разрешения — рядом.
+ */
+const withOwnerMedGrant = async (cid, fn) => {
+  const prev = await storedDoc('clinic_settings', cid);
+  await testEnv.withSecurityRulesDisabled(async (c) => {
+    await setDoc(doc(c.firestore(), 'clinic_settings', cid), {
+      platform_medical_read_until: Timestamp.fromMillis(Date.now() + 864e5),
+    }, { merge: true });
+  });
+  try {
+    return await fn();
+  } finally {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const r = doc(c.firestore(), 'clinic_settings', cid);
+      if (prev == null) await deleteDoc(r);
+      else await setDoc(r, prev);
+    });
+  }
+};
 /** Поля блокировки (5б): вид, причина, кто и когда — вместе с disabled. */
 const blockFields = (who, name, isSuper, kind = 'blocked') => ({
   disabled: true, disabled_kind: kind, blocked_reason: 'нарушение порядка работы',
@@ -1778,11 +1803,13 @@ describe('Платформенный админ ≠ супер-админ кли
     );
   });
 
-  it('владелец платформы читает данные любой клиники', async () => {
-    // Кросс-клиничный надзор — это то, ради чего флаг существует.
-    await assertSucceeds(
+  it('владелец платформы читает данные любой клиники (медданные — с фазы 5ж по разрешению)', async () => {
+    // Кросс-клиничный надзор — это то, ради чего флаг существует. Медданные
+    // чужой клиники — только по разрешению её супер-админа (фаза 5ж).
+    await assertFails(getDoc(doc(ctx('platform'), 'patients', 'pat-b-secret')));
+    await withOwnerMedGrant(CLINIC_B, () => assertSucceeds(
       getDoc(doc(ctx('platform'), 'patients', 'pat-b-secret')),
-    );
+    ));
     await assertSucceeds(getDoc(doc(ctx('platform'), 'staff', 'cashierB')));
   });
 
@@ -6482,7 +6509,10 @@ describe('Продажа платформы: модули, приостанов�
 
     it('владелец платформы не блокируется, даже если приостановлена его домашняя клиника', async () => {
       await assertSucceeds(getDoc(doc(ctx('gt_platform_off'), 'patients', 'pat-gt-off')));
-      await assertSucceeds(getDoc(doc(ctx('gt_platform_off'), 'patients', 'pat-gt-paid')));
+      // Чужая клиника: медданные — по её разрешению (фаза 5ж).
+      await withOwnerMedGrant('gt-paid', () => assertSucceeds(
+        getDoc(doc(ctx('gt_platform_off'), 'patients', 'pat-gt-paid')),
+      ));
       await assertSucceeds(
         setDoc(doc(ctx('gt_platform_off'), 'patients', 'pat-plat-off'), {
           clinic_id: 'gt-off', last_name: 'Платформа',
@@ -11133,8 +11163,12 @@ describe('Фаза 1 «Ибн Сина»: регистратура и касса
       const u = 'p1_superL';
       await assertFails(updS(u, LAB, { logo_png: 'A'.repeat(280001) }));
       await assertSucceeds(updS(u, LAB, { logo_png: 'A'.repeat(280000) }));
-      // Грант медданных владельцу — будущая фаза, сейчас ключ чужой.
-      await assertFails(updS(u, LAB, { platform_medical_read_until: Timestamp.now() }));
+      // Разрешение владельцу на медданные (фаза 5ж): супер своей клиники —
+      // только с журналом (updS его не пишет) и не дольше 31 дня; тесты —
+      // блок «Фаза 5ж».
+      await assertFails(updS(u, LAB, {
+        platform_medical_read_until: Timestamp.fromDate(new Date('2100-01-01T00:00:00Z')),
+      }));
       await assertFails(updS(u, LAB, { stamp_png: 'AAAA' }));
       for (const bad of ['ib', 'I', 'IBNSINA', 'IB-1', 12]) {
         await assertFails(updS(u, LAB, { short_code: bad }));
@@ -14015,7 +14049,9 @@ describe('Фаза 3 «Ибн Сина»: процесс исследовани�
       await assertSucceeds(getDoc(doc(ctx('p3_super'), 'access_log', 'p3-al-seed')));
       await assertSucceeds(q('p3_dir'));
       await assertSucceeds(q('p3_rec')); // Ресепшен держит audit.read
-      await assertSucceeds(q('p3_platformLive'));
+      // Владелец — журнал доступа чужой клиники по её разрешению (фаза 5ж).
+      await assertFails(q('p3_platformLive'));
+      await withOwnerMedGrant(LAB, () => assertSucceeds(q('p3_platformLive')));
       await assertFails(q('p3_lab'));
       await assertFails(getDoc(doc(ctx('p3_lab'), 'access_log', 'p3-al-seed')));
       await assertFails(getDoc(doc(ctx('p3_labOther'), 'access_log', 'p3-al-seed')));
@@ -19051,7 +19087,8 @@ describe('Фаза 5г «Ибн Сина»: сеансы, метка, срок �
         const db = ctxAt('p5g_owner', t);
         await check(getDoc(doc(db, 'clinics', B)));
         await check(getDoc(doc(db, 'staff', 'p5g_bRec')));
-        await check(getDoc(doc(db, 'patients', 'p5g-bpat')));
+        // Медданные чужой клиники — при её разрешении (фаза 5ж): проверяется метка.
+        await withOwnerMedGrant(B, () => check(getDoc(doc(db, 'patients', 'p5g-bpat'))));
         await check(updateDoc(doc(db, 'clinics', B), { name: `Другая 5г (${t})` }));
       }
       await resetClinic(B);
@@ -21277,6 +21314,650 @@ describe('Фаза 5е «Ибн Сина»: временные права', () =
       // Управляющий: свой постоянный код поверх пустой карты — «было» {}.
       await assertSucceeds(step('p5e_mgr', (m) => ({ ...m, 'finance.view': tsIn(2) })));
       await reset('p5e_rec');
+    });
+  });
+});
+
+// ════════════════════════════════════════════════════════════════════════════
+// Фаза 5ж «Ибн Сина»: медданные клиники владельцу платформы — только по
+// разрешению её супер-админа (PHASE5_TZ 3.4, 4.7, 4.9 «5ж»; решение владельца
+// 6, вопрос 5 — приёмы и счета закрываются вместе с медданными). Мера с
+// журналом, а не стена (раздел 0): консоль Firebase и своя учётная запись
+// владельца в клинике её обходят.
+// ════════════════════════════════════════════════════════════════════════════
+
+describe('Фаза 5ж «Ибн Сина»: медданные владельцу платформы только по разрешению клиники', () => {
+  const H = 'p5zh-home'; // домашняя клиника владельца («Цадмир»)
+  const I = 'p5zh-ibn'; // клиника с документом настроек («Ибн Сина»)
+  const N = 'p5zh-noset'; // клиника без документа настроек
+  const O = 'p5zh-other'; // другая клиника (чужой супер)
+  const sv = serverTimestamp;
+  const tsAfter = (ms) => Timestamp.fromMillis(Date.now() + ms);
+  const DAY = 864e5;
+  const AUDIT_STAFF_MODULES = ['staff', 'roles', 'clinics', 'clinic_settings'];
+  const MED_COLLECTIONS = ['patients', 'visits', 'encounters', 'attachments', 'orders',
+    'analyses', 'fibroscan', 'emergency_notices', 'treatment_courses', 'invoices',
+    'document_issues', 'access_log'];
+
+  const PROFILES = {
+    p5zh_owner: catalogStaff(H, 'Супер-админ', {
+      is_platform_admin: true, permissions: ['clinics.manage'], full_name: 'Владелец 5ж',
+    }),
+    p5zh_superH: catalogStaff(H, 'Супер-админ', { is_platform_admin: false, full_name: 'Супер дома 5ж' }),
+    p5zh_super: catalogStaff(I, 'Супер-админ', { is_platform_admin: false, full_name: 'Супер 5ж' }),
+    p5zh_superN: catalogStaff(N, 'Супер-админ', { is_platform_admin: false, full_name: 'Супер N 5ж' }),
+    p5zh_superO: catalogStaff(O, 'Супер-админ', { is_platform_admin: false, full_name: 'Супер чужой 5ж' }),
+    p5zh_rec: catalogStaff(I, 'Ресепшен', { full_name: 'Ресепшен 5ж' }),
+    p5zh_recO: catalogStaff(O, 'Ресепшен', { full_name: 'Ресепшен чужой 5ж' }),
+    // Держатель settings.manage (5д): реквизиты — да, разрешение — нет.
+    p5zh_mgr: catalogStaff(I, 'Ресепшен', {
+      permissions: [...CATALOG_ROLES['Ресепшен'], 'settings.manage'], full_name: 'Настройки 5ж',
+    }),
+  };
+  const ON = { active: true, paid_until: tsIn(30), modules_v: 2, modules: ALL_MODULE_KEYS };
+  const CLINICS = {
+    [H]: { name: 'Дом 5ж', ...ON },
+    [I]: { name: 'Ибн Сина 5ж', ...ON },
+    [N]: { name: 'Без настроек 5ж', ...ON },
+    [O]: { name: 'Другая 5ж', ...ON },
+  };
+  const settingsBase = (who, cid, over = {}) => {
+    const d = {
+      clinic_id: cid, legal_name: 'ОсОО «Клиника 5ж»',
+      created_by: who, created_at: sv(), updated_by: who, updated_at: sv(), ...over,
+    };
+    for (const k of Object.keys(d)) if (d[k] === undefined) delete d[k];
+    return d;
+  };
+  const stamp = (who) => ({ updated_by: who, updated_at: sv() });
+  /** Правка настроек пакетом с журналом (settingsWrite, 5д). */
+  const edit = (who, cid, data, opts) => settingsWrite(who, cid, { ...data, ...stamp(who) }, opts);
+  /** Создание документа настроек пакетом с журналом. */
+  const createS = (who, cid, over, opts = {}) =>
+    settingsWrite(who, cid, settingsBase(who, cid, over), { create: true, ...opts });
+  /** Разрешение в обход правил (состояние для тестов чтения). */
+  const setGrant = (cid, until) => testEnv.withSecurityRulesDisabled(async (c) => {
+    const db = c.firestore();
+    if (until === 'nodoc') {
+      await deleteDoc(doc(db, 'clinic_settings', cid));
+      return;
+    }
+    const d = {
+      clinic_id: cid, legal_name: 'ОсОО «Клиника 5ж»',
+      created_by: 'seed', created_at: Timestamp.now(), updated_by: 'seed', updated_at: Timestamp.now(),
+    };
+    if (until !== undefined) d.platform_medical_read_until = until;
+    await setDoc(doc(db, 'clinic_settings', cid), d);
+  });
+  const ids = (cid) => Object.fromEntries(MED_COLLECTIONS.map((c) => [c, `p5zh-${c}-${cid}`]));
+  const seedMed = (db, cid) => {
+    const base = { clinic_id: cid, patient_id: `p5zh-pat-${cid}`, patient_name: 'Петров' };
+    const extra = {
+      document_issues: { kind: 'issue', number: 'ЛБ-1' },
+      access_log: { uid: 'x', action: 'view', object_id: 'o', at: Timestamp.now() },
+    };
+    return Promise.all(MED_COLLECTIONS.map((c) =>
+      setDoc(doc(db, c, ids(cid)[c]), { ...base, ...(extra[c] ?? {}) })));
+  };
+  const auditId = (cid, module) => `p5zh-audit-${cid}-${module}`;
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      for (const [id, d] of Object.entries(CLINICS)) await setDoc(doc(db, 'clinics', id), d);
+      for (const [uid, d] of Object.entries(PROFILES)) await setDoc(doc(db, 'staff', uid), d);
+      for (const cid of [H, I, N]) {
+        await seedMed(db, cid);
+        // Платёж — сумма для сводок: виден владельцу всегда.
+        await setDoc(doc(db, 'payments', `p5zh-pay-${cid}`), { clinic_id: cid, amount: 100 });
+        for (const m of [...AUDIT_STAFF_MODULES, 'analyses', 'patients']) {
+          await setDoc(doc(db, 'audit', auditId(cid, m)), {
+            clinic_id: cid, module: m, entity: m, entity_id: 'e', action: 'update',
+            created_by: 'seed', created_at: Timestamp.now(),
+          });
+        }
+      }
+    });
+    await setGrant(I);
+    await setGrant(N, 'nodoc');
+  });
+
+  const getMed = (who, cid, c) => getDoc(doc(ctx(who), c, ids(cid)[c]));
+  const listMed = (who, cid, c) => getDocs(query(collection(ctx(who), c), where('clinic_id', '==', cid)));
+  const ownerAudit = (cid, modules) => {
+    const q = modules
+      ? query(collection(ctx('p5zh_owner'), 'audit'), where('clinic_id', '==', cid),
+        where('module', 'in', modules), orderBy('created_at', 'desc'), limit(200))
+      : query(collection(ctx('p5zh_owner'), 'audit'), where('clinic_id', '==', cid),
+        orderBy('created_at', 'desc'), limit(200));
+    return getDocs(q);
+  };
+
+  // ── первый шаг 5ж (ТЗ 4.7, 7): доказуемость запроса журнала с module in ──
+
+  describe('журнал владельцем по клинике без разрешения (первый тест 5ж)', () => {
+    it('запрос с module in [staff, roles, clinics, clinic_settings] — да; без фильтра module — отказ', async () => {
+      await setGrant(I);
+      const snap = await assertSucceeds(ownerAudit(I, AUDIT_STAFF_MODULES));
+      assert.deepEqual(new Set(snap.docs.map((d) => d.data().module)), new Set(AUDIT_STAFF_MODULES));
+      await assertFails(ownerAudit(I));
+    });
+
+    it('module in с медицинским модулем — отказ; подмножество разрешённых — да', async () => {
+      await assertFails(ownerAudit(I, [...AUDIT_STAFF_MODULES.slice(0, 3), 'analyses']));
+      await assertSucceeds(ownerAudit(I, ['staff']));
+      await assertSucceeds(ownerAudit(I, ['clinics', 'clinic_settings']));
+    });
+
+    it('клиника без документа настроек: module in — да (get настроек падает, ветка module отвечает), без фильтра — отказ', async () => {
+      await assertSucceeds(ownerAudit(N, AUDIT_STAFF_MODULES));
+      await assertFails(ownerAudit(N));
+    });
+
+    it('с действующим разрешением — и без фильтра module; разрешение истекло — снова только module in', async () => {
+      await setGrant(I, tsIn(2));
+      await assertSucceeds(ownerAudit(I));
+      await setGrant(I, tsIn(-1));
+      await assertFails(ownerAudit(I));
+      await assertSucceeds(ownerAudit(I, AUDIT_STAFF_MODULES));
+      await setGrant(I);
+    });
+
+    it('записи журнала по одной: о сотрудниках, ролях, клинике, настройках — всегда; медицинские — по разрешению', async () => {
+      for (const cid of [I, N]) {
+        for (const m of AUDIT_STAFF_MODULES) {
+          await assertSucceeds(getDoc(doc(ctx('p5zh_owner'), 'audit', auditId(cid, m))));
+        }
+        for (const m of ['analyses', 'patients']) {
+          await assertFails(getDoc(doc(ctx('p5zh_owner'), 'audit', auditId(cid, m))));
+        }
+      }
+      await setGrant(I, tsIn(1));
+      for (const m of ['analyses', 'patients']) {
+        await assertSucceeds(getDoc(doc(ctx('p5zh_owner'), 'audit', auditId(I, m))));
+      }
+      await setGrant(I);
+    });
+
+    it('сотрудник с журналом своей клиники — как раньше: весь журнал своей, чужой — отказ', async () => {
+      await assertSucceeds(getDocs(query(collection(ctx('p5zh_rec'), 'audit'),
+        where('clinic_id', '==', I), orderBy('created_at', 'desc'))));
+      await assertFails(getDocs(query(collection(ctx('p5zh_recO'), 'audit'),
+        where('clinic_id', '==', I), where('module', 'in', AUDIT_STAFF_MODULES))));
+      await assertFails(getDoc(doc(ctx('p5zh_superO'), 'audit', auditId(I, 'staff'))));
+    });
+  });
+
+  // ── чтение медданных ─────────────────────────────────────────────────────
+
+  describe('медданные чужой клиники: без разрешения и с истёкшим — отказ; с действующим — да', () => {
+    for (const c of MED_COLLECTIONS) {
+      it(`${c}: документ и список по clinic_id`, async () => {
+        // Без разрешения: ключа нет, документа настроек нет, null, истекло.
+        for (const [cid, state] of [[I, undefined], [N, 'nodoc'], [I, null], [I, tsIn(-1)]]) {
+          await setGrant(cid, state);
+          await assertFails(getMed('p5zh_owner', cid, c));
+          await assertFails(listMed('p5zh_owner', cid, c));
+        }
+        // Действующее разрешение — да.
+        await setGrant(I, tsIn(1));
+        await assertSucceeds(getMed('p5zh_owner', I, c));
+        const snap = await assertSucceeds(listMed('p5zh_owner', I, c));
+        assert.equal(snap.size, 1);
+        await setGrant(I);
+        await setGrant(N, 'nodoc');
+      });
+    }
+
+    it('домашняя клиника владельца — без разрешения и без документа настроек: всё читается', async () => {
+      await setGrant(H, 'nodoc');
+      for (const c of MED_COLLECTIONS) {
+        await assertSucceeds(getMed('p5zh_owner', H, c));
+        await assertSucceeds(listMed('p5zh_owner', H, c));
+      }
+      for (const m of [...AUDIT_STAFF_MODULES, 'analyses']) {
+        await assertSucceeds(getDoc(doc(ctx('p5zh_owner'), 'audit', auditId(H, m))));
+      }
+      await assertSucceeds(ownerAudit(H));
+    });
+
+    it('сотрудники клиники — как раньше (своя — да, чужая — нет), разрешение их не касается', async () => {
+      for (const state of [undefined, tsIn(1)]) {
+        await setGrant(I, state);
+        for (const c of MED_COLLECTIONS) {
+          await assertSucceeds(getMed('p5zh_super', I, c));
+          await assertSucceeds(listMed('p5zh_super', I, c));
+          await assertFails(getMed('p5zh_superO', I, c));
+          await assertFails(listMed('p5zh_superO', I, c));
+        }
+      }
+      await setGrant(I);
+    });
+
+    it('платежи, сотрудники, настройки и документ клиники — владельцу всегда', async () => {
+      await setGrant(I);
+      await assertSucceeds(getDoc(doc(ctx('p5zh_owner'), 'payments', `p5zh-pay-${I}`)));
+      await assertSucceeds(getDoc(doc(ctx('p5zh_owner'), 'payments', `p5zh-pay-${N}`)));
+      await assertSucceeds(getDoc(doc(ctx('p5zh_owner'), 'staff', 'p5zh_rec')));
+      await assertSucceeds(getDoc(doc(ctx('p5zh_owner'), 'clinic_settings', I)));
+      await assertSucceeds(getDoc(doc(ctx('p5zh_owner'), 'clinics', I)));
+    });
+
+    it('запрос владельца без фильтра clinic_id — отказ и при разрешении', async () => {
+      await setGrant(I, tsIn(1));
+      await assertFails(getDocs(query(collection(ctx('p5zh_owner'), 'patients'),
+        where('patient_name', '==', 'Петров'))));
+      await assertFails(getDocs(query(collection(ctx('p5zh_owner'), 'audit'),
+        orderBy('created_at', 'desc'), limit(10))));
+      await setGrant(I);
+    });
+
+    it('запрос владельца без фильтра clinic_id — отказ и без разрешения, и с разрешением одной клиники', async () => {
+      // Проба 5ж: исключение «документ без clinic_id — владельцу, как
+      // раньше» (c == '') пропускало этот запрос целиком — для списка
+      // get('clinic_id', '') не доказанного поля даёт умолчание.
+      await setGrant(I);
+      await assertFails(getDocs(query(collection(ctx('p5zh_owner'), 'patients'))));
+      await assertFails(getDocs(query(collection(ctx('p5zh_owner'), 'analyses'),
+        where('patient_name', '==', 'Петров'))));
+      await setGrant(I, tsIn(1));
+      await assertFails(getDocs(query(collection(ctx('p5zh_owner'), 'patients'),
+        where('clinic_id', 'in', [I, N]))));
+      // Зеркало: обе клиники запроса открыты владельцу (своя и с разрешением).
+      await assertSucceeds(getDocs(query(collection(ctx('p5zh_owner'), 'patients'),
+        where('clinic_id', 'in', [I, H]))));
+      await setGrant(I);
+    });
+
+    it('документ без clinic_id (наследие): владельцу чужой клиники — отказ (ключа нет — ошибка), как и сотруднику', async () => {
+      await testEnv.withSecurityRulesDisabled(async (c) => {
+        await setDoc(doc(c.firestore(), 'patients', 'p5zh-legacy'), { mrn: '1' });
+      });
+      await assertFails(getDoc(doc(ctx('p5zh_owner'), 'patients', 'p5zh-legacy')));
+      await assertFails(getDoc(doc(ctx('p5zh_super'), 'patients', 'p5zh-legacy')));
+    });
+
+    it('не владелец: супер клиники с разрешением в ЧУЖОЙ клинике — отказ (разрешение только владельцу)', async () => {
+      await setGrant(I, tsIn(1));
+      for (const c of MED_COLLECTIONS) await assertFails(getMed('p5zh_superH', I, c));
+      await setGrant(I);
+    });
+  });
+
+  // ── запись разрешения ────────────────────────────────────────────────────
+
+  describe('разрешение пишет только супер самой клиники, до 31 дня, с журналом', () => {
+    it('супер клиники: открыть на 24 ч, на 7 дней, продлить, закрыть null, убрать ключ — да', async () => {
+      await setGrant(I);
+      await assertSucceeds(edit('p5zh_super', I, { platform_medical_read_until: tsAfter(DAY) }));
+      await assertSucceeds(edit('p5zh_super', I, { platform_medical_read_until: tsAfter(7 * DAY) }));
+      await assertSucceeds(edit('p5zh_super', I, { platform_medical_read_until: tsAfter(31 * DAY - 60e3) }));
+      await assertSucceeds(edit('p5zh_super', I, { platform_medical_read_until: null }));
+      await assertSucceeds(edit('p5zh_super', I, { platform_medical_read_until: tsAfter(DAY) }));
+      await assertSucceeds(edit('p5zh_super', I, { platform_medical_read_until: deleteField() }));
+    });
+
+    it('срок больше 31 дня, 2100 год, строка, число — отказ; 31 день без минуты — да', async () => {
+      await setGrant(I);
+      await assertFails(edit('p5zh_super', I, { platform_medical_read_until: tsAfter(31 * DAY + 60e3) }));
+      await assertFails(edit('p5zh_super', I, {
+        platform_medical_read_until: Timestamp.fromDate(new Date('2100-01-01T00:00:00Z')),
+      }));
+      await assertFails(edit('p5zh_super', I, { platform_medical_read_until: '2026-12-31' }));
+      await assertFails(edit('p5zh_super', I, { platform_medical_read_until: Date.now() + DAY }));
+      await assertSucceeds(edit('p5zh_super', I, { platform_medical_read_until: tsAfter(31 * DAY - 60e3) }));
+      await setGrant(I);
+    });
+
+    it('без журнала, журнал не того модуля, не той клиники, старый change_id — отказ; с журналом — да', async () => {
+      await setGrant(I);
+      const g = { platform_medical_read_until: tsAfter(DAY) };
+      await assertFails(edit('p5zh_super', I, g, { noAudit: true }));
+      await assertFails(edit('p5zh_super', I, g, { audit: { module: 'clinics' } }));
+      await assertFails(edit('p5zh_super', I, g, { audit: { clinic_id: O } }));
+      await assertFails(edit('p5zh_super', I, g, { audit: { entity_id: O } }));
+      const old = newAuditId();
+      await assertSucceeds(edit('p5zh_super', I, g, { auditId: old }));
+      await assertFails(edit('p5zh_super', I, { platform_medical_read_until: tsAfter(2 * DAY) },
+        { auditId: old, noAudit: true }));
+      await setGrant(I);
+    });
+
+    it('владелец платформы правкой — отказ (и в своей домашней клинике); его реквизиты — да', async () => {
+      await setGrant(I);
+      await assertFails(edit('p5zh_owner', I, { platform_medical_read_until: tsAfter(DAY) }));
+      await assertFails(edit('p5zh_owner', I, { platform_medical_read_until: null }));
+      await assertFails(edit('p5zh_owner', I, {
+        receipt_footer: 'Х', platform_medical_read_until: tsAfter(DAY),
+      }));
+      await assertSucceeds(edit('p5zh_owner', I, { receipt_footer: 'Спасибо!' }));
+      // Дом: владелец — супер своей клиники, но разрешение не пишет; супер дома — да.
+      await setGrant(H);
+      await assertFails(edit('p5zh_owner', H, { platform_medical_read_until: tsAfter(DAY) }));
+      await assertSucceeds(edit('p5zh_superH', H, { platform_medical_read_until: tsAfter(DAY) }));
+      await setGrant(H, 'nodoc');
+      await setGrant(I);
+    });
+
+    it('владелец СОЗДАНИЕМ документа настроек с разрешением — отказ (и на 2100, и на день); без ключа — да', async () => {
+      await setGrant(N, 'nodoc');
+      await assertFails(createS('p5zh_owner', N, {
+        platform_medical_read_until: Timestamp.fromDate(new Date('2100-01-01T00:00:00Z')),
+      }));
+      await assertFails(createS('p5zh_owner', N, { platform_medical_read_until: tsAfter(DAY) }));
+      await assertFails(createS('p5zh_owner', N, { platform_medical_read_until: null }));
+      await assertSucceeds(createS('p5zh_owner', N));
+      await setGrant(N, 'nodoc');
+    });
+
+    it('супер клиники создаёт документ настроек с разрешением — да; 32 дня, без журнала — отказ', async () => {
+      await setGrant(N, 'nodoc');
+      await assertFails(createS('p5zh_superN', N, { platform_medical_read_until: tsAfter(32 * DAY) }));
+      await assertFails(createS('p5zh_superN', N, { platform_medical_read_until: tsAfter(DAY) },
+        { noAudit: true }));
+      await assertSucceeds(createS('p5zh_superN', N, { platform_medical_read_until: tsAfter(DAY) }));
+      // Владелец теперь читает медданные N.
+      await assertSucceeds(getMed('p5zh_owner', N, 'patients'));
+      await setGrant(N, 'nodoc');
+    });
+
+    it('владелец в своей домашней клинике создаёт документ с разрешением — отказ; супер дома — да', async () => {
+      await setGrant(H, 'nodoc');
+      await assertFails(createS('p5zh_owner', H, { platform_medical_read_until: tsAfter(DAY) }));
+      await assertSucceeds(createS('p5zh_superH', H, { platform_medical_read_until: tsAfter(DAY) }));
+      await setGrant(H, 'nodoc');
+    });
+
+    it('ветка разрешения проверяет документ целиком: чужой ключ, логотип сверх предела — отказ', async () => {
+      await setGrant(I);
+      const g = { platform_medical_read_until: tsAfter(DAY) };
+      await assertFails(edit('p5zh_super', I, { ...g, stamp_png: 'AAAA' }));
+      await assertFails(edit('p5zh_super', I, { ...g, logo_png: 'A'.repeat(280001) }));
+      // Штамп правки — чужим именем (edit ставит верный штамп, поэтому напрямую).
+      await assertFails(settingsWrite('p5zh_super', I, { ...g, updated_by: 'p5zh_owner', updated_at: sv() }));
+      await assertSucceeds(edit('p5zh_super', I, { ...g, logo_png: 'A'.repeat(1000) }));
+      await setGrant(N, 'nodoc');
+      await assertFails(createS('p5zh_superN', N, { ...g, stamp_png: 'AAAA' }));
+      await assertFails(createS('p5zh_superN', N, { ...g, clinic_id: I }));
+      await setGrant(N, 'nodoc');
+      await setGrant(I);
+    });
+
+    it('ветка разрешения не переписывает автора и время создания, не создаёт за другого', async () => {
+      await setGrant(I);
+      const g = { platform_medical_read_until: tsAfter(DAY) };
+      await assertFails(edit('p5zh_super', I, { ...g, created_by: 'p5zh_super' }));
+      await assertFails(edit('p5zh_super', I, { ...g, created_at: sv() }));
+      await assertSucceeds(edit('p5zh_super', I, g));
+      await setGrant(N, 'nodoc');
+      await assertFails(createS('p5zh_superN', N, { ...g, created_by: 'p5zh_owner' }));
+      await assertFails(createS('p5zh_superN', N, { ...g, created_at: Timestamp.now() }));
+      await assertSucceeds(createS('p5zh_superN', N, g));
+      await setGrant(N, 'nodoc');
+      await setGrant(I);
+    });
+
+    it('супер чужой клиники — отказ правкой и созданием; держатель settings.manage — отказ; супер — да', async () => {
+      await setGrant(I);
+      await assertFails(edit('p5zh_superO', I, { platform_medical_read_until: tsAfter(DAY) }));
+      await setGrant(N, 'nodoc');
+      await assertFails(createS('p5zh_superO', N, { platform_medical_read_until: tsAfter(DAY) }));
+      await assertFails(createS('p5zh_super', N, { platform_medical_read_until: tsAfter(DAY) }));
+      await assertFails(edit('p5zh_mgr', I, { platform_medical_read_until: tsAfter(DAY) }));
+      await assertSucceeds(edit('p5zh_mgr', I, { legal_name: 'ОсОО «Клиника 5ж» (правка)' }));
+      // Рядовой сотрудник своей клиники (без settings.manage) — отказ.
+      await assertFails(edit('p5zh_rec', I, { platform_medical_read_until: tsAfter(DAY) }));
+      await assertFails(edit('p5zh_rec', I, { platform_medical_read_until: null }));
+      await assertSucceeds(edit('p5zh_super', I, { platform_medical_read_until: tsAfter(DAY) }));
+      await setGrant(I);
+    });
+
+    it('правка реквизитов при открытом разрешении (ключ не тронут) — супер, владелец, settings.manage — да', async () => {
+      await setGrant(I, tsIn(3));
+      await assertSucceeds(edit('p5zh_super', I, { legal_name: 'ОсОО «Ибн Сина»' }));
+      await assertSucceeds(edit('p5zh_owner', I, { receipt_footer: 'Будьте здоровы' }));
+      await assertSucceeds(edit('p5zh_mgr', I, { address: 'Бишкек' }));
+      const after = await storedDoc('clinic_settings', I);
+      assert.ok(after.platform_medical_read_until instanceof Timestamp);
+      await setGrant(I);
+    });
+
+    // Ревью 5ж: оплату и активность клиники ведёт владелец платформы. Без
+    // узкой ветки закрытия супер при истёкшей оплате не мог закрыть
+    // разрешение, а владелец читал до конца срока.
+    const setClinic = (cid, over) => testEnv.withSecurityRulesDisabled(async (c) => {
+      await setDoc(doc(c.firestore(), 'clinics', cid), { ...CLINICS[cid], ...over });
+    });
+
+    it('оплата истекла («только просмотр»): супер ЗАКРЫВАЕТ — да (null, убрать ключ, прошедший срок); открыть, продлить — отказ', async () => {
+      await setClinic(I, { paid_until: tsIn(-30) });
+      try {
+        await setGrant(I, tsAfter(5 * DAY));
+        await assertSucceeds(getMed('p5zh_owner', I, 'patients'));
+        // Продлить, открыть заново — отказ: оплаты нет.
+        await assertFails(edit('p5zh_super', I, { platform_medical_read_until: tsAfter(7 * DAY) }));
+        await assertFails(edit('p5zh_super', I, { platform_medical_read_until: tsAfter(DAY) }));
+        // Закрытие вместе с реквизитами — отказ: ветка только для разрешения.
+        await assertFails(edit('p5zh_super', I, { platform_medical_read_until: null, legal_name: 'Х' }));
+        // Без журнала — отказ.
+        await assertFails(edit('p5zh_super', I, { platform_medical_read_until: null }, { noAudit: true }));
+        // Не супер, владелец, супер чужой клиники, settings.manage — отказ.
+        await assertFails(edit('p5zh_owner', I, { platform_medical_read_until: null }));
+        await assertFails(edit('p5zh_superO', I, { platform_medical_read_until: null }));
+        await assertFails(edit('p5zh_mgr', I, { platform_medical_read_until: null }));
+        await assertFails(edit('p5zh_rec', I, { platform_medical_read_until: null }));
+        // Владелец и в своей домашней клинике (он там супер) закрытием
+        // разрешение не пишет — ни этой веткой, ни веткой выше.
+        await setGrant(H, tsAfter(DAY));
+        await assertFails(edit('p5zh_owner', H, { platform_medical_read_until: null }));
+        await setGrant(H, 'nodoc');
+        // Закрыть — да; владелец больше не читает.
+        await assertSucceeds(edit('p5zh_super', I, { platform_medical_read_until: null }));
+        await assertFails(getMed('p5zh_owner', I, 'patients'));
+        // Убрать ключ и срок «уже прошёл» — тоже закрытие.
+        await setGrant(I, tsAfter(5 * DAY));
+        await assertSucceeds(edit('p5zh_super', I, { platform_medical_read_until: deleteField() }));
+        await setGrant(I, tsAfter(5 * DAY));
+        await assertFails(edit('p5zh_super', I, { platform_medical_read_until: tsAfter(60e3) }));
+        await assertSucceeds(edit('p5zh_super', I, { platform_medical_read_until: tsAfter(-60e3) }));
+        // Точная форма клиента (транзакция: null + updated_* + change_id).
+        await setGrant(I, tsAfter(5 * DAY));
+        await assertSucceeds(settingsWrite('p5zh_super', I, {
+          platform_medical_read_until: null, updated_by: 'p5zh_super', updated_at: sv(),
+        }, { audit: { action: 'med_access_close', summary: 'Доступ закрыт' } }));
+      } finally {
+        await setClinic(I, {});
+        await setGrant(I);
+      }
+    });
+
+    it('клиника приостановлена: владелец по разрешению не читает (ни документ, ни список, ни весь журнал); снята приостановка — снова читает', async () => {
+      await setGrant(I, tsAfter(5 * DAY));
+      await setClinic(I, { active: false });
+      try {
+        await assertFails(getMed('p5zh_owner', I, 'patients'));
+        await assertFails(listMed('p5zh_owner', I, 'analyses'));
+        await assertFails(ownerAudit(I));
+        // Записи о сотрудниках, ролях, настройках — как всегда.
+        await assertSucceeds(ownerAudit(I, AUDIT_STAFF_MODULES));
+        // Супер приостановленной клиники не работает вовсе — и закрыть не может.
+        await assertFails(edit('p5zh_super', I, { platform_medical_read_until: null }));
+        await setClinic(I, {});
+        await assertSucceeds(getMed('p5zh_owner', I, 'patients'));
+      } finally {
+        await setClinic(I, {});
+        await setGrant(I);
+      }
+    });
+
+    it('сценарий: супер открывает → владелец читает → супер закрывает → владелец снова не читает', async () => {
+      await setGrant(I);
+      await assertFails(getMed('p5zh_owner', I, 'analyses'));
+      await assertSucceeds(edit('p5zh_super', I, { platform_medical_read_until: tsAfter(DAY) }));
+      await assertSucceeds(getMed('p5zh_owner', I, 'analyses'));
+      await assertSucceeds(ownerAudit(I));
+      await assertSucceeds(edit('p5zh_super', I, { platform_medical_read_until: null }));
+      await assertFails(getMed('p5zh_owner', I, 'analyses'));
+      await assertFails(ownerAudit(I));
+      await assertSucceeds(ownerAudit(I, AUDIT_STAFF_MODULES));
+    });
+  });
+
+  // ── точная форма записи клиента ──────────────────────────────────────────
+  // Как пишет клиент (clinicSettingsChange в транзакции, 5д): документ
+  // настроек целиком по слиянию — только ключ разрешения, change_id и
+  // штамп; журнал — ключи auditDocData.
+
+  describe('точная форма записи клиента 5ж — разрешено', () => {
+    it('открыть на 7 дней и закрыть транзакцией: set merge + журнал с ключами писателя', async () => {
+      await setGrant(I);
+      const AT = Math.floor(Date.now() / 1000) - 90;
+      const step = (until, summary) => {
+        const d = ctxAt('p5zh_super', AT);
+        const a = newAuditId();
+        return runTransaction(d, async (tx) => {
+          const snap = await tx.get(doc(d, 'clinic_settings', I));
+          const before = snap.data()?.platform_medical_read_until ?? null;
+          tx.set(doc(d, 'clinic_settings', I), {
+            platform_medical_read_until: until, updated_by: 'p5zh_super', updated_at: sv(),
+            change_id: a,
+          }, { merge: true });
+          tx.set(doc(d, 'audit', a), {
+            clinic_id: I, module: 'clinic_settings', entity: 'clinic_settings', entity_id: I,
+            action: 'update', summary,
+            changes: { platform_medical_read_until: { from: before, to: until } },
+            created_by: 'p5zh_super', created_by_name: 'Супер 5ж', created_at: sv(),
+            session_id: `p5zh_super__${AT}`, section: '/settings',
+            user_agent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)', build_id: '2026-12-09-p5zh',
+          });
+        });
+      };
+      await assertSucceeds(step(tsAfter(7 * DAY), 'Доступ владельца платформы к медданным: открыт на 7 дней'));
+      await assertSucceeds(step(null, 'Доступ владельца платформы к медданным: закрыт'));
+      // Без документа настроек — создание той же транзакцией (set без merge).
+      await setGrant(N, 'nodoc');
+      const d = ctxAt('p5zh_superN', AT);
+      const a = newAuditId();
+      await assertSucceeds(runTransaction(d, async (tx) => {
+        await tx.get(doc(d, 'clinic_settings', N));
+        tx.set(doc(d, 'clinic_settings', N), {
+          clinic_id: N, platform_medical_read_until: tsAfter(DAY),
+          created_by: 'p5zh_superN', created_at: sv(), updated_by: 'p5zh_superN', updated_at: sv(),
+          change_id: a,
+        });
+        tx.set(doc(d, 'audit', a), {
+          clinic_id: N, module: 'clinic_settings', entity: 'clinic_settings', entity_id: N,
+          action: 'create', summary: 'Доступ владельца платформы к медданным: открыт на 24 часа',
+          changes: { platform_medical_read_until: { from: null, to: tsAfter(DAY) } },
+          created_by: 'p5zh_superN', created_by_name: 'Супер N 5ж', created_at: sv(),
+          session_id: `p5zh_superN__${AT}`, section: '/settings',
+        });
+      }));
+      await setGrant(N, 'nodoc');
+      await setGrant(I);
+    });
+
+    // Сведение 5ж: ТОЧНО как пишет клиент (platformMedGrantChange +
+    // commitAuditedTransaction): существующий документ — tx.update только
+    // ключа разрешения и штампа (закрыть — null, ключ не удаляется), нового
+    // нет — tx.set с clinic_id, разрешением, created_*, updated_*; change_id
+    // ставит писатель. Журнал — auditDocData: действие med_access_open /
+    // med_access_close, «было/стало» — строки «ДД.ММ.ГГГГ ЧЧ:ММ» (или null).
+    it('клиент: открыть (update), продлить, закрыть null (update), создать документ с разрешением (set) — да', async () => {
+      await setGrant(I);
+      const AT = Math.floor(Date.now() / 1000) - 90;
+      const fmt = (ms) => {
+        const d = new Date(ms);
+        const p = (v) => String(v).padStart(2, '0');
+        return `${p(d.getDate())}.${p(d.getMonth() + 1)}.${d.getFullYear()} ${p(d.getHours())}:${p(d.getMinutes())}`;
+      };
+      const entry = (who, name, cid, action, summary, from, to) => ({
+        clinic_id: cid, module: 'clinic_settings', entity: 'clinic_settings', entity_id: cid,
+        action, summary,
+        changes: { platform_medical_read_until: { from, to } },
+        created_by: who, created_by_name: name, created_at: sv(),
+        session_id: `${who}__${AT}`, section: '/clinic-settings',
+        user_agent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)', build_id: '2026-12-09-p5zh',
+      });
+      const clientStep = (who, name, cid, untilMs, fromText) => {
+        const d = ctxAt(who, AT);
+        const a = newAuditId();
+        const toText = untilMs == null ? null : fmt(untilMs);
+        return runTransaction(d, async (tx) => {
+          const snap = await tx.get(doc(d, 'clinic_settings', cid));
+          const ts = untilMs == null ? null : Timestamp.fromMillis(untilMs);
+          if (snap.exists()) {
+            tx.update(doc(d, 'clinic_settings', cid), {
+              platform_medical_read_until: ts, updated_by: who, updated_at: sv(), change_id: a,
+            });
+          } else {
+            tx.set(doc(d, 'clinic_settings', cid), {
+              clinic_id: cid, platform_medical_read_until: ts,
+              created_by: who, created_at: sv(), updated_by: who, updated_at: sv(), change_id: a,
+            });
+          }
+          tx.set(doc(d, 'audit', a), entry(who, name, cid,
+            untilMs == null ? 'med_access_close' : 'med_access_open',
+            untilMs == null
+              ? `Доступ владельца платформы к медданным клиники закрыт (было: до ${fromText})`
+              : `Доступ владельца платформы к медданным клиники открыт до ${toText}`,
+            fromText, toText));
+        });
+      };
+      const t24 = Date.now() + DAY;
+      const t7 = Date.now() + 7 * DAY;
+      await assertSucceeds(clientStep('p5zh_super', 'Супер 5ж', I, t24, null));
+      await assertSucceeds(clientStep('p5zh_super', 'Супер 5ж', I, t7, fmt(t24)));
+      await assertSucceeds(getMed('p5zh_owner', I, 'patients'));
+      await assertSucceeds(clientStep('p5zh_super', 'Супер 5ж', I, null, fmt(t7)));
+      const closed = await storedDoc('clinic_settings', I);
+      assert.ok('platform_medical_read_until' in closed);
+      assert.equal(closed.platform_medical_read_until, null);
+      await assertFails(getMed('p5zh_owner', I, 'patients'));
+      // Документа настроек нет — создание с одним разрешением.
+      await setGrant(N, 'nodoc');
+      await assertSucceeds(clientStep('p5zh_superN', 'Супер N 5ж', N, t24, null));
+      await assertSucceeds(getMed('p5zh_owner', N, 'patients'));
+      // Та же форма у владельца — отказ (и правкой, и созданием).
+      await setGrant(N, 'nodoc');
+      await assertFails(clientStep('p5zh_owner', 'Владелец 5ж', N, t24, null));
+      await assertFails(clientStep('p5zh_owner', 'Владелец 5ж', I, t24, null));
+      await setGrant(N, 'nodoc');
+      await setGrant(I);
+    });
+  });
+
+  // ── точная форма запросов клиента (сведение 5ж) ──────────────────────────
+  // AuditRepository: recent/forPeriod/feed «Все клиники» с medClosed —
+  // module in + диапазон created_at; staffHistoryOf и staffModuleRecent —
+  // module == 'staff'. Все — индекс audit (clinic_id, module, created_at ↓).
+
+  describe('точная форма запросов клиента 5ж', () => {
+    const ownerQ = (cid, ...cs) => getDocs(query(collection(ctx('p5zh_owner'), 'audit'),
+      where('clinic_id', '==', cid), ...cs));
+    const day0 = () => Timestamp.fromMillis(Date.now() - 30 * DAY);
+    const day1 = () => Timestamp.fromMillis(Date.now() + DAY);
+
+    it('владелец без разрешения: forPeriod/«Все клиники» (module in + период), recent, история сотрудника (module == staff) — да', async () => {
+      await setGrant(I);
+      await assertSucceeds(ownerQ(I, where('module', 'in', AUDIT_STAFF_MODULES),
+        where('created_at', '>=', day0()), where('created_at', '<=', day1()),
+        orderBy('created_at', 'desc'), limit(1501)));
+      await assertSucceeds(ownerQ(I, where('module', 'in', AUDIT_STAFF_MODULES),
+        orderBy('created_at', 'desc'), limit(301)));
+      await assertSucceeds(ownerQ(I, where('module', '==', 'staff'),
+        orderBy('created_at', 'desc'), limit(200)));
+      await assertSucceeds(ownerQ(N, where('module', '==', 'staff'),
+        orderBy('created_at', 'desc'), limit(301)));
+      // Зеркало: тот же период без фильтра module — отказ.
+      await assertFails(ownerQ(I, where('created_at', '>=', day0()),
+        where('created_at', '<=', day1()), orderBy('created_at', 'desc'), limit(1501)));
+    });
+
+    it('супер клиники: отметки владельца (module == staff, 301) — да', async () => {
+      await assertSucceeds(getDocs(query(collection(ctx('p5zh_super'), 'audit'),
+        where('clinic_id', '==', I), where('module', '==', 'staff'),
+        orderBy('created_at', 'desc'), limit(301))));
     });
   });
 });

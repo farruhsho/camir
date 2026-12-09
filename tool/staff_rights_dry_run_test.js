@@ -473,6 +473,29 @@ test('signature_png и отсутствие clinic_settings — сведения
   assert.ok(!r.out.includes('iVBORw0KGgo'), 'содержимое факсимиле в выводе');
 });
 
+test('разрешение владельцу на медданные (5ж) — сведения в строке клиники, код 0', () => {
+  const db = prodDb();
+  const soon = new Date(Date.now() + 86400 * 1000).toISOString();
+  db.clinic_settings = [
+    doc('clinic_settings/default', { clinic_id: s('default') }),
+    doc(`clinic_settings/${IBN}`, { clinic_id: s(IBN), platform_medical_read_until: { timestampValue: soon } }),
+  ];
+  const r = run(db);
+  assert.strictEqual(r.code, 0, r.out + r.err);
+  assert.match(r.out, /«Ибн Сина» \[ibn_sina_fake_id\] — есть; разрешение на медданные ОТКРЫТО до /);
+  assert.match(r.out, /\[default\] — есть; разрешения на медданные владельцу нет \(поля нет\)/);
+});
+
+test('medGrantText: нет документа, null, истекло, не Timestamp', () => {
+  const now = Math.floor(Date.parse('2026-12-09T00:00:00Z') / 1000);
+  assert.strictEqual(dry.medGrantText(false, now), '');
+  assert.strictEqual(dry.medGrantText(true, now), '');
+  assert.match(dry.medGrantText({ grant: null }, now), /закрыто/);
+  assert.match(dry.medGrantText({ grant: '2026-12-01T00:00:00Z' }, now), /истекло/);
+  assert.match(dry.medGrantText({ grant: '2026-12-10T00:00:00Z' }, now), /ОТКРЫТО до/);
+  assert.match(dry.medGrantText({ grant: 5 }, now), /не Timestamp/);
+});
+
 test('клиника сотрудника без документа clinics — проверяются и её настройки', () => {
   const p = enabledProd();
   p.Legacy = { role: s('Ресепшен'), clinic_id: s('legacy'), disabled: b(false), permissions: arr(RECEPTION_STORED) };

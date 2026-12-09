@@ -20,6 +20,7 @@ import '../domain/lab_revision.dart';
 import '../domain/result_status.dart';
 import '../domain/result_writes.dart';
 import '../../../core/constants/period_scan.dart';
+import '../../../core/auth/platform_med_access.dart';
 
 final analysesRepositoryProvider = Provider<AnalysesRepository>(
   (ref) => AnalysesRepository(FirebaseFirestore.instance),
@@ -89,7 +90,7 @@ class AnalysesRepository {
   final FirebaseFirestore _db;
 
   CollectionReference<Map<String, dynamic>> get _col =>
-      _db.collection('analyses');
+      platformMedDb(_db).collection('analyses');
 
   /// uid текущего сотрудника для штампов `created_by` / `updated_by`.
   static String? get _uid => FirebaseAuth.instance.currentUser?.uid;

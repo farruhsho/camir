@@ -45,6 +45,7 @@ import '../navigation/patient_intents.dart';
 import '../widgets/pay_method_selector.dart';
 import 'clinic_scope.dart';
 import 'module_access.dart';
+import 'platform_med_access.dart';
 
 /// Провайдеры, закешированные под конкретный `clinic_id`.
 ///
@@ -115,6 +116,11 @@ final List<ProviderOrFamily> kClinicScopedProviders = <ProviderOrFamily>[
   // Без сброса владелец платформы, переключившись в другую клинику,
   // печатал бы её чек с логотипом и ИНН прежней.
   clinicSettingsProvider,
+  // Доступ владельца платформы к медданным клиники сессии (фаза 5ж): он
+  // читает статик ClinicScope.current, поэтому после переключения клиники
+  // обязан пересчитаться — иначе разделы «Ибн Сина» открылись бы по
+  // разрешению, узнанному для другой клиники (или наоборот закрылись бы).
+  platformMedAccessProvider,
   // Модуль «ККМ» активной клиники. Производный от документа клиники и сам
   // пересчитался бы, но он решает, спрашивать ли номер чека после оплаты:
   // следующий вошедший из клиники без аппарата не должен получить его по

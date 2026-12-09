@@ -242,6 +242,43 @@ service cloud.firestore {
     function isPlatform() {
       return staffOk() && staffData().get('is_platform_admin', false) == true;
     }
+    // МЕДДАННЫЕ ЧУЖОЙ КЛИНИКИ ВЛАДЕЛЬЦУ — ТОЛЬКО ПО РАЗРЕШЕНИЮ (фаза 5ж,
+    // PHASE5_TZ 3.4, 4.7; решение владельца 6). c — клиника документа.
+    // Разрешение — clinic_settings/<c>.platform_medical_read_until: срок, до
+    // которого владелец читает медданные. Ставит и снимает его только
+    // супер-админ самой клиники, не дольше 31 дня, с записью журнала
+    // (medGrantOk у clinic_settings ниже).
+    // * Стоит ПОСЛЕ sameClinic(): сотрудники клиники (и владелец в своей
+    //   домашней клинике, «Цадмир») отвечают раньше и сюда не доходят —
+    //   на их путях ветка ничего не стоит.
+    // * Нет документа настроек — get падает, то есть отказ: «разрешения
+    //   нет». Ключа нет — умолчание request.time, а `<` строгое: отказ.
+    //   null («закрыто») — ошибка сравнения, отказ. Срок прошёл — отказ.
+    // * Аргумент — resource.data.clinic_id без умолчания. Документ без
+    //   clinic_id (наследие до мультиарендности) владельцу чужой клиники
+    //   больше не отдаётся: ключа нет — ошибка, отказ. Исключение «c == ''
+    //   — читать, как раньше» пробовали: эмулятор (проба 5ж) пропустил с
+    //   ним запрос владельца ВООБЩЕ без фильтра clinic_id — для списка
+    //   get('clinic_id', '') не доказанного запросом поля даёт умолчание, и
+    //   ветка «c == ''» выполнялась. Запрос без фильтра отдал карты клиники
+    //   без разрешения.
+    // Это мера с журналом, а не стена (PHASE5_TZ 0, «Чего правила не
+    // могут»): консоль Firebase и своя учётная запись владельца в клинике
+    // её обходят; второе видно в журнале клиники.
+    // * Клиника приостановлена (clinics/<c>.active == false) — отказ, как
+    //   и её сотрудникам (ревью 5ж): у приостановленной клиники супер не
+    //   работает вовсе и отозвать разрешение не может, значит, и читать по
+    //   нему нельзя — иначе владелец, приостановив клинику, дочитывал бы
+    //   до конца срока. Документа клиники нет (наследие) — проверки нет,
+    //   как в clinicAllows. Оплату не смотрит: при истёкшей оплате супер
+    //   закрывает разрешение и тогда (medCloseOk у clinic_settings ниже).
+    function platformMedRead(c) {
+      return isPlatform()
+        && request.time < get(/databases/$(database)/documents/clinic_settings/$(c)).data
+                            .get('platform_medical_read_until', request.time)
+        && (!exists(/databases/$(database)/documents/clinics/$(c))
+            || get(/databases/$(database)/documents/clinics/$(c)).data.get('active', true) != false);
+    }
 
     // ---- клиника: активность, оплата, модули ----
     // Документ clinics/{id} ведёт ТОЛЬКО владелец платформы (см. match
@@ -679,7 +716,17 @@ service cloud.firestore {
 
     // ---- пациенты ----
     match /patients/{id} {
-      allow read: if hasPerm('patients.read') && (sameClinic() || isPlatform());
+      // Чтение медданных чужой клиники владельцем платформы — только по
+      // разрешению её супер-админа (фаза 5ж, platformMedRead выше). Так же
+      // закрыты visits, encounters, attachments, orders, analyses, fibroscan,
+      // emergency_notices, treatment_courses, invoices (вопрос 5 ТЗ: приём
+      // и счёт лаборатории — ФИО и перечень анализов человека, то есть
+      // сведения о здоровье), document_issues, access_log и медицинские
+      // записи audit. Платежи, возвраты и кассовые документы — суммы для
+      // сводок по сети — владелец видит всегда. Сторож —
+      // test/rules_modules_guard_test.dart («медицинские коллекции»).
+      allow read: if hasPerm('patients.read')
+        && (sameClinic() || platformMedRead(resource.data.clinic_id));
       allow create: if hasPerm('patients.create') && createSameClinic();
       allow update: if hasPerm('patients.update')
         && sameClinic() && createSameClinic();
@@ -703,7 +750,7 @@ service cloud.firestore {
     // можно было бы перенести в чужой день или перебить номер очереди.
     match /visits/{id} {
       allow read: if hasPerm('visits.read') && moduleOn('reception')
-        && (sameClinic() || isPlatform());
+        && (sameClinic() || platformMedRead(resource.data.clinic_id));
       // Вызов в кабинет — событие, а не смена состояния приёма: пациент может
       // отойти, и звать придётся снова. Поэтому это ОТДЕЛЬНАЯ узкая правка, а
       // не переход по маршруту статусов: список ключей закрыт, статус, день и
@@ -1059,7 +1106,7 @@ service cloud.firestore {
     // на другого пациента или в другой день уже после осмотра.
     match /encounters/{id} {
       allow read: if hasPerm('encounters.read') && moduleOn('encounters')
-        && (sameClinic() || isPlatform());
+        && (sameClinic() || platformMedRead(resource.data.clinic_id));
       allow create: if hasPerm('encounters.write') && moduleOn('encounters')
         && request.resource.data.status == 'draft'
         && request.resource.data.patient_id is string
@@ -1100,7 +1147,7 @@ service cloud.firestore {
     // читать метаданные без права читать файл бессмысленно, и наоборот.
     match /attachments/{id} {
       allow read: if hasPerm('attachments.read') && moduleOn('attachments')
-        && (sameClinic() || isPlatform());
+        && (sameClinic() || platformMedRead(resource.data.clinic_id));
       // Пациент обязателен: по нему проверяется доступ и строится путь файла.
       // storage_path фиксируется на создании и дальше неизменен — иначе
       // карточку можно было бы перевесить на чужой файл.
@@ -1178,7 +1225,7 @@ service cloud.firestore {
     // модуля их не пишет никто.
     match /orders/{id} {
       allow read: if hasPerm('orders.read') && moduleOn('orders')
-        && (sameClinic() || isPlatform());
+        && (sameClinic() || platformMedRead(resource.data.clinic_id));
       allow create: if !labWorkflowListed(myClinic())
         && hasPerm('orders.write') && moduleOn('orders')
         && request.resource.data.status == 'ordered'
@@ -1632,7 +1679,7 @@ service cloud.firestore {
     // лаборатории не платят за чужие ветки предел в 1000 выражений.
     match /analyses/{id} {
       allow read: if hasPerm('analyses.read') && moduleOn('analyses')
-        && (sameClinic() || isPlatform());
+        && (sameClinic() || platformMedRead(resource.data.clinic_id));
       // Первым — дешёвый различитель: у результата лаборатории статус есть
       // всегда, и он отказывает здесь одним сравнением, не перебирая
       // литерал labResultKeys() (с фазы 4а — 28 ключей; замер: документ
@@ -2228,7 +2275,7 @@ service cloud.firestore {
     // ---- фиброскан ----
     match /fibroscan/{id} {
       allow read: if hasPerm('fibroscan.read') && moduleOn('fibroscan')
-        && (sameClinic() || isPlatform());
+        && (sameClinic() || platformMedRead(resource.data.clinic_id));
       allow create: if hasPerm('fibroscan.write') && moduleOn('fibroscan')
         && createSameClinic();
       allow update: if hasPerm('fibroscan.write') && moduleOn('fibroscan')
@@ -2889,7 +2936,7 @@ service cloud.firestore {
     // запись не удаляется — иначе просрочку можно было бы стереть.
     match /emergency_notices/{id} {
       allow read: if hasPerm('encounters.read') && moduleOn('notices')
-        && (sameClinic() || isPlatform());
+        && (sameClinic() || platformMedRead(resource.data.clinic_id));
       allow create: if hasPerm('encounters.write') && moduleOn('notices')
         && request.resource.data.status == 'draft'
         && request.resource.data.patient_id is string
@@ -2932,7 +2979,7 @@ service cloud.firestore {
       // карты — врачебные приёмы — закрыта именно `encounters.read`, и курсы
       // выпадали из этого правила.
       allow read: if hasPerm('encounters.read') && moduleOn('therapy')
-        && (sameClinic() || isPlatform());
+        && (sameClinic() || platformMedRead(resource.data.clinic_id));
       // Назначает врач — терапию не выписывает регистратура.
       allow create: if hasPerm('encounters.write') && moduleOn('therapy')
         && request.resource.data.status == 'planned'
@@ -3089,7 +3136,7 @@ service cloud.firestore {
     // читается как 0.
     match /invoices/{id} {
       allow read: if hasPerm('payments.read') && moduleOn('debts')
-        && (sameClinic() || isPlatform());
+        && (sameClinic() || platformMedRead(resource.data.clinic_id));
       // Счёт с ценой выставляется только при открытой кассе (PLAN §2.9) — по
       // тем же правилам, что платёж: касса своей клиники держит эту смену,
       // либо cash.override с причиной. Иначе долг заводили бы в обход кассы
@@ -4386,9 +4433,9 @@ service cloud.firestore {
         && (hasPerm('analyses.read')
             || hasPerm('fibroscan.read')
             || hasPerm('encounters.read'))
-        && (sameClinic() || isPlatform());
+        && (sameClinic() || platformMedRead(resource.data.clinic_id));
       allow read: if hasPerm('analyses.read') && moduleOn('analyses')
-        && (sameClinic() || isPlatform());
+        && (sameClinic() || platformMedRead(resource.data.clinic_id));
       // Прежняя ветка (add() клиента «Цадмир»). Вид записи лаборатории
       // (issue/reprint/replacement) и id её формы ('<клиника>__docs-<год>__…') ей
       // ЗАКРЫТЫ (ревью фазы 3). Раньше она принимала любой id и любое
@@ -4721,7 +4768,8 @@ service cloud.firestore {
     // а не только с «Лабораторным процессом»; правилу это ничего не меняет —
     // модуль оно и прежде не спрашивало.
     match /access_log/{id} {
-      allow read: if (hasPerm('audit.read') && sameClinic()) || isPlatform();
+      allow read: if (hasPerm('audit.read') && sameClinic())
+        || platformMedRead(resource.data.clinic_id);
       allow create: if clinicOpen()
         && request.resource.data.keys().hasOnly(['clinic_id', 'uid',
              'patient_id', 'action', 'object_id', 'at', 'session_id'])
@@ -5737,8 +5785,22 @@ service cloud.firestore {
         && (!('session_id' in request.resource.data)
             || request.resource.data.session_id
                  == request.auth.uid + '__' + string(request.auth.token.auth_time));
+      // Чтение (фаза 5ж, PHASE5_TZ 4.7). В журнале — ФИО и значения
+      // анализов (analyses_repository), поэтому журнал ЧУЖОЙ клиники
+      // владелец платформы читает целиком только по её разрешению
+      // (platformMedRead). Записи о сотрудниках, ролях, клинике и настройках
+      // — не медданные: их владелец видит всегда (требование 11.6). Для
+      // клиники без разрешения клиент запрашивает
+      // where(clinic_id ==).where(module in [эти четыре]).orderBy(created_at)
+      // (индекс audit (clinic_id, module, created_at ↓)) — правило такой
+      // список доказывает; тот же запрос без фильтра module — отказ (тест
+      // «Фаза 5ж»). Разрешение стоит раньше ветки module: у клиники с
+      // разрешением запрос без фильтра проходит им.
       allow read: if (hasPerm('audit.read') || isSuper()) && moduleOn('audit')
-        && (sameClinic() || isPlatform());
+        && (sameClinic()
+            || platformMedRead(resource.data.clinic_id)
+            || (isPlatform()
+                && resource.data.get('module', '') in ['staff', 'roles', 'clinics', 'clinic_settings']));
       allow update, delete: if false;
     }
 
@@ -6222,15 +6284,18 @@ service cloud.firestore {
     // взяться, правят их правкой.
     //
     // Набор ключей закрыт, размеры ограничены: документ читает каждая печать
-    // чека, а лишнее поле (например, platform_medical_read_until — грант
-    // доступа к медданным, его фаза ещё впереди) проскочило бы мимо будущей
-    // проверки «пишет только супер самой клиники». Кто и когда правил —
-    // вошедший и время сервера.
+    // чека, а лишнее поле проскочило бы мимо проверок. Кто и когда правил —
+    // вошедший и время сервера. platform_medical_read_until — разрешение
+    // владельцу платформы читать медданные клиники (фаза 5ж): пишет его
+    // ТОЛЬКО супер-админ самой клиники своими ветками (medGrantOk ниже);
+    // общие ветки и ветки settings.manage этот ключ не пишут ни созданием,
+    // ни правкой.
     function clinicSettingsKeys() {
       return ['clinic_id', 'legal_name', 'inn', 'license_no', 'address',
               'phones', 'email', 'logo_png', 'head_name', 'director_name',
               'lab_name', 'short_code', 'four_eyes', 'receipt_footer',
-              'created_by', 'created_at', 'updated_by', 'updated_at', 'change_id'];
+              'created_by', 'created_at', 'updated_by', 'updated_at', 'change_id',
+              'platform_medical_read_until'];
     }
     // Текстовое поле: нет его (или null) — «не задано», иначе строка не
     // длиннее max. Пустую строку клиент пишет, когда поле стёрли в форме;
@@ -6285,11 +6350,71 @@ service cloud.firestore {
       return !exists(/databases/$(database)/documents/audit/$(d.change_id))
         && a.module == 'clinic_settings' && a.entity_id == cid && a.clinic_id == cid;
     }
+    // РАЗРЕШЕНИЕ ВЛАДЕЛЬЦУ НА МЕДДАННЫЕ (фаза 5ж, PHASE5_TZ 3.4, 4.7).
+    // Пишет ТОЛЬКО супер-админ самой клиники: не владелец платформы (он
+    // выдал бы разрешение сам себе), не супер чужой клиники, не держатель
+    // settings.manage. Значение — null («закрыто») или Timestamp не позже
+    // сейчас + 31 день; прошедший срок — тоже «закрыто». Удаление ключа —
+    // как null. Журнал — settingsAudited, как у каждой записи настроек.
+    function medGrantOk(cid, d) {
+      return isSuper() && staffData().get('is_platform_admin', false) != true
+        && cid == myClinic()
+        && (d.get('platform_medical_read_until', null) == null
+            || (d.platform_medical_read_until is timestamp
+                && d.platform_medical_read_until <= request.time + duration.value(31, 'd')));
+    }
+    // ЗАКРЫТЬ разрешение — и в режиме «только просмотр» (ревью 5ж). Оплату
+    // клиники ведёт владелец платформы: истекла она (или он её снял), пока
+    // доступ открыт, — medGrantOk отказывает (isSuper() для записи требует
+    // оплаты), а владелец читал бы до конца срока. Как ветка 3 staff
+    // («только просмотр»: супер отключает сотрудника): узко — свой профиль
+    // супера, своя клиника, не приостановленная (clinicEnabled оплату не
+    // смотрит), ключи — только разрешение и служебные, новое значение —
+    // null, ключ убран или срок уже прошёл. ОТКРЫТЬ или продлить так нельзя.
+    // Журнал — settingsAudited ветки (запись журнала идёт через clinicOpen
+    // и при неоплате пишется). Приостановленной клинике и это закрыто, но
+    // там владелец и не читает (platformMedRead смотрит active).
+    // Альтернатива medGrantOk в той же ветке update, а не своя ветка (замер
+    // ревью 5ж, budget.md): своя ветка второй брала с каждой прочей записи
+    // настроек ещё один различитель (реквизиты супера 73 → 69,
+    // управляющего 66 → 62 при пороге 60), а последней — платила за провал
+    // всех веток, и закрытие при неоплате имело запас 10.
+    function medCloseOk(cid) {
+      let d = request.resource.data;
+      return touched().hasOnly(['platform_medical_read_until', 'updated_by', 'updated_at',
+                                'change_id'])
+        && (d.get('platform_medical_read_until', null) == null
+            || (d.platform_medical_read_until is timestamp
+                && d.platform_medical_read_until <= request.time))
+        && staffOk() && staffData().get('is_superuser', false) == true
+        && staffData().get('is_platform_admin', false) != true
+        && cid == myClinic() && clinicEnabled();
+    }
     match /clinic_settings/{cid} {
       allow get: if (isActive() && cid == myClinic()) || isPlatform();
       allow list: if (isActive()
                       && resource.data.get('clinic_id', '') == myClinic())
         || isPlatform();
+      // Разрешение на медданные (5ж) — своими ветками: и создание документа
+      // (супер выдаёт разрешение клинике, у которой настроек ещё нет), и
+      // правка (открыть, продлить, закрыть; закрыть при неоплате —
+      // medCloseOk, ревью 5ж). Ветки стоят ПЕРВЫМИ, с
+      // различителем «ключ в записи» в начале (замер 5ж, budget.md): стоя
+      // последними, запись разрешения платила за провал ветки управляющего и
+      // общей ветки (там isSuper() — полная проверка клиники) и имела запас
+      // 25 (создание — 21) при пороге записи настроек 60. Прочие записи
+      // настроек платят здесь одно сравнение.
+      allow create: if 'platform_medical_read_until' in request.resource.data
+        && medGrantOk(cid, request.resource.data)
+        && clinicSettingsOk(cid)
+        && request.resource.data.get('created_by', '') == request.auth.uid
+        && request.resource.data.get('created_at', null) == request.time
+        && settingsAudited(cid);
+      allow update: if touched().hasAny(['platform_medical_read_until'])
+        && (medGrantOk(cid, request.resource.data) || medCloseOk(cid))
+        && !touched().hasAny(['clinic_id', 'created_by', 'created_at'])
+        && clinicSettingsOk(cid)
+        && settingsAudited(cid);
       // Право «управление настройками» (settings.manage, фаза 5д, PHASE5_TZ
       // 4.5) — постоянным кодом (hasFixedPerm: временным не бывает), только
       // своя клиника, с журналом. «Четыре глаза» (кто утверждает результаты)
@@ -6321,14 +6446,21 @@ service cloud.firestore {
       // Супер-админ своей клиники и владелец платформы — как раньше, с
       // фазы 5д с журналом. Автор — первым условием: чужая запись не платит
       // здесь за полную проверку документа (clinicSettingsOk).
+      // С фазы 5ж эти ветки разрешение на медданные не пишут — ни правкой,
+      // ни СОЗДАНИЕМ документа (ревью ТЗ: у клиники без документа настроек
+      // владелец создал бы его с разрешением себе на 2100 год). Запрет ключа
+      // стоит до clinicSettingsOk: запись разрешения супером отказывает
+      // здесь дёшево и не платит дважды за полную проверку документа.
       allow create: if clinicSettingsWriter(cid)
+        && !request.resource.data.keys().hasAny(['platform_medical_read_until'])
         && clinicSettingsOk(cid)
         && request.resource.data.get('created_by', '') == request.auth.uid
         && request.resource.data.get('created_at', null) == request.time
         && settingsAudited(cid);
       allow update: if clinicSettingsWriter(cid)
+        && !touched().hasAny(['clinic_id', 'created_by', 'created_at',
+                              'platform_medical_read_until'])
         && clinicSettingsOk(cid)
-        && !touched().hasAny(['clinic_id', 'created_by', 'created_at'])
         && settingsAudited(cid);
       allow delete: if false;
     }

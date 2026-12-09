@@ -21,6 +21,7 @@ import 'clinic_roles_screen.dart';
 import 'staff_card_extras.dart' show inviteOutcomeText;
 import 'staff_roles_ui.dart';
 import 'staff_tile.dart';
+import 'platform_marks_ui.dart';
 
 /// Кто открывает «Сотрудников» (фаза 5д, ТЗ 5.3): держатель `staff.manage`
 /// — супер-админ (флагом), владелец платформы и управляющий клиникой.
@@ -169,6 +170,9 @@ class StaffScreen extends ConsumerWidget {
                         // от роли — осознанная настройка (решение владельца
                         // 1) и видно на плитке каждого: «индивидуальные
                         // права: +X / −Y к роли».
+                        // Отметки «создан или повышен владельцем платформы»
+                        // (5ж): неполны или не проверены — сказано.
+                        const PlatformOwnerMarksNote(),
                         for (final s in items)
                           StaffTile(
                             staff: s,

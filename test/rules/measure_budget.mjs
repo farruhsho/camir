@@ -75,6 +75,18 @@
 //     а те же коды лежат в карте temp_until со сроком через 7 дней (третья
 //     ветка permAs, explicitWorkingAs, tempNow). Без переменной — карт нет
 //     («полей нет»).
+//
+// С фазы 5ж (ТЗ 4.7, 4.9 «Замер») — ЧТЕНИЕ медданных: владелец платформы
+// читает карту и список карт чужой клиники по разрешению (gt-med:
+// clinic_settings.platform_medical_read_until), журнал клиники без
+// разрешения запросом с module in (gt-nomed) и с разрешением без фильтра;
+// Ресепшен — свою карту и свой журнал (путь сотрудника: sameClinic()
+// отвечает раньше ветки владельца). Запись разрешения супером — правкой и
+// созданием документа настроек: MEASURE_ONLY='^(Медданные|Настройки)'.
+// Ревью 5ж: закрытие разрешения супером — у оплаченной клиники (ветка
+// разрешения, medGrantOk) и при истёкшей оплате (gt-medunpaid, та же ветка,
+// medCloseOk);
+// чтение владельца теперь смотрит и активность клиники (platformMedRead).
 
 import { readFileSync } from 'node:fs';
 import { initializeTestEnvironment } from '@firebase/rules-unit-testing';
@@ -89,6 +101,11 @@ import {
   arrayUnion,
   collection,
   getDocs,
+  getDoc,
+  query,
+  where,
+  orderBy,
+  limit,
 } from 'firebase/firestore';
 
 setLogLevel('silent');
@@ -173,6 +190,13 @@ const ALL_CODES = (() => {
 })();
 const LATE = 'gt-late';
 const OTHER = 'gt-other';
+// Фаза 5ж: клиника с разрешением владельцу на медданные и клиника без
+// документа настроек (разрешения нет).
+const MED_ON = 'gt-med';
+const MED_OFF = 'gt-nomed';
+// Ревью 5ж: клиника с открытым разрешением и ИСТЁКШЕЙ оплатой («только
+// просмотр») — супер закрывает разрешение узкой веткой закрытия.
+const MED_UNPAID = 'gt-medunpaid';
 // Фаза 5д: управляющий клиникой (PHASE5_TZ 3.5) — мастер-список без явных
 // кодов утверждения и без cash.adjust/cash.override.
 const MGR_CODES = ALL_CODES.filter((c) => !['lab.refs.approve', 'analyses.verify',
@@ -218,6 +242,10 @@ const STAFF_5A = {
   // временными — цели узкой ветки временных прав.
   st_heavyT: staffProfile(C, 'Ресепшен', ALL_CODES, { temp_until: TEMP5 }),
   st_heavy4: staffProfile(C, 'Ресепшен', ALL_CODES, { temp_until: TEMP4 }),
+  // Фаза 5ж: супер клиники без документа настроек — создаёт его вместе с
+  // разрешением владельцу.
+  st_superMedOff: staffProfile(MED_OFF, 'Супер-админ', [], { is_platform_admin: false }),
+  st_superUnpaid: staffProfile(MED_UNPAID, 'Супер-админ', [], { is_platform_admin: false }),
   st_blkMgr: staffProfile(C, 'Кассир', ROLE_CASHIER, {
     disabled: true, disabled_kind: 'blocked', blocked_reason: 'проверка',
     blocked_at: Timestamp.now(), blocked_by: 'st_mgr', blocked_by_name: 'Управляющий клиникой gt-v1paid',
@@ -253,7 +281,40 @@ async function seedStaff(db) {
     phones: ['+996 555 000 000'], created_by: 'seed', created_at: Timestamp.now(),
     updated_by: 'seed', updated_at: Timestamp.now(),
   });
+  // Фаза 5ж: медданные — карта и журнал своей клиники, клиники с
+  // разрешением владельцу (gt-med, документ настроек тяжёлый: с логотипом)
+  // и клиники без документа настроек (gt-nomed).
+  for (const cid of [MED_ON, MED_OFF]) {
+    await setDoc(doc(db, 'clinics', cid), {
+      name: cid, active: true, modules: V1_MODULES, paid_until: tsIn(30),
+    });
+  }
+  await setDoc(doc(db, 'clinics', MED_UNPAID), {
+    name: MED_UNPAID, active: true, modules: V1_MODULES, paid_until: tsIn(-30),
+  });
+  await setDoc(doc(db, 'clinic_settings', MED_UNPAID), {
+    clinic_id: MED_UNPAID, legal_name: 'ОсОО «Ибн Сина»', logo_png: 'A'.repeat(200000),
+    platform_medical_read_until: tsIn(5), created_by: 'seed', created_at: Timestamp.now(),
+    updated_by: 'seed', updated_at: Timestamp.now(),
+  });
+  await setDoc(doc(db, 'clinic_settings', MED_ON), {
+    clinic_id: MED_ON, legal_name: 'ОсОО «Ибн Сина»', logo_png: 'A'.repeat(200000),
+    platform_medical_read_until: tsIn(5), created_by: 'seed', created_at: Timestamp.now(),
+    updated_by: 'seed', updated_at: Timestamp.now(),
+  });
+  for (const cid of [C, MED_ON, MED_OFF]) {
+    await setDoc(doc(db, 'patients', `pat-${cid}`), {
+      clinic_id: cid, full_name: 'Петров', mrn: '77', created_by: 'seed',
+    });
+    for (const m of ['staff', 'roles', 'clinics', 'clinic_settings', 'analyses', 'patients']) {
+      await setDoc(doc(db, 'audit', `au-seed-${cid}-${m}`), {
+        clinic_id: cid, module: m, entity: m, entity_id: 'e', action: 'update',
+        created_by: 'seed', created_at: Timestamp.now(),
+      });
+    }
+  }
 }
+const AUDIT_ALWAYS = ['staff', 'roles', 'clinics', 'clinic_settings'];
 const staffStamp = (who) => ({ updated_by: who, updated_at: serverTimestamp() });
 // Фаза 5в: картинка фото/подписи (base64, размер на цену не влияет — size()
 // одно выражение) и запись входа ровно как у клиента.
@@ -1407,6 +1468,45 @@ const PATHS = {
     updated_by: 'st_mgr', updated_at: serverTimestamp(),
   }),
   settingsMgrCreate: (db) => settingsChange(db, 'st_mgrOther', OTHER, settingsDoc('st_mgrOther', OTHER), true),
+  // Фаза 5ж (ТЗ 4.7): разрешение владельцу на медданные — супер открывает на
+  // 7 дней правкой и создаёт документ настроек с разрешением на сутки.
+  settingsGrantOpen: (db) => settingsChange(db, 'st_super', C, {
+    platform_medical_read_until: tsIn(7), updated_by: 'st_super', updated_at: serverTimestamp(),
+  }),
+  // Ревью 5ж: закрыть — оплаченная клиника (ветка разрешения) и клиника с
+  // истёкшей оплатой (узкая ветка закрытия).
+  settingsGrantClose: (db) => settingsChange(db, 'st_super', C, {
+    platform_medical_read_until: null, updated_by: 'st_super', updated_at: serverTimestamp(),
+  }),
+  settingsGrantCloseUnpaid: (db) => settingsChange(db, 'st_superUnpaid', MED_UNPAID, {
+    platform_medical_read_until: null, updated_by: 'st_superUnpaid', updated_at: serverTimestamp(),
+  }),
+  settingsGrantCreate: (db) => settingsChange(db, 'st_superMedOff', MED_OFF, {
+    ...settingsDoc('st_superMedOff', MED_OFF), platform_medical_read_until: tsIn(1),
+  }, true),
+  // Чтение медданных (5ж). getDocs по запросу: правило доказывается для
+  // списка один раз, набивка — в операторе чтения.
+  medOwnerPatient: async (db) => {
+    const s = await getDoc(doc(db, 'patients', `pat-${MED_ON}`));
+    if (!s.exists()) throw new Error('карты нет');
+  },
+  medOwnerPatientsList: (db) => getDocs(query(collection(db, 'patients'),
+    where('clinic_id', '==', MED_ON))),
+  medRecPatient: async (db) => {
+    const s = await getDoc(doc(db, 'patients', `pat-${C}`));
+    if (!s.exists()) throw new Error('карты нет');
+  },
+  medOwnerAuditModules: (db) => getDocs(query(collection(db, 'audit'),
+    where('clinic_id', '==', MED_OFF), where('module', 'in', AUDIT_ALWAYS),
+    orderBy('created_at', 'desc'), limit(200))),
+  medOwnerAuditGrant: (db) => getDocs(query(collection(db, 'audit'),
+    where('clinic_id', '==', MED_ON), orderBy('created_at', 'desc'), limit(200))),
+  medOwnerAuditEntry: async (db) => {
+    const s = await getDoc(doc(db, 'audit', `au-seed-${MED_OFF}-staff`));
+    if (!s.exists()) throw new Error('записи нет');
+  },
+  medRecAudit: (db) => getDocs(query(collection(db, 'audit'),
+    where('clinic_id', '==', C), orderBy('created_at', 'desc'), limit(200))),
   staffMgrAddCode: (db) => staffChange(db, 'st_mgr', 'st_rec', {
     permissions: [...ROLE_RECEPTION, 'finance.view'], ...staffStamp('st_mgr'),
   }),
@@ -1561,6 +1661,18 @@ const PATH_UID = {
   // Фаза 5д.
   settingsOwnerCreate: 'st_owner',
   settingsMgrSave: 'st_mgr',
+  // Фаза 5ж.
+  settingsGrantOpen: 'st_super',
+  settingsGrantCreate: 'st_superMedOff',
+  settingsGrantClose: 'st_super',
+  settingsGrantCloseUnpaid: 'st_superUnpaid',
+  medOwnerPatient: 'st_owner',
+  medOwnerPatientsList: 'st_owner',
+  medRecPatient: 'st_rec',
+  medOwnerAuditModules: 'st_owner',
+  medOwnerAuditGrant: 'st_owner',
+  medOwnerAuditEntry: 'st_owner',
+  medRecAudit: 'st_rec',
   settingsMgrCreate: 'st_mgrOther',
   staffMgrAddCode: 'st_mgr',
   staffMgrRole: 'st_mgr',
@@ -1718,6 +1830,14 @@ const ANCHORS = {
   staffOwnMark: "allow update: if request.auth.uid == uid\n        && touched().hasOnly(['sessions_valid_after',",
   // Фаза 5е: узкая ветка временных прав (2б).
   staffTemp: "allow update: if request.auth.uid != uid\n        && request.resource.data.get('temp_until', {}) != resource.data.get('temp_until', {})",
+  // Фаза 5ж: чтение медданных (второй вариант — до 5ж, isPlatform()) и
+  // ветки разрешения в clinic_settings (до 5ж их нет — «пути нет»).
+  patientsRead: ["allow read: if hasPerm('patients.read')\n        && (sameClinic() || platformMedRead(resource.data.clinic_id));",
+    "allow read: if hasPerm('patients.read') && (sameClinic() || isPlatform());"],
+  auditRead: "allow read: if (hasPerm('audit.read') || isSuper()) && moduleOn('audit')",
+  // С ревью 5ж в той же ветке — закрытие при неоплате (medCloseOk).
+  settingsGrantUpdate: "allow update: if touched().hasAny(['platform_medical_read_until'])",
+  settingsGrantCreate: "allow create: if 'platform_medical_read_until' in request.resource.data",
 };
 
 // [путь, документ, пакет, якорь, вариант клиники]. Первые семь — ровно
@@ -1906,6 +2026,21 @@ const CASES = [
   ['Сотрудники: управляющий, отзыв чужого временного', 'профиль', 'staffMgrTempRevoke', 'staffTemp', 'staff'],
   ['Сотрудники: владелец, временный код в чужой клинике', 'профиль', 'staffOwnerTemp', 'staffTemp', 'staff'],
   ['Сотрудники: супер, 5 временных кодов', 'журнал', 'staffSuperTemp5', 'auditCreate', 'staff'],
+  // Фаза 5ж «Ибн Сина» (ТЗ 4.7, 4.9 «Замер»): медданные владельцу по
+  // разрешению клиники; разрешение пишет супер клиники.
+  ['Медданные: владелец, карта по разрешению', 'чтение', 'medOwnerPatient', 'patientsRead', 'staff'],
+  ['Медданные: владелец, список карт по разрешению', 'чтение', 'medOwnerPatientsList', 'patientsRead', 'staff'],
+  ['Медданные: Ресепшен, своя карта', 'чтение', 'medRecPatient', 'patientsRead', 'staff'],
+  ['Медданные: владелец, журнал без разрешения (module in)', 'чтение', 'medOwnerAuditModules', 'auditRead', 'staff'],
+  ['Медданные: владелец, запись журнала о сотруднике без разрешения', 'чтение', 'medOwnerAuditEntry', 'auditRead', 'staff'],
+  ['Медданные: владелец, журнал по разрешению', 'чтение', 'medOwnerAuditGrant', 'auditRead', 'staff'],
+  ['Медданные: Ресепшен, свой журнал', 'чтение', 'medRecAudit', 'auditRead', 'staff'],
+  ['Настройки: супер открывает доступ владельцу на 7 дней', 'настройки', 'settingsGrantOpen', 'settingsGrantUpdate', 'staff'],
+  ['Настройки: супер открывает доступ владельцу на 7 дней', 'журнал', 'settingsGrantOpen', 'auditCreate', 'staff'],
+  ['Настройки: супер создаёт настройки с доступом владельцу', 'настройки', 'settingsGrantCreate', 'settingsGrantCreate', 'staff'],
+  ['Настройки: супер закрывает доступ владельцу', 'настройки', 'settingsGrantClose', 'settingsGrantUpdate', 'staff'],
+  ['Настройки: супер закрывает доступ при истёкшей оплате', 'настройки', 'settingsGrantCloseUnpaid', 'settingsGrantUpdate', 'staff'],
+  ['Настройки: супер закрывает доступ при истёкшей оплате', 'журнал', 'settingsGrantCloseUnpaid', 'auditCreate', 'staff'],
 ];
 
 /** Запись зеркала specialists/{uid} — как writeSpecialistMirror клиента. */

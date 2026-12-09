@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/auth/clinic_scope.dart';
 import '../../audit/data/audit_repository.dart';
 import '../domain/treatment_course.dart';
+import '../../../core/auth/platform_med_access.dart';
 
 final coursesRepositoryProvider = Provider<CoursesRepository>(
   (ref) => CoursesRepository(FirebaseFirestore.instance),
@@ -29,7 +30,7 @@ class CoursesRepository {
   final FirebaseFirestore _db;
 
   CollectionReference<Map<String, dynamic>> get _col =>
-      _db.collection('treatment_courses');
+      platformMedDb(_db).collection('treatment_courses');
 
   Future<List<TreatmentCourse>> forPatient(String patientId) async {
     final snap = await _col

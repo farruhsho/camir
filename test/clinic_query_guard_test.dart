@@ -188,6 +188,21 @@ void main() {
     }
   });
 
+  test('геттер за обёрткой 5ж platformMedDb — тоже держатель коллекции', () {
+    // Медицинские репозитории (5ж) берут коллекцию через platformMedDb(_db):
+    // без этого распознавания запрос `_col.get()` без фильтра клиники
+    // выпал бы из проверки молча.
+    const code = '''
+  CollectionReference<Map<String, dynamic>> get _col =>
+      platformMedDb(_db).collection('patients');
+  Future<void> run() async { await _col.limit(5).get(); }
+''';
+    final uses = _collectionRefs(code).where((r) => !r.definition).toList();
+    expect(uses, hasLength(1));
+    expect(uses.single.collection, 'patients');
+    expect(uses.single.calls.map((c) => c.name), contains('get'));
+  });
+
   test('сторож узнаёт запрос без фильтра (самопроверка на образцах)', () {
     // Образцы — ровно те формы, на которых текстовые сторожа уже молчали:
     // запрос рядом с другим в Future.wait, многострочная цепочка, `count()`,
@@ -519,6 +534,9 @@ final _literalCollection = RegExp(r"""collection\((['"])([a-z0-9_]+)\1\)""");
 /// Все ссылки на коллекции: прямые `collection('x')` и имена, за которыми
 /// стоит голая коллекция.
 ///
+/// Обёртка 5ж `platformMedDb(_db)` (отказ владельцу без разрешения клиники
+/// ДО запроса) — часть объявления, как и `_db`.
+///
 /// Имена ВЫЧИСЛЯЮТСЯ из файла (`get _col => _db.collection('visits');`,
 /// `final col = …collection('x');`), а не перечисляются: на перечислении
 /// (`_col`/`_ref`) сторож индексов и промолчал на половине репозиториев.
@@ -527,9 +545,11 @@ List<_Ref> _collectionRefs(String code) {
   final definitions = <(int, int)>[];
   for (final re in <RegExp>[
     RegExp(
-      r"""get\s+(\w+)\s*=>\s*[\w.\s]*?collection\((['"])([a-z0-9_]+)\2\)\s*;""",
+      r"""get\s+(\w+)\s*=>\s*(?:[\w.\s]|platformMedDb\(\w+\))*?collection\((['"])([a-z0-9_]+)\2\)\s*;""",
     ),
-    RegExp(r"""(\w+)\s*=\s*[\w.\s]*?collection\((['"])([a-z0-9_]+)\2\)\s*;"""),
+    RegExp(
+      r"""(\w+)\s*=\s*(?:[\w.\s]|platformMedDb\(\w+\))*?collection\((['"])([a-z0-9_]+)\2\)\s*;""",
+    ),
   ]) {
     for (final m in re.allMatches(code)) {
       holders[m.group(1)!] = m.group(3)!;
@@ -877,7 +897,7 @@ List<String> _blindSpots(String file, String source) {
     );
   }
   for (final m in RegExp(
-    r"""get\s+([A-Za-z]\w*)\s*=>\s*[\w.\s]*?collection\(""",
+    r"""get\s+([A-Za-z]\w*)\s*=>\s*(?:[\w.\s]|platformMedDb\(\w+\))*?collection\(""",
   ).allMatches(code)) {
     out.add(
       '$file:${lineOf(m.start)}  get ${m.group(1)} — публичный геттер '

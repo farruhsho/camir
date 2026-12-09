@@ -407,7 +407,8 @@ function rulesView(d, cat, uiOnly, universe) {
 const minus = (a, b) => [...a].filter((x) => !b.has(x)).sort();
 
 /// [staffDocs], [clinicDocs] — документы REST; [settings] — id клиники →
-/// true (документ настроек есть) / false (нет). Возвращает строки вывода и
+/// true или { grant } (документ настроек есть; grant — разрешение 5ж) /
+/// false (нет). Возвращает строки вывода и
 /// код выхода.
 /// Насколько метка сеансов может быть «впереди» часов этого компьютера,
 /// прежде чем стать находкой (см. analyze).
@@ -418,6 +419,26 @@ function utcDate(sec) {
   const d = new Date(sec * 1000);
   const two = (n) => String(n).padStart(2, '0');
   return `${two(d.getUTCDate())}.${two(d.getUTCMonth() + 1)}.${d.getUTCFullYear()}`;
+}
+
+/// Разрешение владельцу платформы на медданные (5ж,
+/// clinic_settings.platform_medical_read_until) — словами для строки клиники.
+/// [entry] — значение settings[id]: false (документа нет), true (есть, поле
+/// не читали) или { grant } — значение поля (undefined — поля нет, null —
+/// закрыто, строка — Timestamp ISO). Только сведения: на код выхода не
+/// влияет. Без документа настроек правила читают «разрешения нет» (отказ) —
+/// супер клиники выдаст его своей веткой создания (ТЗ 4.7).
+function medGrantText(entry, nowSec) {
+  if (!entry || typeof entry !== 'object') return '';
+  const g = entry.grant;
+  if (g === undefined) return '; разрешения на медданные владельцу нет (поля нет)';
+  if (g === null) return '; разрешение на медданные: закрыто';
+  if (typeof g !== 'string') return `; разрешение на медданные: значение не Timestamp (${String(g)}) — правила читают как «закрыто»`;
+  const sec = Math.floor(Date.parse(g) / 1000);
+  if (!Number.isFinite(sec)) return `; разрешение на медданные: не распознано (${g})`;
+  return sec > nowSec
+    ? `; разрешение на медданные ОТКРЫТО до ${g}`
+    : `; разрешение на медданные истекло (${g})`;
 }
 
 function analyze({ staffDocs, clinicDocs, settings, cat, uiOnly, after5a = false, after5e = false, full = false,
@@ -686,7 +707,7 @@ function analyze({ staffDocs, clinicDocs, settings, cat, uiOnly, after5a = false
   say('clinic_settings активных клиник (нужно для 5д и 5ж):');
   if (!settingsIds.length) say('  активных клиник не найдено');
   for (const id of settingsIds) {
-    say(`  ${clinicLabel(id)} — ${settings[id] ? 'есть' : 'НЕТ документа настроек'}`);
+    say(`  ${clinicLabel(id)} — ${settings[id] ? 'есть' : 'НЕТ документа настроек'}${medGrantText(settings[id], nowSec)}`);
   }
 
   say();
@@ -837,7 +858,8 @@ async function main() {
   for (const id of [...active].sort()) {
     const doc = await api('GET', `${base}/clinic_settings/${encodeURIComponent(id)}`);
     if (doc) net.docs++;
-    settings[id] = Boolean(doc);
+    // Документ есть — заодно разрешение на медданные (5ж), только сведения.
+    settings[id] = doc ? { grant: decodeFields(doc.fields).platform_medical_read_until } : false;
   }
 
   const report = analyze({ staffDocs, clinicDocs, settings, cat, uiOnly, after5a: args.after5a || args.after5e,
@@ -851,6 +873,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+  medGrantText,
   parseCatalog,
   profilePermissions,
   parseUiOnly,
