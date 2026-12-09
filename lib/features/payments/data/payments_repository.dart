@@ -275,7 +275,10 @@ class PaymentsRepository {
     }
     final settles = invoiceUpdate?.settles ?? false;
 
-    var lock = await _registers.lockForMoney(overrideReason: overrideReason);
+    var lock = await _registers.lockForMoney(
+      overrideReason: overrideReason,
+      rights: const <String>['payments.create'],
+    );
 
     WriteBatch batchFor(CashLock lock) {
       final st = FieldValue.serverTimestamp();
@@ -435,6 +438,7 @@ class PaymentsRepository {
       final fresh = await _registers.lockForMoney(
         overrideReason: overrideReason,
         fromServer: true,
+        rights: const <String>['payments.create'],
       );
       if (fresh.shiftId == lock.shiftId &&
           fresh.isOverride == lock.isOverride) {

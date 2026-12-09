@@ -1,5 +1,7 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 
+import '../../../core/auth/temp_rights.dart' show tempRightsOf;
+
 /// Сотрудник клиники «Цадмир» — документ коллекции Firestore `staff/{uid}`.
 ///
 /// Простой immutable-класс с [fromMap] (по образцу [Patient]). Ключи документа —
@@ -35,7 +37,15 @@ class StaffMember {
     this.sessionsMarkPresent = false,
     this.roleIds,
     this.blockedBySuper,
+    this.tempUntil = const <String, DateTime>{},
   });
+
+  /// Временные права (`temp_until`, фаза 5е): код → срок, КАК ЗАПИСАНЫ —
+  /// истёкшие тоже (их снимает таймер на экране и правила в базе, а из
+  /// карты — следующая запись). Действующие — срок позже «сейчас»
+  /// (`activeTempRights`). Коды, которые временными не бывают, и значения
+  /// не-отметки времени не берутся: права они не дают.
+  final Map<String, DateTime> tempUntil;
 
   /// Отключил супер-админ (`blocked_by_super`, фаза 5б). `null` — ключа нет
   /// (отключён до 5б): такого включает только супер (правила 5д).
@@ -231,6 +241,7 @@ class StaffMember {
       blockedBySuper: map['blocked_by_super'] is bool
           ? map['blocked_by_super'] as bool
           : null,
+      tempUntil: tempRightsOf(map['temp_until']),
       roleIds: map['role_ids'] is List
           ? (map['role_ids'] as List).map((e) => e.toString()).toList()
           : null,

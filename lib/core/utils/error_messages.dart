@@ -3,6 +3,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import '../auth/clinic_scope.dart';
 import '../auth/clinic_types.dart';
 import '../auth/session_verdict.dart';
+import '../auth/temp_rights.dart' show TempRightEndingSoon;
 import 'server_ack.dart';
 
 /// Переводит технические исключения (Firebase Auth / Firestore и пр.) в понятное
@@ -21,6 +22,8 @@ String friendlyError(Object? error) {
   // подменило его общей фразой «нет связи»: разница между «нет связи» и «не
   // проводите повторно» здесь стоит двойного списания.
   if (error is WriteNotConfirmed) return error.toString();
+  // Временное право кончается (5е): свой текст, ничего не записано.
+  if (error is TempRightEndingSoon) return error.toString();
 
   if (error is FirebaseAuthException) {
     return switch (error.code) {

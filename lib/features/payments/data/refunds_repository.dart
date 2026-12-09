@@ -270,6 +270,7 @@ class RefundsRepository {
     final lock = await _registers.lockForMoney(
       overrideReason: overrideReason,
       fromServer: true,
+      rights: const <String>['payments.refund'],
     );
     final day = localTodayIso();
     final write = buildRefundWrite(
@@ -362,6 +363,7 @@ class RefundsRepository {
       final now = await _registers.lockForMoney(
         overrideReason: overrideReason,
         fromServer: true,
+        rights: const <String>['payments.refund'],
       );
       if (now.shiftId != lock.shiftId) {
         throw const PaymentException(

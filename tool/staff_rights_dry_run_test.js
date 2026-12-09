@@ -321,6 +321,33 @@ test('temp_until у отключённого — код 2 (записан в о�
   assert.match(r.out, /B6O9Zk: temp_until есть/);
 });
 
+test('--after-5e: законная карта temp_until — код 0, карта в обход — код 2', () => {
+  const soon = new Date(Date.now() + 3 * 86400 * 1000).toISOString();
+  const past = new Date(Date.now() - 86400 * 1000).toISOString();
+  const p = { ...enabledProd(), ...disabledProd() };
+  p.B6O9Zk.temp_until = { mapValue: { fields: {
+    'payments.create': { timestampValue: soon },
+    'payments.refund': { timestampValue: past },
+  } } };
+  const ok = run(prodDb({ profiles: p }), ['--after-5e']);
+  assert.strictEqual(ok.code, 0, ok.out + ok.err);
+  assert.match(block(ok.out, 'B6O9Zk'), /temp_until: действуют payments\.create до/);
+  assert.match(block(ok.out, 'B6O9Zk'), /истекли \(права не дают\): payments\.refund/);
+  // Без флага (до 5е) та же карта — находка.
+  assert.strictEqual(run(prodDb({ profiles: p }), ['--after-5a']).code, 2);
+  for (const [fields, why] of [
+    [{ 'staff.manage': { timestampValue: soon } }, /staff\.manage временным не бывает/],
+    [{ 'payments.create': { timestampValue: '2100-01-01T00:00:00Z' } }, /дальше 31 дня/],
+    [{ 'payments.create': { stringValue: soon } }, /не отметка времени/],
+    [{ 'no.such': { timestampValue: soon } }, /вне мастер-списка/],
+  ]) {
+    p.B6O9Zk.temp_until = { mapValue: { fields } };
+    const r = run(prodDb({ profiles: p }), ['--after-5e']);
+    assert.strictEqual(r.code, 2, r.out + r.err);
+    assert.match(r.out, why);
+  }
+});
+
 test('sessions_valid_after: не целое — код 2 с типом, целое — код 0', () => {
   const kinds = [
     [{ timestampValue: '2026-12-05T00:00:00Z' }, 'Timestamp'],

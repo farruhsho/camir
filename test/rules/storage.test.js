@@ -427,3 +427,37 @@ describe('Фаза 5г: метка сеансов закрывает файлы 
     await assertSucceeds(getBytes(fileAt('st_doc_paid', 0)));
   });
 });
+
+// Фаза 5е «Ибн Сина» (PHASE5_TZ 4.6, 4.9 «5е»): hasPerm в Storage получает
+// третью ветку permAs из firestore.rules — временный код по карте
+// temp_until {код: Timestamp}. Срок в будущем — файл открывается; срок
+// прошёл, ключа нет — как без права.
+describe('Фаза 5е: временный код открывает файлы до срока', () => {
+  const RUN = Date.now().toString(36);
+  const fileOf5e = (uid, id = 'att-r') => ref(storageOf(uid), pathOf('st-paid', 'pat-1', id));
+  // Медсестра без attachments.write; временный write / read — до срока или истёкший.
+  const nurse = (temp) => ({
+    clinic_id: 'st-paid', role: 'Медсестра', permissions: [], temp_until: temp,
+  });
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      await setDoc(doc(db, 'staff', 'st_temp_live'), nurse({
+        'attachments.read': tsIn(1), 'attachments.write': tsIn(1),
+      }));
+      await setDoc(doc(db, 'staff', 'st_temp_expired'), nurse({
+        'attachments.read': tsIn(-1), 'attachments.write': tsIn(-1),
+      }));
+      await setDoc(doc(db, 'staff', 'st_temp_other'), nurse({ 'payments.read': tsIn(1) }));
+    });
+  });
+
+  it('временный код до срока — чтение и загрузка; истёкший и чужой код — отказ', async () => {
+    await assertSucceeds(getBytes(fileOf5e('st_temp_live')));
+    await assertSucceeds(uploadBytes(fileOf5e('st_temp_live', `att-5e-1-${RUN}`), pdf, meta));
+    await assertFails(getBytes(fileOf5e('st_temp_expired')));
+    await assertFails(uploadBytes(fileOf5e('st_temp_expired', `att-5e-2-${RUN}`), pdf, meta));
+    await assertFails(getBytes(fileOf5e('st_temp_other')));
+  });
+});

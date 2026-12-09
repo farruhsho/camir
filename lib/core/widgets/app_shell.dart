@@ -9,6 +9,8 @@ import '../../features/clinics/data/clinics_repository.dart';
 import '../../features/clinics/domain/clinic.dart';
 import '../../features/desktop/desktop_install.dart';
 import '../../features/patients/application/search_index_healer.dart';
+import '../../features/staff/presentation/temp_rights_ui.dart'
+    show TempRightsBar;
 import '../auth/clinic_scope.dart';
 import '../auth/clinic_session.dart';
 import '../auth/clinic_types.dart';
@@ -635,9 +637,13 @@ ClinicAccessNotice? withForeignClinicNotice(
 
 /// Полоса после того, как смена прав закрыла открытый раздел и гард увёл
 /// домой (ТЗ фазы 5, 5.2; `redirectAfterRightsChange` в router.dart).
+///
+/// С 5е права меняются и без администратора — истекает срок временного
+/// права (таймер `AuthController`); полоса говорит обе причины, а не
+/// приписывает истечение срока администратору.
 const String kRightsChangedNoticeText =
-    'Ваши права изменены администратором: раздел, который был открыт, вам '
-    'больше не доступен.';
+    'Ваши права изменены администратором или истёк срок временного права: '
+    'раздел, который был открыт, вам больше не доступен.';
 
 /// [other] (оплата, чужая клиника) плюс полоса о смене прав — одной
 /// строкой, чтобы ни одна не заслонила другую. Тон — не мягче прежнего.
@@ -773,6 +779,8 @@ class _AppShellState extends ConsumerState<AppShell> {
         _AccessBanner(notice),
         // Срок сеанса клиники (5г): пусто, если срока нет (у «Цадмир»).
         if (location != '/board') const SessionExpiryBar(),
+        // Свои временные права (5е): пусто, если их нет.
+        if (location != '/board') const TempRightsBar(),
         Expanded(
           child: MediaQuery.removePadding(
             context: context,

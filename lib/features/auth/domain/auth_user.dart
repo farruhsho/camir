@@ -26,6 +26,13 @@ abstract class AuthUser with _$AuthUser {
     // запросом на каждый бланк.
     String? position,
     String? signaturePng,
+    // Фаза 5е: коды, которые у сотрудника есть ТОЛЬКО временно (карта
+    // `temp_until`, срок в будущем на момент сборки), → срок. Они же лежат
+    // в [permissions] (правила `permAs` дают их до срока); здесь — чтобы
+    // показать срок на кнопке, не начать денежную операцию за 15 минут до
+    // конца и снять код таймером в момент истечения
+    // (lib/core/auth/temp_rights.dart).
+    @Default(<String, DateTime>{}) Map<String, DateTime> tempUntil,
   }) = _AuthUser;
 
   factory AuthUser.fromJson(Map<String, dynamic> json) =>

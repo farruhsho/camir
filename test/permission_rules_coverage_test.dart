@@ -77,7 +77,7 @@ void main() {
   group('сторож видит поломку', () {
     final real = scanRulesPermissions(realRules);
 
-    test('разбор находит в правилах все шесть форм проверки', () {
+    test('разбор находит в правилах все семь форм проверки', () {
       // Если форму переименуют (hasPermOpen → hasPermOpen2), коды, которые
       // проверялись только ею, сторож назовёт непроверенными. Но лучше
       // узнать причину прямо: форма пропала из разбора.
@@ -197,6 +197,16 @@ void main() {
       expect(_problems(raw).map((p) => (p.kind, p.code)), [
         (PermProblemKind.explicitViaSuperForm, 'analyses.verify'),
       ]);
+      // Фаза 5е: временный явный код — tempNow (без супер-флага); заменить
+      // его формой с супер-флагом — тот же красный.
+      final temp = realRules.replaceFirst(
+        "tempNow('analyses.verify')",
+        "permNow('analyses.verify')",
+      );
+      expect(temp, isNot(realRules));
+      expect(_problems(temp).map((p) => (p.kind, p.code)), [
+        (PermProblemKind.explicitViaSuperForm, 'analyses.verify'),
+      ]);
     });
 
     test('«только интерфейс», а правила код проверяют — причина устарела', () {
@@ -245,23 +255,26 @@ void main() {
       });
     });
 
-    test('hasFixedPerm — форма проверки: staff.manage и settings.manage (5д)', () {
-      // Фаза 5в: история входов и фото сотрудника; фаза 5д: управляющий
-      // клиникой и настройки — постоянным кодом (PHASE5_TZ 4.0 п. 5, 4.5).
-      final checks = real.checks.where((c) => c.form == 'hasFixedPerm');
-      expect(checks.map((c) => c.code).toSet(), <String>{
-        'staff.manage',
-        'settings.manage',
-      });
-      // Опечатка в коде ловится, как любая другая.
-      final typo = realRules.replaceFirst(
-        "hasFixedPerm('staff.manage')",
-        "hasFixedPerm('staff.manag')",
-      );
-      expect(_problems(typo).map((p) => (p.kind, p.code)), [
-        (PermProblemKind.unknownInRules, 'staff.manag'),
-      ]);
-    });
+    test(
+      'hasFixedPerm — форма проверки: staff.manage и settings.manage (5д)',
+      () {
+        // Фаза 5в: история входов и фото сотрудника; фаза 5д: управляющий
+        // клиникой и настройки — постоянным кодом (PHASE5_TZ 4.0 п. 5, 4.5).
+        final checks = real.checks.where((c) => c.form == 'hasFixedPerm');
+        expect(checks.map((c) => c.code).toSet(), <String>{
+          'staff.manage',
+          'settings.manage',
+        });
+        // Опечатка в коде ловится, как любая другая.
+        final typo = realRules.replaceFirst(
+          "hasFixedPerm('staff.manage')",
+          "hasFixedPerm('staff.manag')",
+        );
+        expect(_problems(typo).map((p) => (p.kind, p.code)), [
+          (PermProblemKind.unknownInRules, 'staff.manag'),
+        ]);
+      },
+    );
 
     test('код «только правил» стал назначаемым — пометка устарела', () {
       // Так было с staff.manage: в 5в он стоял в kRulesOnlyPermissions, 5д
@@ -294,11 +307,17 @@ void main() {
         real.lists['managerForbidden']!.map((c) => c.code).toSet(),
         kManagerForbiddenPermissions.toSet(),
       );
+      expect(
+        real.lists['tempForbidden']!.map((c) => c.code).toSet(),
+        kTempForbiddenInRules,
+      );
       for (final (fn, code) in <(String, String)>[
         ('knownPermissionCodes', 'kkm.manage'),
         ('knownPermissionCodes', 'settings.manage'),
         ('managerForbidden', 'cash.override'),
         ('managerForbidden', 'analyses.approve'),
+        ('tempForbidden', 'staff.manage'),
+        ('tempForbidden', 'clinics.manage'),
       ]) {
         final broken = rulesWithoutListCode(realRules, fn, code);
         expect(broken, isNot(realRules), reason: '$fn без $code');
@@ -395,9 +414,21 @@ const Map<String, String> kRulesOnlyPermissions = <String, String>{};
 /// литералы в них — не проверки права, а данные, и сверяются с Dart целиком.
 /// * `knownPermissionCodes()` — ровно [kAssignablePermissions];
 /// * `managerForbidden()` — ровно [kManagerForbiddenPermissions].
+/// * `tempForbidden()` (5е) — ровно [kTempForbiddenInRules].
 const Set<String> kRulesCodeLists = <String>{
   'knownPermissionCodes',
   'managerForbidden',
+  'tempForbidden',
+};
+
+/// Коды, которые временными не бывают (фаза 5е, PHASE5_TZ 3.1, 4.6):
+/// `tempForbidden()` правил. Список зафиксирован ТЗ, а не каталогом ролей:
+/// staff.manage и settings.manage правила берут постоянным кодом
+/// (hasFixedPerm), clinics.manage клиент выводит из флага владельца.
+const Set<String> kTempForbiddenInRules = <String>{
+  'staff.manage',
+  'settings.manage',
+  'clinics.manage',
 };
 
 // ── Разбор правил: чистые функции ───────────────────────────────────────────
@@ -406,19 +437,26 @@ const Set<String> kRulesCodeLists = <String>{
 /// списка: `….get('permissions', []).hasAny([...])` (так `labApproveOk`
 /// требует явный `analyses.verify`). `hasFixedPerm` — постоянный код без
 /// временной карты (5в, PHASE5_TZ 4.0 п. 5); супер-админа пропускает
-/// флагом, поэтому для явных кодов не годится.
+/// флагом, поэтому для явных кодов не годится. `tempNow` (5е) — временный
+/// код по карте `temp_until` без супер-флага (так `labApproveOk` пускает
+/// временный `analyses.verify`).
 const List<String> kPermCheckForms = <String>[
   'hasPerm',
   'hasPermOpen',
   'permNow',
   'hasExplicitPerm',
   'hasFixedPerm',
+  'tempNow',
   'raw',
 ];
 
 /// Формы, которые НЕ пропускают супер-админа флагом: только ими можно
 /// проверять [kExplicitOnlyPermissions].
-const Set<String> kExplicitSafeForms = <String>{'hasExplicitPerm', 'raw'};
+const Set<String> kExplicitSafeForms = <String>{
+  'hasExplicitPerm',
+  'tempNow',
+  'raw',
+};
 
 /// Одна проверка кода в правилах.
 class PermCheck {
@@ -495,7 +533,7 @@ class PermProblem {
 final RegExp _codeShape = RegExp(r'^[a-z][a-z0-9_]*(\.[a-z0-9_]+)+$');
 
 final RegExp _callForm = RegExp(
-  r'''\b(hasPerm|hasPermOpen|permNow|hasExplicitPerm|hasFixedPerm)\s*\(\s*(['"])([^'"\n]*)\2\s*\)''',
+  r'''\b(hasPerm|hasPermOpen|permNow|hasExplicitPerm|hasFixedPerm|tempNow)\s*\(\s*(['"])([^'"\n]*)\2\s*\)''',
 );
 
 final RegExp _rawForm = RegExp(
@@ -507,7 +545,7 @@ final RegExp _literal = RegExp(r'''(['"])([^'"\\\n]*)\1''');
 
 /// `function knownPermissionCodes() { return [ … ]; }` — список кодов (5д).
 final RegExp _listForm = RegExp(
-  r'function\s+(knownPermissionCodes|managerForbidden)\s*\(\s*\)\s*\{\s*'
+  r'function\s+(knownPermissionCodes|managerForbidden|tempForbidden)\s*\(\s*\)\s*\{\s*'
   r'return\s*\[([^\]]*)\]\s*;\s*\}',
 );
 
@@ -623,6 +661,7 @@ List<PermProblem> permissionCoverageProblems(
   required Set<String> explicitOnly,
   Map<String, String> rulesOnly = const <String, String>{},
   List<String> managerForbidden = kManagerForbiddenPermissions,
+  Set<String> tempForbidden = kTempForbiddenInRules,
 }) {
   final scan = scanRulesPermissions(rulesText);
   final byCode = <String, List<PermCheck>>{};
@@ -696,6 +735,7 @@ List<PermProblem> permissionCoverageProblems(
     final expected = <String, Set<String>>{
       'knownPermissionCodes': assignable.toSet(),
       'managerForbidden': managerForbidden.toSet(),
+      'tempForbidden': tempForbidden,
     };
     for (final e in expected.entries) {
       final got = scan.lists[e.key];
@@ -705,7 +745,7 @@ List<PermProblem> permissionCoverageProblems(
             PermProblemKind.codeListMismatch,
             '',
             'В firestore.rules нет function ${e.key}() { return [ … ]; } '
-            '(фаза 5д): сторож не может сверить список кодов с Dart.',
+                '(фаза 5д): сторож не может сверить список кодов с Dart.',
           ),
         );
         continue;
@@ -801,7 +841,7 @@ List<PermProblem> permissionCoverageProblems(
 String rulesWithoutCode(String rules, String code) {
   final q = RegExp.escape(code);
   final calls = RegExp(
-    '\\b(hasPerm|hasPermOpen|permNow|hasExplicitPerm|hasFixedPerm)\\s*\\(\\s*([\'"])$q\\2\\s*\\)',
+    '\\b(hasPerm|hasPermOpen|permNow|hasExplicitPerm|hasFixedPerm|tempNow)\\s*\\(\\s*([\'"])$q\\2\\s*\\)',
   );
   final raw = RegExp(r'(hasAny|hasAll)\(\s*\[([^\]]*)\]\s*\)');
   var out = rules

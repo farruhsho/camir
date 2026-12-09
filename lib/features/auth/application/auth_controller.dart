@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/auth/clinic_session.dart';
 import '../../../core/auth/session_clock.dart';
 import '../../../core/auth/session_verdict.dart';
+import '../../../core/auth/temp_rights.dart';
 import '../../../core/utils/unconfirmed_money.dart';
 import '../../clinics/data/clinics_repository.dart';
 import '../data/auth_repository.dart';
@@ -184,13 +185,58 @@ class AuthController extends Notifier<AuthState> {
     // Автор записей журнала — из того же живого профиля (фаза 5б, ТЗ
     // 5.10): ФИО и супер-флаг, с которыми правила сверяют `created_by_name`
     // и `blocked_by_*`. Раньше `logAudit` читал профиль на каждую запись.
-    listenSelf((_, next) => syncAuditAuthor(next.user));
+    //
+    // Временные права (фаза 5е, ТЗ 5.9): права сессии — денежному замку
+    // ([TempRightsGuard]), и таймер на ближайшее истечение — временный код
+    // пропадает с экрана в момент срока, а не при следующем входе или
+    // событии профиля (правила его к этому моменту уже не дают).
+    listenSelf((_, next) {
+      syncAuditAuthor(next.user);
+      TempRightsGuard.user = next.isAuthenticated ? next.user : null;
+      _scheduleTempExpiry(next);
+    });
+    ref.onDispose(() {
+      _tempTimer?.cancel();
+      _tempTimer = null;
+    });
     // Restore any persisted Firebase session on startup.
     Future.microtask(_restore);
     return const AuthState(AuthStatus.unknown);
   }
 
   AuthRepository get _repo => ref.read(authRepositoryProvider);
+
+  /// Таймер ближайшего истечения временного права (5е).
+  Timer? _tempTimer;
+
+  /// Ставит [_tempTimer] на срок ближайшего временного кода сессии [s]
+  /// (не дальше [kTempRecheckMax]: длинная задержка в браузере
+  /// переполнилась бы и сработала сразу). Нет временных кодов или сессии —
+  /// таймера нет.
+  void _scheduleTempExpiry(AuthState s) {
+    _tempTimer?.cancel();
+    _tempTimer = null;
+    final u = s.isAuthenticated ? s.user : null;
+    if (u == null || u.tempUntil.isEmpty) return;
+    final delay = tempRecheckDelay(u.tempUntil, tempNow());
+    if (delay == null) return;
+    _tempTimer = Timer(delay, _onTempTimer);
+  }
+
+  /// Срок временного кода (или шаг [kTempRecheckMax]) наступил: снять
+  /// истёкшие коды. Ничего не истекло (шаг, ранний таймер) — только новый
+  /// таймер; состояние не меняется, провайдеры не перезапускаются.
+  void _onTempTimer() {
+    final s = state;
+    final u = s.isAuthenticated ? s.user : null;
+    if (u == null || _ending) return;
+    final next = dropExpiredTempRights(u, tempNow());
+    if (identical(next, u)) {
+      _scheduleTempExpiry(s);
+      return;
+    }
+    state = AuthState(AuthStatus.authenticated, next);
+  }
 
   /// Идёт выход: события подписки (наш же `signOut` присылает «никто не
   /// вошёл», и иногда раньше, чем `signOut` вернул управление) не должны

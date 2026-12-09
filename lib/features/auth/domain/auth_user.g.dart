@@ -25,6 +25,11 @@ _AuthUser _$AuthUserFromJson(Map<String, dynamic> json) => _AuthUser(
   isPlatformAdmin: json['is_platform_admin'] as bool? ?? false,
   position: json['position'] as String?,
   signaturePng: json['signature_png'] as String?,
+  tempUntil:
+      (json['temp_until'] as Map<String, dynamic>?)?.map(
+        (k, e) => MapEntry(k, DateTime.parse(e as String)),
+      ) ??
+      const <String, DateTime>{},
 );
 
 Map<String, dynamic> _$AuthUserToJson(_AuthUser instance) => <String, dynamic>{
@@ -40,4 +45,7 @@ Map<String, dynamic> _$AuthUserToJson(_AuthUser instance) => <String, dynamic>{
   'is_platform_admin': instance.isPlatformAdmin,
   'position': instance.position,
   'signature_png': instance.signaturePng,
+  'temp_until': instance.tempUntil.map(
+    (k, e) => MapEntry(k, e.toIso8601String()),
+  ),
 };

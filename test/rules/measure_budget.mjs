@@ -65,6 +65,16 @@
 // заведение), роли сотрудника role_ids у супера, роли клиники (roles) и
 // настройки клиники с обязательным журналом (супер, владелец, держатель
 // settings.manage): MEASURE_ONLY='^(Сотрудники|Журнал|Клиники|Настройки|Роли)'.
+//
+// С фазы 5е (ТЗ 4.6, 4.8, 4.9 «Замер») — узкая ветка временных прав staff
+// (супер: 5 кодов, явный analyses.approve, тяжёлый профиль; управляющий:
+// 2 кода, +1 к четырём на тяжёлом профиле, отзыв чужого; владелец — в чужой
+// клинике) и СОСТОЯНИЕ:
+//   MEASURE_TEMP=1 — «все права пути временные»: у каждого сотрудника
+//     денежных и лабораторных путей (uid gt_*) постоянный список прав пуст,
+//     а те же коды лежат в карте temp_until со сроком через 7 дней (третья
+//     ветка permAs, explicitWorkingAs, tempNow). Без переменной — карт нет
+//     («полей нет»).
 
 import { readFileSync } from 'node:fs';
 import { initializeTestEnvironment } from '@firebase/rules-unit-testing';
@@ -167,6 +177,12 @@ const OTHER = 'gt-other';
 // кодов утверждения и без cash.adjust/cash.override.
 const MGR_CODES = ALL_CODES.filter((c) => !['lab.refs.approve', 'analyses.verify',
   'analyses.approve', 'cash.adjust', 'cash.override'].includes(c));
+// Фаза 5е: временные коды тяжёлых профилей (5 и 4 ключа).
+const TEMP4 = {
+  'payments.create': tsIn(5), 'patients.create': tsIn(5), 'kkm.manage': tsIn(5),
+  'services.manage': tsIn(5),
+};
+const TEMP5 = { ...TEMP4, 'cash.adjust': tsIn(5) };
 const staffProfile = (clinic, role, permissions, extra = {}) => ({
   clinic_id: clinic, role, full_name: `${role} ${clinic}`, email: 'x@clinic.kg',
   permissions, is_superuser: role === 'Супер-админ', disabled: false,
@@ -198,6 +214,10 @@ const STAFF_5A = {
   // управляющим — цель «своей» разблокировки.
   st_mgr: staffProfile(C, 'Управляющий клиникой', MGR_CODES),
   st_mgrOther: staffProfile(OTHER, 'Управляющий клиникой', MGR_CODES),
+  // Фаза 5е: тяжёлый профиль (все коды мастер-списка) с 5 временными и с 4
+  // временными — цели узкой ветки временных прав.
+  st_heavyT: staffProfile(C, 'Ресепшен', ALL_CODES, { temp_until: TEMP5 }),
+  st_heavy4: staffProfile(C, 'Ресепшен', ALL_CODES, { temp_until: TEMP4 }),
   st_blkMgr: staffProfile(C, 'Кассир', ROLE_CASHIER, {
     disabled: true, disabled_kind: 'blocked', blocked_reason: 'проверка',
     blocked_at: Timestamp.now(), blocked_by: 'st_mgr', blocked_by_name: 'Управляющий клиникой gt-v1paid',
@@ -258,6 +278,8 @@ const AUTH_TIME = Math.floor(Date.now() / 1000) - 60;
 const SVA_ON = process.env.MEASURE_SVA !== '0';
 const SEED_MARK = AUTH_TIME - 3600;
 const MAXH = process.env.MEASURE_MAXH ? Number(process.env.MEASURE_MAXH) : null;
+// Фаза 5е: «все права пути временные» (см. заголовок файла).
+const TEMP_ALL = process.env.MEASURE_TEMP === '1';
 /** Профиль, как он лежит в базе замера (с меткой, если состояние её задаёт). */
 const storedStaff = (id) => ({
   ...STAFF_5A[id], ...(SVA_ON ? { sessions_valid_after: SEED_MARK } : {}),
@@ -315,6 +337,23 @@ const clinicChange = (db, who, cid, data) => {
   });
   return b.commit();
 };
+
+// Фаза 5е (ТЗ 4.6): карта временных прав — целиком, пакетом с журналом,
+// пара «было/стало» карты (как писатель клиента).
+const staffTemp = (db, who, id, map) => {
+  const prev = storedStaff(id);
+  const b = writeBatch(db);
+  const au = `au-temp-${id}-${who}`;
+  b.update(doc(db, 'staff', id), { temp_until: map, change_id: au, ...staffStamp(who) });
+  b.set(doc(db, 'audit', au), {
+    clinic_id: prev.clinic_id, module: 'staff', entity: 'staff', entity_id: id, action: 'update',
+    summary: 'Временные права', changes: { temp_until: { from: prev.temp_until ?? null, to: map } },
+    created_by: who, created_by_name: STAFF_5A[who].full_name, created_at: serverTimestamp(),
+    section: '/staff', session_id: `${who}__${AUTH_TIME}`,
+  });
+  return b.commit();
+};
+const withoutKey = (m, k) => Object.fromEntries(Object.entries(m).filter(([x]) => x !== k));
 
 // Фаза 5д (ТЗ 3.4, 4.5): настройки клиники — с записью журнала настроек
 // того же пакета (module 'clinic_settings'); роль клиники — с записью журнала
@@ -1445,6 +1484,21 @@ const PATHS = {
   staffSuperPhone: (db) => staffChange(db, 'st_super', 'st_rec', {
     phone: '+996 555 123 456', ...staffStamp('st_super'),
   }),
+  // Фаза 5е (ТЗ 4.6, 4.8): узкая ветка временных прав.
+  staffSuperTemp5: (db) => staffTemp(db, 'st_super', 'st_rec', {
+    'payments.create': tsIn(1), 'payments.refund': tsIn(2), 'finance.view': tsIn(3),
+    'reports.view': tsIn(30), 'cash.adjust': tsIn(7),
+  }),
+  staffSuperTempApprove: (db) => staffTemp(db, 'st_super', 'st_rec', { 'analyses.approve': tsIn(14) }),
+  staffSuperTempHeavy: (db) => staffTemp(db, 'st_super', 'st_heavyT', {
+    ...TEMP5, 'kkm.manage': tsIn(9),
+  }),
+  staffMgrTemp2: (db) => staffTemp(db, 'st_mgr', 'st_rec', {
+    'finance.view': tsIn(1), 'reports.view': tsIn(2),
+  }),
+  staffMgrTempAdd5: (db) => staffTemp(db, 'st_mgr', 'st_heavy4', { ...TEMP4, 'finance.view': tsIn(2) }),
+  staffMgrTempRevoke: (db) => staffTemp(db, 'st_mgr', 'st_heavyT', withoutKey(TEMP5, 'cash.adjust')),
+  staffOwnerTemp: (db) => staffTemp(db, 'st_owner', 'st_otherRec', { 'analyses.approve': tsIn(14) }),
 };
 
 // Кто делает запрос пути (по умолчанию — Ресепшен, gt_rec_v1paid).
@@ -1522,6 +1576,14 @@ const PATH_UID = {
   rolesSuperCreate: 'st_super',
   rolesMgrCreate: 'st_mgr',
   rolesMgrUpdate: 'st_mgr',
+  // Фаза 5е.
+  staffSuperTemp5: 'st_super',
+  staffSuperTempApprove: 'st_super',
+  staffSuperTempHeavy: 'st_super',
+  staffMgrTemp2: 'st_mgr',
+  staffMgrTempAdd5: 'st_mgr',
+  staffMgrTempRevoke: 'st_mgr',
+  staffOwnerTemp: 'st_owner',
 };
 
 // Куда вставляется набивка: начало оператора allow, который пропускает
@@ -1654,6 +1716,8 @@ const ANCHORS = {
   mediaUpdate: ['allow update: if mediaUpdate(uid, get(', 'allow update: if mediaOk(uid)'],
   // Фаза 5г: своя метка сеансов. До 5г оператора нет — «пути нет».
   staffOwnMark: "allow update: if request.auth.uid == uid\n        && touched().hasOnly(['sessions_valid_after',",
+  // Фаза 5е: узкая ветка временных прав (2б).
+  staffTemp: "allow update: if request.auth.uid != uid\n        && request.resource.data.get('temp_until', {}) != resource.data.get('temp_until', {})",
 };
 
 // [путь, документ, пакет, якорь, вариант клиники]. Первые семь — ровно
@@ -1833,6 +1897,15 @@ const CASES = [
   ['Настройки: управляющий правит реквизиты', 'настройки', 'settingsMgrSave', 'settingsMgrUpdate', 'staff'],
   ['Настройки: управляющий заводит', 'настройки', 'settingsMgrCreate', 'settingsMgrCreate', 'staff'],
   ['Настройки: супер правит реквизиты', 'журнал', 'settingsSave', 'auditCreate', 'staff'],
+  // Фаза 5е «Ибн Сина» (ТЗ 4.6, 4.8): узкая ветка временных прав.
+  ['Сотрудники: супер, 5 временных кодов', 'профиль', 'staffSuperTemp5', 'staffTemp', 'staff'],
+  ['Сотрудники: супер, временно analyses.approve', 'профиль', 'staffSuperTempApprove', 'staffTemp', 'staff'],
+  ['Сотрудники: супер, тяжёлый профиль 41 код + 5 временных', 'профиль', 'staffSuperTempHeavy', 'staffTemp', 'staff'],
+  ['Сотрудники: управляющий, 2 временных кода', 'профиль', 'staffMgrTemp2', 'staffTemp', 'staff'],
+  ['Сотрудники: управляющий, +1 временный к 4 (тяжёлый профиль)', 'профиль', 'staffMgrTempAdd5', 'staffTemp', 'staff'],
+  ['Сотрудники: управляющий, отзыв чужого временного', 'профиль', 'staffMgrTempRevoke', 'staffTemp', 'staff'],
+  ['Сотрудники: владелец, временный код в чужой клинике', 'профиль', 'staffOwnerTemp', 'staffTemp', 'staff'],
+  ['Сотрудники: супер, 5 временных кодов', 'журнал', 'staffSuperTemp5', 'auditCreate', 'staff'],
 ];
 
 /** Запись зеркала specialists/{uid} — как writeSpecialistMirror клиента. */
@@ -1872,7 +1945,7 @@ async function attempt(rules, pathKey, variant) {
     await env.clearFirestore();
     await env.withSecurityRulesDisabled((c) => seed(c.firestore(), variant));
     // Фаза 5г: состояние — метка сеансов в профилях, срок сеанса клиник.
-    if (SVA_ON || MAXH != null) {
+    if (SVA_ON || MAXH != null || TEMP_ALL) {
       await env.withSecurityRulesDisabled(async (c) => {
         const db = c.firestore();
         if (SVA_ON) {
@@ -1883,6 +1956,15 @@ async function attempt(rules, pathKey, variant) {
         if (MAXH != null) {
           for (const s of (await getDocs(collection(db, 'clinics'))).docs) {
             await updateDoc(s.ref, { session_max_hours: MAXH });
+          }
+        }
+        if (TEMP_ALL) {
+          for (const s of (await getDocs(collection(db, 'staff'))).docs) {
+            if (!s.id.startsWith('gt_')) continue;
+            const codes = s.data().permissions ?? [];
+            await updateDoc(s.ref, {
+              permissions: [], temp_until: Object.fromEntries(codes.map((c) => [c, tsIn(7)])),
+            });
           }
         }
       });

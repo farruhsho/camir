@@ -2,6 +2,8 @@ import 'dart:io';
 
 import 'package:cadmir/core/auth/session_clock.dart'
     show kSessionMaxHoursMax, kSessionMaxHoursMin;
+import 'package:cadmir/core/auth/temp_rights.dart'
+    show kTempForbiddenPermissions, kTempRightsDays, kTempRightsMax;
 import 'package:cadmir/features/staff/data/staff_change.dart'
     show kBlockReasonMax, kBlockReasonMin;
 import 'package:cadmir/features/staff/data/staff_media_repository.dart'
@@ -14,8 +16,8 @@ import 'package:flutter_test/flutter_test.dart';
 /// в firestore.rules (идиома `kServiceAnalysisTypesMax`). Расхождение дало
 /// бы «Недостаточно прав» при сохранении формы, которую клиент пропустил.
 ///
-/// `kTempRightsMax` (5) и `kTempRightsDays` (31) — подэтап 5е: в клиенте и
-/// правилах их ещё нет; проверка добавится вместе с ними.
+/// С 5е — и `kTempRightsMax` (5), `kTempRightsDays` (31) и список кодов,
+/// которые временными не бывают (`tempForbidden()`).
 
 /// Число из правил: первая группа [pattern] внутри функции/фрагмента,
 /// который начинается с [anchor].
@@ -88,7 +90,28 @@ List<(String, int?, int)> _checks(String rules) => <(String, int?, int)>[
     ),
     kSessionMaxHoursMax,
   ),
+  (
+    'временных прав сразу (tempOk)',
+    _ruleNumber(rules, 'function tempOk', r't\.size\(\) <= (\d+)'),
+    kTempRightsMax,
+  ),
+  (
+    'срок временного права, дней (tempValOk)',
+    _ruleNumber(rules, 'function tempValOk', r"duration\.value\((\d+), 'd'\)"),
+    kTempRightsDays,
+  ),
 ];
+
+/// Коды из `function tempForbidden()` правил.
+Set<String>? _tempForbidden(String rules) {
+  final m = RegExp(
+    r'function tempForbidden\(\)\s*\{\s*return\s*\[([^\]]*)\]',
+  ).firstMatch(rules);
+  if (m == null) return null;
+  return RegExp(
+    r"'([^']+)'",
+  ).allMatches(m.group(1)!).map((x) => x.group(1)!).toSet();
+}
 
 void main() {
   final rules = File('firestore.rules').readAsStringSync();
@@ -111,9 +134,22 @@ void main() {
         kRoleIdsMax,
         kSessionMaxHoursMin,
         kSessionMaxHoursMax,
+        kTempRightsMax,
+        kTempRightsDays,
       ],
-      <int>[3, 500, 150000, 5, 8, 72],
+      <int>[3, 500, 150000, 5, 8, 72, 5, 31],
     );
+  });
+
+  test('коды, которые временными не бывают: клиент = правила (5е)', () {
+    expect(_tempForbidden(rules), kTempForbiddenPermissions);
+    // Поломка: код убран из правил — красный.
+    final broken = rules.replaceFirst(
+      "return ['staff.manage', 'settings.manage', 'clinics.manage'];",
+      "return ['staff.manage', 'clinics.manage'];",
+    );
+    expect(broken, isNot(rules), reason: 'список tempForbidden не найден');
+    expect(_tempForbidden(broken), isNot(kTempForbiddenPermissions));
   });
 
   test('поломка: другое число в правилах — красный', () {
@@ -123,6 +159,8 @@ void main() {
       'l is list && l.size() <= 5': 'l is list && l.size() <= 6',
       'd.permissions.size() <= 45': 'd.permissions.size() <= 40',
       'session_max_hours <= 72': 'session_max_hours <= 48',
+      't is map && t.size() <= 5': 't is map && t.size() <= 6',
+      "duration.value(31, 'd')": "duration.value(30, 'd')",
     };
     for (final e in spoiled.entries) {
       final broken = rules.replaceFirst(e.key, e.value);

@@ -53,9 +53,12 @@ service firebase.storage {
       return activeStaff() && staffData().get('is_superuser', false) == true;
     }
 
+    // Фаза 5е (PHASE5_TZ 4.6): и временным кодом — третья ветка permAs из
+    // firestore.rules: срок в карте temp_until в будущем.
     function hasPerm(p) {
       return activeStaff()
-        && (isSuper() || staffData().get('permissions', []).hasAny([p]));
+        && (isSuper() || staffData().get('permissions', []).hasAny([p])
+            || request.time < staffData().get('temp_until', {}).get(p, request.time));
     }
 
     function myClinic() {

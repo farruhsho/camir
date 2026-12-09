@@ -8,6 +8,7 @@ import '../../../core/auth/clinic_scope.dart';
 import '../../../core/auth/clinic_types.dart';
 import '../../../core/auth/module_access.dart';
 import '../../../core/auth/session_clock.dart' show ensureSessionAllowsMoney;
+import '../../../core/auth/temp_rights.dart' show ensureTempRightAllowsMoney;
 import '../../../core/constants/period_scan.dart';
 import '../../../core/utils/error_reporter.dart';
 import '../../../core/utils/server_ack.dart';
@@ -846,9 +847,18 @@ class CashRegisterRepository {
   /// в очередь, а правила проверят смену, когда она дойдёт. Смену старой
   /// схемы без кассы сначала «усыновляет» касса — без этого правила не
   /// пропустили бы ни одного платежа после выкатки.
+  ///
+  /// [rights] (фаза 5е, ТЗ 5.9) — коды, ЛЮБОГО из которых правила требуют
+  /// для этой операции. Если ни один из них не постоянный, а временный
+  /// кончается меньше чем через 15 минут, операция не начинается
+  /// ([ensureTempRightAllowsMoney]): запись, дошедшая до сервера после
+  /// срока, будет отклонена. Исключение «без смены» — то же для
+  /// `cash.override`, но только когда смены нет и исключение правда
+  /// понадобится.
   Future<CashLock> lockForMoney({
     String? overrideReason,
     bool fromServer = false,
+    List<String> rights = const <String>[],
   }) async {
     // Фаза 5г (ТЗ 5.7): за 5 минут до конца сеанса денежная операция не
     // начинается — запись, долетевшая после срока, правила отклонят. Здесь,
@@ -856,6 +866,7 @@ class CashRegisterRepository {
     // (платёж, возврат, счёт, изъятие, расход, корректировка, выплата). Без
     // срока сеанса у клиники проверка ничего не делает.
     ensureSessionAllowsMoney();
+    ensureTempRightAllowsMoney(rights);
     final clinic = _clinic();
     var cash = await readOpenCash(
       _db,
@@ -873,11 +884,15 @@ class CashRegisterRepository {
       final reg = await ensureRegister();
       cash = await openCashOf(_db, reg, fromServer: true);
     }
-    return cashLockFor(
+    final lock = cashLockFor(
       clinicId: clinic,
       openShiftId: cash.registerExists ? cash.shiftId : null,
       overrideReason: overrideReason,
     );
+    if (lock.isOverride) {
+      ensureTempRightAllowsMoney(const <String>['cash.override']);
+    }
+    return lock;
   }
 
   /// Открывает смену ОДНИМ пакетом «смена + замок кассы».

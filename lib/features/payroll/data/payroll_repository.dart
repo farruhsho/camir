@@ -324,7 +324,10 @@ class PayrollRepository {
 
     final lock = await _ref
         .read(cashRegisterRepositoryProvider)
-        .lockForMoney(overrideReason: overrideReason);
+        .lockForMoney(
+          overrideReason: overrideReason,
+          rights: const <String>['payroll.manage'],
+        );
     final expense = buildExpenseDoc(
       clinicId: clinic,
       amount: run.amount,

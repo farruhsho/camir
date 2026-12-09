@@ -157,9 +157,19 @@ service cloud.firestore {
     function permWorkingAs(s, p) {
       return workingAs(s) && permAs(s, p);
     }
+    // Фаза 5е (PHASE5_TZ 4.0 п. 5, 4.6): третья ветка — временное право по
+    // карте сроков temp_until {код: Timestamp}. Срок в будущем — право есть;
+    // в прошлом, ключа нет, карты нет — нет (умолчание get — сам
+    // request.time, а `<` строгое). Ключ с точкой ('payments.create') карта
+    // держит буквально. Ветка вычисляется только тогда, когда постоянного
+    // кода нет: у держателя кода и у супера цена пути не меняется.
+    // staff.manage и settings.manage правила берут через hasFixedPerm,
+    // который карту не читает: карта, заложенная в обход правил, этих прав
+    // не даёт.
     function permAs(s, p) {
       return s.get('is_superuser', false) == true
-        || s.get('permissions', []).hasAny([p]);
+        || s.get('permissions', []).hasAny([p])
+        || request.time < s.get('temp_until', {}).get(p, request.time);
     }
     // Право ТОЛЬКО явным кодом в staff.permissions — без ветки is_superuser
     // и без исключения для владельца платформы (фаза 2 «Ибн Сина», PLAN 2.5,
@@ -174,15 +184,28 @@ service cloud.firestore {
     function hasExplicitPerm(p) {
       return hasStaff() && explicitWorkingAs(staffData(), p);
     }
+    // Фаза 5е: и временным кодом (замещение заведующего на время отпуска,
+    // PHASE5_TZ 4.6). Временно явные коды выдаёт только супер-админ клиники
+    // или владелец платформы (tempActorOk у staff ниже); супер-флаг здесь
+    // по-прежнему ничего не даёт.
     function explicitWorkingAs(s, p) {
-      return workingAs(s) && s.get('permissions', []).hasAny([p]);
+      return workingAs(s) && (s.get('permissions', []).hasAny([p])
+        || request.time < s.get('temp_until', {}).get(p, request.time));
+    }
+    // Временное право p вошедшего (5е): срок в карте temp_until — в
+    // будущем. Без супер-флага — форма годится и для явных кодов
+    // (labApproveOk ниже). Сторож прав знает её как форму проверки
+    // (test/permission_rules_coverage_test.dart).
+    function tempNow(p) {
+      return request.time < staffData().get('temp_until', {}).get(p, request.time);
     }
     // Право ПОСТОЯННЫМ кодом (фаза 5 «Ибн Сина», PHASE5_TZ 4.0 п. 5, 4.5):
     // супер-админ или код в staff.permissions. Временную карту (temp_until,
     // 5е) не читает НИКОГДА: staff.manage и settings.manage временными не
-    // бывают, и карта, заложенная в обход правил, этих прав не даёт. До 5е
-    // совпадает с hasPerm. С 5в его зовут чтение истории входов и запись
-    // фото сотрудника (login_events, staff_media ниже).
+    // бывают, и карта, заложенная в обход правил, этих прав не даёт. С 5е
+    // отличается от hasPerm ровно третьей веткой permAs. С 5в его зовут
+    // чтение истории входов и запись фото сотрудника (login_events,
+    // staff_media ниже).
     function hasFixedPerm(p) {
       return hasStaff() && workingAs(staffData())
         && (staffData().get('is_superuser', false) == true
@@ -2150,7 +2173,8 @@ service cloud.firestore {
             ? keys.hasOnly(approveKeys())
             : (keys.hasOnly(approveKeys().concat(['verified_by',
                  'verified_by_name', 'verified_at']))
-               && staffData().get('permissions', []).hasAny(['analyses.verify'])
+               && (staffData().get('permissions', []).hasAny(['analyses.verify'])
+                   || tempNow('analyses.verify'))
                && d.get('verified_by', '') == request.auth.uid
                && d.get('verified_at', null) == request.time
                && signerOk(d.get('verified_by_name', null))))
@@ -4806,10 +4830,11 @@ service cloud.firestore {
     //
     // 1) ЧУЖОМУ профилю никто не пишет temp_until, signature_png,
     //    last_login_at:
-    //    * temp_until — временные права придут своей узкой веткой (5е); до
-    //      неё карта с любым кодом и сроком 2100, заложенная этой веткой,
-    //      начала бы действовать в день выкатки 5е (ревью ТЗ, проверено на
-    //      копии правил);
+    //    * temp_until — временные права пишет только своя узкая ветка 2б)
+    //      (5е: коды, сроки до 31 дня, кто, журнал с парой); до 5е карта с
+    //      любым кодом и сроком 2100, заложенная этой веткой, начала бы
+    //      действовать в день выкатки 5е (ревью ТЗ, проверено на копии
+    //      правил);
     //    * signature_png — факсимиле врача на бланке. До 5а его писали супер
     //      и владелец; подменить подпись теперь может только сам врач — своей
     //      веткой ниже;
@@ -5114,6 +5139,84 @@ service cloud.firestore {
         && staffAuditedUpd(uid, o, d, t);
     }
 
+    // ---- временные права (фаза 5е, PHASE5_TZ 3.1, 4.0 п. 5, 4.6) ----
+    // Карта temp_until {код права: Timestamp «до»} в профиле сотрудника.
+    // Читают её permAs, explicitWorkingAs и tempNow (выше): право действует,
+    // пока срок в будущем, и снимается само — без записи. Пишет её ТОЛЬКО
+    // узкая ветка 2б) в match /staff ниже; главная ветка, ветка staff.manage,
+    // «только просмотр», свои ветки и создание профиля ключ не трогают
+    // (с 5а).
+    //
+    // Коды, которые временными не бывают (ТЗ 3.1): управление персоналом,
+    // настройками и клиниками. staff.manage и settings.manage правила и так
+    // берут постоянным кодом (hasFixedPerm), clinics.manage клиент выводит
+    // из флага владельца; запрет записи — чтобы карта не обещала того, чего
+    // не даёт. Список сверяет test/permission_rules_coverage_test.dart.
+    function tempForbidden() {
+      return ['staff.manage', 'settings.manage', 'clinics.manage'];
+    }
+    // Карта после записи: map, не больше 5 кодов (kTempRightsMax клиента),
+    // коды — из мастер-списка (knownPermissionCodes: опечатка дала бы право,
+    // которое молча ничего не даёт) и не из tempForbidden(); каждое значение
+    // — Timestamp строго в будущем и не дальше 31 дня (kTempRightsDays).
+    // Истёкшие ключи клиент выбрасывает перед записью и пишет карту ЦЕЛИКОМ;
+    // «временных прав нет» — пустая карта {}, удалить ключ нельзя (чтение
+    // без умолчания — ошибка, то есть отказ).
+    function tempOk(d) {
+      let t = d.temp_until;
+      let vs = t.values();
+      return t is map && t.size() <= 5
+        && t.keys().hasOnly(knownPermissionCodes())
+        && !t.keys().hasAny(tempForbidden())
+        && tempValOk(vs, 0) && tempValOk(vs, 1) && tempValOk(vs, 2)
+        && tempValOk(vs, 3) && tempValOk(vs, 4);
+    }
+    function tempValOk(vs, i) {
+      return vs.size() <= i
+        || (vs[i] is timestamp && vs[i] > request.time
+            && vs[i] <= request.time + duration.value(31, 'd'));
+    }
+    // Кто пишет карту (ветка 2б) ниже, цель — не сам автор):
+    // * владелец платформы — любому профилю;
+    // * супер-админ клиники — профилю своей клиники, кроме профиля
+    //   владельца платформы; только он (и владелец) выдаёт временно явные
+    //   коды утверждения и cash.* — замещение заведующего на время отпуска;
+    // * держатель staff.manage (постоянным кодом) — профилю своей клиники,
+    //   не суперу и не владельцу; ДОБАВЛЕННЫЕ И ИЗМЕНЁННЫЕ коды — только из
+    //   своих постоянных и вне managerForbidden() (продлить чужой временный
+    //   cash.adjust, которого у него нет, нельзя). Снять любой код может
+    //   каждый, кто пишет ветку: отзыв не требует того же права.
+    // Дешёвые флаги профиля автора — первыми: у управляющего не
+    // вычисляются isPlatform()/isSuper() (ТЗ 4.8: в r5f3 «+1 временный к
+    // 5» имел запас 8, с отсечкой — 63).
+    function tempActorOk() {
+      let o = resource.data;
+      let s = staffData();
+      return (s.get('is_superuser', false) == true || s.get('is_platform_admin', false) == true)
+        ? (isPlatform()
+           || (isSuper() && o.clinic_id == myClinic()
+               && o.get('is_platform_admin', false) != true))
+        : (o.clinic_id == s.get('clinic_id', '')
+           && o.get('is_superuser', false) != true && o.get('is_platform_admin', false) != true
+           && hasFixedPerm('staff.manage')
+           && mgrTempKeysOk(request.resource.data.temp_until.diff(o.get('temp_until', {})), s));
+    }
+    function mgrTempKeysOk(df, s) {
+      let ch = df.addedKeys().union(df.changedKeys());
+      return ch.hasOnly(s.get('permissions', [])) && !ch.hasAny(managerForbidden());
+    }
+    // Журнал (как 5б): запись audit/<change_id> того же пакета, про этого
+    // сотрудника, в журнал клиники профиля; пара «было/стало» карты — ровно
+    // {'from': карта до записи (нет ключа — null), 'to': карта после}.
+    function tempAudited(uid) {
+      let d = request.resource.data;
+      let a = getAfter(/databases/$(database)/documents/audit/$(d.change_id)).data;
+      return !exists(/databases/$(database)/documents/audit/$(d.change_id))
+        && a.module == 'staff' && a.entity_id == uid && a.clinic_id == d.clinic_id
+        && a.get('changes', {}).get('temp_until', null)
+             == {'from': resource.data.get('temp_until', null), 'to': d.temp_until};
+    }
+
     // ---- сотрудники ----
     // Читать свой профиль может сам сотрудник; ВСЕ профили — платформенный
     // админ; клинический супер-админ — только сотрудников СВОЕЙ клиники.
@@ -5129,7 +5232,8 @@ service cloud.firestore {
     //
     // С фазы 5а правка — отдельные операторы (несколько allow update —
     // это ИЛИ): своя подпись, (5в) свой последний вход, (5г) своя метка
-    // сеансов, владелец и супер, «только просмотр». До 5а это
+    // сеансов, (5д) staff.manage, (5е) временные права, владелец и супер,
+    // «только просмотр». До 5а это
     // было одно условие через ||; порядок тот же, что в итоговой форме фазы 5
     // (PHASE5_TZ 4.8): своя ветка первой — с дешёвого `uid == uid`.
     match /staff/{uid} {
@@ -5311,13 +5415,25 @@ service cloud.firestore {
       // конца, съедая общий на все allow предел в 1000 выражений (ревью ТЗ
       // воспроизвело отказ законной записи супера). Правке СВОЕГО профиля
       // ветка стоит одно сравнение. Равенство temp_until — различитель для
-      // будущей узкой ветки временных прав (5е): запись, меняющая карту,
+      // узкой ветки временных прав 2б) (5е): запись, меняющая карту,
       // отсекается здесь сразу. Остальное — mgrUpdOk выше.
       allow update: if request.auth.uid != uid
         && hasStaff() && staffData().get('is_superuser', false) != true
         && staffData().get('is_platform_admin', false) != true
         && request.resource.data.get('temp_until', {}) == resource.data.get('temp_until', {})
         && hasFixedPerm('staff.manage') && mgrUpdOk(uid);
+      // 2б) Временные права (фаза 5е, PHASE5_TZ 4.6, 4.8 «Итоговая форма»)
+      // — своей узкой веткой. Различитель «карта изменилась» вторым
+      // условием: любой другой записи (и своей, и чужой) ветка стоит
+      // несколько выражений. Ключи — только карта, журнал и отметка правки;
+      // кто — tempActorOk, карта — tempOk, журнал с парой — tempAudited
+      // (помощники — выше match /staff). Стоит ДО ветки владельца и супера:
+      // их ветка карту не пишет (staffUpdCommon) и на такой записи
+      // вычислялась бы впустую до общего предела 1000 выражений.
+      allow update: if request.auth.uid != uid
+        && request.resource.data.get('temp_until', {}) != resource.data.get('temp_until', {})
+        && touched().hasOnly(['temp_until', 'change_id', 'updated_at', 'updated_by'])
+        && tempActorOk() && tempOk(request.resource.data) && tempAudited(uid);
       allow update: if (isPlatform()
         || (isSuper()
             && resource.data.clinic_id == myClinic()

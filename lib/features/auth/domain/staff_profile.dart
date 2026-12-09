@@ -14,7 +14,9 @@ library;
 
 import 'dart:async';
 
+import '../../../core/auth/role_catalog.dart' show kExplicitOnlyPermissions;
 import '../../../core/auth/session_verdict.dart';
+import '../../../core/auth/temp_rights.dart';
 import 'auth_user.dart';
 
 /// Код, который клиент выводит из флага владельца платформы, а не из списка.
@@ -36,16 +38,23 @@ const String kClinicsManagePermission = 'clinics.manage';
 /// * `clinics.manage` из списка у НЕ владельца не берётся: правила дают
 ///   реестр клиник только по флагу, и кнопка по такому коду вела бы к
 ///   отказу.
-/// * Временные права (`temp_until`) добавятся в 5е; до того карта не
-///   читается, даже если её кто-то записал в обход.
+/// * Временные права (фаза 5е, ТЗ 5.1, 4.6): плюс коды карты `temp_until`
+///   со сроком строго позже [now] (`request.time < temp_until[код]` у
+///   правил). Коды [kTempForbiddenPermissions] из карты не берутся: правила
+///   читают `staff.manage` и `settings.manage` постоянным кодом
+///   (`hasFixedPerm`), а `clinics.manage` — флагом. Значение не отметка
+///   времени — права не даёт (у правил это ошибка, то есть отказ).
+///   [now] по умолчанию — [tempNow] (серверное «сейчас», если известно).
 ///
 /// Ту же формулу (и [signInRefusal]) считает сухой прогон перед выкаткой —
 /// `tool/staff_rights_dry_run.js`, `clientAfter5a`. Совпадение держит общая
 /// таблица `test/p5a_rights_formula_cases.json` (Dart-сторона —
 /// `test/p5a_rights_formula_parity_test.dart`): поменял формулу здесь —
 /// поменяй и там, иначе прогон ответит владельцу «кнопки не меняются» по
-/// старой формуле.
-List<String> profilePermissions(Map<String, dynamic> data) {
+/// старой формуле. Временные коды (5е) в общую таблицу не входят: прогон
+/// перед 5е требует, чтобы карты не было ни у кого, а с `--after-5e` сверяет
+/// карту с правилами 5е отдельно (`tempMapProblems`).
+List<String> profilePermissions(Map<String, dynamic> data, {DateTime? now}) {
   final raw = data['permissions'];
   final platform = data['is_platform_admin'] == true;
   final out = <String>[];
@@ -59,7 +68,41 @@ List<String> profilePermissions(Map<String, dynamic> data) {
   if (platform && !out.contains(kClinicsManagePermission)) {
     out.add(kClinicsManagePermission);
   }
+  if (data.containsKey('temp_until')) {
+    for (final c in activeTempRights(
+      data['temp_until'],
+      now ?? tempNow(),
+    ).keys) {
+      if (!out.contains(c)) out.add(c);
+    }
+  }
   return out;
+}
+
+/// Коды, которые у профиля есть ТОЛЬКО временно (действующие на [now] и не
+/// стоящие в постоянном списке), → срок. Код и в списке, и в карте —
+/// постоянный: правила дают его и после срока. У супер-админа постоянны
+/// все коды, кроме явных кодов утверждения (`permAs` даёт их флагом):
+/// временным у него бывает только явный код.
+Map<String, DateTime> profileTempOnlyRights(
+  Map<String, dynamic> data, {
+  DateTime? now,
+}) {
+  if (!data.containsKey('temp_until')) return const <String, DateTime>{};
+  final raw = data['permissions'];
+  final permanent = raw is List
+      ? raw.whereType<String>().toSet()
+      : const <String>{};
+  final superFlag = data['is_superuser'] == true;
+  return <String, DateTime>{
+    for (final e in activeTempRights(
+      data['temp_until'],
+      now ?? tempNow(),
+    ).entries)
+      if (!permanent.contains(e.key) &&
+          !(superFlag && !kExplicitOnlyPermissions.contains(e.key)))
+        e.key: e.value,
+  };
 }
 
 /// Есть ли у профиля поле `permissions` списком. Профиль без поля на
@@ -72,8 +115,9 @@ bool profileHasPermissionsField(Map<String, dynamic> data) =>
 /// Отказ во входе по профилю словами или `null` — пускать.
 ///
 /// [data] `null` — документа профиля нет. Порядок: профиль, отключение
-/// (текст вердикта — [sessionEndText]), клиника, роль-или-права.
-String? signInRefusal(Map<String, dynamic>? data) {
+/// (текст вердикта — [sessionEndText]), клиника, роль-или-права (с 5е —
+/// и действующие временные: правила их дают, значит, и войти есть зачем).
+String? signInRefusal(Map<String, dynamic>? data, {DateTime? now}) {
   if (data == null) {
     return 'Профиль сотрудника не найден. Обратитесь к администратору для '
         'создания учётной записи и назначения роли.';
@@ -92,7 +136,7 @@ String? signInRefusal(Map<String, dynamic>? data) {
   // вовсе, хотя права сотрудника — список в профиле, а роль — только его
   // подпись: сотрудник с правами, выданными галочками, войти не мог.
   if (_trimmed(data['role']).isEmpty &&
-      profilePermissions(data).isEmpty &&
+      profilePermissions(data, now: now).isEmpty &&
       !isSuper &&
       !isPlatform) {
     return 'Сотруднику не назначены ни роль, ни права. Обратитесь к '
@@ -112,19 +156,27 @@ String? signInRefusal(Map<String, dynamic>? data) {
 /// до супера. Владелец платформы — только по явному флагу
 /// `is_platform_admin`: супер-админ клиники-арендатора владельцем не
 /// становится (раньше «|| isSuper» снимал изоляцию чтения между клиниками).
+///
+/// [now] — «сейчас» для временных прав (5е); по умолчанию [tempNow]. Коды
+/// со сроком попадают в `permissions` и, если они не постоянные, — в
+/// `tempUntil` со сроком: таймер `AuthController` снимает их в момент
+/// истечения.
 AuthUser authUserFromProfile(
   String uid,
   Map<String, dynamic> data, {
   String? fallbackEmail,
+  DateTime? now,
 }) {
   final role = _trimmed(data['role']);
   final clinicId = _trimmed(data['clinic_id']);
+  final at = now ?? tempNow();
   return AuthUser(
     id: uid,
     email: (data['email'] as String?) ?? fallbackEmail ?? '',
     fullName: (data['full_name'] as String?) ?? '',
     roles: role.isEmpty ? const <String>[] : <String>[role],
-    permissions: profilePermissions(data),
+    permissions: profilePermissions(data, now: at),
+    tempUntil: profileTempOnlyRights(data, now: at),
     isSuperuser: data['is_superuser'] == true,
     clinicId: clinicId.isEmpty ? null : clinicId,
     isPlatformAdmin: data['is_platform_admin'] == true,
@@ -137,7 +189,8 @@ AuthUser authUserFromProfile(
 /// сессии — для полосы «Ваши права изменены администратором».
 ///
 /// Только права: должность, ФИО и факсимиле меняют профиль, но не то, что
-/// человеку открыто. Порядок кодов не важен.
+/// человеку открыто. Порядок кодов не важен. Продление временного кода
+/// (тот же код, другой срок) — не смена прав: открыто то же самое.
 bool rightsChangedBetween(AuthUser? before, AuthUser? after) {
   if (before == null || after == null || before.id != after.id) return false;
   if (before.isSuperuser != after.isSuperuser) return true;

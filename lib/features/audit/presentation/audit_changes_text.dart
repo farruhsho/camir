@@ -33,6 +33,7 @@ const Map<String, String> kAuditFieldLabels = <String, String>{
   'salary_percent': 'Ставка процента',
   'sessions_valid_after': 'Сеансы до',
   'sessions_valid_after_by': 'Кто завершил сеансы (uid)',
+  'temp_until': 'Временные права',
   'full_name': 'ФИО',
   'email': 'Email',
   'position': 'Должность',
@@ -112,6 +113,9 @@ String auditChangeText(String key, Object? value) {
     if (key == 'permissions' || key == 'role_ids') {
       return _setDiff(pair.from, pair.to, _permLabel, 'добавлены', 'сняты');
     }
+    // Временные права (5е): карта код → срок. «выданы: Касса: приём
+    // оплаты до 12.12 18:00; продлены: …; сняты: …» — а не сырые карты.
+    if (key == 'temp_until') return tempUntilDiffText(pair.from, pair.to);
     if (key == 'modules') {
       return _setDiff(
         pair.from,
@@ -142,6 +146,47 @@ String auditChangeText(String key, Object? value) {
 }
 
 String _permLabel(Object? c) => kPermissionLabels['$c'] ?? '$c';
+
+/// «Было/стало» временных прав (5е) словами: выданы, продлены (другой
+/// срок), сняты. Истёкший код, выброшенный при записи, — тоже «сняты»: в
+/// базе его больше нет.
+String tempUntilDiffText(Object? from, Object? to) {
+  Map<String, Object?> asMap(Object? v) =>
+      v is Map ? {for (final e in v.entries) '${e.key}': e.value} : {};
+  final before = asMap(from);
+  final after = asMap(to);
+  String item(String code, Object? until) =>
+      '${_permLabel(code)} до ${_scalar('temp_until', until)}';
+  final granted = [
+    for (final e in after.entries)
+      if (!before.containsKey(e.key)) item(e.key, e.value),
+  ];
+  final extended = [
+    for (final e in after.entries)
+      if (before.containsKey(e.key) && !_sameInstant(before[e.key], e.value))
+        item(e.key, e.value),
+  ];
+  final removed = [
+    for (final k in before.keys)
+      if (!after.containsKey(k)) _permLabel(k),
+  ];
+  if (granted.isEmpty && extended.isEmpty && removed.isEmpty) {
+    return 'без изменений';
+  }
+  return <String>[
+    if (granted.isNotEmpty) 'выданы: ${granted.join(', ')}',
+    if (extended.isNotEmpty) 'срок изменён: ${extended.join(', ')}',
+    if (removed.isNotEmpty) 'сняты: ${removed.join(', ')}',
+  ].join('; ');
+}
+
+bool _sameInstant(Object? a, Object? b) {
+  DateTime? d(Object? v) =>
+      v is Timestamp ? v.toDate() : (v is DateTime ? v : null);
+  final x = d(a);
+  final y = d(b);
+  return x != null && y != null ? x.isAtSameMomentAs(y) : a == b;
+}
 
 String _moduleLabel(Object? c) => kModuleLabels['$c'] ?? '$c';
 

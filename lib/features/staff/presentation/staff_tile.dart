@@ -23,6 +23,7 @@ import 'staff_card_extras.dart';
 import 'staff_password_reset.dart';
 import 'staff_roles_ui.dart';
 import 'staff_sessions.dart';
+import 'temp_rights_ui.dart';
 
 /// Значение роли в выпадашках → человеко-читаемая подпись. Пустая строка —
 /// сотрудник без роли (нет доступа, пока супер-админ не назначит). Общий для
@@ -218,6 +219,10 @@ class StaffTile extends ConsumerWidget {
         rightsLine != null &&
         rolesUnionFor(staff, clinicRoles, hidden: hidden) != null;
     final unblockLock = managerUnblockLock(staff, viewer);
+    // Временные права (фаза 5е, ТЗ 5.9): «Касса: приём оплаты до 12.12
+    // 18:00» на плитке; пункт меню — когда есть что выдать или что снять.
+    final tempLine = tempRightsTileLine(staff);
+    final tempOffered = tempCodesOffered(staff, viewer, hidden: hidden);
     // Статус (фаза 5в, ТЗ 5.4) — по профилю; история входов читается только
     // в карточке (на плитке — лишние чтения на каждого сотрудника). Без
     // истории плитка «ещё не входил» не утверждает (historyRead: false).
@@ -337,6 +342,16 @@ class StaffTile extends ConsumerWidget {
                       ),
                     ),
                   ],
+                  if (tempLine != null) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      tempLine,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: AppColors.blue,
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -368,6 +383,8 @@ class StaffTile extends ConsumerWidget {
                       editStaffPhoto(context, ref, staff);
                     case 'end_sessions':
                       endStaffSessions(context, ref, staff);
+                    case 'temp_rights':
+                      editStaffTempRights(context, ref, staff, hidden: hidden);
                   }
                 },
                 itemBuilder: (_) => [
@@ -379,6 +396,11 @@ class StaffTile extends ConsumerWidget {
                     value: 'permissions',
                     child: Text('Права'),
                   ),
+                  if (tempOffered.isNotEmpty || staff.tempUntil.isNotEmpty)
+                    const PopupMenuItem(
+                      value: 'temp_rights',
+                      child: Text(kTempRightsAction),
+                    ),
                   // Фаза 5д (ТЗ 5.3): «Привести к роли» — одному человеку,
                   // когда его права отличаются от объединения ролей.
                   if (canResetRights)

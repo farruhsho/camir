@@ -40,13 +40,20 @@ class StaffViewer {
   factory StaffViewer.of(AuthUser? u) => StaffViewer(
     superuser: u?.isSuperuser ?? false,
     platformAdmin: u?.isPlatformAdmin ?? false,
-    permissions: <String>{...?u?.permissions},
+    // ПОСТОЯННЫЕ коды (фаза 5е): правила ветки `staff.manage` сверяют
+    // выдаваемое со `staff.permissions` автора, а не с его временными
+    // кодами (`mgrUpdOk`, `mgrTempKeysOk`). Временный код управляющего
+    // галочку другому не откроет.
+    permissions: <String>{
+      for (final c in u?.permissions ?? const <String>[])
+        if (!(u?.tempUntil.containsKey(c) ?? false)) c,
+    },
   );
 
   final bool superuser;
   final bool platformAdmin;
 
-  /// Свои права (`staff.permissions`).
+  /// Свои ПОСТОЯННЫЕ права (`staff.permissions`, без временных 5е).
   final Set<String> permissions;
 
   /// Управляющий клиникой: `staff.manage` без флагов супера и владельца.

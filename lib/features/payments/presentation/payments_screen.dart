@@ -54,6 +54,7 @@ import 'cash_ui_logic.dart';
 import 'awaiting_payment_tab.dart';
 import 'payment_receipt_dialog.dart';
 import 'receipt_print.dart';
+import '../../../core/auth/temp_rights.dart' show tempRightButtonSuffix;
 import 'receipt_settings_dialog.dart';
 import 'service_picker.dart';
 
@@ -204,14 +205,19 @@ class PaymentsScreen extends ConsumerWidget {
           backgroundColor: AppColors.amber,
           onPressed: () => _newPayment(context, ref, overrideMode: true),
           icon: const Icon(Icons.lock_clock_outlined),
-          label: const Text('Провести без смены'),
+          label: Text(
+            'Провести без смены${tempRightButtonSuffix(user, 'cash.override')}',
+          ),
         );
       } else if (availability.isOpen ||
           availability.status == CashStatus.unknown) {
         fab = FloatingActionButton.extended(
           onPressed: () => _newPayment(context, ref),
           icon: const Icon(Icons.add_card),
-          label: const Text('Новый платёж'),
+          // Временное право — срок на кнопке (5е, ТЗ 5.9).
+          label: Text(
+            'Новый платёж${tempRightButtonSuffix(user, 'payments.create')}',
+          ),
         );
       }
     }

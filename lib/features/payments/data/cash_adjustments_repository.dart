@@ -5,6 +5,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/auth/clinic_scope.dart';
+import '../../../core/auth/temp_rights.dart' show ensureTempRightAllowsMoney;
 import '../../../core/constants/period_scan.dart';
 import '../../../core/utils/date_range.dart';
 import '../../../core/utils/error_reporter.dart';
@@ -90,7 +91,9 @@ class CashAdjustmentsRepository {
     required num amount,
     required String reason,
   }) async {
-    final lock = await _registers.lockForMoney();
+    final lock = await _registers.lockForMoney(
+      rights: const <String>['payments.create'],
+    );
     return _create(
       buildAdjustmentDoc(
         clinicId: _clinic(),
@@ -128,12 +131,19 @@ class CashAdjustmentsRepository {
     final clinic = _clinic();
     CashLock? lock;
     if (targetShift == null) {
-      lock = await _registers.lockForMoney();
+      lock = await _registers.lockForMoney(
+        rights: const <String>['cash.adjust'],
+      );
     } else if (!targetShift.isClosed) {
       throw const PaymentException(
         'Поправка задним числом — только для закрытой смены. Открытую смену '
         'исправляют обычной корректировкой.',
       );
+    } else {
+      // Поправка закрытой смены идёт без замка кассы, но это та же денежная
+      // запись: по временному `cash.adjust` за 15 минут до конца срока она
+      // не начинается (фаза 5е, ТЗ 5.9).
+      ensureTempRightAllowsMoney(const <String>['cash.adjust']);
     }
     return _create(
       buildAdjustmentDoc(
@@ -241,7 +251,8 @@ class CashAdjustmentsRepository {
   /// причина от 10 символов). Погашенный расход остаётся видимым и выбывает
   /// из расчётов; повторно погасить нельзя.
   Future<void> voidExpense(CashExpense e, {required String reason}) => _void(
-    _db.collection('cash_expenses').doc(e.id),
+    'cash_expenses',
+    e.id,
     alreadyVoided: e.voided,
     reason: reason,
     entity: 'cash_expense',
@@ -251,7 +262,8 @@ class CashAdjustmentsRepository {
   /// Сторно изъятия — как у расхода.
   Future<void> voidWithdrawal(CashWithdrawal w, {required String reason}) =>
       _void(
-        _db.collection('cash_withdrawals').doc(w.id),
+        'cash_withdrawals',
+        w.id,
         alreadyVoided: w.voided,
         reason: reason,
         entity: 'cash_withdrawal',
@@ -261,12 +273,19 @@ class CashAdjustmentsRepository {
       );
 
   Future<void> _void(
-    DocumentReference<Map<String, dynamic>> ref, {
+    String collection,
+    String id, {
     required bool alreadyVoided,
     required String reason,
     required String entity,
     required String summary,
   }) async {
+    // Сторно идёт без замка кассы, но это денежная запись по `cash.adjust`:
+    // по временному коду за 15 минут до конца срока она не начинается —
+    // запись без связи, дошедшая после срока, была бы отклонена правилами
+    // (фаза 5е, ТЗ 5.9). Проверка — до обращения к базе.
+    ensureTempRightAllowsMoney(const <String>['cash.adjust']);
+    final ref = _db.collection(collection).doc(id);
     if (alreadyVoided) {
       throw const PaymentException(
         'Запись уже погашена — повторное сторно '

@@ -231,7 +231,10 @@ class CashRepository {
     String reason, {
     String? overrideReason,
   }) async {
-    final lock = await _registers.lockForMoney(overrideReason: overrideReason);
+    final lock = await _registers.lockForMoney(
+      overrideReason: overrideReason,
+      rights: const <String>['payments.create'],
+    );
     final clinic = _clinic();
     final doc = buildWithdrawalDoc(
       clinicId: clinic,

@@ -9,6 +9,8 @@ import '../../../core/auth/clinic_scope.dart';
 import '../../../core/auth/clinic_types.dart';
 import '../../../core/auth/role_catalog.dart';
 import '../../../core/auth/session_checks.dart' show kUnblockAuditTail;
+import '../../../core/auth/temp_rights.dart';
+import '../../audit/domain/audit_diff.dart' show auditValuesEqual;
 import '../../../firebase_options.dart';
 import '../../audit/data/audit_repository.dart';
 import '../../auth/data/auth_repository.dart';
@@ -696,6 +698,43 @@ class StaffRepository {
     );
   }
 
+  /// Временные права сотрудника [uid] (фаза 5е, ТЗ 4.6, 5.9): выдать или
+  /// продлить [grant] (код → срок), снять [revoke]. Одна запись: карта
+  /// `temp_until` ЦЕЛИКОМ (`tempMapToWrite`: истёкшие ключи выброшены, путь
+  /// с точкой не используется — `temp_until.payments.create` Firestore понял
+  /// бы как вложенный), отметка правки и журнал с парой «было/стало» карты
+  /// — пакетом ([writeStaffChange]); правила принимают её только своей
+  /// узкой веткой (ключи — карта, `change_id`, `updated_*`).
+  ///
+  /// Карта считается по профилю, прочитанному В ТРАНЗАКЦИИ: «было» в журнале
+  /// обязано совпасть с картой в базе (`tempAudited`). Ничего не меняется
+  /// (та же карта; карты не было и писать нечего) — не пишет ничего и
+  /// возвращает `false`. Без связи транзакция не идёт — ошибка словами,
+  /// ничего не записано.
+  ///
+  /// [now] — «сейчас» для отсева истёкших (по умолчанию серверное, если
+  /// известно, — `tempNow`).
+  Future<bool> updateTempRights(
+    String uid, {
+    Map<String, DateTime> grant = const <String, DateTime>{},
+    Set<String> revoke = const <String>{},
+    DateTime? now,
+    String Function(String code) label = _codeAsIs,
+  }) => writeStaffChange(
+    _db,
+    uid: uid,
+    action: 'temp_rights',
+    summary: (before) => tempRightsSummary(
+      _nameOf(before),
+      grant: grant,
+      revoke: revoke,
+      before: before['temp_until'],
+      label: label,
+    ),
+    fieldsFrom: (before) =>
+        tempRightsFields(before, grant: grant, revoke: revoke, now: now),
+  );
+
   /// Сохраняет факсимиле подписи и должность СОБСТВЕННОГО профиля.
   ///
   /// Пустая строка очищает поле. Размер ограничен на клиенте, чтобы понятная
@@ -1030,6 +1069,70 @@ class RolePropagation {
   /// Сколько носителей ещё по прежней версии роли.
   int get pending => skipped.length + failed.length;
 }
+
+/// Поля записи временных прав по профилю [before] — `{'temp_until': карта}`
+/// или `null`, если писать нечего (карта та же; карты не было и новая
+/// пустая — правило «карта изменилась» такую запись и не примет). Нарушение
+/// пределов правил — [StaffException] словами до записи.
+Map<String, Object?>? tempRightsFields(
+  Map<String, dynamic> before, {
+  required Map<String, DateTime> grant,
+  required Set<String> revoke,
+  DateTime? now,
+}) {
+  final at = now ?? tempNow();
+  final current = before['temp_until'];
+  final next = tempMapToWrite(
+    current: current,
+    grant: grant,
+    revoke: revoke,
+    now: at,
+  );
+  final problem = tempGrantProblem(grant: grant, mapAfter: next, now: at);
+  if (problem != null) throw StaffException(problem);
+  final was = current is Map ? current : const <String, Object>{};
+  if (auditValuesEqual(was, next)) return null;
+  return <String, Object?>{'temp_until': next};
+}
+
+/// Строка журнала о временных правах сотрудника [name].
+///
+/// [before] — карта `temp_until` профиля ДО записи (как её прочёл
+/// писатель): код, который в ней уже был, — «продлено» (срок изменён),
+/// которого не было — «выдано». Так строка списка журнала говорит то же,
+/// что раскрытие изменений («выданы… / срок изменён…»).
+///
+/// [label] — подпись кода (`kPermissionLabels` живёт в слое экрана, его
+/// передаёт окно); по умолчанию — сам код.
+String tempRightsSummary(
+  String name, {
+  required Map<String, DateTime> grant,
+  required Set<String> revoke,
+  Object? before,
+  String Function(String code) label = _codeAsIs,
+}) {
+  final had = before is Map ? before : const <String, Object>{};
+  String item(MapEntry<String, DateTime> e) =>
+      '${label(e.key)} до ${formatTempUntil(e.value)}';
+  final granted = [
+    for (final e in grant.entries)
+      if (!had.containsKey(e.key)) item(e),
+  ];
+  final extended = [
+    for (final e in grant.entries)
+      if (had.containsKey(e.key)) item(e),
+  ];
+  final parts = <String>[
+    if (granted.isNotEmpty) 'выдано ${granted.join(', ')}',
+    if (extended.isNotEmpty) 'продлено ${extended.join(', ')}',
+    if (revoke.isNotEmpty) 'снято ${revoke.map(label).join(', ')}',
+  ];
+  final head = 'Временные права «$name»';
+  if (parts.isEmpty) return '$head: истёкшие убраны';
+  return '$head: ${parts.join('; ')}';
+}
+
+String _codeAsIs(String code) => code;
 
 /// Понятная пользователю ошибка управления персоналом (RU-текст в [message]).
 class StaffException implements Exception {

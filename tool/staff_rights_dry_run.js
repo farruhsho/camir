@@ -26,6 +26,13 @@
  *                    5е, 5ж): «клиент сегодня» считается из профиля, а не из
  *                    роли. Без флага индивидуальные права, законные после 5а,
  *                    выглядели бы расхождением.
+ *   --after-5e       клиент и правила 5е УЖЕ выкачены (прогон перед 5ж):
+ *                    temp_until пишет приложение, и он больше не находка
+ *                    сам по себе — находка только карта, которую правила 5е
+ *                    не приняли бы (не карта, больше 5 кодов, код вне
+ *                    мастер-списка или из staff.manage / settings.manage /
+ *                    clinics.manage, срок не отметка времени или дальше 31
+ *                    дня). Истёкшие сроки — сведения: права они не дают.
  *   --full           печатать полные списки кодов, а не только разницу.
  *   --catalog=ПУТЬ   role_catalog.dart (по умолчанию
  *                    lib/core/auth/role_catalog.dart от текущей папки);
@@ -132,7 +139,8 @@ const EXIT_FOUND = 2;
 const USAGE =
   'Запуск из корня репозитория:\n' +
   '  TOKEN="$(gcloud auth print-access-token)" node tool/staff_rights_dry_run.js\n' +
-  'Параметры: --after-5a (клиент 5а уже выкачен), --full (полные списки), ' +
+  'Параметры: --after-5a (клиент 5а уже выкачен), --after-5e (5е уже ' +
+  'выкачен), --full (полные списки), ' +
   '--catalog=ПУТЬ';
 
 const CLINICS_MANAGE = 'clinics.manage';
@@ -412,8 +420,8 @@ function utcDate(sec) {
   return `${two(d.getUTCDate())}.${two(d.getUTCMonth() + 1)}.${d.getUTCFullYear()}`;
 }
 
-function analyze({ staffDocs, clinicDocs, settings, cat, uiOnly, after5a = false, full = false, net = null,
-  nowSec = Math.floor(Date.now() / 1000) }) {
+function analyze({ staffDocs, clinicDocs, settings, cat, uiOnly, after5a = false, after5e = false, full = false,
+  net = null, nowSec = Math.floor(Date.now() / 1000) }) {
   const lines = [];
   const say = (s = '') => lines.push(s);
   if (!staffDocs.length) {
@@ -577,7 +585,19 @@ function analyze({ staffDocs, clinicDocs, settings, cat, uiOnly, after5a = false
     }
 
     // Находки по полям.
-    if ('temp_until' in raw) {
+    if ('temp_until' in raw && after5e) {
+      // С 5е карту пишет приложение (узкая ветка правил): находка — только
+      // карта, которую правила 5е не приняли бы, — значит, записана в обход.
+      const bad = tempMapProblems(raw.temp_until, cat, nowSec);
+      if (bad.problems.length) {
+        say(`  temp_until НЕ ПО ПРАВИЛАМ 5е: ${bad.problems.join('; ')}`);
+        found.push([tag, `temp_until не по правилам 5е (${bad.problems.join('; ')}) — записан в обход`]);
+      } else {
+        say(`  temp_until: действуют ${bad.active.length ? bad.active.join(', ') : 'нет'}` +
+          `${bad.expired.length ? `; истекли (права не дают): ${bad.expired.join(', ')}` : ''}`);
+      }
+      info.temp.push(tag);
+    } else if ('temp_until' in raw) {
       say(`  temp_until ЕСТЬ (${restType(raw.temp_until)}) — до 5е приложение его не пишет`);
       found.push([tag, 'temp_until есть: записан в обход правил, разобрать до выкатки']);
       info.temp.push(tag);
@@ -701,10 +721,40 @@ function stop(msg) {
   process.exit(EXIT_NOT_RUN);
 }
 
+/// Карта temp_until (значение REST) против правил 5е (tempOk, tempValOk):
+/// problems — почему правила её не приняли бы; active / expired — коды.
+function tempMapProblems(v, cat, nowSec) {
+  const problems = [];
+  const active = [];
+  const expired = [];
+  if (!v || !('mapValue' in v)) return { problems: [`не карта (${restType(v)})`], active, expired };
+  const fields = (v.mapValue && v.mapValue.fields) || {};
+  const keys = Object.keys(fields).sort();
+  if (keys.length > 5) problems.push(`кодов ${keys.length} > 5`);
+  for (const k of keys) {
+    if (['staff.manage', 'settings.manage', 'clinics.manage'].includes(k)) {
+      problems.push(`${k} временным не бывает`);
+      continue;
+    }
+    if (!cat.assignable.includes(k)) problems.push(`${k} вне мастер-списка`);
+    const f = fields[k];
+    if (!f || !('timestampValue' in f)) {
+      problems.push(`${k}: срок не отметка времени (${restType(f)})`);
+      continue;
+    }
+    const sec = Math.floor(Date.parse(f.timestampValue) / 1000);
+    if (sec > nowSec + 31 * 86400) problems.push(`${k}: срок дальше 31 дня (${f.timestampValue})`);
+    else if (sec > nowSec) active.push(`${k} до ${f.timestampValue}`);
+    else expired.push(k);
+  }
+  return { problems, active, expired };
+}
+
 function parseArgs(argv) {
-  const out = { after5a: false, full: false, catalog: path.join('lib', 'core', 'auth', 'role_catalog.dart') };
+  const out = { after5a: false, after5e: false, full: false, catalog: path.join('lib', 'core', 'auth', 'role_catalog.dart') };
   for (const a of argv) {
     if (a === '--after-5a') out.after5a = true;
+    else if (a === '--after-5e') out.after5e = true;
     else if (a === '--full') out.full = true;
     else if (a.startsWith('--catalog=')) out.catalog = a.slice('--catalog='.length);
     else if (a === '--execute' || a.startsWith('--execute=')) {
@@ -790,7 +840,8 @@ async function main() {
     settings[id] = Boolean(doc);
   }
 
-  const report = analyze({ staffDocs, clinicDocs, settings, cat, uiOnly, after5a: args.after5a, full: args.full, net });
+  const report = analyze({ staffDocs, clinicDocs, settings, cat, uiOnly, after5a: args.after5a || args.after5e,
+    after5e: args.after5e, full: args.full, net });
   for (const l of report.lines) console.log(l);
   process.exit(report.code);
 }

@@ -17118,7 +17118,8 @@ describe('Фаза 5а «Ибн Сина»: никто не меняет себ�
     const FOREIGN_ONLY = {
       // Временные права приходят своей веткой в 5е; до неё карта, заложенная
       // главной веткой (код любой, срок 2100), начала бы действовать в день
-      // выкатки 5е.
+      // выкатки 5е. С 5е карту пишет только ветка 2б — с парой temp_until в
+      // журнале (здесь её нет — отказ); полные проверки — блок «Фаза 5е».
       temp_until: () => ({ 'payments.refund': tsIn(1) }),
       // Факсимиле — подпись врача на бланке; подменить её может только он.
       signature_png: () => PNG2,
@@ -20639,6 +20640,643 @@ describe('Фаза 5д «Ибн Сина»: управляющий клиник�
       await testEnv.withSecurityRulesDisabled(async (c) => {
         await deleteDoc(doc(c.firestore(), 'clinic_settings', S1));
       });
+    });
+  });
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Фаза 5е «Ибн Сина»: временные права (PHASE5_TZ 3.1, 4.0 п. 5, 4.6, 4.9 «5е»)
+//
+// Чтение: третья ветка permAs — temp_until {код: Timestamp}: срок в будущем —
+// право есть, в прошлом, ключа нет, карты нет — нет. Та же ветка — в
+// hasExplicitPerm (explicitWorkingAs) и в «сыром» analyses.verify
+// labApproveOk (tempNow). staff.manage и settings.manage — hasFixedPerm:
+// карта их не даёт никогда.
+//
+// Запись: только узкая ветка 2б) staff — различитель «карта изменилась»,
+// ключи {temp_until, change_id, updated_at, updated_by}, tempActorOk (владелец;
+// супер своей клиники, кроме профиля владельца; staff.manage — добавленные и
+// изменённые коды из своих постоянных, вне managerForbidden(), цель не
+// супер и не владелец), tempOk (map, ≤ 5 кодов из мастер-списка, не
+// tempForbidden(), сроки в (сейчас; сейчас + 31 дн]), tempAudited (журнал
+// пакета с парой {from, to} карты).
+//
+// Отказ записи staff почти всегда приходит по пределу 1000 выражений (при
+// отказе вычисляются все ветки) — каждый «запрещено» ветки 2б доказан
+// мутантом (docs/ibn_sina/budget.md, «Фаза 5е»).
+// ═════════════════════════════════════════════════════════════════════════════
+describe('Фаза 5е «Ибн Сина»: временные права', () => {
+  const E = 'p5e-a'; // клиника с «Лабораторным процессом»
+  const O = 'p5e-b'; // другая клиника
+  const LATE = 'p5e-late'; // оплата истекла — «только просмотр»
+  const sv = serverTimestamp;
+  const MIN_MS = 60e3;
+  const tsAfter = (ms) => Timestamp.fromMillis(Date.now() + ms);
+  const WITH_LW = [...new Set([...ALL_MODULE_KEYS, 'lab_workflow'])];
+  const CASHIER = CATALOG_ROLES['Кассир'];
+  const RECEPTION = CATALOG_ROLES['Ресепшен'];
+  const MGR_CODES = CATALOG_ROLES['Управляющий клиникой'] ?? [];
+  const HEAD = CATALOG_ROLES['Заведующий лабораторией'];
+  const DIRECTOR = CATALOG_ROLES['Директор'];
+  const HEAVY = [...new Set([...HEAD, ...DIRECTOR])];
+  const CASHIER_NO_PAY = CASHIER.filter((c) => c !== 'payments.create');
+  const Y2100 = Timestamp.fromDate(new Date('2100-01-01T00:00:00Z'));
+
+  const PROFILES = {
+    p5e_super: catalogStaff(E, 'Супер-админ', { is_platform_admin: false, full_name: 'Супер 5е' }),
+    p5e_super2: catalogStaff(E, 'Супер-админ', { is_platform_admin: false, full_name: 'Супер 5е №2' }),
+    p5e_superA: catalogStaff(CLINIC_A, 'Супер-админ', { is_platform_admin: false, full_name: 'Супер A 5е' }),
+    p5e_owner: catalogStaff(O, 'Супер-админ', {
+      is_platform_admin: true, permissions: ['clinics.manage'], full_name: 'Владелец 5е',
+    }),
+    // Владелец платформы, числящийся в клинике E.
+    p5e_ownerHome: catalogStaff(E, 'Супер-админ', {
+      is_platform_admin: true, permissions: ['clinics.manage'], full_name: 'Владелец дома 5е',
+    }),
+    // Владелец платформы с подписью роли «Директор» и без супер-флага:
+    // отсечка цели обязана идти по флагу владельца, а не по супер-флагу.
+    p5e_ownerLbl: catalogStaff(E, 'Директор', { is_platform_admin: true, full_name: 'Владелец-директор 5е' }),
+    p5e_mgr: catalogStaff(E, 'Управляющий клиникой', { full_name: 'Управляющий 5е' }),
+    // Узкий держатель staff.manage: Ресепшен + staff.manage.
+    p5e_mgrN: catalogStaff(E, 'Ресепшен', {
+      permissions: [...RECEPTION, 'staff.manage'], full_name: 'Управляющий узкий 5е',
+    }),
+    // Управляющий, которому супер выдал cash.adjust и явные коды постоянно:
+    // выдать их ВРЕМЕННО он всё равно не может (managerForbidden).
+    p5e_mgrCash: catalogStaff(E, 'Управляющий клиникой', {
+      permissions: [...MGR_CODES, 'cash.adjust', 'cash.override', 'analyses.approve',
+        'analyses.verify', 'lab.refs.approve'],
+      full_name: 'Управляющий с кассой 5е',
+    }),
+    p5e_mgrO: catalogStaff(O, 'Управляющий клиникой', { full_name: 'Управляющий другой 5е' }),
+    p5e_lateSuper: catalogStaff(LATE, 'Супер-админ', { is_platform_admin: false }),
+    p5e_lateRec: catalogStaff(LATE, 'Ресепшен'),
+    // Цели.
+    p5e_rec: catalogStaff(E, 'Ресепшен', { full_name: 'Ресепшен 5е' }),
+    p5e_rec2: catalogStaff(E, 'Ресепшен', { full_name: 'Ресепшен 5е №2' }),
+    p5e_otherRec: catalogStaff(O, 'Ресепшен'),
+    // Тяжёлый профиль: явные коды и cash.* постоянно + 4 временных кода.
+    p5e_heavy: catalogStaff(E, 'Директор', {
+      permissions: HEAVY,
+      temp_until: {
+        'payments.create': tsIn(5), 'patients.create': tsIn(5),
+        'kkm.manage': tsIn(5), 'services.manage': tsIn(5),
+      },
+    }),
+    // Временный cash.adjust (выдан супером): управляющий его не продлевает,
+    // но снять может.
+    p5e_tmpCash: catalogStaff(E, 'Кассир', {
+      temp_until: { 'cash.adjust': tsIn(3), 'payments.refund': tsIn(3) },
+    }),
+    // Касса — в clinic-a: там общая открытая смена файла (moneyPay).
+    p5e_cash: catalogStaff(CLINIC_A, 'Кассир', { permissions: CASHIER_NO_PAY }),
+    // Лаборант без явных кодов: проверяет и утверждает только временными.
+    p5e_lab: catalogStaff(E, 'Лаборант', { full_name: 'Лаборант 5е' }),
+    // Карта, заложенная в обход правил (консоль): staff.manage и
+    // settings.manage до 2100.
+    p5e_forged: catalogStaff(E, 'Ресепшен', {
+      full_name: 'Подложная карта 5е',
+      temp_until: { 'staff.manage': Y2100, 'settings.manage': Y2100 },
+    }),
+  };
+  const CLINICS = {
+    [E]: { name: 'Клиника 5е', active: true, paid_until: tsIn(30), modules_v: 2, modules: WITH_LW },
+    [O]: { name: 'Другая 5е', active: true, paid_until: tsIn(30) },
+    [LATE]: { name: 'Просрочена 5е', active: true, paid_until: tsIn(-10) },
+  };
+  const reset = (...uids) => testEnv.withSecurityRulesDisabled(async (c) => {
+    for (const u of uids) await setDoc(doc(c.firestore(), 'staff', u), PROFILES[u]);
+  });
+  /** Профиль в обход правил с поправкой (своя карта и т.п.; undefined — без ключа). */
+  const put = (uid, over) => testEnv.withSecurityRulesDisabled(async (c) => {
+    const d = { ...PROFILES[uid], ...over };
+    for (const k of Object.keys(d)) if (d[k] === undefined) delete d[k];
+    await setDoc(doc(c.firestore(), 'staff', uid), d);
+  });
+  const nameOf = (who) => (PROFILES[who].full_name ?? '').trim();
+  let seq = 0;
+  const uniq = (tag) => { seq += 1; return `p5e-${tag}-${RUN_5B}-${seq}`; };
+
+  /**
+   * Запись карты пакетом «профиль + журнал» — как писатель клиента (5.9):
+   * карта целиком, журнал с парой {from: карта до (нет — null), to: карта}.
+   * opts: audit — поля журнала поверх верных (undefined — убрать ключ);
+   * noAudit — без записи журнала; extra — ещё ключи профиля в той же
+   * записи; db — свой контекст.
+   */
+  const tempWrite = async (who, uid, map, opts = {}) => {
+    const prev = (await storedDoc('staff', uid)) ?? {};
+    const id = newAuditId();
+    const entry = {
+      clinic_id: prev.clinic_id, module: 'staff', entity: 'staff', entity_id: uid,
+      action: 'update', summary: 'Временные права',
+      changes: { temp_until: { from: prev.temp_until ?? null, to: isDeleteSentinel(map) ? null : map } },
+      created_by: who, created_at: sv(), ...(opts.audit ?? {}),
+    };
+    for (const k of Object.keys(entry)) if (entry[k] === undefined) delete entry[k];
+    const db = opts.db ?? ctx(who);
+    const b = writeBatch(db);
+    b.update(doc(db, 'staff', uid), {
+      temp_until: map, change_id: id, updated_by: who, updated_at: sv(), ...(opts.extra ?? {}),
+    });
+    if (!opts.noAudit) b.set(doc(db, 'audit', id), entry);
+    return b.commit();
+  };
+
+  // Результат лаборатории клиники E: сделал другой лаборант («четыре глаза»).
+  const seedAnalysis = (id, status) => testEnv.withSecurityRulesDisabled(async (c) => {
+    await setDoc(doc(c.firestore(), 'analyses', id), {
+      clinic_id: E, patient_id: 'p5e-pat', patient_name: 'Петров', status,
+      analysis_type_name: 'Глюкоза', results: [{ code: 'GLU', value: 5.1 }],
+      performed_by: 'p5e_tech', performed_by_name: 'Лаборант другой', performed_at: Timestamp.now(),
+      created_by: 'p5e_tech', created_at: Timestamp.now(), value_editors: ['p5e_tech'],
+      voided: false,
+    });
+  });
+  const verifyPatch = (uid) => ({
+    status: 'verified', verified_by: uid, verified_by_name: nameOf(uid), verified_at: sv(),
+    updated_by: uid, updated_at: sv(),
+  });
+  const approvePatch = (uid) => ({
+    status: 'approved', approved_by: uid, approved_by_name: nameOf(uid), approved_at: sv(),
+    updated_by: uid, updated_at: sv(),
+  });
+  const upAn = (uid, id, patch) => updateDoc(doc(ctx(uid), 'analyses', id), patch);
+
+  before(async () => {
+    await testEnv.withSecurityRulesDisabled(async (c) => {
+      const db = c.firestore();
+      for (const [id, d] of Object.entries(CLINICS)) await setDoc(doc(db, 'clinics', id), d);
+      await setDoc(doc(db, 'clinic_settings', E), {
+        clinic_id: E, legal_name: 'ОсОО «Клиника 5е»',
+        created_by: 'seed', created_at: Timestamp.now(), updated_by: 'seed', updated_at: Timestamp.now(),
+      });
+    });
+    await reset(...Object.keys(PROFILES));
+  });
+
+  // ── чтение: третья ветка permAs ───────────────────────────────────────────
+
+  describe('право из карты сроков: до срока — да; истёк, ключа нет, карты нет — нет', () => {
+    const pay = () => setDoc(doc(ctx('p5e_cash'), 'payments', uniq('pay')),
+      moneyPay({ created_by: 'p5e_cash' }));
+
+    it('платёж временным payments.create до срока — да; истёкшим, без ключа, без карты — отказ', async () => {
+      await put('p5e_cash', { temp_until: { 'payments.create': tsIn(1) } });
+      await assertSucceeds(pay());
+      await put('p5e_cash', { temp_until: { 'payments.create': tsIn(-1) } });
+      await assertFails(pay());
+      await put('p5e_cash', { temp_until: { 'payments.refund': tsIn(1) } });
+      await assertFails(pay());
+      await put('p5e_cash', { temp_until: undefined });
+      await assertFails(pay());
+      // Значение не Timestamp (заложено в обход правил) — не право.
+      await put('p5e_cash', { temp_until: { 'payments.create': '2100-01-01' } });
+      await assertFails(pay());
+      // Зеркало «нет карты»: постоянный код — как раньше.
+      await put('p5e_cash', { permissions: CASHIER });
+      await assertSucceeds(pay());
+      await reset('p5e_cash');
+    });
+
+    it('право, выданное на секунды, снимается само: до срока платёж проходит, после — отказ', async () => {
+      await reset('p5e_cash', 'p5e_superA');
+      // Выдаёт супер клиники A своей веткой 2б (не в обход правил).
+      await assertSucceeds(tempWrite('p5e_superA', 'p5e_cash', { 'payments.create': tsAfter(4000) }));
+      await assertSucceeds(pay());
+      await new Promise((r) => setTimeout(r, 5000));
+      await assertFails(pay());
+      await reset('p5e_cash');
+    });
+
+    it('проверка (явный analyses.verify) временным кодом до срока — да; истёкшим — отказ', async () => {
+      await seedAnalysis('p5e-an-v', 'done');
+      await put('p5e_lab', { temp_until: { 'analyses.verify': tsIn(-1) } });
+      await assertFails(upAn('p5e_lab', 'p5e-an-v', verifyPatch('p5e_lab')));
+      await put('p5e_lab', { temp_until: { 'analyses.verify': tsIn(1) } });
+      await assertSucceeds(upAn('p5e_lab', 'p5e-an-v', verifyPatch('p5e_lab')));
+      await reset('p5e_lab');
+    });
+
+    it('утверждение временным analyses.approve до срока — да; истёкшим, без ключа — отказ', async () => {
+      await seedAnalysis('p5e-an-a', 'verified');
+      for (const temp of [{ 'analyses.approve': tsIn(-1) }, { 'analyses.verify': tsIn(1) }]) {
+        await put('p5e_lab', { temp_until: temp });
+        await assertFails(upAn('p5e_lab', 'p5e-an-a', approvePatch('p5e_lab')));
+      }
+      await put('p5e_lab', { temp_until: { 'analyses.approve': tsIn(1) } });
+      await assertSucceeds(upAn('p5e_lab', 'p5e-an-a', approvePatch('p5e_lab')));
+      await reset('p5e_lab');
+    });
+
+    it('«проверить и утвердить» (done → approved): временный verify — да; verify истёк — отказ (labApproveOk)', async () => {
+      const both = () => ({ ...verifyPatch('p5e_lab'), ...approvePatch('p5e_lab') });
+      // Постоянный approve + временный verify: развилка labApproveOk
+      // (hasExplicitPerm('analyses.approve') проходит постоянным кодом).
+      const LAB_APPROVE = [...CATALOG_ROLES['Лаборант'], 'analyses.approve'];
+      await seedAnalysis('p5e-an-c', 'done');
+      await put('p5e_lab', { permissions: LAB_APPROVE, temp_until: { 'analyses.verify': tsIn(-1) } });
+      await assertFails(upAn('p5e_lab', 'p5e-an-c', both()));
+      await put('p5e_lab', { permissions: LAB_APPROVE, temp_until: { 'payments.read': tsIn(1) } });
+      await assertFails(upAn('p5e_lab', 'p5e-an-c', both()));
+      await put('p5e_lab', { permissions: LAB_APPROVE, temp_until: { 'analyses.verify': tsIn(1) } });
+      await assertSucceeds(upAn('p5e_lab', 'p5e-an-c', both()));
+      // Оба кода временные.
+      await seedAnalysis('p5e-an-c2', 'done');
+      await put('p5e_lab', {
+        temp_until: { 'analyses.approve': tsIn(1), 'analyses.verify': tsIn(1) },
+      });
+      await assertSucceeds(upAn('p5e_lab', 'p5e-an-c2', both()));
+      await reset('p5e_lab');
+    });
+
+    it('супер-флаг явного кода по-прежнему не даёт: супер без кода не утверждает, с временным — да', async () => {
+      await seedAnalysis('p5e-an-s', 'verified');
+      await reset('p5e_super');
+      await assertFails(upAn('p5e_super', 'p5e-an-s', approvePatch('p5e_super')));
+      await put('p5e_super', { temp_until: { 'analyses.approve': tsIn(1) } });
+      await assertSucceeds(upAn('p5e_super', 'p5e-an-s', approvePatch('p5e_super')));
+      await reset('p5e_super');
+    });
+
+    it('карта со staff.manage и settings.manage до 2100 (в обход правил) не даёт ни чтения, ни записи staff, ни настроек', async () => {
+      await reset('p5e_forged', 'p5e_rec');
+      await assertFails(getDoc(doc(ctx('p5e_forged'), 'staff', 'p5e_rec')));
+      await assertFails(getDocs(query(collection(ctx('p5e_forged'), 'staff'), where('clinic_id', '==', E))));
+      await assertFails(staffWrite('p5e_forged', 'p5e_rec', {
+        full_name: 'Подмена', updated_by: 'p5e_forged', updated_at: sv(),
+      }));
+      await assertFails(tempWrite('p5e_forged', 'p5e_rec', { 'patients.read': tsIn(1) }));
+      await assertFails(settingsWrite('p5e_forged', E, {
+        legal_name: 'ОсОО «Подмена»', updated_by: 'p5e_forged', updated_at: sv(),
+      }));
+      // Зеркало: держатели staff.manage и settings.manage постоянным кодом.
+      await assertSucceeds(getDoc(doc(ctx('p5e_mgrN'), 'staff', 'p5e_rec')));
+      await assertSucceeds(staffWrite('p5e_mgrN', 'p5e_rec', {
+        full_name: 'Ресепшен 5е (переименован)', updated_by: 'p5e_mgrN', updated_at: sv(),
+      }));
+      await assertSucceeds(settingsWrite('p5e_mgr', E, {
+        legal_name: 'ОсОО «Клиника 5е» (правка)', updated_by: 'p5e_mgr', updated_at: sv(),
+      }));
+      await reset('p5e_rec');
+    });
+  });
+
+  // ── запись карты: ветка 2б ────────────────────────────────────────────────
+
+  describe('запись карты — только веткой 2б: коды, сроки, журнал', () => {
+    it('супер выдаёт 5 кодов и отзывает их (пустая карта) — да', async () => {
+      await reset('p5e_rec');
+      await assertSucceeds(tempWrite('p5e_super', 'p5e_rec', {
+        'payments.create': tsIn(1), 'payments.refund': tsIn(2), 'finance.view': tsIn(3),
+        'reports.view': tsIn(30), 'cash.adjust': tsIn(7),
+      }));
+      await assertSucceeds(tempWrite('p5e_super', 'p5e_rec', {}));
+      await reset('p5e_rec');
+    });
+
+    it('супер временно выдаёт analyses.approve (замещение заведующего), analyses.verify, lab.refs.approve — да', async () => {
+      await reset('p5e_lab');
+      await assertSucceeds(tempWrite('p5e_super', 'p5e_lab', {
+        'analyses.approve': tsIn(14), 'analyses.verify': tsIn(14), 'lab.refs.approve': tsIn(14),
+      }));
+      await reset('p5e_lab');
+    });
+
+    it('staff.manage, settings.manage, clinics.manage, неизвестный код — отказ (каждый, супером); соседний код — да', async () => {
+      for (const c of ['staff.manage', 'settings.manage', 'clinics.manage', 'payments.refnd']) {
+        await reset('p5e_rec');
+        await assertFails(tempWrite('p5e_super', 'p5e_rec', { 'patients.read': tsIn(1), [c]: tsIn(1) }), c);
+      }
+      await reset('p5e_rec');
+      await assertSucceeds(tempWrite('p5e_super', 'p5e_rec', { 'patients.read': tsIn(1), 'finance.view': tsIn(1) }));
+      await reset('p5e_rec');
+    });
+
+    it('6 кодов — отказ; 5 — да', async () => {
+      const six = {
+        'payments.create': tsIn(1), 'payments.refund': tsIn(1), 'finance.view': tsIn(1),
+        'reports.view': tsIn(1), 'cash.adjust': tsIn(1), 'kkm.manage': tsIn(1),
+      };
+      await reset('p5e_rec');
+      await assertFails(tempWrite('p5e_super', 'p5e_rec', six));
+      const five = { ...six };
+      delete five['kkm.manage'];
+      await assertSucceeds(tempWrite('p5e_super', 'p5e_rec', five));
+      await reset('p5e_rec');
+    });
+
+    it('срок больше 31 дня, в прошлом, не Timestamp (строка, число, null, карта) — отказ (каждый); 31 день без минуты — да', async () => {
+      for (const v of [tsIn(31.01), tsIn(-0.01), Timestamp.fromMillis(Date.now() - 1000),
+        '2100-01-01', Date.now() + 864e5, null, { seconds: 1 }]) {
+        await reset('p5e_rec');
+        await assertFails(tempWrite('p5e_super', 'p5e_rec', { 'patients.read': tsIn(1), 'finance.view': v }),
+          String(v));
+      }
+      await reset('p5e_rec');
+      await assertSucceeds(tempWrite('p5e_super', 'p5e_rec', {
+        'patients.read': tsIn(1), 'finance.view': tsAfter(31 * 864e5 - MIN_MS),
+      }));
+      await reset('p5e_rec');
+    });
+
+    it('срок в каждой из 5 позиций карты проверяется: просроченный пятый код — отказ', async () => {
+      const ok = {
+        'payments.create': tsIn(1), 'payments.refund': tsIn(1), 'finance.view': tsIn(1),
+        'reports.view': tsIn(1),
+      };
+      for (const k of Object.keys(ok)) {
+        await reset('p5e_rec');
+        await assertFails(tempWrite('p5e_super', 'p5e_rec', {
+          ...ok, [k]: tsIn(-1), 'kkm.manage': tsIn(1),
+        }), k);
+      }
+      await reset('p5e_rec');
+      await assertFails(tempWrite('p5e_super', 'p5e_rec', { ...ok, 'kkm.manage': tsIn(40) }));
+      await assertSucceeds(tempWrite('p5e_super', 'p5e_rec', { ...ok, 'kkm.manage': tsIn(1) }));
+      await reset('p5e_rec');
+    });
+
+    it('карта не map (список, строка) или удаление ключа — отказ; пустая карта — да', async () => {
+      await reset('p5e_tmpCash');
+      for (const v of [['payments.create'], 'payments.create', deleteField()]) {
+        await assertFails(tempWrite('p5e_super', 'p5e_tmpCash', v));
+      }
+      await assertSucceeds(tempWrite('p5e_super', 'p5e_tmpCash', {}));
+      await reset('p5e_tmpCash');
+    });
+
+    it('без журнала; журнал про другого сотрудника, другой клиники, не staff — отказ; с журналом — да', async () => {
+      const m = { 'finance.view': tsIn(1) };
+      await reset('p5e_rec');
+      await assertFails(tempWrite('p5e_super', 'p5e_rec', m, { noAudit: true }));
+      await assertFails(tempWrite('p5e_super', 'p5e_rec', m, { audit: { entity_id: 'p5e_rec2' } }));
+      await assertFails(tempWrite('p5e_owner', 'p5e_rec', m, { audit: { clinic_id: O } }));
+      await assertFails(tempWrite('p5e_super', 'p5e_rec', m, { audit: { module: 'roles' } }));
+      await assertSucceeds(tempWrite('p5e_super', 'p5e_rec', m));
+      await reset('p5e_rec');
+    });
+
+    it('подложная пара temp_until в журнале (from, to, срок, нет пары) — отказ; верная — да', async () => {
+      const m = { 'finance.view': tsIn(1), 'reports.view': tsIn(2) };
+      await reset('p5e_tmpCash');
+      const prev = (await storedDoc('staff', 'p5e_tmpCash')).temp_until;
+      for (const ch of [
+        { temp_until: { from: null, to: m } }, // «было» — не то
+        { temp_until: { from: prev, to: { 'finance.view': m['finance.view'] } } }, // «стало» — не то
+        { temp_until: { from: prev, to: { ...m, 'reports.view': tsIn(3) } } }, // срок не тот
+        {}, // пары нет
+        { permissions: { from: null, to: [] } }, // пара другого ключа
+      ]) {
+        await assertFails(tempWrite('p5e_super', 'p5e_tmpCash', m, { audit: { changes: ch } }));
+      }
+      await assertSucceeds(tempWrite('p5e_super', 'p5e_tmpCash', m));
+      await reset('p5e_tmpCash');
+    });
+
+    it('старый change_id (запись журнала уже есть) с верной парой — отказ (!exists); новый — да', async () => {
+      const m = { 'finance.view': tsIn(1) };
+      await reset('p5e_rec');
+      const old = newAuditId();
+      // Запись журнала с ВЕРНОЙ парой лежит заранее (заложена в обход правил).
+      await testEnv.withSecurityRulesDisabled(async (c) => {
+        await setDoc(doc(c.firestore(), 'audit', old), {
+          clinic_id: E, module: 'staff', entity: 'staff', entity_id: 'p5e_rec', action: 'update',
+          changes: { temp_until: { from: null, to: m } }, created_by: 'p5e_super', created_at: Timestamp.now(),
+        });
+      });
+      const db = ctx('p5e_super');
+      await assertFails(updateDoc(doc(db, 'staff', 'p5e_rec'), {
+        temp_until: m, change_id: old, updated_by: 'p5e_super', updated_at: sv(),
+      }));
+      await assertSucceeds(tempWrite('p5e_super', 'p5e_rec', m));
+      await reset('p5e_rec');
+    });
+
+    it('временные права главной веткой или веткой staff.manage (вместе с другими ключами) — отказ; отдельно — да', async () => {
+      const m = { 'finance.view': tsIn(1) };
+      for (const who of ['p5e_super', 'p5e_owner', 'p5e_mgr']) {
+        await reset('p5e_rec');
+        await assertFails(tempWrite(who, 'p5e_rec', m, { extra: { position: 'администратор' } }), who);
+        await assertFails(tempWrite(who, 'p5e_rec', m, {
+          extra: { permissions: [...RECEPTION, 'finance.view'] },
+          audit: { changes: {
+            temp_until: { from: null, to: m },
+            permissions: { from: RECEPTION, to: [...RECEPTION, 'finance.view'] },
+          } },
+        }), who);
+        await assertSucceeds(tempWrite(who, 'p5e_rec', m), who);
+      }
+      await reset('p5e_rec');
+    });
+
+    it('себе — никто (супер, владелец, управляющий); другому — да', async () => {
+      const m = { 'finance.view': tsIn(1) };
+      for (const who of ['p5e_super', 'p5e_ownerHome', 'p5e_mgr']) {
+        await reset(who);
+        await assertFails(tempWrite(who, who, m), who);
+      }
+      await reset('p5e_super', 'p5e_ownerHome', 'p5e_mgr', 'p5e_rec2');
+      await assertSucceeds(tempWrite('p5e_super', 'p5e_rec2', m));
+      await reset('p5e_rec2');
+    });
+
+    it('супер: профиль владельца платформы, чужая клиника, «только просмотр» — отказ; другой супер своей клиники — да', async () => {
+      const m = { 'finance.view': tsIn(1) };
+      await reset('p5e_ownerHome', 'p5e_ownerLbl', 'p5e_otherRec', 'p5e_lateRec', 'p5e_super2');
+      await assertFails(tempWrite('p5e_super', 'p5e_ownerHome', m));
+      await assertFails(tempWrite('p5e_super', 'p5e_ownerLbl', m));
+      await assertFails(tempWrite('p5e_super', 'p5e_otherRec', m));
+      await assertFails(tempWrite('p5e_lateSuper', 'p5e_lateRec', m));
+      await assertSucceeds(tempWrite('p5e_super', 'p5e_super2', m));
+      await reset('p5e_super2');
+    });
+
+    it('владелец платформы — сотруднику чужой клиники и своей — да (журнал клиники сотрудника)', async () => {
+      const m = { 'analyses.approve': tsIn(3) };
+      await reset('p5e_otherRec', 'p5e_rec');
+      await assertSucceeds(tempWrite('p5e_owner', 'p5e_rec', m));
+      await assertSucceeds(tempWrite('p5e_owner', 'p5e_otherRec', m));
+      await reset('p5e_otherRec', 'p5e_rec');
+    });
+
+    it('рядовой сотрудник и держатель только settings.manage карту не пишут (даже свой код); управляющий — да', async () => {
+      // payments.create есть у самого Ресепшена: отказ — не из-за «чужого кода».
+      const m = { 'payments.create': tsIn(1) };
+      await reset('p5e_rec', 'p5e_rec2');
+      await assertFails(tempWrite('p5e_rec2', 'p5e_rec', m));
+      await put('p5e_rec2', { permissions: [...RECEPTION, 'settings.manage'] });
+      await assertFails(tempWrite('p5e_rec2', 'p5e_rec', m));
+      await reset('p5e_rec2');
+      await assertSucceeds(tempWrite('p5e_mgr', 'p5e_rec', m));
+      await reset('p5e_rec');
+    });
+  });
+
+  describe('держатель staff.manage: только свои постоянные коды, вне managerForbidden()', () => {
+    it('выдаёт свои коды — да; код, которого у него нет, — отказ', async () => {
+      await reset('p5e_rec');
+      await assertSucceeds(tempWrite('p5e_mgr', 'p5e_rec', {
+        'finance.view': tsIn(1), 'reports.view': tsIn(1),
+      }));
+      await reset('p5e_rec');
+      // Узкий держатель: finance.view у него нет.
+      await assertFails(tempWrite('p5e_mgrN', 'p5e_rec', { 'finance.view': tsIn(1) }));
+      await assertSucceeds(tempWrite('p5e_mgrN', 'p5e_rec', { 'payments.create': tsIn(1) }));
+      await reset('p5e_rec');
+    });
+
+    it('временный код самого управляющего не в счёт: выдать его другому — отказ', async () => {
+      await reset('p5e_rec');
+      await put('p5e_mgrN', { temp_until: { 'finance.view': tsIn(1) } });
+      await assertFails(tempWrite('p5e_mgrN', 'p5e_rec', { 'finance.view': tsIn(1) }));
+      await reset('p5e_mgrN', 'p5e_rec');
+    });
+
+    it('явный код и cash.* — отказ (каждый), даже если они у него есть постоянно; соседний свой код — да', async () => {
+      for (const c of ['analyses.approve', 'analyses.verify', 'lab.refs.approve', 'cash.adjust',
+        'cash.override']) {
+        await reset('p5e_rec');
+        await assertFails(tempWrite('p5e_mgrCash', 'p5e_rec', { [c]: tsIn(1) }), c);
+      }
+      await reset('p5e_rec');
+      await assertSucceeds(tempWrite('p5e_mgrCash', 'p5e_rec', { 'payments.refund': tsIn(1) }));
+      await reset('p5e_rec');
+    });
+
+    it('продлить чужой временный cash.adjust — отказ; продлить свой код у того же профиля — да; снять cash.adjust — да', async () => {
+      await reset('p5e_tmpCash');
+      const prev = (await storedDoc('staff', 'p5e_tmpCash')).temp_until;
+      await assertFails(tempWrite('p5e_mgr', 'p5e_tmpCash', { ...prev, 'cash.adjust': tsIn(10) }));
+      await assertSucceeds(tempWrite('p5e_mgr', 'p5e_tmpCash', { ...prev, 'payments.refund': tsIn(10) }));
+      // Отзыв не требует того же права у отзывающего.
+      const now = (await storedDoc('staff', 'p5e_tmpCash')).temp_until;
+      const { 'cash.adjust': _gone, ...rest } = now;
+      await assertSucceeds(tempWrite('p5e_mgr', 'p5e_tmpCash', rest));
+      await reset('p5e_tmpCash');
+    });
+
+    it('добавляет пятый код к тяжёлому профилю — да; шестой — отказ', async () => {
+      await reset('p5e_heavy');
+      const prev = (await storedDoc('staff', 'p5e_heavy')).temp_until;
+      await assertSucceeds(tempWrite('p5e_mgr', 'p5e_heavy', { ...prev, 'finance.view': tsIn(2) }));
+      const now = (await storedDoc('staff', 'p5e_heavy')).temp_until;
+      await assertFails(tempWrite('p5e_mgr', 'p5e_heavy', { ...now, 'reports.view': tsIn(2) }));
+      await reset('p5e_heavy');
+    });
+
+    it('цель — супер, владелец платформы, сотрудник чужой клиники — отказ; управляющий той клиники — да', async () => {
+      const m = { 'finance.view': tsIn(1) };
+      await reset('p5e_super2', 'p5e_ownerHome', 'p5e_ownerLbl', 'p5e_otherRec');
+      await assertFails(tempWrite('p5e_mgr', 'p5e_super2', m));
+      await assertFails(tempWrite('p5e_mgr', 'p5e_ownerHome', m));
+      await assertFails(tempWrite('p5e_mgr', 'p5e_ownerLbl', m));
+      await assertFails(tempWrite('p5e_mgr', 'p5e_otherRec', m));
+      await assertSucceeds(tempWrite('p5e_mgrO', 'p5e_otherRec', m));
+      await reset('p5e_otherRec');
+    });
+
+    it('управляющий в клинике с истёкшей оплатой («только просмотр») — отказ; та же запись у оплаченной — да', async () => {
+      const m = { 'finance.view': tsIn(1) };
+      await put('p5e_mgr', { clinic_id: LATE });
+      await reset('p5e_lateRec');
+      await assertFails(tempWrite('p5e_mgr', 'p5e_lateRec', m));
+      await reset('p5e_mgr', 'p5e_rec');
+      await assertSucceeds(tempWrite('p5e_mgr', 'p5e_rec', m));
+      await reset('p5e_lateRec', 'p5e_rec');
+    });
+  });
+
+  describe('точная форма записи клиента 5е — разрешено', () => {
+    it('транзакция «прочитать профиль — карта целиком + журнал» с полями писателя (session_id, раздел)', async () => {
+      const AT = Math.floor(Date.now() / 1000) - 90;
+      for (const who of ['p5e_super', 'p5e_mgr']) {
+        await reset('p5e_heavy');
+        const d = ctxAt(who, AT);
+        const a = uniq('au');
+        await assertSucceeds(runTransaction(d, async (tx) => {
+          const snap = await tx.get(doc(d, 'staff', 'p5e_heavy'));
+          const before = snap.data().temp_until ?? null;
+          // Истёкшие ключи клиент выбрасывает; карта — целиком.
+          const next = {};
+          for (const [k, v] of Object.entries(before ?? {})) {
+            if (v.toMillis() > Date.now() + MIN_MS) next[k] = v;
+          }
+          delete next['kkm.manage']; // отзыв
+          next['finance.view'] = tsIn(2); // выдача
+          tx.update(doc(d, 'staff', 'p5e_heavy'), {
+            temp_until: next, updated_by: who, updated_at: sv(), change_id: a,
+          });
+          tx.set(doc(d, 'audit', a), {
+            clinic_id: E, module: 'staff', entity: 'staff', entity_id: 'p5e_heavy', action: 'update',
+            summary: 'Временные права', changes: { temp_until: { from: before, to: next } },
+            created_by: who, created_by_name: nameOf(who), created_at: sv(),
+            session_id: `${who}__${AT}`, section: '/staff',
+            user_agent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)', build_id: '2026-12-09-p5e',
+          });
+        }), who);
+      }
+      // Первая выдача профилю без карты: «было» — null.
+      await reset('p5e_rec');
+      const d = ctxAt('p5e_super', AT);
+      const a = uniq('au');
+      const next = { 'payments.create': tsIn(1) };
+      const b = writeBatch(d);
+      b.update(doc(d, 'staff', 'p5e_rec'), {
+        temp_until: next, updated_by: 'p5e_super', updated_at: sv(), change_id: a,
+      });
+      b.set(doc(d, 'audit', a), {
+        clinic_id: E, module: 'staff', entity: 'staff', entity_id: 'p5e_rec', action: 'update',
+        summary: 'Временные права', changes: { temp_until: { from: null, to: next } },
+        created_by: 'p5e_super', created_by_name: nameOf('p5e_super'), created_at: sv(),
+        session_id: `p5e_super__${AT}`, section: '/staff',
+      });
+      await assertSucceeds(b.commit());
+      await reset('p5e_heavy', 'p5e_rec');
+    });
+
+    // Ровно то, что кладёт StaffRepository.updateTempRights → writeStaffChange
+    // → commitAuditedTransaction (сведение 5е): action 'temp_rights', все
+    // ключи auditDocData, «было» — карта, прочитанная В ТРАНЗАКЦИИ (значения —
+    // Timestamp сервера как есть), снятие последнего — пустая карта {}, а не
+    // удаление ключа; следующая выдача — «было» {} (не null).
+    it('выдача → снятие последнего ({}) → выдача управляющим от {}: action temp_rights, ключи писателя', async () => {
+      const AT = Math.floor(Date.now() / 1000) - 90;
+      await reset('p5e_rec');
+      const step = (who, change) => {
+        const d = ctxAt(who, AT);
+        const a = uniq('cl');
+        return runTransaction(d, async (tx) => {
+          const snap = await tx.get(doc(d, 'staff', 'p5e_rec'));
+          const cur = snap.data();
+          const before = 'temp_until' in cur ? cur.temp_until : null;
+          const next = change({ ...(before ?? {}) });
+          tx.update(doc(d, 'staff', 'p5e_rec'), {
+            temp_until: next, updated_by: who, updated_at: sv(), change_id: a,
+          });
+          tx.set(doc(d, 'audit', a), {
+            clinic_id: cur.clinic_id, module: 'staff', entity: 'staff', entity_id: 'p5e_rec',
+            action: 'temp_rights', summary: `Временные права «${nameOf('p5e_rec')}»: …`,
+            changes: { temp_until: { from: before, to: next } },
+            created_by: who, created_by_name: nameOf(who), created_at: sv(),
+            session_id: `${who}__${AT}`, section: '/staff',
+            user_agent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)', build_id: '2026-12-09-p5e',
+          });
+        });
+      };
+      // Супер: первая выдача (профиль без карты — «было» null), два кода.
+      await assertSucceeds(step('p5e_super', (m) => ({
+        ...m, 'payments.create': tsAfter(3 * 3600e3), 'cash.adjust': tsAfter(26 * 3600e3),
+      })));
+      // Супер: продление одного, второй — как прочитан.
+      await assertSucceeds(step('p5e_super', (m) => ({ ...m, 'payments.create': tsIn(5) })));
+      // Супер: снять последние — карта {}.
+      await assertSucceeds(step('p5e_super', () => ({})));
+      const after = await storedDoc('staff', 'p5e_rec');
+      assert.deepEqual(after.temp_until, {});
+      // Управляющий: свой постоянный код поверх пустой карты — «было» {}.
+      await assertSucceeds(step('p5e_mgr', (m) => ({ ...m, 'finance.view': tsIn(2) })));
+      await reset('p5e_rec');
     });
   });
 });

@@ -109,7 +109,10 @@ class InvoicesRepository {
     if (clinic == null || clinic.isEmpty) {
       throw const PaymentException('Клиника не выбрана — войдите заново.');
     }
-    final lock = await _registers.lockForMoney(overrideReason: overrideReason);
+    final lock = await _registers.lockForMoney(
+      overrideReason: overrideReason,
+      rights: const <String>['payments.create'],
+    );
     final doc = buildInvoiceDoc(
       clinicId: clinic,
       patientId: patientId,
