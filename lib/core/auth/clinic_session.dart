@@ -190,6 +190,9 @@ final List<ProviderOrFamily> kClinicScopedProviders = <ProviderOrFamily>[
   // плитка говорила «не проверено». Сторож — test/clinic_scope_guard_test.
   todayPaymentsLiveProvider,
   todayLabOrdersByVisitProvider,
+  // Утверждение результатов назначений дня (этап «Результаты готовы» на
+  // плитках): результаты ЭТОЙ клиники — семейство, сбрасываются все.
+  todayLabResultFactsProvider,
   // «К оплате» (K4): период «Сегодня / 3 дня / …» считается от дня
   // подписки — вкладка, открытая на ночь, весь день показывала бы вчерашний
   // список и не видела сегодняшних записей. Семейство — сбрасываются все.

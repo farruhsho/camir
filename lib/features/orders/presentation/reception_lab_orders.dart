@@ -14,6 +14,8 @@ import '../../../core/auth/module_access.dart';
 import '../../analysis_types/data/analysis_types_repository.dart';
 import '../../auth/application/auth_controller.dart';
 import '../../lab_refs/domain/lab_workflow_gate.dart';
+import '../../visit_journal/data/visit_journal_repository.dart';
+import '../../visit_journal/domain/visit_lab_status.dart';
 import '../data/orders_repository.dart';
 import '../domain/lab_order.dart';
 import '../domain/visit_lab_orders.dart';
@@ -90,6 +92,65 @@ final todayLabOrdersByVisitProvider =
             return out;
           });
     });
+
+/// Утверждение результатов назначений дня — по ключу «id результатов через
+/// запятую» ([receptionResultIdsKey]). Одно чтение на набор внесённых
+/// результатов (пачками по 30), а не на плитку; новый внесённый результат
+/// меняет ключ — и чтение повторяется. Только роли с `analyses.read`.
+final todayLabResultFactsProvider = FutureProvider.autoDispose
+    .family<({Map<String, LabResultFact> facts, LabApprovalGap? gap}), String>(
+      (ref, key) =>
+          ref.watch(visitJournalRepositoryProvider).resultFacts(key.split(',')),
+    );
+
+/// Ключ [todayLabResultFactsProvider] по назначениям дня [byVisit]; `null` —
+/// проверять нечего (внесённых лабораторных результатов нет).
+String? receptionResultIdsKey(Map<String, List<LabOrder>>? byVisit) {
+  if (byVisit == null) return null;
+  final ids = labResultIdsToCheck(byVisit.values.expand((l) => l));
+  return ids.isEmpty ? null : ids.join(',');
+}
+
+/// Факты результатов посещения [visitId] для статуса плитки
+/// ([queueVisitStatus]); `null` — фактов нет (клиника без модуля или
+/// назначения дня ещё загружаются), и статус плитки прежний.
+///
+/// [canReadAnalyses] — роли видны результаты; без права — «утверждение не
+/// проверено» словами (регистратор), [results] тогда не читаются.
+VisitLabFacts? receptionLabFacts(
+  AsyncValue<Map<String, List<LabOrder>>>? byVisit,
+  String visitId, {
+  required bool canReadAnalyses,
+  AsyncValue<({Map<String, LabResultFact> facts, LabApprovalGap? gap})>?
+  results,
+}) {
+  if (byVisit == null) return null;
+  final map = byVisit.valueOrNull;
+  if (map == null) {
+    return byVisit.hasError
+        ? const VisitLabFacts.unknown(VisitLabUnknown.failed)
+        : null;
+  }
+  final orders = map[visitId] ?? const <LabOrder>[];
+  if (labResultIdsToCheck(orders).isEmpty) return VisitLabFacts.known(orders);
+  if (!canReadAnalyses) {
+    return VisitLabFacts.known(orders, approvalGap: LabApprovalGap.noAccess);
+  }
+  final read = results?.valueOrNull;
+  if (read == null) {
+    return VisitLabFacts.known(
+      orders,
+      approvalGap: (results?.hasError ?? false)
+          ? LabApprovalGap.failed
+          : LabApprovalGap.loading,
+    );
+  }
+  return VisitLabFacts.known(
+    orders,
+    results: read.facts,
+    approvalGap: read.gap,
+  );
+}
 
 /// Слушать ли назначения дня на плитках Регистратуры.
 bool receptionShowsLabOrders({

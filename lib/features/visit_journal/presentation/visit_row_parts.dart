@@ -2,9 +2,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/auth/clinic_scope.dart';
+import '../../../core/auth/clinic_types.dart' show kModAnalyses, kModOrders;
+import '../../../core/auth/module_access.dart';
 import '../../../core/utils/formatters.dart';
 import '../../../core/widgets/koz_widgets.dart';
+import '../../auth/application/auth_controller.dart';
 import '../../clinics/data/clinics_repository.dart';
+import '../../lab_refs/domain/lab_workflow_gate.dart'
+    show labWorkflowOnProvider;
 import '../../visits/domain/visit.dart';
 import '../domain/visit_journal.dart';
 import '../domain/visit_journal_status.dart';
@@ -47,6 +52,37 @@ String? visitMoneyLine(VisitStatusView s) {
   final note = s.note;
   return note == null ? null : 'Оплата проведена, $note';
 }
+
+/// Какие факты о результатах посещений читать на этом рабочем месте.
+///
+/// [labOn] — у клиники «Лабораторный процесс» (без него ничего не читается,
+/// и статус посещений прежний). [canReadOrders] — назначения роли видны
+/// (`orders.read` при модуле «Назначения» — как в правилах `orders`).
+/// [canReadAnalyses] — видны результаты (`analyses.read` при модуле
+/// «Анализы» — как в правилах `analyses`); регистратору — нет.
+typedef VisitLabAccess = ({
+  bool labOn,
+  bool canReadOrders,
+  bool canReadAnalyses,
+});
+
+VisitLabAccess visitLabAccess(WidgetRef ref, {bool watch = false}) {
+  T get<T>(ProviderListenable<T> p) => watch ? ref.watch(p) : ref.read(p);
+  final user = get(authControllerProvider).user;
+  return (
+    labOn: get(labWorkflowOnProvider),
+    canReadOrders:
+        get(moduleOnProvider(kModOrders)) &&
+        (user?.can('orders.read') ?? false),
+    canReadAnalyses:
+        get(moduleOnProvider(kModAnalyses)) &&
+        (user?.can('analyses.read') ?? false),
+  );
+}
+
+/// Этап результатов словами («Анализы: результаты внесены 2 из 5») — строка
+/// под значком; `null` — сказать нечего.
+String? visitLabLine(VisitStatusView s) => s.labNote;
 
 /// Известен ли документ клиники ЭТОЙ сессии — можно ли верить модулям.
 ///

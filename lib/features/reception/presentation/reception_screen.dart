@@ -3390,6 +3390,18 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
         )
         ? ref.watch(todayLabOrdersByVisitProvider)
         : null;
+    // Утверждение внесённых результатов — этап «Результаты готовы» на
+    // плитках. Одно чтение на набор результатов дня и только роли, которой
+    // результаты видны; регистратору — «утверждение не проверено» словами.
+    final canReadAnalyses =
+        ref.watch(moduleOnProvider(kModAnalyses)) &&
+        (ref.watch(authControllerProvider).user?.can('analyses.read') ?? false);
+    final resultIdsKey = canReadAnalyses
+        ? receptionResultIdsKey(labOrders?.valueOrNull)
+        : null;
+    final labResults = resultIdsKey == null
+        ? null
+        : ref.watch(todayLabResultFactsProvider(resultIdsKey));
     // Деньги посещений очереди — ОДНОЙ подпиской на платежи дня (не чтением
     // на плитку): у возвращённого посещения плитка говорила «Оплачено».
     final dayPayments = _queueDayPayments(paymentsOn);
@@ -3418,6 +3430,7 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
                   ref.invalidate(todayVisitsProvider);
                   ref.invalidate(todayPaymentsLiveProvider);
                   ref.invalidate(todayLabOrdersByVisitProvider);
+                  ref.invalidate(todayLabResultFactsProvider);
                 },
               ),
             ],
@@ -3535,6 +3548,12 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
                           v,
                           cashModuleOn: paymentsOn,
                           day: dayPayments,
+                          lab: receptionLabFacts(
+                            labOrders,
+                            v.id,
+                            canReadAnalyses: canReadAnalyses,
+                            results: labResults,
+                          ),
                         ),
                         moneyDetail: queueMoneyDetail(
                           queueVisitStatus(

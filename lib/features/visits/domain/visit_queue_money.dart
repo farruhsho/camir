@@ -23,6 +23,7 @@ library;
 import '../../../core/utils/formatters.dart';
 import '../../payments/domain/payment.dart';
 import '../../visit_journal/domain/visit_journal_status.dart';
+import '../../visit_journal/domain/visit_lab_status.dart';
 import 'visit.dart';
 
 /// Что сказать под значком плитки, когда возвраты посещения не проверены, —
@@ -86,16 +87,21 @@ VisitMoneyFacts queueMoneyFacts(Visit v, QueueDayPayments day) =>
 /// [cashModuleOn] — модуль «Касса» клиники (без неё платить нечем, и деньги
 /// не читаются вовсе). Платежи нужны только оплаченным и завершённым
 /// платным посещениям ([visitNeedsMoneyFacts]).
+///
+/// [lab] — назначения посещения из подписки дня (клиника с «Лабораторным
+/// процессом»): этап «Ожидает результатов» / «Результаты готовы».
 VisitStatusView queueVisitStatus(
   Visit v, {
   required bool cashModuleOn,
   required QueueDayPayments day,
+  VisitLabFacts? lab,
 }) => deriveVisitStatus(
   v,
   cashModuleOn: cashModuleOn,
   money: visitNeedsMoneyFacts(v, cashModuleOn: cashModuleOn)
       ? queueMoneyFacts(v, day)
       : null,
+  lab: lab,
 );
 
 /// Подпись денег посещения для деталей плитки — или `null`, если о деньгах

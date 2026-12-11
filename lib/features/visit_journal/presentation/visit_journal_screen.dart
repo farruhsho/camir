@@ -29,6 +29,7 @@ import '../../visits/domain/visit.dart';
 import '../data/visit_journal_repository.dart';
 import '../domain/visit_journal.dart';
 import '../domain/visit_journal_status.dart';
+import '../domain/visit_lab_status.dart';
 import 'visit_row_parts.dart';
 
 /// Кто может оплатить посещение из журнала — ТЕ ЖЕ права, что у кнопки
@@ -72,6 +73,9 @@ class _VisitJournalScreenState extends ConsumerState<VisitJournalScreen> {
 
   final List<Visit> _visits = <Visit>[];
   final Map<String, VisitMoneyFacts> _money = <String, VisitMoneyFacts>{};
+
+  /// Назначения оплаченных посещений (клиника с «Лабораторным процессом»).
+  final Map<String, VisitLabFacts> _lab = <String, VisitLabFacts>{};
   DocumentSnapshot<Map<String, dynamic>>? _cursor;
   bool _hasMore = false;
   bool _offline = false;
@@ -117,6 +121,7 @@ class _VisitJournalScreenState extends ConsumerState<VisitJournalScreen> {
         _loaded = false;
         _visits.clear();
         _money.clear();
+        _lab.clear();
         _hasMore = false;
         _cursor = null;
       }
@@ -124,6 +129,7 @@ class _VisitJournalScreenState extends ConsumerState<VisitJournalScreen> {
     final user = ref.read(authControllerProvider).user;
     final repo = ref.read(visitJournalRepositoryProvider);
     final cashOn = ref.read(moduleOnProvider(kModPayments));
+    final access = visitLabAccess(ref);
     final range = _range;
     final patient = _patient;
     final status = _status;
@@ -149,14 +155,22 @@ class _VisitJournalScreenState extends ConsumerState<VisitJournalScreen> {
         cashModuleOn: cashOn,
         canReadPayments: user?.can('payments.read') ?? false,
       );
+      final lab = await repo.labFor(
+        page.visits,
+        labOn: access.labOn,
+        canReadOrders: access.canReadOrders,
+        canReadAnalyses: access.canReadAnalyses,
+      );
       if (!mounted || gen != _gen) return;
       setState(() {
         if (!more) {
           _visits.clear();
           _money.clear();
+          _lab.clear();
         }
         _visits.addAll(page.visits);
         _money.addAll(money);
+        _lab.addAll(lab);
         _cursor = page.cursor;
         _hasMore = page.hasMore;
         // «Нет связи» — липкий на всю выборку: страница из кэша, за которой
@@ -296,6 +310,7 @@ class _VisitJournalScreenState extends ConsumerState<VisitJournalScreen> {
             v,
             cashModuleOn: cashOn,
             money: _money[v.id],
+            lab: _lab[v.id],
           ),
         ),
     ];
@@ -624,6 +639,7 @@ class _VisitJournalScreenState extends ConsumerState<VisitJournalScreen> {
     final s = r.status;
     final busy = _writing.contains(v.id);
     final money = visitMoneyLine(s);
+    final labLine = visitLabLine(s);
     final actions = <Widget>[
       if (canPay && s.status == JournalStatus.awaitingPayment)
         FilledButton.tonal(
@@ -676,6 +692,12 @@ class _VisitJournalScreenState extends ConsumerState<VisitJournalScreen> {
                   ? AppColors.red
                   : AppColors.amber,
             ),
+          ),
+        if (labLine != null)
+          Text(
+            labLine,
+            key: const Key('journal-lab-line'),
+            style: const TextStyle(fontSize: 11.5, color: AppColors.tealDark),
           ),
         if (v.isCancelled && (v.cancelReason ?? '').isNotEmpty)
           Text(
