@@ -19,17 +19,24 @@
 #      идентификатор BUILD_ID (--dart-define) и кладёт его рядом в
 #      build/web/build_id.txt: открытая вкладка сверяет свой идентификатор с
 #      опубликованным и при расхождении просит обновиться (lib/core/update);
-#   2. индексы → ЖДЁМ, пока ВСЕ станут READY;
-#   3. правила Firestore (и Storage, если он инициализирован) — до
+#   2. резервная копия базы (tool/backup_firestore.js) — ПОСЛЕ сборки, ДО
+#      индексов, правил и приложения: снимок как можно ближе к выкатке, и
+#      ни одной выкатки без проверенной копии. Копия снимается и сразу
+#      проверяется отдельно (--verify: расшифровка, SHA-256, числа
+#      манифеста, проект, возраст). Не снялась или не проверилась —
+#      остановка, прод не тронут. Раньше копию снимали руками «как перед
+#      каждым подэтапом» (PHASE5*.md), и забыть о ней было можно;
+#   3. индексы → ЖДЁМ, пока ВСЕ станут READY;
+#   4. правила Firestore (и Storage, если он инициализирован) — до
 #      приложения: новый клиент может читать коллекцию, на которую в старых
 #      правилах доступа нет;
-#   4. приложение — последним, когда всё, что ему нужно, уже на месте:
+#   5. приложение — последним, когда всё, что ему нужно, уже на месте:
 #      Netlify (по нему клиника работает с реальными данными, та же база
 #      cadmir-erp) и Firebase Hosting. Обновлять только одну из ссылок
 #      нельзя: на другой осталась бы старая версия поверх новых правил.
 #      Сбой после правил ловит trap: печатает, что клиника стоит, и точные
 #      команды восстановления;
-#   5. в конце — что делать СЕЙЧАС ЖЕ: жёсткая перезагрузка ВСЕХ рабочих мест
+#   6. в конце — что делать СЕЙЧАС ЖЕ: жёсткая перезагрузка ВСЕХ рабочих мест
 #      и шаги миграции после выкатки.
 #
 # ПОЧЕМУ ЖЁСТКАЯ ПЕРЕЗАГРУЗКА. Flutter регистрирует service worker
@@ -53,12 +60,31 @@
 #   MIGRATION_ACK=finance-2026-12 bash tool/deploy.sh
 # Без терминала (подтверждение «клиника закрыта» не спросить) — ещё
 # CLINIC_CLOSED=yes.
+#
+# РЕЗЕРВНАЯ КОПИЯ (шаг 2) снимается сама: TOKEN владельца из gcloud, ключ
+# BACKUP_KEY_FILE, папка BACKUP_DIR (по умолчанию — те, с которыми снимались
+# копии перед выкатками 04.12–08.12). Копия уже снята руками — пропустить
+# шаг можно ТОЛЬКО ссылкой на файл:
+#   BACKUP_DONE=D:/cadmir-backups/cadmir-erp_<момент>.cadmir-backup
+# Файл проверяется так же (открывается ключом, проект тот, снимок не старше
+# BACKUP_MAX_AGE_HOURS часов, по умолчанию 6). Просто «копию сделал» без
+# файла не принимается. В копии НЕТ учётных записей входа (Firebase
+# Authentication), файлов Storage, правил и индексов — см.
+# tool/backup_firestore.js.
 set -Eeuo pipefail
 
 PROJECT="${PROJECT:-cadmir-erp}"
 # Сайт Netlify, по которому работает клиника (cozy-squirrel-3e5059).
 NETLIFY_SITE="${NETLIFY_SITE:-5aadf550-a23e-44df-be40-9c1cfe2e2343}"
 WAIT_SECONDS="${WAIT_SECONDS:-900}"
+# Резервная копия перед выкаткой (шаг 2). Ключ и копии — вне репозитория и
+# в разных местах (tool/backup_firestore.js откажется иначе).
+BACKUP_DIR="${BACKUP_DIR:-D:/cadmir-backups}"
+BACKUP_KEY_FILE="${BACKUP_KEY_FILE:-C:/Users/Farruh/cadmir-backup-key/backup.key}"
+BACKUP_MAX_AGE_HOURS="${BACKUP_MAX_AGE_HOURS:-6}"
+BACKUP_DONE="${BACKUP_DONE:-}"
+# Проверенный файл копии этой выкатки — называется в итоге и при сбое.
+BACKUP_FILE=""
 # Миграция, которую должен подтвердить оператор перед выкаткой правил.
 MIGRATION_ID="finance-2026-12"
 BUILD_ID=""
@@ -67,6 +93,15 @@ BUILD_ID=""
 DEPLOY_STAGE="checks"
 
 step() { printf '\n== %s ==\n' "$1"; }
+
+# Проверка файла копии без сети: открывается ключом (AES-GCM), SHA-256 и
+# числа манифеста сходятся, копия проекта $PROJECT, снимок не старше
+# BACKUP_MAX_AGE_HOURS. Код не 0 — файлу верить нельзя.
+verify_backup() {
+  PROJECT="$PROJECT" node tool/backup_firestore.js \
+    --key-file="$BACKUP_KEY_FILE" --verify="$1" \
+    --max-age-hours="$BACKUP_MAX_AGE_HOURS"
+}
 
 # Шаги после выкатки — до открытия клиники. До них: касса не заведена (её
 # заведёт первая операция в кассе), «Финансы» у клиники выключены, у старых
@@ -157,6 +192,16 @@ on_deploy_error() {
     checks|build)
       echo "ОСТАНОВКА (код $code): выкатка не начиналась — прод не тронут."
       ;;
+    backup)
+      cat <<EOF
+ОСТАНОВКА на резервной копии (код $code): копия не снята или не прошла
+проверку. Индексы, правила и приложение НЕ выкатывались — прод не тронут.
+Без проверенной копии не выкатываем. Причина — в выводе выше (квота чтений,
+токен gcloud, ключ $BACKUP_KEY_FILE, папка $BACKUP_DIR). Устраните её и
+запустите скрипт заново — или снимите копию руками и укажите файл:
+  BACKUP_DONE=<файл .cadmir-backup> MIGRATION_ACK=$MIGRATION_ID bash tool/deploy.sh
+EOF
+      ;;
     indexes)
       echo "ОСТАНОВКА на индексах (код $code): правила и приложение НЕ выкатывались,"
       echo "клиника работает как раньше. Уже созданные индексы старому клиенту не"
@@ -174,6 +219,7 @@ on_deploy_error() {
        netlify deploy --prod --dir build/web --site $NETLIFY_SITE
        firebase deploy --only hosting --project $PROJECT --non-interactive
      и выполните шаги ниже.
+   Копия базы до выкатки: ${BACKUP_FILE:-(нет)}.
 EOF
       reload_workplaces
       after_deploy_migration
@@ -192,6 +238,8 @@ EOF
       Firebase → Firestore → Правила → история → предыдущая версия →
       «Опубликовать». Тогда старый клиент снова работает; миграцию после
       выкатки НЕ запускать, выкатку повторить позже целиком.
+   Копия базы до выкатки: ${BACKUP_FILE:-(нет)} — данные выкатка не меняет,
+   копия нужна, только если что-то пошло не так с самими документами.
 EOF
       reload_workplaces
       after_deploy_migration
@@ -201,7 +249,7 @@ EOF
 }
 trap on_deploy_error ERR
 
-step "0/7 Предусловия — до сборки и любой выкатки"
+step "0/8 Предусловия — до сборки и любой выкатки"
 cat <<EOF
 ВЫКАТЫВАТЬ ТОЛЬКО КОГДА КЛИНИКА ЗАКРЫТА. После выкатки правил старая версия
 программы не проводит ни платежей, ни смен, а операции, которые она не успела
@@ -243,7 +291,7 @@ echo "Шаг staff подтверждён (MIGRATION_ACK=$MIGRATION_ID)."
 # Все инструменты и входы — СЕЙЧАС, а не на том шаге, где они понадобятся:
 # сбой входа после правил оставлял клинику на старом клиенте.
 missing=()
-for tool in flutter firebase gcloud netlify git; do
+for tool in flutter firebase gcloud netlify git node; do
   command -v "$tool" >/dev/null 2>&1 || missing+=("нет программы «$tool» в PATH")
 done
 if command -v firebase >/dev/null 2>&1 &&
@@ -266,13 +314,35 @@ if command -v netlify >/dev/null 2>&1; then
     missing+=("netlify: учётной записи недоступен сайт $NETLIFY_SITE")
   fi
 fi
+# Резервная копия (шаг 2): ключ и папка — сейчас, а не после долгой сборки.
+if [ ! -f "$BACKUP_KEY_FILE" ]; then
+  missing+=("резервная копия: нет ключа $BACKUP_KEY_FILE — укажите BACKUP_KEY_FILE")
+fi
+if [ -n "$BACKUP_DONE" ]; then
+  if [ ! -f "$BACKUP_DONE" ]; then
+    missing+=("резервная копия: BACKUP_DONE=$BACKUP_DONE — такого файла нет")
+  fi
+elif [ ! -d "$BACKUP_DIR" ]; then
+  missing+=("резервная копия: нет папки $BACKUP_DIR — подключите диск или укажите BACKUP_DIR")
+fi
 if [ "${#missing[@]}" -gt 0 ]; then
   echo
   echo "ОСТАНОВКА: ничего не собрано и не выкачено. Не хватает:"
   printf '  - %s\n' "${missing[@]}"
   exit 4
 fi
-echo "Инструменты и входы на месте: flutter, firebase, gcloud, netlify (сайт $NETLIFY_SITE)."
+echo "Инструменты и входы на месте: flutter, firebase, gcloud, netlify (сайт $NETLIFY_SITE), node."
+# Копия, снятая руками, проверяется до сборки: старую или чужую копию
+# оператор узнаёт сразу, а не через полчаса сборки и тестов.
+if [ -n "$BACKUP_DONE" ]; then
+  if ! verify_backup "$BACKUP_DONE"; then
+    echo
+    echo "ОСТАНОВКА: BACKUP_DONE=$BACKUP_DONE не прошёл проверку (вывод выше)."
+    echo "Ничего не собрано и не выкачено. Снимите свежую копию или уберите"
+    echo "BACKUP_DONE — тогда скрипт снимет копию сам."
+    exit 6
+  fi
+fi
 
 if [ "${CLINIC_CLOSED:-}" = "yes" ]; then
   echo "Клиника закрыта — подтверждено (CLINIC_CLOSED=yes)."
@@ -293,7 +363,7 @@ else
 fi
 
 DEPLOY_STAGE="build"
-step "1/7 Проверки и сборка"
+step "1/8 Проверки и сборка"
 # Идентификатор сборки: коммит (+ -dirty, если в папке есть незакоммиченное)
 # и время. Вшивается в приложение и лежит рядом файлом — открытая вкладка
 # сверяет одно с другим (lib/core/update/build_id.dart; там же допустимые
@@ -348,8 +418,35 @@ if ! grep -q -- "$BUILD_ID" build/web/main.dart.js; then
   exit 1
 fi
 
+DEPLOY_STAGE="backup"
+step "2/8 Резервная копия базы — до индексов, правил и приложения"
+if [ -n "$BACKUP_DONE" ]; then
+  # Проверен на шаге 0; ещё раз — сборка шла долго, снимок мог устареть.
+  echo "Копия снята заранее (BACKUP_DONE) — проверяю ещё раз."
+  verify_backup "$BACKUP_DONE"
+  BACKUP_FILE="$BACKUP_DONE"
+else
+  # Токен — только в окружение процесса копии: не печатается и не пишется.
+  # Скрипт копии сам считает документы и откажется, если копия съест
+  # больше --max-reads из суточной квоты Spark (общей с клиниками).
+  backup_log="$(mktemp)"
+  token="$(gcloud auth print-access-token)"
+  TOKEN="$token" PROJECT="$PROJECT" node tool/backup_firestore.js \
+    --key-file="$BACKUP_KEY_FILE" --out="$BACKUP_DIR" --execute | tee "$backup_log"
+  token=""
+  BACKUP_FILE="$(sed -n 's/^Записано: //p' "$backup_log" | tail -n 1 | tr -d '\r')"
+  rm -f "$backup_log"
+  if [ -z "$BACKUP_FILE" ]; then
+    echo "ОСТАНОВКА: скрипт копии не назвал записанный файл — копии нет."
+    false
+  fi
+  # Отдельная проверка тем же ключом, вне процесса, который файл писал.
+  verify_backup "$BACKUP_FILE"
+fi
+echo "Копия перед выкаткой: $BACKUP_FILE"
+
 DEPLOY_STAGE="indexes"
-step "2/7 Индексы"
+step "3/8 Индексы"
 # Правила — копией без строк-комментариев (tool/rules_for_deploy.mjs):
 # firestore.rules с пояснениями больше предела Firebase 262 144 байт, а
 # сервер проверяет и компилирует правила уже на шаге индексов. Поэтому и
@@ -358,7 +455,7 @@ step "2/7 Индексы"
 node tool/rules_for_deploy.mjs
 firebase deploy --only firestore:indexes --config firebase.deploy.json   --project "$PROJECT" --non-interactive
 
-step "3/7 Ждём построения индексов (до ${WAIT_SECONDS} с)"
+step "4/8 Ждём построения индексов (до ${WAIT_SECONDS} с)"
 deadline=$(( $(date +%s) + WAIT_SECONDS ))
 while :; do
   states=$(gcloud firestore indexes composite list \
@@ -379,7 +476,7 @@ while :; do
 done
 
 DEPLOY_STAGE="rules"
-step "4/7 Правила"
+step "5/8 Правила"
 firebase deploy --only firestore:rules --config firebase.deploy.json   --project "$PROJECT" --non-interactive
 DEPLOY_STAGE="app"
 # Storage может быть не инициализирован на проекте (это делается один раз в
@@ -392,15 +489,16 @@ fi
 
 # Сначала Netlify: по нему клиника работает, и окно «новые правила, старый
 # клиент» для неё должно быть как можно короче.
-step "5/7 Приложение: Netlify (сайт клиники)"
+step "6/8 Приложение: Netlify (сайт клиники)"
 netlify deploy --prod --dir build/web --site "$NETLIFY_SITE" \
   --message "$(git log --oneline -1 2>/dev/null || echo deploy) · $BUILD_ID"
 
-step "6/7 Приложение: Firebase Hosting"
+step "7/8 Приложение: Firebase Hosting"
 firebase deploy --only hosting --project "$PROJECT" --non-interactive
 
 trap - ERR
-step "7/7 Готово"
+step "8/8 Готово"
 echo "Выкачено: Netlify (сайт $NETLIFY_SITE) и https://${PROJECT}.web.app — сборка $BUILD_ID"
+echo "Копия базы до выкатки: $BACKUP_FILE (ключ — отдельно от неё; унесите копию с ПК)."
 reload_workplaces
 after_deploy_migration

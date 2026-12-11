@@ -85,13 +85,21 @@
  *   --emulator=HOST:PORT  читать из ЛОКАЛЬНОГО эмулятора Firestore (только
  *                     localhost/127.0.0.1/[::1]; токен не нужен). Для
  *                     проверки самих скриптов на настоящем REST эмулятора.
+ *   --verify=ФАЙЛ     проверить готовый файл копии без сети: расшифровка,
+ *                     SHA-256, числа манифеста, копия проекта PROJECT. Так
+ *                     tool/deploy.sh проверяет копию перед выкаткой.
+ *   --max-age-hours=N  (с --verify) снимок не старше N часов.
  *   PROJECT=...       проект (по умолчанию cadmir-erp).
  *   TOKEN=...         "$(gcloud auth print-access-token)".
  *
  * Код выхода: 0 — копия записана и проверена (сухой прогон: копию снять
  * можно); 1 — сбой во время чтения, записи или проверки записанного файла,
  * файла копии нет; 2 — остановка до чтения документов (параметры, ключ,
- * папка, квота).
+ * папка, квота). --verify: 0 — файлу можно верить; 2 — нельзя (не
+ * открылся этим ключом, испорчен, чужой проект, старше --max-age-hours).
+ *
+ * Полный круг «копия -> восстановление» на НАСТОЯЩЕМ эмуляторе Firestore:
+ * node tool/backup_emulator_roundtrip_test.js (как запустить — в его начале).
  *
  * Восстановление и проверка копии: tool/restore_firestore.js.
  * Проверка без прода: node tool/backup_firestore_test.js (поддельный Firestore).
@@ -667,17 +675,103 @@ const USAGE =
   '  ключ, один раз:   node tool/backup_firestore.js --new-key --key-file=ПУТЬ\n' +
   '  сухой прогон:     TOKEN="$(gcloud auth print-access-token)" node tool/backup_firestore.js ' +
   '--key-file=ПУТЬ --out=ПАПКА [--max-reads=20000]\n' +
-  '  копия:            то же с --execute';
+  '  копия:            то же с --execute\n' +
+  '  проверка файла:   node tool/backup_firestore.js --key-file=ПУТЬ --verify=ФАЙЛ ' +
+  '[--max-age-hours=N]';
+
+/// Проверка готового файла копии без сети: расшифровка (GCM), SHA-256 и
+/// числа манифеста — тем же openBackup, что и у восстановления; копия того
+/// проекта (PROJECT); с --max-age-hours — снимок не старше N часов. Так
+/// tool/deploy.sh проверяет копию, снятую только что, и копию, на которую
+/// оператор сослался (BACKUP_DONE): «копия есть» — только про файл, который
+/// открывается этим ключом и снят недавно.
+function verifyBackup(file, keyFile, maxAgeHours) {
+  refuseKeyInGit(keyFile);
+  const key = readKeyFile(keyFile);
+  const PROJECT = checkProjectId(process.env.PROJECT || 'cadmir-erp', 'PROJECT');
+  let buf;
+  try {
+    buf = fs.readFileSync(file);
+  } catch (e) {
+    throw new Refusal(`Файл копии ${file} не прочитан (${e.code || e.message}).`);
+  }
+  let opened;
+  try {
+    opened = openBackup(buf, key);
+  } catch (e) {
+    // Тексты openBackup написаны для восстановления — причина та же, итог свой.
+    throw new Refusal(`${file} не прошёл проверку: ${e.message} Копии, которой можно верить, нет.`);
+  }
+  const h = opened.header;
+  if (h.project !== PROJECT) {
+    throw new Refusal(`${file} — копия проекта ${h.project}, а нужна ${PROJECT}.`);
+  }
+  const taken = Date.parse(h.read_time);
+  if (!Number.isFinite(taken)) {
+    throw new Refusal(`${file}: в манифесте нет момента снимка (read_time).`);
+  }
+  const ageHours = (Date.now() - taken) / 3600000;
+  if (maxAgeHours !== null) {
+    if (ageHours < -5 / 60) {
+      throw new Refusal(`${file}: момент снимка ${h.read_time} — в будущем. Часы ПК сбиты?`);
+    }
+    if (ageHours > maxAgeHours) {
+      throw new Refusal(
+        `${file}: снимок на ${h.read_time} — ${ageHours.toFixed(1)} ч назад, больше ` +
+          `--max-age-hours=${maxAgeHours}. Снимите свежую копию.`,
+      );
+    }
+  }
+  console.log(
+    `Копия проверена: ${path.resolve(file)}\n` +
+      `  проект ${h.project}, снимок на ${h.read_time} (${Math.max(0, ageHours).toFixed(1)} ч назад), ` +
+      `документов ${h.total_documents}, ключ id ${h.key_id}\n` +
+      '  расшифрована, SHA-256 содержимого и числа документов по коллекциям совпали с манифестом.',
+  );
+  console.log(
+    table(
+      Object.keys(opened.counts)
+        .sort()
+        .map((c) => [c, opened.counts[c]]),
+      ['коллекция', 'документов'],
+    ),
+  );
+  printNotIncluded();
+  return 0;
+}
 
 async function main() {
   const args = parseArgs(
     process.argv.slice(2),
-    { flags: ['execute', 'new-key'], opts: ['key-file', 'out', 'max-reads', 'emulator'] },
+    {
+      flags: ['execute', 'new-key'],
+      opts: ['key-file', 'out', 'max-reads', 'emulator', 'verify', 'max-age-hours'],
+    },
     USAGE,
   );
   const keyFile = args.opts.get('key-file');
   const outDir = args.opts.get('out');
   if (!keyFile) throw new Refusal(`Не указан --key-file.\n${USAGE}`);
+
+  if (args.opts.has('verify')) {
+    for (const other of ['execute', 'new-key']) {
+      if (args.flags.has(other)) {
+        throw new Refusal(`--verify — отдельная команда: без --${other}.\n${USAGE}`);
+      }
+    }
+    for (const other of ['out', 'max-reads', 'emulator']) {
+      if (args.opts.has(other)) {
+        throw new Refusal(`--verify — отдельная команда: без --${other}.\n${USAGE}`);
+      }
+    }
+    const maxAge = args.opts.has('max-age-hours')
+      ? positiveInt(args.opts.get('max-age-hours'), 'max-age-hours')
+      : null;
+    return verifyBackup(args.opts.get('verify'), keyFile, maxAge);
+  }
+  if (args.opts.has('max-age-hours')) {
+    throw new Refusal(`--max-age-hours — только вместе с --verify.\n${USAGE}`);
+  }
 
   if (args.flags.has('new-key')) {
     if (args.flags.has('execute') || args.opts.has('max-reads')) {
