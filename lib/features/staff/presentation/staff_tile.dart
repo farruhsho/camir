@@ -381,6 +381,8 @@ class StaffTile extends ConsumerWidget {
                       sendStaffPasswordReset(context, ref, staff);
                     case 'resend_invite':
                       resendStaffInvite(context, ref, staff);
+                    case 'name':
+                      editStaffNameAndPosition(context, ref, staff);
                     case 'phone':
                       editStaffPhone(context, ref, staff);
                     case 'photo':
@@ -419,6 +421,14 @@ class StaffTile extends ConsumerWidget {
                       value: 'percent',
                       child: Text('Ставка процента'),
                     ),
+                  // ФИО и должность чужого профиля (сверка 09.12.2026):
+                  // правила пускают их главной веткой и веткой
+                  // staff.manage — меню и так видно только там, где
+                  // запись пройдёт (staffActionsAllowed).
+                  const PopupMenuItem(
+                    value: 'name',
+                    child: Text(kEditStaffNameAction),
+                  ),
                   const PopupMenuItem(value: 'phone', child: Text('Телефон…')),
                   const PopupMenuItem(value: 'photo', child: Text('Фото…')),
                   // Приглашён и ещё не входил — «Отправить письмо ещё раз»

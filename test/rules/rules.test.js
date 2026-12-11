@@ -19975,6 +19975,17 @@ describe('Фаза 5д «Ибн Сина»: управляющий клиник�
       await reset('p5d_head');
     });
 
+    // Сверка 09.12.2026, §2 п. 5: окно «ФИО и должность…» на плитке пишет
+    // full_name и position (и стирание должности) одной правкой с журналом.
+    it('управляющий правит ФИО и должность кассира и стирает должность — да', async () => {
+      await reset('p5d_cash');
+      await assertSucceeds(upd('p5d_mgr', 'p5d_cash', {
+        full_name: 'Кассир (исправлено)', position: 'Старший кассир',
+      }));
+      await assertSucceeds(upd('p5d_mgr', 'p5d_cash', { position: deleteField() }));
+      await reset('p5d_cash');
+    });
+
     it('снять cash.adjust или cash.override у Директора — отказ; снять свой код у профиля с явными и cash.* — да', async () => {
       await reset('p5d_dir', 'p5d_heavy');
       await assertFails(upd('p5d_mgr', 'p5d_dir', { permissions: DIRECTOR.filter((c) => c !== 'cash.adjust') }));

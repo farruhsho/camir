@@ -437,6 +437,139 @@ Future<void> editStaffPhone(
   }
 }
 
+/// Пункт меню плитки сотрудника (сверка 09.12.2026, §2 п. 5).
+const String kEditStaffNameAction = 'ФИО и должность…';
+
+/// «ФИО и должность…» ДРУГОГО сотрудника — правкой с журналом
+/// ([StaffRepository.updateNameAndPosition]). Пункт показывает плитка
+/// только там, где правила примут запись ([staffActionsAllowed]: не себе, не
+/// профилю владельца платформы не владельцем, управляющему — не суперу).
+/// Свою должность сотрудник правит в «Моей подписи», своё ФИО — нет
+/// (ни там, ни здесь меню у себя нет).
+Future<void> editStaffNameAndPosition(
+  BuildContext context,
+  WidgetRef ref,
+  StaffMember s,
+) async {
+  final result = await showDialog<({String fullName, String position})>(
+    context: context,
+    builder: (_) => _StaffNameDialog(staff: s),
+  );
+  if (result == null || !context.mounted) return;
+  final messenger = ScaffoldMessenger.of(context);
+  try {
+    final written = await ref
+        .read(staffRepositoryProvider)
+        .updateNameAndPosition(
+          s.uid,
+          fullName: result.fullName,
+          position: result.position,
+        );
+    ref.invalidate(staffListProvider);
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(written ? 'ФИО и должность сохранены' : 'Изменений нет'),
+      ),
+    );
+  } catch (e) {
+    messenger.showSnackBar(
+      SnackBar(content: Text(friendlyError(e)), backgroundColor: AppColors.red),
+    );
+  }
+}
+
+/// Окно «ФИО и должность…». Контроллеры живут вместе с окном (а не
+/// освобождаются сразу после `showDialog`): иначе анимация закрытия
+/// перестраивала бы поля с уже освобождённым контроллером.
+class _StaffNameDialog extends StatefulWidget {
+  const _StaffNameDialog({required this.staff});
+
+  final StaffMember staff;
+
+  @override
+  State<_StaffNameDialog> createState() => _StaffNameDialogState();
+}
+
+class _StaffNameDialogState extends State<_StaffNameDialog> {
+  late final TextEditingController _name = TextEditingController(
+    text: widget.staff.fullName,
+  );
+  late final TextEditingController _position = TextEditingController(
+    text: widget.staff.position ?? '',
+  );
+  String? _error;
+
+  @override
+  void dispose() {
+    _name.dispose();
+    _position.dispose();
+    super.dispose();
+  }
+
+  void _save() {
+    final p = staffNameProblem(_name.text, _position.text);
+    if (p != null) {
+      setState(() => _error = p);
+      return;
+    }
+    Navigator.pop(context, (fullName: _name.text, position: _position.text));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final s = widget.staff;
+    return AlertDialog(
+      title: Text(
+        'ФИО и должность: ${s.fullName.isEmpty ? s.email : s.fullName}',
+      ),
+      content: SizedBox(
+        width: 420,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            TextField(
+              key: const ValueKey('staff_edit_full_name'),
+              controller: _name,
+              autofocus: true,
+              maxLength: kStaffNameMax,
+              textCapitalization: TextCapitalization.words,
+              decoration: const InputDecoration(labelText: 'ФИО'),
+            ),
+            TextField(
+              key: const ValueKey('staff_edit_position'),
+              controller: _position,
+              maxLength: kStaffPositionMax,
+              decoration: const InputDecoration(
+                labelText: 'Должность',
+                hintText: 'например, врач-лаборант',
+                helperText:
+                    'Пустое поле — стереть. Должность печатается на бланках. '
+                    'Изменение попадёт в журнал.',
+                helperMaxLines: 3,
+              ),
+            ),
+            if (_error != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                _error!,
+                style: const TextStyle(fontSize: 12.5, color: AppColors.red),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Отмена'),
+        ),
+        FilledButton(onPressed: _save, child: const Text('Сохранить')),
+      ],
+    );
+  }
+}
+
 /// «Фото…» сотрудника — в `staff_media` (сам и администратор).
 Future<void> editStaffPhoto(
   BuildContext context,

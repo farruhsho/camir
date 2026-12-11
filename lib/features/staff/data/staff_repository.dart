@@ -446,6 +446,52 @@ class StaffRepository {
     );
   }
 
+  /// ФИО и должность ДРУГОГО сотрудника (сверка 09.12.2026, §2 п. 5, §3) —
+  /// правкой с журналом тем же писателем, что телефон и роль
+  /// ([writeStaffChange]: `change_id` + запись `audit` одним пакетом,
+  /// `updated_by`/`updated_at`). Правила пускают `full_name` и `position`
+  /// чужого профиля главной веткой (владелец платформы; супер-админ своей
+  /// клиники — кроме профиля владельца) и веткой `staff.manage` (`mgrUpdOk`:
+  /// цель не супер и не владелец). Ключей прав здесь нет — пар «было/стало»
+  /// правила не требуют, но журнал пишет и их.
+  ///
+  /// Пишутся ТОЛЬКО изменённые ключи ([staffNameFields]); ничего не
+  /// изменилось — не пишет ничего и возвращает `false`. Пустая должность —
+  /// стереть. Имя поменялось — следом зеркало `specialists` (список
+  /// исполнителей кассы), как при заведении; профиль владельца платформы в
+  /// зеркало не пишется (см. [_syncSpecialistsMirror]).
+  Future<bool> updateNameAndPosition(
+    String uid, {
+    required String fullName,
+    String? position,
+  }) async {
+    final problem = staffNameProblem(fullName, position);
+    if (problem != null) throw StaffException(problem);
+    final name = fullName.trim();
+    var nameChanged = false;
+    var platformTarget = false;
+    final written = await writeStaffChange(
+      _db,
+      uid: uid,
+      action: 'update',
+      fieldsFrom: (before) {
+        final f = staffNameFields(before, fullName: name, position: position);
+        nameChanged = f?.containsKey('full_name') ?? false;
+        platformTarget = before['is_platform_admin'] == true;
+        return f;
+      },
+      summary: (before) {
+        final pos = normalizeStaffPosition(position);
+        return 'ФИО и должность сотрудника «${_nameOf(before)}»: '
+            '«$name», ${pos == null ? 'должность не указана' : '«$pos»'}';
+      },
+    );
+    if (written && nameChanged && !platformTarget) {
+      await _mirrorSpecialist(uid, fullName: name);
+    }
+    return written;
+  }
+
   /// История входов сотрудника [s] — последние [kLoginHistoryLimit], новые
   /// сверху (ТЗ 5.7). Фильтр клиники обязателен: правило чтения
   /// администратора — `sameClinic()`, и запрос без него получил бы отказ
@@ -1014,6 +1060,57 @@ const int kStaffPhoneMax = 40;
 String? normalizeStaffPhone(String? phone) {
   final t = phone?.trim() ?? '';
   return t.isEmpty ? null : t;
+}
+
+/// Пределы ФИО и должности в окне администратора. Правила длину этих полей
+/// не проверяют (ни в своей ветке «подпись и должность», ни в чужой правке);
+/// предел — клиентский, чтобы в шапку бланка и журнал не легла простыня.
+const int kStaffNameMax = 120;
+const int kStaffPositionMax = 120;
+
+/// Должность для записи: обрезанные пробелы; пусто — `null` (стереть), как
+/// в своей ветке «Моя подпись» (`setOwnSignature`).
+String? normalizeStaffPosition(String? position) {
+  final t = position?.trim() ?? '';
+  return t.isEmpty ? null : t;
+}
+
+/// Что не так с ФИО и должностью — словами, или `null`. ФИО обязательно:
+/// пустое имя стёрло бы подпись сотрудника в журнале, на бланках и в списке
+/// исполнителей кассы.
+String? staffNameProblem(String fullName, String? position) {
+  final name = fullName.trim();
+  if (name.isEmpty) return 'Укажите ФИО сотрудника.';
+  if (name.length > kStaffNameMax) {
+    return 'ФИО — не длиннее $kStaffNameMax знаков.';
+  }
+  final pos = normalizeStaffPosition(position);
+  if (pos != null && pos.length > kStaffPositionMax) {
+    return 'Должность — не длиннее $kStaffPositionMax знаков.';
+  }
+  return null;
+}
+
+/// Поля правки ФИО и должности по профилю [before] — только изменённые
+/// ключи, или `null`, если писать нечего. ФИО — обрезанное; должность
+/// пустая — `null` (поле удаляется), но только если в профиле она есть
+/// (иначе удаление несуществующего ключа было бы пустой записью с журналом).
+Map<String, Object?>? staffNameFields(
+  Map<String, dynamic> before, {
+  required String fullName,
+  String? position,
+}) {
+  final name = fullName.trim();
+  final pos = normalizeStaffPosition(position);
+  final out = <String, Object?>{};
+  if ((before['full_name']?.toString() ?? '') != name) out['full_name'] = name;
+  final had = before['position'];
+  if (pos == null) {
+    if (had != null) out['position'] = null;
+  } else if (had?.toString() != pos) {
+    out['position'] = pos;
+  }
+  return out.isEmpty ? null : out;
 }
 
 /// Новые поля носителя роли [roleId] при её правке или `null` — писать
