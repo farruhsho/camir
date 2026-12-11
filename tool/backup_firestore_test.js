@@ -401,7 +401,7 @@ function runTests() {
     if (typeof db !== 'string') fs.writeFileSync(dbPath, JSON.stringify(db || baseDb()));
     const logPath = path.join(TMP, `log-${n}.json`);
     const childEnv = { ...process.env, TOKEN, BACKUP_FAKE_DB: dbPath, BACKUP_FAKE_LOG: logPath, ...env };
-    delete childEnv.PROJECT;
+    if (!('PROJECT' in env)) delete childEnv.PROJECT;
     const r = spawnSync(process.execPath, ['-r', __filename, script, ...args], {
       cwd: ROOT,
       env: childEnv,
@@ -936,6 +936,56 @@ function runTests() {
     const y = run(BACKUP, [`--key-file=${key}`, `--out=${out}`, '--emulator=10.0.0.5:8080'], { env: { TOKEN: '' } });
     assert.strictEqual(y.code, 2, y.all);
     assert.strictEqual(y.log.requests.length, 0);
+  });
+
+  test('--verify: проверка готового файла без сети — ключ, порча, проект, возраст снимка', () => {
+    const { key, file } = makeBackup('verify');
+    // Снимок подделки — 03.12.2026 08:00 UTC: возраст считается от часов ПК.
+    const ageH = (Date.now() - Date.parse('2026-12-03T08:00:00.123456Z')) / 3600000;
+    const ok = run(BACKUP, [`--key-file=${key}`, `--verify=${file}`], { env: { TOKEN: '' } });
+    assert.strictEqual(ok.code, 0, ok.all);
+    assert.strictEqual(ok.log.requests.length, 0, 'проверка ходила в сеть');
+    assert.match(ok.out, /Копия проверена/);
+    assert.match(ok.out, new RegExp(`документов ${TOTAL}`));
+    assert.match(ok.out, /учётных записей входа \(Firebase Authentication\)/);
+    assert.ok(!ok.all.includes('СЕКРЕТ'), 'в выводе проверки — данные пациентов');
+
+    if (ageH > 0) {
+      const fresh = run(BACKUP, [`--key-file=${key}`, `--verify=${file}`, `--max-age-hours=${Math.ceil(ageH) + 1}`]);
+      assert.strictEqual(fresh.code, 0, fresh.all);
+      const stale = run(BACKUP, [`--key-file=${key}`, `--verify=${file}`, '--max-age-hours=1']);
+      assert.strictEqual(stale.code, 2, stale.all);
+      assert.match(stale.err, /Снимите свежую копию/);
+    }
+
+    const other = newKey('verify-other');
+    const wrongKey = run(BACKUP, [`--key-file=${other}`, `--verify=${file}`]);
+    assert.strictEqual(wrongKey.code, 2, wrongKey.all);
+    assert.match(wrongKey.err, /Ключ не тот/);
+
+    const broken = path.join(mkdir('verify-broken'), 'x.cadmir-backup');
+    const b = fs.readFileSync(file);
+    b[b.length - 50] ^= 0x01;
+    fs.writeFileSync(broken, b);
+    const bad = run(BACKUP, [`--key-file=${key}`, `--verify=${broken}`]);
+    assert.strictEqual(bad.code, 2, bad.all);
+    assert.match(bad.err, /не прошёл проверку/);
+
+    const missing = run(BACKUP, [`--key-file=${key}`, `--verify=${path.join(TMP, 'нет.cadmir-backup')}`]);
+    assert.strictEqual(missing.code, 2, missing.all);
+
+    const proj = run(BACKUP, [`--key-file=${key}`, `--verify=${file}`], { env: { PROJECT: STAND } });
+    assert.strictEqual(proj.code, 2, proj.all);
+    assert.match(proj.err, /копия проекта cadmir-erp, а нужна cadmir-stand/);
+
+    for (const extra of [['--execute'], ['--new-key'], [`--out=${TMP}`], [`--emulator=${EMU}`], ['--max-reads=5']]) {
+      const x = run(BACKUP, [`--key-file=${key}`, `--verify=${file}`, ...extra]);
+      assert.strictEqual(x.code, 2, `${extra}: ${x.all}`);
+      assert.strictEqual(x.log.requests.length, 0);
+    }
+    const ageAlone = run(BACKUP, [`--key-file=${key}`, `--out=${TMP}`, '--max-age-hours=3']);
+    assert.strictEqual(ageAlone.code, 2, ageAlone.all);
+    assert.strictEqual(ageAlone.log.requests.length, 0);
   });
 
   // ── Прогон ────────────────────────────────────────────────────────────────

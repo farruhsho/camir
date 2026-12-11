@@ -129,7 +129,7 @@ void main() {
     test('в конце и при сбое — жёсткая перезагрузка всех рабочих мест', () {
       expect(deploy, contains('Ctrl+Shift+R'));
       expect(deploy, contains('ВЫКАТЫВАТЬ ТОЛЬКО КОГДА КЛИНИКА ЗАКРЫТА'));
-      final finalLines = code.sublist(_firstLine(code, 'step "7/7'));
+      final finalLines = code.sublist(_firstLine(code, 'step "8/8'));
       expect(finalLines.join('\n'), contains('reload_workplaces'));
       expect(finalLines.join('\n'), contains('after_deploy_migration'));
     });

@@ -3,8 +3,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../storage/ui_prefs.dart';
 
-/// App-wide theme mode. Watched by [MaterialApp.themeMode]; the shell's
-/// toggle button calls `ref.read(themeModeProvider.notifier).cycle()`.
+/// App-wide theme mode. Watched by [MaterialApp.themeMode]. Кнопки смены
+/// темы в интерфейсе сейчас НЕТ (тёмная тема отложена до фазы 8, см. ниже);
+/// `cycle()` оставлен для неё.
 final themeModeProvider = NotifierProvider<ThemeModeController, ThemeMode>(
   ThemeModeController.new,
 );
