@@ -16,6 +16,7 @@ import '../../payments/domain/payment.dart';
 import '../../payments/domain/receipt.dart' show receiptMoment;
 import '../../visit_journal/data/visit_journal_repository.dart';
 import '../../visit_journal/domain/visit_journal_status.dart';
+import '../../visit_journal/domain/visit_lab_status.dart';
 import '../../visit_journal/presentation/visit_row_parts.dart';
 import '../../visits/domain/visit.dart';
 
@@ -43,6 +44,10 @@ class PatientVisitsCard extends ConsumerStatefulWidget {
 class _PatientVisitsCardState extends ConsumerState<PatientVisitsCard> {
   final List<Visit> _visits = <Visit>[];
   final Map<String, VisitMoneyFacts> _money = <String, VisitMoneyFacts>{};
+
+  /// Назначения оплаченных посещений — этап «Ожидает результатов» /
+  /// «Результаты готовы» (клиника с «Лабораторным процессом»).
+  final Map<String, VisitLabFacts> _lab = <String, VisitLabFacts>{};
   DocumentSnapshot<Map<String, dynamic>>? _cursor;
   bool _hasMore = false;
   bool _offline = false;
@@ -70,14 +75,23 @@ class _PatientVisitsCardState extends ConsumerState<PatientVisitsCard> {
         cashModuleOn: cashOn,
         canReadPayments: user?.can('payments.read') ?? false,
       );
+      final access = visitLabAccess(ref);
+      final lab = await repo.labFor(
+        page.visits,
+        labOn: access.labOn,
+        canReadOrders: access.canReadOrders,
+        canReadAnalyses: access.canReadAnalyses,
+      );
       if (!mounted) return;
       setState(() {
         if (!more) {
           _visits.clear();
           _money.clear();
+          _lab.clear();
         }
         _visits.addAll(page.visits);
         _money.addAll(money);
+        _lab.addAll(lab);
         _cursor = page.cursor;
         _hasMore = page.hasMore;
         _offline = page.offline;
@@ -147,6 +161,7 @@ class _PatientVisitsCardState extends ConsumerState<PatientVisitsCard> {
                     v,
                     cashModuleOn: cashOn,
                     money: _money[v.id],
+                    lab: _lab[v.id],
                   ),
                 ),
               if (_error != null) _errorLine(_error!, () => _load(more: true)),
@@ -178,6 +193,7 @@ class _PatientVisitsCardState extends ConsumerState<PatientVisitsCard> {
 
   Widget _visitTile(Visit v, VisitStatusView s) {
     final money = visitMoneyLine(s);
+    final labLine = visitLabLine(s);
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
       child: Container(
@@ -233,6 +249,18 @@ class _PatientVisitsCardState extends ConsumerState<PatientVisitsCard> {
                     color: s.status == JournalStatus.refunded
                         ? AppColors.red
                         : AppColors.amber,
+                  ),
+                ),
+              ),
+            if (labLine != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: Text(
+                  labLine,
+                  key: const Key('patient-visit-lab-line'),
+                  style: const TextStyle(
+                    fontSize: 12,
+                    color: AppColors.tealDark,
                   ),
                 ),
               ),

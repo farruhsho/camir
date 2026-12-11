@@ -15,10 +15,12 @@ import 'package:cadmir/features/auth/application/auth_controller.dart';
 import 'package:cadmir/features/auth/domain/auth_user.dart';
 import 'package:cadmir/features/clinics/data/clinics_repository.dart';
 import 'package:cadmir/features/clinics/domain/clinic.dart';
+import 'package:cadmir/features/orders/domain/lab_order.dart';
 import 'package:cadmir/features/payments/domain/payment.dart';
 import 'package:cadmir/features/visit_journal/data/visit_journal_repository.dart';
 import 'package:cadmir/features/visit_journal/domain/visit_journal.dart';
 import 'package:cadmir/features/visit_journal/domain/visit_journal_status.dart';
+import 'package:cadmir/features/visit_journal/domain/visit_lab_status.dart';
 import 'package:cadmir/features/visit_journal/presentation/visit_journal_screen.dart';
 import 'package:cadmir/features/visit_journal/presentation/visit_row_parts.dart';
 import 'package:cadmir/features/visits/domain/visit.dart';
@@ -548,24 +550,25 @@ void main() {
     setUp(() => ClinicScope.current = 'c1');
     tearDown(() => ClinicScope.current = null);
 
-    Widget app(_FakeRepo repo, AuthUser u) => ProviderScope(
-      overrides: <Override>[
-        authControllerProvider.overrideWith(() => _FakeAuth(u)),
-        currentClinicProvider.overrideWith(
-          (ref) => Stream<Clinic?>.value(
-            Clinic(
-              id: 'c1',
-              name: 'Ибн Сина',
-              type: 'hepatology',
-              subtitle: '',
-              modules: kAllModules.toSet(),
+    Widget app(_FakeRepo repo, AuthUser u, {Set<String>? modules}) =>
+        ProviderScope(
+          overrides: <Override>[
+            authControllerProvider.overrideWith(() => _FakeAuth(u)),
+            currentClinicProvider.overrideWith(
+              (ref) => Stream<Clinic?>.value(
+                Clinic(
+                  id: 'c1',
+                  name: 'Ибн Сина',
+                  type: 'hepatology',
+                  subtitle: '',
+                  modules: modules ?? kAllModules.toSet(),
+                ),
+              ),
             ),
-          ),
-        ),
-        visitJournalRepositoryProvider.overrideWithValue(repo),
-      ],
-      child: const MaterialApp(home: VisitJournalScreen()),
-    );
+            visitJournalRepositoryProvider.overrideWithValue(repo),
+          ],
+          child: const MaterialApp(home: VisitJournalScreen()),
+        );
 
     final cashier = user(<String>[
       'payments.read',
@@ -597,6 +600,124 @@ void main() {
       expect(find.text('Загрузить ещё'), findsOneWidget);
       expect(find.text('Оплатить'), findsOneWidget);
       expect(find.text('Отменить'), findsOneWidget);
+    });
+
+    // Сверка 09.12, §2 строка 2: «Ожидает результатов» в журнале.
+    final registrarLab = user(<String>[
+      'visits.read',
+      'visits.update',
+      'patients.read',
+      'orders.read',
+    ]);
+    LabOrder labOrder(String id, String status, {String? resultId}) => LabOrder(
+      id: id,
+      patientId: 'pat1',
+      patientName: 'Пациент',
+      visitId: 'v1',
+      kind: kOrderKindAnalysis,
+      analysisTypeName: 'ОАК',
+      status: status,
+      day: '2026-12-02',
+      resultId: resultId,
+    );
+
+    testWidgets('лаборатория взяла материал — «Ожидает результатов» и '
+        'строка «внесены 0 из 2»', (tester) async {
+      tester.view.physicalSize = const Size(1400, 1000);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final repo =
+          _FakeRepo(
+              page: JournalPage(
+                visits: <Visit>[visit(id: 'v1')],
+                hasMore: false,
+                cursor: null,
+                offline: false,
+              ),
+            )
+            ..lab = <String, VisitLabFacts>{
+              'v1': VisitLabFacts.known(<LabOrder>[
+                labOrder('o1', kOrderCollected),
+                labOrder('o2', kOrderOrdered),
+              ]),
+            };
+      await tester.pumpWidget(app(repo, registrarLab));
+      await tester.pumpAndSettle();
+      expect(repo.labOnAsked, isTrue);
+      expect(
+        find.widgetWithText(VisitStatusBadge, 'Ожидает результатов'),
+        findsOneWidget,
+      );
+      expect(find.widgetWithText(VisitStatusBadge, 'Оплачен?'), findsNothing);
+      expect(find.text('Анализы: результаты внесены: 0 из 2'), findsOneWidget);
+      // Отбор и итоги — по-прежнему «Оплачен» (деньги), не по анализам.
+    });
+
+    testWidgets('регистратор: все результаты внесены — «Результаты внесены», '
+        'утверждение не проверено словами', (tester) async {
+      tester.view.physicalSize = const Size(1400, 1000);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final repo =
+          _FakeRepo(
+              page: JournalPage(
+                visits: <Visit>[visit(id: 'v1')],
+                hasMore: false,
+                cursor: null,
+                offline: false,
+              ),
+            )
+            ..lab = <String, VisitLabFacts>{
+              'v1': VisitLabFacts.known(<LabOrder>[
+                labOrder('o1', kOrderResulted, resultId: 'a1'),
+              ], approvalGap: LabApprovalGap.noAccess),
+            };
+      await tester.pumpWidget(app(repo, registrarLab));
+      await tester.pumpAndSettle();
+      expect(
+        find.widgetWithText(VisitStatusBadge, 'Результаты внесены'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('Результаты готовы'), findsNothing);
+      expect(
+        find.textContaining(
+          'утверждение не проверено — результаты вашей '
+          'роли не видны',
+        ),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets('клиника без «Лабораторного процесса» — назначения не '
+        'спрашиваются, статус прежний', (tester) async {
+      tester.view.physicalSize = const Size(1400, 1000);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final repo =
+          _FakeRepo(
+              page: JournalPage(
+                visits: <Visit>[visit(id: 'v1')],
+                hasMore: false,
+                cursor: null,
+                offline: false,
+              ),
+            )
+            ..lab = <String, VisitLabFacts>{
+              'v1': VisitLabFacts.known(<LabOrder>[
+                labOrder('o1', kOrderCollected),
+              ]),
+            };
+      await tester.pumpWidget(
+        app(
+          repo,
+          registrarLab,
+          modules: kAllModules.toSet()..remove(kModLabWorkflow),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(repo.labOnAsked, isFalse);
+      expect(find.textContaining('Ожидает результатов'), findsNothing);
+      expect(find.widgetWithText(VisitStatusBadge, 'Оплачен?'), findsOneWidget);
     });
 
     testWidgets('возвращённый визит в журнале — не «Оплачен»', (tester) async {
@@ -835,4 +956,24 @@ class _FakeRepo implements VisitJournalRepository {
 
   @override
   Future<Map<String, String>?> staffNames() async => const <String, String>{};
+
+  /// Что экран спросил о назначениях: `labOn` — `null`, если не спрашивал.
+  bool? labOnAsked;
+  Map<String, VisitLabFacts> lab = const <String, VisitLabFacts>{};
+
+  @override
+  Future<Map<String, VisitLabFacts>> labFor(
+    Iterable<Visit> visits, {
+    required bool labOn,
+    required bool canReadOrders,
+    required bool canReadAnalyses,
+  }) async {
+    labOnAsked = labOn;
+    return labOn && canReadOrders ? lab : const <String, VisitLabFacts>{};
+  }
+
+  @override
+  Future<({Map<String, LabResultFact> facts, LabApprovalGap? gap})> resultFacts(
+    List<String> ids,
+  ) async => (facts: const <String, LabResultFact>{}, gap: null);
 }

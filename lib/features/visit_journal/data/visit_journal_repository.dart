@@ -6,7 +6,9 @@ import '../../../core/utils/date_range.dart';
 import '../../../core/utils/error_reporter.dart';
 import '../../payments/domain/payment.dart';
 import '../../visits/domain/visit.dart';
+import '../../orders/domain/lab_order.dart';
 import '../domain/visit_journal_status.dart';
+import '../domain/visit_lab_status.dart';
 import '../../../core/auth/platform_med_access.dart';
 
 /// Сколько посещений журнал берёт за одну страницу.
@@ -89,6 +91,152 @@ class VisitJournalRepository {
 
   CollectionReference<Map<String, dynamic>> get _specialists =>
       _db.collection('specialists');
+
+  CollectionReference<Map<String, dynamic>> get _orders =>
+      platformMedDb(_db).collection('orders');
+
+  CollectionReference<Map<String, dynamic>> get _analyses =>
+      platformMedDb(_db).collection('analyses');
+
+  /// Назначения оплаченных посещений [visits] и утверждение их результатов —
+  /// для этапа «Ожидает результатов» / «Результаты готовы»
+  /// ([deriveVisitLab]).
+  ///
+  /// Только клиника с «Лабораторным процессом» и роль, которой видны
+  /// назначения ([canReadOrders]: `orders.read` при модуле «Назначения»);
+  /// иначе — пустой ответ без единого запроса, и статус посещений прежний.
+  /// Назначения — пачками по 30 посещений (`clinic_id + visit_id`, индекс
+  /// есть). Результаты — по `result_id` внесённых назначений пачками по 30
+  /// (`clinic_id + __name__`, составной индекс не нужен) и только при
+  /// [canReadAnalyses]; без права — «утверждение не проверено» без запроса.
+  ///
+  /// Сбой пачки назначений помечает ТОЛЬКО её посещения.
+  Future<Map<String, VisitLabFacts>> labFor(
+    Iterable<Visit> visits, {
+    required bool labOn,
+    required bool canReadOrders,
+    required bool canReadAnalyses,
+  }) async {
+    final out = <String, VisitLabFacts>{};
+    if (!labOn || !canReadOrders) return out;
+    final need = <String>[
+      for (final v in visits)
+        if (v.isPaid) v.id,
+    ];
+    if (need.isEmpty) return out;
+    final known = <String, List<LabOrder>>{};
+    for (var i = 0; i < need.length; i += _kWhereInChunk) {
+      final chunk = need.sublist(
+        i,
+        i + _kWhereInChunk > need.length ? need.length : i + _kWhereInChunk,
+      );
+      try {
+        final snap = await _orders
+            .where('clinic_id', isEqualTo: ClinicScope.current)
+            .where('visit_id', whereIn: chunk)
+            .get();
+        if (snap.metadata.isFromCache) {
+          for (final id in chunk) {
+            out[id] = const VisitLabFacts.unknown(VisitLabUnknown.offline);
+          }
+          continue;
+        }
+        final byVisit = <String, List<LabOrder>>{
+          for (final id in chunk) id: <LabOrder>[],
+        };
+        final broken = <String>{};
+        for (final d in snap.docs) {
+          final data = d.data();
+          final vid = data['visit_id']?.toString();
+          if (vid == null || !byVisit.containsKey(vid)) continue;
+          try {
+            byVisit[vid]!.add(
+              LabOrder.fromMap(<String, dynamic>{...data, 'id': d.id}),
+            );
+          } catch (_) {
+            // Нечитаемое назначение — не «назначения нет»: этап этого
+            // посещения неизвестен.
+            broken.add(vid);
+          }
+        }
+        byVisit.forEach((id, list) {
+          if (broken.contains(id)) {
+            out[id] = const VisitLabFacts.unknown(VisitLabUnknown.failed);
+          } else {
+            known[id] = list;
+          }
+        });
+      } catch (e, st) {
+        await reportError(
+          e,
+          module: 'visits',
+          operation: 'journal_visit_orders',
+          stack: st,
+        );
+        for (final id in chunk) {
+          out[id] = const VisitLabFacts.unknown(VisitLabUnknown.failed);
+        }
+      }
+    }
+    final ids = labResultIdsToCheck(known.values.expand((l) => l));
+    LabApprovalGap? gap;
+    var results = const <String, LabResultFact>{};
+    if (ids.isNotEmpty) {
+      if (!canReadAnalyses) {
+        gap = LabApprovalGap.noAccess;
+      } else {
+        final read = await resultFacts(ids);
+        gap = read.gap;
+        results = read.facts;
+      }
+    }
+    known.forEach((id, list) {
+      out[id] = VisitLabFacts.known(list, results: results, approvalGap: gap);
+    });
+    return out;
+  }
+
+  /// Статусы результатов `analyses/{id}` для [ids] — пачками по 30, с
+  /// фильтром клиники (без него правила отказали бы в списке). Не найден —
+  /// ключа нет («утверждение не проверено»).
+  Future<({Map<String, LabResultFact> facts, LabApprovalGap? gap})> resultFacts(
+    List<String> ids,
+  ) async {
+    final facts = <String, LabResultFact>{};
+    try {
+      for (var i = 0; i < ids.length; i += _kWhereInChunk) {
+        final chunk = ids.sublist(
+          i,
+          i + _kWhereInChunk > ids.length ? ids.length : i + _kWhereInChunk,
+        );
+        final snap = await _analyses
+            .where('clinic_id', isEqualTo: ClinicScope.current)
+            .where(FieldPath.documentId, whereIn: chunk)
+            .get();
+        if (snap.metadata.isFromCache) {
+          return (
+            facts: const <String, LabResultFact>{},
+            gap: LabApprovalGap.offline,
+          );
+        }
+        for (final d in snap.docs) {
+          facts[d.id] = LabResultFact.fromMap(d.data());
+        }
+      }
+    } catch (e, st) {
+      await reportError(
+        e,
+        module: 'visits',
+        operation: 'journal_visit_results',
+        stack: st,
+      );
+      return (
+        facts: const <String, LabResultFact>{},
+        gap: LabApprovalGap.failed,
+      );
+    }
+    return (facts: facts, gap: null);
+  }
 
   /// Посещения периода, свежие дни сверху, внутри дня — по номеру талона.
   ///

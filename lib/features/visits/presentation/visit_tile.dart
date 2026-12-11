@@ -123,8 +123,19 @@ class VisitTile extends StatelessWidget {
   VisitStatusView? get _paidMoney =>
       (visit.isPaid || visit.isDone) ? money : null;
 
+  /// Оплаченное посещение, у которого лаборатория уже начала работу
+  /// (клиника с «Лабораторным процессом»): этап результатов вместо
+  /// «Оплачено» — «Ожидает результатов» / «Результаты внесены» /
+  /// «Результаты готовы» (сверка 09.12, §2 строка 2).
+  VisitStatusView? get _labStatus {
+    final m = _paidMoney;
+    return (m != null && visit.isPaid && m.labShown) ? m : null;
+  }
+
   String get _statusLabel {
     if (_registeredOnly) return 'Зарегистрирован';
+    final lab = _labStatus;
+    if (lab != null) return lab.shortLabel;
     final m = _paidMoney;
     if (m != null && m.status == JournalStatus.refunded) {
       return m.refund == VisitRefund.full
@@ -149,6 +160,8 @@ class VisitTile extends StatelessWidget {
 
   BadgeKind get _statusKind {
     if (_registeredOnly) return BadgeKind.info;
+    final lab = _labStatus;
+    if (lab != null) return lab.kind;
     final m = _paidMoney;
     // Возвращённое и непроверенное — тоном журнала посещений
     // ([VisitStatusView.kind]), а не своим: об одном посещении плитка и
@@ -203,6 +216,8 @@ class VisitTile extends StatelessWidget {
       rows: [
         DetailRow('№ приёма', '${v.queueNumber}', strong: true),
         DetailRow('Статус', _statusLabel, strong: true),
+        if (_labStatus?.labNote != null)
+          DetailRow('Результаты', _labStatus!.labNote!),
         if (moneyDetail != null) DetailRow('Деньги', moneyDetail!),
         DetailRow.section('Пациент'),
         DetailRow('ФИО', v.patientName),

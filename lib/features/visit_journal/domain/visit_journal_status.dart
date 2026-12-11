@@ -14,13 +14,17 @@
 /// платёж не найден) — так и написано: «возвраты не проверены», а не
 /// «Оплачен».
 ///
-/// «Ожидает результатов» — фаза 3 (назначения и результаты): его здесь нет
-/// намеренно, выдумывать его из оплаты нельзя.
+/// «Ожидает результатов» / «Результаты готовы» выводятся НЕ из оплаты, а из
+/// назначений посещения и их результатов (visit_lab_status.dart) — и только
+/// у клиники с «Лабораторным процессом». Они уточняют «Оплачен» (PLAN 2.4:
+/// «Оплачен» — материал ещё не взят), но не фильтр журнала и не итоги денег:
+/// [VisitStatusView.status] остаётся [JournalStatus.paid].
 library;
 
 import '../../../core/widgets/koz_widgets.dart' show BadgeKind;
 import '../../payments/domain/payment.dart';
 import '../../visits/domain/visit.dart';
+import 'visit_lab_status.dart';
 
 /// Статус посещения на экране (PLAN 2.4) — он же фильтр журнала.
 enum JournalStatus {
@@ -142,6 +146,7 @@ class VisitStatusView {
     this.paid,
     this.refunded,
     this.unknown,
+    this.lab,
   });
 
   final JournalStatus status;
@@ -156,9 +161,43 @@ class VisitStatusView {
   /// Почему возвраты не проверены ([refund] == [VisitRefund.unknown]).
   final VisitMoneyUnknown? unknown;
 
+  /// Этап результатов оплаченного посещения (клиника с «Лабораторным
+  /// процессом»); `null` — назначений нет или они не читались.
+  final VisitLabView? lab;
+
+  /// Тот же статус с этапом результатов [view].
+  VisitStatusView withLab(VisitLabView? view) => VisitStatusView(
+    status: status,
+    refund: refund,
+    paid: paid,
+    refunded: refunded,
+    unknown: unknown,
+    lab: view,
+  );
+
+  /// Подпись этапа результатов вместо «Оплачен»: только оплаченное без
+  /// возврата посещение, у которого лаборатория уже начала работу.
+  String? get _labShort =>
+      status == JournalStatus.paid ? lab?.shortLabel : null;
+
+  /// Этап результатов меняет подпись значка.
+  bool get labShown => _labShort != null;
+
+  /// Пояснение этапа результатов словами («Анализы: внесены 2 из 5») или
+  /// `null`.
+  String? get labNote => labShown ? lab!.note : null;
+
   /// Подпись статуса. «Оплачен» без оговорки — ТОЛЬКО когда возвраты
   /// проверены и их нет.
   String get label {
+    final labShort = _labShort;
+    if (labShort != null) {
+      final money = refund == VisitRefund.unknown
+          ? ' · ${kMoneyUnknownText[unknown]!}'
+          : '';
+      final why = lab!.note;
+      return '$labShort${why == null ? '' : ' · $why'}$money';
+    }
     switch (status) {
       case JournalStatus.refunded:
         return refund == VisitRefund.full
@@ -178,6 +217,7 @@ class VisitStatusView {
 
   /// Короткая подпись для значка (без оговорки — она идёт строкой ниже).
   String get shortLabel => switch (status) {
+    JournalStatus.paid when labShown => _labShort!,
     JournalStatus.refunded =>
       refund == VisitRefund.full ? 'Возвращено' : 'Возвр. частично',
     JournalStatus.paid when refund == VisitRefund.unknown => 'Оплачен?',
@@ -191,6 +231,7 @@ class VisitStatusView {
       : null;
 
   BadgeKind get kind => switch (status) {
+    JournalStatus.paid when labShown => lab!.kind,
     JournalStatus.registered => BadgeKind.neutral,
     JournalStatus.awaitingPayment => BadgeKind.warning,
     JournalStatus.paid =>
@@ -221,7 +262,25 @@ bool visitNeedsMoneyFacts(Visit v, {required bool cashModuleOn}) =>
 /// Возврат считается по ВСЕМ платежам со ссылкой на посещение: принято —
 /// сумма их итогов, возвращено — сумма их возвратов (старая схема «статус
 /// refunded» читается как полный возврат, см. [Payment.refundedTotal]).
+///
+/// [lab] — назначения посещения и их результаты (только клиника с
+/// «Лабораторным процессом» и роль, которой видны назначения; иначе `null`, и
+/// статус прежний). Уточняют лишь хранимый `paid` без возврата: возврат
+/// важнее (деньги отданы), а `done` — уже «Завершён».
 VisitStatusView deriveVisitStatus(
+  Visit v, {
+  required bool cashModuleOn,
+  VisitMoneyFacts? money,
+  VisitLabFacts? lab,
+}) {
+  final base = _deriveMoneyStatus(v, cashModuleOn: cashModuleOn, money: money);
+  if (lab == null || !v.isPaid || base.status != JournalStatus.paid) {
+    return base;
+  }
+  return base.withLab(deriveVisitLab(v.id, lab));
+}
+
+VisitStatusView _deriveMoneyStatus(
   Visit v, {
   required bool cashModuleOn,
   VisitMoneyFacts? money,

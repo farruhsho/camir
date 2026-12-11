@@ -13,12 +13,14 @@ import 'package:cadmir/features/auth/application/auth_controller.dart';
 import 'package:cadmir/features/auth/domain/auth_user.dart';
 import 'package:cadmir/features/clinics/data/clinics_repository.dart';
 import 'package:cadmir/features/clinics/domain/clinic.dart';
+import 'package:cadmir/features/orders/domain/lab_order.dart';
 import 'package:cadmir/features/patients/presentation/patient_history_cards.dart';
 import 'package:cadmir/features/payments/data/invoices_repository.dart';
 import 'package:cadmir/features/payments/domain/invoice.dart';
 import 'package:cadmir/features/payments/domain/payment.dart';
 import 'package:cadmir/features/visit_journal/data/visit_journal_repository.dart';
 import 'package:cadmir/features/visit_journal/domain/visit_journal_status.dart';
+import 'package:cadmir/features/visit_journal/domain/visit_lab_status.dart';
 import 'package:cadmir/features/visit_journal/presentation/visit_row_parts.dart';
 import 'package:cadmir/features/visits/domain/visit.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -142,6 +144,91 @@ void main() {
     expect(find.widgetWithText(VisitStatusBadge, 'Оплачен'), findsNothing);
     expect(find.textContaining('возвраты не проверены'), findsOneWidget);
     expect(find.text('Посещений в этой клинике не было'), findsNothing);
+  });
+
+  // Сверка 09.12, §2 строка 2: этап результатов в карте пациента.
+  const approvedLab = <String, VisitLabFacts>{
+    'v1': VisitLabFacts.known(
+      <LabOrder>[
+        LabOrder(
+          id: 'o1',
+          patientId: 'pat1',
+          patientName: 'Пациент',
+          visitId: 'v1',
+          kind: kOrderKindAnalysis,
+          analysisTypeName: 'ОАК',
+          status: kOrderResulted,
+          day: '2026-12-01',
+          resultId: 'a1',
+        ),
+      ],
+      results: <String, LabResultFact>{'a1': LabResultFact(status: 'approved')},
+    ),
+  };
+  final labPerms = <String>[..._cashierPerms, 'orders.read', 'analyses.read'];
+
+  testWidgets('посещения: без «Лабораторного процесса» — назначения не '
+      'спрашиваются, прежний «Оплачен»', (tester) async {
+    final plain = _FakeRepo(
+      visits: <Visit>[visit('v1', kVisitPaid)],
+      payments: <Payment>[payment('v1')],
+    )..lab = approvedLab;
+    await tester.pumpWidget(
+      app(
+        const PatientVisitsCard(patientId: 'pat1'),
+        u: user(labPerms),
+        repo: plain,
+        modules: kAllModules.toSet()..remove(kModLabWorkflow),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(plain.labOnAsked, isFalse);
+    expect(find.widgetWithText(VisitStatusBadge, 'Оплачен'), findsOneWidget);
+    expect(find.byKey(const Key('patient-visit-lab-line')), findsNothing);
+  });
+
+  testWidgets('посещения: результаты утверждены — «Результаты готовы»', (
+    tester,
+  ) async {
+    final repo =
+        _FakeRepo(
+            visits: <Visit>[visit('v1', kVisitPaid)],
+            payments: <Payment>[payment('v1')],
+          )
+          ..lab = <String, VisitLabFacts>{
+            'v1': const VisitLabFacts.known(
+              <LabOrder>[
+                LabOrder(
+                  id: 'o1',
+                  patientId: 'pat1',
+                  patientName: 'Пациент',
+                  visitId: 'v1',
+                  kind: kOrderKindAnalysis,
+                  analysisTypeName: 'ОАК',
+                  status: kOrderResulted,
+                  day: '2026-12-01',
+                  resultId: 'a1',
+                ),
+              ],
+              results: <String, LabResultFact>{
+                'a1': LabResultFact(status: 'approved'),
+              },
+            ),
+          };
+    await tester.pumpWidget(
+      app(
+        const PatientVisitsCard(patientId: 'pat1'),
+        u: user(labPerms),
+        repo: repo,
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(repo.labOnAsked, isTrue);
+    expect(
+      find.widgetWithText(VisitStatusBadge, 'Результаты готовы'),
+      findsOneWidget,
+    );
+    expect(find.byKey(const Key('patient-visit-lab-line')), findsOneWidget);
   });
 
   testWidgets('посещения: без права или без модуля Регистратуры — раздела '
@@ -426,4 +513,24 @@ class _FakeRepo implements VisitJournalRepository {
 
   @override
   Future<Map<String, String>?> staffNames() async => null;
+
+  /// Назначения посещений (этап результатов); `labOn` — что спросила карта.
+  Map<String, VisitLabFacts> lab = const <String, VisitLabFacts>{};
+  bool? labOnAsked;
+
+  @override
+  Future<Map<String, VisitLabFacts>> labFor(
+    Iterable<Visit> visits, {
+    required bool labOn,
+    required bool canReadOrders,
+    required bool canReadAnalyses,
+  }) async {
+    labOnAsked = labOn;
+    return labOn && canReadOrders ? lab : const <String, VisitLabFacts>{};
+  }
+
+  @override
+  Future<({Map<String, LabResultFact> facts, LabApprovalGap? gap})> resultFacts(
+    List<String> ids,
+  ) async => (facts: const <String, LabResultFact>{}, gap: null);
 }
