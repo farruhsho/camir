@@ -379,7 +379,10 @@ echo "BUILD_ID=$BUILD_ID"
 # на которых прошли проверки. Расхождение lock и pubspec.yaml — остановка.
 flutter pub get --enforce-lockfile
 flutter analyze
-flutter test --concurrency=1
+# Переменные копии — не в тесты: test/deploy_backup_step_test.dart запускает
+# этот же скрипт, и BACKUP_DONE оператора (рекомендованный путь после сбоя
+# копии) пропускал там проверку папки — тест падал, выкатка вставала.
+env -u BACKUP_DONE -u BACKUP_DIR -u BACKUP_KEY_FILE -u BACKUP_MAX_AGE_HOURS   flutter test --concurrency=1
 flutter build web --release --dart-define=BUILD_ID="$BUILD_ID"
 # Файл версии пишется ПОСЛЕ сборки: так его нет в списке service worker'а
 # Flutter (RESOURCES), и тот не отдаёт его из своего кэша — вкладка всегда

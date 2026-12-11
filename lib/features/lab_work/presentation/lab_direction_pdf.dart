@@ -73,13 +73,35 @@ class LabDirectionContent {
   final String? note;
 }
 
-LabDirectionContent labDirectionContent(LabVisitGroup g, List<LabOrder>? all) {
+/// С какого рабочего места печатается направление: от этого зависит, что
+/// честно сказать о группе, когда прочие назначения не прочитаны.
+enum LabDirectionSource {
+  /// «Лаборатория → Взятие»: группа — анализы со взятым материалом.
+  collection,
+
+  /// Регистратура: группа — назначения посещения из сегодняшнего потока
+  /// Регистратуры (материал по ним обычно ещё не взят).
+  reception,
+}
+
+LabDirectionContent labDirectionContent(
+  LabVisitGroup g,
+  List<LabOrder>? all, {
+  LabDirectionSource source = LabDirectionSource.collection,
+}) {
   if (g.visitId == null) return LabDirectionContent(g, null);
   if (all == null) {
+    final n = g.orders.length;
+    final what = switch (source) {
+      LabDirectionSource.collection =>
+        'Здесь — только анализы со взятым материалом ($n).',
+      LabDirectionSource.reception =>
+        'Здесь — только назначения, известные Регистратуре ($n).',
+    };
     return LabDirectionContent(
       g,
       'Направление неполное: прочие назначения этого посещения не прочитаны. '
-      'Здесь — только анализы со взятым материалом (${g.orders.length}).',
+      '$what',
     );
   }
   final mine = <LabOrder>[

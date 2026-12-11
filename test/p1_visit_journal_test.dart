@@ -976,4 +976,8 @@ class _FakeRepo implements VisitJournalRepository {
   Future<({Map<String, LabResultFact> facts, LabApprovalGap? gap})> resultFacts(
     List<String> ids,
   ) async => (facts: const <String, LabResultFact>{}, gap: null);
+  @override
+  Stream<({Map<String, LabResultFact> facts, LabApprovalGap? gap})>
+  watchResultFacts(List<String> ids) =>
+      Stream.value((facts: const <String, LabResultFact>{}, gap: null));
 }

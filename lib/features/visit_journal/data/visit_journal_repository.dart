@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -236,6 +238,97 @@ class VisitJournalRepository {
       );
     }
     return (facts: facts, gap: null);
+  }
+
+  /// То же, что [resultFacts], но живьём (ревью сверки 09.12.2026): плитка
+  /// Регистратуры видит утверждение результата сразу, а не после «Обновить»
+  /// — утверждение меняет только `analyses`, ключ назначений прежний.
+  /// Слушатель на пачку из 30; значение — когда ответили все пачки. Пачка
+  /// только из кэша — «offline», ошибка любой пачки — «failed».
+  Stream<({Map<String, LabResultFact> facts, LabApprovalGap? gap})>
+  watchResultFacts(List<String> ids) {
+    final chunks = <List<String>>[
+      for (var i = 0; i < ids.length; i += _kWhereInChunk)
+        ids.sublist(
+          i,
+          i + _kWhereInChunk > ids.length ? ids.length : i + _kWhereInChunk,
+        ),
+    ];
+    if (chunks.isEmpty) {
+      return Stream.value((facts: const <String, LabResultFact>{}, gap: null));
+    }
+    final last = List<Map<String, LabResultFact>?>.filled(chunks.length, null);
+    final cacheOnly = List<bool>.filled(chunks.length, false);
+    final subs = <StreamSubscription<QuerySnapshot<Map<String, dynamic>>>>[];
+    late final StreamController<
+      ({Map<String, LabResultFact> facts, LabApprovalGap? gap})
+    >
+    out;
+    var failed = false;
+    void emit() {
+      if (failed || last.any((m) => m == null)) return;
+      if (cacheOnly.any((c) => c)) {
+        out.add((
+          facts: const <String, LabResultFact>{},
+          gap: LabApprovalGap.offline,
+        ));
+        return;
+      }
+      out.add((
+        facts: <String, LabResultFact>{for (final m in last) ...m!},
+        gap: null,
+      ));
+    }
+
+    out = StreamController(
+      onListen: () {
+        for (var i = 0; i < chunks.length; i++) {
+          final q = _analyses
+              .where('clinic_id', isEqualTo: ClinicScope.current)
+              .where(FieldPath.documentId, whereIn: chunks[i]);
+          subs.add(
+            q
+                .snapshots(includeMetadataChanges: true)
+                .listen(
+                  (snap) {
+                    final fromCache = snap.metadata.isFromCache;
+                    // Пачка, уже ответившая с сервера, при обрыве связи держит
+                    // последние факты (кэш-снимок их не стирает).
+                    if (fromCache && last[i] != null && !cacheOnly[i]) return;
+                    cacheOnly[i] = fromCache;
+                    last[i] = <String, LabResultFact>{
+                      for (final d in snap.docs)
+                        d.id: LabResultFact.fromMap(d.data()),
+                    };
+                    emit();
+                  },
+                  onError: (Object e, StackTrace st) {
+                    if (failed) return;
+                    failed = true;
+                    unawaited(
+                      reportError(
+                        e,
+                        module: 'visits',
+                        operation: 'reception_visit_results',
+                        stack: st,
+                      ),
+                    );
+                    out.add((
+                      facts: const <String, LabResultFact>{},
+                      gap: LabApprovalGap.failed,
+                    ));
+                  },
+                ),
+          );
+        }
+      },
+      onCancel: () async {
+        for (final s in subs) {
+          await s.cancel();
+        }
+      },
+    );
+    return out.stream;
   }
 
   /// Посещения периода, свежие дни сверху, внутри дня — по номеру талона.

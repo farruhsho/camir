@@ -45,8 +45,9 @@ final labDirectionPrinterProvider = Provider<LabDirectionPrinter>(
 /// ([labDirectionContent]), сбой уходит в отчёт об ошибках.
 Future<LabDirectionContent> loadLabDirectionContent(
   OrdersRepository orders,
-  LabVisitGroup g,
-) async {
+  LabVisitGroup g, {
+  LabDirectionSource source = LabDirectionSource.collection,
+}) async {
   List<LabOrder>? all;
   final vid = g.visitId;
   if (vid != null) {
@@ -59,7 +60,7 @@ Future<LabDirectionContent> loadLabDirectionContent(
       );
     }
   }
-  return labDirectionContent(g, all);
+  return labDirectionContent(g, all, source: source);
 }
 
 /// Группа направления для посещения [v] Регистратуры по его назначениям
@@ -130,6 +131,7 @@ class _ReceptionDirectionButtonState
       final content = await loadLabDirectionContent(
         ref.read(ordersRepositoryProvider),
         widget.group,
+        source: LabDirectionSource.reception,
       );
       if (!mounted) return;
       await ref.read(labDirectionPrinterProvider)(

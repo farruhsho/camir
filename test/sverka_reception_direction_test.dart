@@ -164,8 +164,20 @@ void main() {
       final c = await loadLabDirectionContent(
         _FakeOrders(const <LabOrder>[], fail: true),
         g,
+        source: LabDirectionSource.reception,
       );
-      expect(c.note, contains('Направление неполное'));
+      // Из Регистратуры — честно: назначения, известные Регистратуре, а не
+      // «со взятым материалом» (так пишет только «Взятие»).
+      expect(
+        c.note,
+        'Направление неполное: прочие назначения этого посещения не '
+        'прочитаны. Здесь — только назначения, известные Регистратуре (1).',
+      );
+      expect(
+        labDirectionContent(g, null).note,
+        'Направление неполное: прочие назначения этого посещения не '
+        'прочитаны. Здесь — только анализы со взятым материалом (1).',
+      );
       expect(c.group.orders.map((o) => o.id), ['o1']);
     });
   });

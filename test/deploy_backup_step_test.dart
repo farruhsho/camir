@@ -155,6 +155,10 @@ void main() {
         'STUB_LOG': logFile,
         'BACKUP_KEY_FILE': key,
         'BACKUP_DIR': '${tmp.path}/backups',
+        // Переменные копии оператора (BACKUP_DONE при выкатке) не должны
+        // протекать во вложенный запуск: пустое значение = «не задано».
+        'BACKUP_DONE': '',
+        'BACKUP_MAX_AGE_HOURS': '6',
       };
       File(logFile).writeAsStringSync('');
       try {
@@ -229,6 +233,16 @@ void main() {
       expect(r.exitCode, 4, reason: '${r.stdout}\n${r.stderr}');
       expect('${r.stdout}', contains('нет ключа'));
       expectNothingBuiltOrDeployed();
+    });
+
+    test('тесты выкатки идут без переменных копии оператора', () {
+      final code = File('tool/deploy.sh').readAsStringSync();
+      final unset = code.indexOf('env -u BACKUP_DONE');
+      expect(unset, greaterThan(0));
+      expect(
+        code.indexOf('flutter test --concurrency=1', unset),
+        greaterThan(unset),
+      );
     });
 
     test('нет папки копий — остановка до сборки', () async {

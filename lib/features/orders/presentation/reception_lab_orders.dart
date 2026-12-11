@@ -94,13 +94,16 @@ final todayLabOrdersByVisitProvider =
     });
 
 /// Утверждение результатов назначений дня — по ключу «id результатов через
-/// запятую» ([receptionResultIdsKey]). Одно чтение на набор внесённых
+/// запятую» ([receptionResultIdsKey]). Один слушатель на набор внесённых
 /// результатов (пачками по 30), а не на плитку; новый внесённый результат
-/// меняет ключ — и чтение повторяется. Только роли с `analyses.read`.
-final todayLabResultFactsProvider = FutureProvider.autoDispose
+/// меняет ключ. Живой (ревью сверки 09.12.2026): утверждение меняет только
+/// `analyses`, и плитка должна увидеть «Результаты готовы» сразу, без
+/// «Обновить». Только роли с `analyses.read`.
+final todayLabResultFactsProvider = StreamProvider.autoDispose
     .family<({Map<String, LabResultFact> facts, LabApprovalGap? gap}), String>(
-      (ref, key) =>
-          ref.watch(visitJournalRepositoryProvider).resultFacts(key.split(',')),
+      (ref, key) => ref
+          .watch(visitJournalRepositoryProvider)
+          .watchResultFacts(key.split(',')),
     );
 
 /// Ключ [todayLabResultFactsProvider] по назначениям дня [byVisit]; `null` —

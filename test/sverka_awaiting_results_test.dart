@@ -5,7 +5,10 @@
 // проверено» словами, а не «готовы».
 
 import 'package:cadmir/core/widgets/koz_widgets.dart';
+import 'dart:async';
+
 import 'package:cadmir/features/orders/domain/lab_order.dart';
+import 'package:cadmir/features/visit_journal/data/visit_journal_repository.dart';
 import 'package:cadmir/features/orders/presentation/reception_lab_orders.dart';
 import 'package:cadmir/features/payments/domain/payment.dart';
 import 'package:cadmir/features/visit_journal/domain/visit_journal.dart';
@@ -409,6 +412,46 @@ void main() {
       expect(loading.approvalGap, LabApprovalGap.loading);
     });
 
+    test(
+      'утверждение после загрузки — «Результаты готовы» без «Обновить»',
+      () async {
+        // Ревью сверки: утверждение меняет только analyses, ключ назначений
+        // прежний — провайдер обязан быть живым, а не разовым чтением.
+        final live =
+            StreamController<
+              ({Map<String, LabResultFact> facts, LabApprovalGap? gap})
+            >();
+        final repo = _LiveRepo(live.stream);
+        final c = ProviderContainer(
+          overrides: [visitJournalRepositoryProvider.overrideWithValue(repo)],
+        );
+        addTearDown(c.dispose);
+        addTearDown(live.close);
+        final key = receptionResultIdsKey(orders)!;
+        final sub = c.listen(todayLabResultFactsProvider(key), (_, _) {});
+        addTearDown(sub.close);
+        VisitLabStage? stage() => deriveVisitLab(
+          'v1',
+          receptionLabFacts(
+            AsyncValue.data(orders),
+            'v1',
+            canReadAnalyses: true,
+            results: c.read(todayLabResultFactsProvider(key)),
+          )!,
+        )!.stage;
+
+        live.add((facts: const {'a1': _verified}, gap: null));
+        await Future<void>.delayed(Duration.zero);
+        expect(stage(), VisitLabStage.awaitingResults);
+        live.add((facts: const {'a1': _approved}, gap: null));
+        await Future<void>.delayed(Duration.zero);
+        expect(stage(), VisitLabStage.resultsReady);
+        expect(repo.watched, <List<String>>[
+          <String>['a1'],
+        ]);
+      },
+    );
+
     test('внесённых результатов нет — ключа нет', () {
       expect(
         receptionResultIdsKey(<String, List<LabOrder>>{
@@ -467,4 +510,22 @@ void main() {
       expect(find.textContaining('результат'), findsNothing);
     });
   });
+}
+
+class _LiveRepo implements VisitJournalRepository {
+  _LiveRepo(this.stream);
+
+  final Stream<({Map<String, LabResultFact> facts, LabApprovalGap? gap})>
+  stream;
+  final watched = <List<String>>[];
+
+  @override
+  Stream<({Map<String, LabResultFact> facts, LabApprovalGap? gap})>
+  watchResultFacts(List<String> ids) {
+    watched.add(ids);
+    return stream;
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
