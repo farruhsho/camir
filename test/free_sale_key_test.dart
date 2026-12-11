@@ -62,5 +62,9 @@ void main() {
     );
     expect(p.isFreeSale, isTrue);
     expect(p.label, startsWith('Продажа в кассе (Иванов Иван)'));
+    // «Не дошла» у продажи не отсылает к оплате посещения.
+    const miss = PendingCheck(PendingCheckStatus.notLanded);
+    expect(miss.textFor(p), contains('«Кассе»'));
+    expect(miss.textFor(p), isNot(contains('посещения')));
   });
 }

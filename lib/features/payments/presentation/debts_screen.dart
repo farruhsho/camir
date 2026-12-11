@@ -337,8 +337,10 @@ class _DebtTile extends ConsumerWidget {
                 ),
                 const SizedBox(height: 6),
               ],
-              // Аннулирование — не денежная операция кассы (скидка 100 %),
-              // поэтому от смены не зависит; приём оплаты — зависит.
+              // Аннулирование (списание долга) с 09.12.2026 тоже требует
+              // открытой кассы (правило cashNowOpenOk) или исключения
+              // cash.override; при закрытой кассе отказ объясняется словами
+              // (InvoicesRepository.cancel).
               Row(
                 mainAxisAlignment: MainAxisAlignment.end,
                 children: [

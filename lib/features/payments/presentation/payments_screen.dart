@@ -339,7 +339,6 @@ class PaymentsScreen extends ConsumerWidget {
                               ((user?.can('payments.create') ?? false) ||
                                   (user?.can('kkm.manage') ?? false)),
                           canAdjust: user?.can('cash.adjust') ?? false,
-                          canOverride: user?.can('cash.override') ?? false,
                           onRefund: (p, access) =>
                               startCashRefund(context, ref, p, access),
                           onAttachFiscal: (p) => _attachFiscal(context, ref, p),
@@ -1096,7 +1095,6 @@ class _CashBody extends StatelessWidget {
     required this.kkmOn,
     required this.canFiscalize,
     required this.canAdjust,
-    this.canOverride = false,
     required this.onRefund,
     required this.onAttachFiscal,
     required this.onVoid,
@@ -1112,10 +1110,31 @@ class _CashBody extends StatelessWidget {
   final bool kkmOn;
   final bool canFiscalize;
   final bool canAdjust;
-  final bool canOverride;
   final void Function(Payment p, RefundAccess access) onRefund;
   final void Function(Payment p) onAttachFiscal;
   final void Function(LedgerOperation op) onVoid;
+
+  /// Кнопка «Сторно» — как в правилах (voidShiftOk): только в ОТКРЫТОЙ
+  /// смене самой записи; запись «без смены» — только исключением
+  /// cash.override, не выключенным у клиники. Смена берётся из САМОГО
+  /// документа: у операции ленты [LedgerOperation.shiftId] бывает выведен по
+  /// времени, а правила смотрят поле shift_id записи.
+  bool _voidable(LedgerOperation op, CashShift? shift) {
+    final String? docShift;
+    if (op.collection == 'cash_expenses') {
+      final e = view.docs.expenses.where((x) => x.id == op.docId).firstOrNull;
+      if (e == null) return false;
+      docShift = e.shiftId;
+    } else {
+      final w = view.docs.withdrawals
+          .where((x) => x.id == op.docId)
+          .firstOrNull;
+      if (w == null) return false;
+      docShift = w.shiftId;
+    }
+    if (docShift == null || docShift.isEmpty) return availability.canOverride;
+    return shift != null && shift.isOpen && docShift == shift.id;
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -1402,11 +1421,7 @@ class _CashBody extends StatelessWidget {
                       // Как в правилах (voidShiftOk): сторно — только в
                       // открытой смене самой записи; запись «без смены» —
                       // только исключением cash.override.
-                      (op.shiftId == null
-                          ? canOverride
-                          : shift != null &&
-                                shift.isOpen &&
-                                op.shiftId == shift.id)
+                      _voidable(op, shift)
                   ? TextButton(
                       onPressed: () => onVoid(op),
                       style: TextButton.styleFrom(
@@ -2528,9 +2543,50 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
           total: _total,
         );
         final saved = await store.find(clinic, saleKey);
-        if (saved != null) {
-          paymentId = saved.attemptId;
-        } else {
+        if (saved != null && saved.attemptId != _paymentId) {
+          // Такая же продажа уже отправлялась с этого места сегодня. Это
+          // может быть повтор ТОЙ ЖЕ продажи после перезагрузки — или
+          // НОВАЯ такая же (два анонимных пациента с одной услугой). Молча
+          // решать нельзя ни так, ни так: повтор с новым id — второй
+          // платёж, новая продажа со старым id — продажа без документа.
+          // Спрашиваем сервер и кассира.
+          final repo = ref.read(paymentsRepositoryProvider);
+          final check = await checkPendingVisitPayment(
+            saved,
+            (id) => repo.byId(id, fromServer: true),
+          );
+          if (!mounted) return;
+          final choice = await showDialog<_RepeatChoice>(
+            context: context,
+            barrierDismissible: false,
+            builder: (_) => _RepeatSaleDialog(saved: saved, check: check),
+          );
+          if (!mounted) return;
+          switch (choice) {
+            case _RepeatChoice.sameLanded:
+              await store.remove(clinic, saleKey);
+              if (mounted) Navigator.pop(context, check.payment);
+              return;
+            case _RepeatChoice.sameRetry:
+              paymentId = saved.attemptId;
+            case _RepeatChoice.newSale:
+              await store.put(
+                PendingVisitPayment(
+                  clinicId: clinic,
+                  visitId: saleKey,
+                  attemptId: paymentId,
+                  amount: _total,
+                  patientName: _name.text.trim(),
+                  queueNumber: 0,
+                  day: today,
+                  startedAt: DateTime.now(),
+                ),
+              );
+            case null:
+              setState(() => _saving = false);
+              return;
+          }
+        } else if (saved == null) {
           await store.put(
             PendingVisitPayment(
               clinicId: clinic,
@@ -2576,6 +2632,7 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
     } on WriteNotConfirmed catch (e) {
       // Диалог, а не всплывающая подсказка: сообщение длинное, важное и
       // требует прочтения. Всплывашка уедет раньше, чем кассир поднимет глаза.
+      // Попытка остаётся в хранилище: платёж в очереди и может дойти.
       if (!mounted) return;
       // Кнопка «Провести» больше не включится. Платёж уже в очереди, и
       // повторное нажатие спишет с пациента дважды — единственный способ это
@@ -2599,6 +2656,11 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
         ),
       );
     } catch (e) {
+      // Сервер ОТКАЗАЛ (не «нет связи» — то WriteNotConfirmed выше): платежа
+      // нет, и попытка не должна потом выдавать себя за проведённую.
+      if (clinic != null && saleKey != null) {
+        await store.remove(clinic, saleKey);
+      }
       if (mounted) {
         setState(() => _saving = false);
         ScaffoldMessenger.of(context).showSnackBar(
@@ -3343,6 +3405,74 @@ class _CustomLineDialogState extends State<_CustomLineDialog> {
             );
           },
           child: const Text('Добавить'),
+        ),
+      ],
+    );
+  }
+}
+
+/// Ответ кассира на «такая же продажа уже отправлялась».
+enum _RepeatChoice {
+  /// Та же продажа, и сервер её уже получил — второй раз не проводить.
+  sameLanded,
+
+  /// Та же продажа, сервер её не подтвердил — провести тем же номером
+  /// попытки (второго платежа не будет).
+  sameRetry,
+
+  /// Новая продажа с тем же составом — провести отдельным платежом.
+  newSale,
+}
+
+/// «Такая же продажа уже отправлялась с этого места сегодня» — с ответом
+/// сервера. Решает кассир: только он знает, тот же это пациент или другой.
+class _RepeatSaleDialog extends StatelessWidget {
+  const _RepeatSaleDialog({required this.saved, required this.check});
+
+  final PendingVisitPayment saved;
+  final PendingCheck check;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = saved.startedAt;
+    final at =
+        '${t.hour.toString().padLeft(2, '0')}:'
+        '${t.minute.toString().padLeft(2, '0')}';
+    final landed = check.status == PendingCheckStatus.landed;
+    final String state = switch (check.status) {
+      PendingCheckStatus.landed => 'Сервер её ПОЛУЧИЛ — она проведена.',
+      PendingCheckStatus.notLanded => 'Сервер её НЕ получил.',
+      PendingCheckStatus.offline =>
+        'Проверить сейчас нельзя: нет связи с сервером.',
+      PendingCheckStatus.failed => 'Проверить не удалось.',
+    };
+    return AlertDialog(
+      title: const Text('Такая продажа уже отправлялась'),
+      content: Text(
+        '${saved.label} — отправлена с этого рабочего места в $at. $state\n\n'
+        'Если это ТА ЖЕ продажа (страницу перезагрузили, пациент тот же) — '
+        '${landed ? 'второй раз её не проводите.' : 'проведите тем же номером попытки: второго платежа не будет.'}\n'
+        'Если это ДРУГОЙ пациент с таким же набором услуг — «Новая продажа».',
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Отмена'),
+        ),
+        OutlinedButton(
+          onPressed: () => Navigator.pop(context, _RepeatChoice.newSale),
+          child: const Text('Новая продажа'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(
+            context,
+            landed ? _RepeatChoice.sameLanded : _RepeatChoice.sameRetry,
+          ),
+          child: Text(
+            landed
+                ? 'Та же — уже проведена'
+                : 'Та же — провести тем же номером',
+          ),
         ),
       ],
     );

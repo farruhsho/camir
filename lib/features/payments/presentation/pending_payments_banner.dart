@@ -176,7 +176,7 @@ class _PendingPaymentsBannerState extends ConsumerState<PendingPaymentsBanner> {
           ),
           if (r != null)
             Text(
-              r.text,
+              r.textFor(p),
               key: Key('pending-result-${p.visitId}'),
               style: TextStyle(
                 fontSize: 12.5,

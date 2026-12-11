@@ -278,6 +278,16 @@ class PendingCheck {
   final Payment? payment;
   final String? error;
 
+  /// Что сказать кассиру о попытке [p]: у свободной продажи нет посещения,
+  /// и «проведите оплату посещения» её не повторит.
+  String textFor(PendingVisitPayment p) =>
+      p.isFreeSale && status == PendingCheckStatus.notLanded
+      ? 'Сервер этой продажи НЕ получил. Если деньги с пациента взяты — '
+            'проведите в «Кассе» ту же продажу (те же позиции и сумма) и на '
+            'вопрос ответьте «та же продажа»: она уйдёт тем же номером '
+            'попытки, и второго платежа не будет.'
+      : text;
+
   /// Что сказать кассиру.
   String get text => switch (status) {
     PendingCheckStatus.landed =>
