@@ -21,14 +21,18 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/auth/clinic_scope.dart';
+import '../../../core/pdf/pdf_brand.dart';
 import '../../../core/utils/error_messages.dart';
 import '../../access_log/data/access_log_repository.dart';
 import '../../access_log/domain/access_log_entry.dart' show kAccessExport;
 import '../../analyses/domain/analysis_record.dart';
+import '../../auth/application/auth_controller.dart';
+import '../../auth/domain/auth_user.dart';
 import '../../lab_refs/domain/lab_workflow_gate.dart';
 import '../data/lab_documents_repository.dart';
 import '../domain/lab_blank_snapshot.dart' show labDateLabel;
 import '../domain/lab_issue_record.dart';
+import '../presentation/lab_blank_pdf.dart' show LabBlankMode, labBlankContent;
 import 'lab_blank_docx.dart';
 
 /// Сохраняет Word-копию бланка по записи реестра [issueId] (выдача, выдача
@@ -41,10 +45,16 @@ Future<void> saveLabBlankDocx(
 
 /// Экспорт с зависимостями, снятыми СЕЙЧАС, пока экран жив: кнопка «Word-
 /// копия» бывает в снэке печати, который переживает уход с экрана.
+///
+/// Бренд (логотип, печать) и пользователь (своё факсимиле из сессии) —
+/// те же, что берёт печать PDF (сверка 09.12.2026): картинки в Word-копии
+/// совпадают с картинками PDF.
 LabBlankDocxExporter labBlankDocxExporter(
   BuildContext context,
   WidgetRef ref,
 ) => LabBlankDocxExporter(
+  brand: ref.read(pdfBrandProvider),
+  user: ref.read(authControllerProvider).user,
   docs: ref.read(labDocumentsRepositoryProvider),
   accessLog: ref.read(accessLogRepositoryProvider),
   labState: ref.read(labWorkflowStateProvider),
@@ -157,19 +167,25 @@ final Set<String> _busy = <String>{};
 /// «Word-копия» — см. [saveLabBlankDocx].
 class LabBlankDocxExporter {
   LabBlankDocxExporter({
+    required PdfBrand brand,
+    AuthUser? user,
     required LabDocumentsRepository docs,
     required AccessLogRepository accessLog,
     required LabWorkflowState labState,
     required ScaffoldMessengerState messenger,
     required Color errorColor,
     LabBlankDocxSaveFile? saveFile,
-  }) : _docs = docs,
+  }) : _brand = brand,
+       _user = user,
+       _docs = docs,
        _accessLog = accessLog,
        _labState = labState,
        _messenger = messenger,
        _errorColor = errorColor,
        _saveFile = saveFile ?? _saveWithFileSaver;
 
+  final PdfBrand _brand;
+  final AuthUser? _user;
   final LabDocumentsRepository _docs;
   final AccessLogRepository _accessLog;
   final LabWorkflowState _labState;
@@ -208,6 +224,48 @@ class LabBlankDocxExporter {
     } finally {
       _busy.remove(issueId);
     }
+  }
+
+  /// Факсимиле исполнителя и утвердившего для копии — как у печати PDF
+  /// (`LabBlankPrinter._build`, сверка 09.12.2026): по uid подписантов из
+  /// СНИМКА, а не того, кто нажал «Word-копия»; из `staff_media`, иначе из
+  /// профиля. Не нашлось или чтение упало — копия с линией для подписи, а
+  /// не отказ: без факсимиле копия всё равно нужна (у PDF так же).
+  Future<({String? performer, String? approver})> _facsimiles(
+    Map<String, dynamic> snapshot,
+    String number,
+  ) async {
+    String? performer;
+    String? approver;
+    final notes = <String>{};
+    try {
+      final content = labBlankContent(
+        snapshot,
+        mode: LabBlankMode.issue,
+        number: number,
+        printedDateLabel: '',
+      );
+      for (final s in content.signers) {
+        final uid = s.uid;
+        if (uid == null) continue;
+        final found = await _docs.facsimileOf(
+          uid,
+          self: uid == _user?.id,
+          ownProfileSignature: _user?.signaturePng,
+        );
+        final note = found.note;
+        if (note != null) notes.add(note);
+        if (s.role == 'performer') performer = found.png;
+        if (s.role == 'approver') approver = found.png;
+      }
+    } catch (_) {
+      // Сбой поиска — копия без факсимиле (то, что уже найдено, остаётся).
+    }
+    // Не «факсимиле нет», а почему его нет (ТЗ 4.3) — как у печати.
+    for (final n in notes) {
+      _say(n);
+    }
+    return (performer: performer, approver: approver);
   }
 
   Future<void> _export(String issueId) async {
@@ -265,6 +323,7 @@ class LabBlankDocxExporter {
       _say(plan.refusal ?? 'Word-копия не сформирована.', error: true);
       return;
     }
+    final facsimiles = await _facsimiles(issue.snapshot!, issue.number);
     final bytes = buildLabBlankDocx(
       issue.snapshot!,
       number: issue.number,
@@ -272,6 +331,10 @@ class LabBlankDocxExporter {
       replacesNumber: issue.isReplacement ? issue.replacesNumber : null,
       replaced: plan.replaced,
       issuedDateLabel: labDateLabel(issue.issuedAt!),
+      logoPng: _brand.logoPng,
+      stampPng: _brand.stampPng,
+      performerFacsimile: facsimiles.performer,
+      approverFacsimile: facsimiles.approver,
     );
     final name = labBlankDocxFileName(
       issue.number,

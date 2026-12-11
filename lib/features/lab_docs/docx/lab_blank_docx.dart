@@ -20,7 +20,20 @@
 ///
 /// Отклонения в копии — СЛОВАМИ («8 ↑ (выше нормы)»), а не только жирным и
 /// цветом: при вставке в другой документ оформление теряется, а слово —
-/// нет. Картинок (логотип, штамп, факсимиле) нет: копия — текст.
+/// нет.
+///
+/// КАРТИНКИ — КАК НА PDF (решение владельца по аудиту, сверка 09.12.2026).
+/// Раньше копия была только текстом: считалось, что без печати и подписи
+/// её не примут за документ. Но копию вставляют в выписку и письмо от
+/// имени клиники, и без логотипа, печати и факсимиле её приходилось
+/// оформлять заново руками — переносить картинки из чего попало. Теперь
+/// логотип стоит в колонтитуле, печать — на месте «М.П.», факсимиле — у
+/// строки исполнителя и утвердившего, по тем же правилам, что на PDF:
+/// картинки берутся при выгрузке (текущий бренд, факсимиле по uid
+/// подписанта из снимка) и в снимок не попадают. Нет картинки или она не
+/// читается — копия такая же, как раньше: «М.П.» и линия для подписи.
+/// От выданного документа копию отличает не отсутствие печати, а пометка
+/// «Редактируемая копия…» — она остаётся на каждой странице.
 library;
 
 import 'dart:convert';
@@ -29,7 +42,9 @@ import 'dart:typed_data';
 import 'package:archive/archive.dart';
 import 'package:xml/xml.dart';
 
-import '../../../core/pdf/pdf_header.dart' show pdfBrandHeaderLines;
+import '../../../core/pdf/pdf_header.dart'
+    show pdfBrandHeaderLines, pdfLogoBytes;
+import '../../../core/pdf/pdf_signature.dart' show printableImage;
 import '../domain/lab_blank_snapshot.dart' show labDateLabel;
 import '../domain/lab_issue_record.dart' show LabBlankReplacement;
 import '../presentation/lab_blank_pdf.dart';
@@ -57,8 +72,10 @@ String labBlankDocxFileName(
   'Бланк_$number.docx',
 ].join('_');
 
-/// Части пакета OOXML, которые пишет [buildLabBlankDocx], — в порядке
-/// записи в архив.
+/// Текстовые (XML) части пакета OOXML, которые пишет [buildLabBlankDocx], —
+/// в порядке записи в архив. Картинки (`word/media/…`) и связи колонтитула
+/// с логотипом ([kLabBlankDocxHeaderRels]) пишутся следом и только когда
+/// картинки есть: здесь — то, что есть в КАЖДОЙ копии.
 const List<String> kLabBlankDocxParts = <String>[
   '[Content_Types].xml',
   '_rels/.rels',
@@ -68,6 +85,10 @@ const List<String> kLabBlankDocxParts = <String>[
   'word/styles.xml',
   'word/header1.xml',
 ];
+
+/// Связи колонтитула — только у копии с логотипом (логотип — в колонтитуле,
+/// а связи документа колонтитулу не видны: у него свои).
+const String kLabBlankDocxHeaderRels = 'word/_rels/header1.xml.rels';
 
 /// Word-копия выданного бланка по снимку [snapshot] записи о выдаче.
 ///
@@ -79,7 +100,11 @@ const List<String> kLabBlankDocxParts = <String>[
 /// * [replaced] — бланк заменён бланком исправленной редакции: «ЗАМЕНЁН»;
 /// * [issuedDateLabel] — дата выдачи из реестра (серверное время);
 /// * [madeDateLabel] — когда сформирована копия (по умолчанию — сегодня
-///   по Бишкеку).
+///   по Бишкеку);
+/// * [logoPng], [stampPng] — логотип и печать клиники (base64, как в
+///   `PdfBrand`), взятые при выгрузке — как у PDF, не из снимка;
+/// * [performerFacsimile], [approverFacsimile] — факсимиле подписантов
+///   (base64), найденные при выгрузке по uid из снимка.
 Uint8List buildLabBlankDocx(
   Map<String, dynamic> snapshot, {
   required String number,
@@ -88,6 +113,10 @@ Uint8List buildLabBlankDocx(
   LabBlankReplacement? replaced,
   String? issuedDateLabel,
   String? madeDateLabel,
+  String? logoPng,
+  String? stampPng,
+  String? performerFacsimile,
+  String? approverFacsimile,
 }) {
   final n = number.trim();
   if (n.isEmpty) {
@@ -106,36 +135,76 @@ Uint8List buildLabBlankDocx(
     printedDateLabel: duplicate ? made : (issuedDateLabel ?? made),
     replacesNumber: replacesNumber,
     replaced: replaced,
+    logoPng: logoPng,
+    stampPng: stampPng,
   );
-  return buildLabBlankDocxFromContent(content, madeDateLabel: made);
+  return buildLabBlankDocxFromContent(
+    content,
+    madeDateLabel: made,
+    performerFacsimile: performerFacsimile,
+    approverFacsimile: approverFacsimile,
+  );
 }
 
-/// Word-копия по готовому содержанию бланка [c] (номерного).
+/// Word-копия по готовому содержанию бланка [c] (номерного). Логотип и
+/// печать — из `c.brand`, факсимиле — [performerFacsimile] и
+/// [approverFacsimile] (base64); что не читается как PNG/JPEG — пропускается.
 Uint8List buildLabBlankDocxFromContent(
   LabBlankContent c, {
   required String madeDateLabel,
+  String? performerFacsimile,
+  String? approverFacsimile,
 }) {
   final number = c.number;
   if (number == null) {
     throw ArgumentError('Word-копия — только у бланка с номером');
   }
   final note = labBlankDocxNote(number, replaced: c.replaced);
+  // Те же проверки, что у PDF: логотип — pdfLogoBytes, остальное —
+  // printableImage (картинка, которую PDF смог бы нарисовать).
+  final logo = _DocxImage.of('logo', pdfLogoBytes(c.brand.logoPng));
+  final stamp = _DocxImage.of('stamp', printableImage(c.brand.stampPng));
+  final performer = _DocxImage.of(
+    'facsimile_performer',
+    printableImage(performerFacsimile),
+  );
+  final approver = _DocxImage.of(
+    'facsimile_approver',
+    printableImage(approverFacsimile),
+  );
+  final bodyImages = <_DocxImage>[?stamp, ?performer, ?approver];
+  final images = <_DocxImage>[?logo, ...bodyImages];
   final parts = <String, String>{
-    '[Content_Types].xml': _contentTypes(),
+    '[Content_Types].xml': _contentTypes(images),
     '_rels/.rels': _packageRels(),
     'docProps/core.xml': _core(
       title: 'Бланк № $number — редактируемая копия',
       creator: c.brand.title,
     ),
-    'word/document.xml': _document(c, note: note, made: madeDateLabel),
-    'word/_rels/document.xml.rels': _documentRels(),
+    'word/document.xml': _document(
+      c,
+      note: note,
+      made: madeDateLabel,
+      stamp: stamp,
+      performer: performer,
+      approver: approver,
+    ),
+    'word/_rels/document.xml.rels': _documentRels(bodyImages),
     'word/styles.xml': _styles(),
-    'word/header1.xml': _header(note, c),
+    'word/header1.xml': _header(note, c, logo: logo),
   };
   final archive = Archive();
-  for (final name in kLabBlankDocxParts) {
-    final bytes = Uint8List.fromList(utf8.encode(parts[name]!));
+  void addText(String name, String xml) {
+    final bytes = Uint8List.fromList(utf8.encode(xml));
     archive.addFile(ArchiveFile(name, bytes.length, bytes));
+  }
+
+  for (final name in kLabBlankDocxParts) {
+    addText(name, parts[name]!);
+  }
+  if (logo != null) addText(kLabBlankDocxHeaderRels, _imageRels([logo]));
+  for (final img in images) {
+    archive.addFile(ArchiveFile(img.part, img.bytes.length, img.bytes));
   }
   final zipped = ZipEncoder().encode(archive);
   if (zipped == null || zipped.isEmpty) {
@@ -160,6 +229,23 @@ const String _relStyles =
     'http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles';
 const String _relHeader =
     'http://schemas.openxmlformats.org/officeDocument/2006/relationships/header';
+
+const String _relImage =
+    'http://schemas.openxmlformats.org/officeDocument/2006/relationships/image';
+const String _nsWp =
+    'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing';
+const String _nsA = 'http://schemas.openxmlformats.org/drawingml/2006/main';
+const String _nsPic =
+    'http://schemas.openxmlformats.org/drawingml/2006/picture';
+
+/// Пространства имён рисунка — объявляются на корне части, только если в
+/// ней есть картинка: копия без картинок остаётся байт в байт прежней.
+const Map<String, String> _drawingNs = <String, String>{
+  'xmlns:wp': _nsWp,
+  'xmlns:a': _nsA,
+  'xmlns:pic': _nsPic,
+  'xmlns:r': _nsR,
+};
 
 /// Id связи колонтитула в `word/_rels/document.xml.rels`.
 const String _headerRelId = 'rIdHeader1';
@@ -192,7 +278,7 @@ XmlElement _el(
     XmlAttribute(XmlName.fromString(e.key), e.value),
 ], children);
 
-String _contentTypes() => _xml(
+String _contentTypes(List<_DocxImage> images) => _xml(
   _el(
     'Types',
     const <String, String>{
@@ -208,6 +294,13 @@ String _contentTypes() => _xml(
         'Extension': 'xml',
         'ContentType': 'application/xml',
       }),
+      // Типы картинок — только те, что в пакете есть.
+      for (final k in LabDocxImageKind.values)
+        if (images.any((i) => i.kind == k))
+          _el('Default', <String, String>{
+            'Extension': k.ext,
+            'ContentType': k.contentType,
+          }),
       _el('Override', const <String, String>{
         'PartName': '/word/document.xml',
         'ContentType':
@@ -251,7 +344,7 @@ String _packageRels() => _xml(
   ),
 );
 
-String _documentRels() => _xml(
+String _documentRels(List<_DocxImage> images) => _xml(
   _el(
     'Relationships',
     const <String, String>{'xmlns': _nsPkgRels},
@@ -266,9 +359,26 @@ String _documentRels() => _xml(
         'Type': _relHeader,
         'Target': 'header1.xml',
       }),
+      for (final img in images) _imageRel(img),
     ],
   ),
 );
+
+/// Связи части с картинками [images] (колонтитул — логотип).
+String _imageRels(List<_DocxImage> images) => _xml(
+  _el(
+    'Relationships',
+    const <String, String>{'xmlns': _nsPkgRels},
+    <XmlNode>[for (final img in images) _imageRel(img)],
+  ),
+);
+
+XmlElement _imageRel(_DocxImage img) => _el('Relationship', <String, String>{
+  'Id': img.relId,
+  'Type': _relImage,
+  // Цель — относительно папки части (word/), как у styles.xml.
+  'Target': img.target,
+});
 
 String _core({required String title, required String creator}) => _xml(
   _el(
@@ -375,13 +485,26 @@ String _styles() => _xml(
 /// один раз, на первом листе: второй лист — таблица прежних значений под
 /// колонтитулом «Выданным документом является PDF № …», а Word-копию для
 /// того и делают, чтобы вставлять в другие документы.
-String _header(String note, LabBlankContent c) {
+///
+/// Логотип клиники — первой строкой колонтитула, в рамке 56×56 pt, как в
+/// шапке PDF (`pdfBrandHeader`).
+String _header(String note, LabBlankContent c, {_DocxImage? logo}) {
   final status = labBlankStatusLine(c);
   return _xml(
     _el(
       'w:hdr',
-      const <String, String>{'xmlns:w': _nsW},
+      <String, String>{'xmlns:w': _nsW, if (logo != null) ..._drawingNs},
       <XmlNode>[
+        if (logo != null)
+          _p(<XmlElement>[
+            _drawing(
+              logo,
+              id: 1,
+              label: 'Логотип',
+              maxWidthPt: 56,
+              maxHeightPt: 56,
+            ),
+          ]),
         _p(<XmlElement>[
           _run(note, bold: true, color: _red, size: 16),
         ], align: 'center'),
@@ -425,7 +548,26 @@ String _document(
   LabBlankContent c, {
   required String note,
   required String made,
+  _DocxImage? stamp,
+  _DocxImage? performer,
+  _DocxImage? approver,
 }) {
+  // wp:docPr id — уникален в части: при повторе Word считает файл
+  // повреждённым. Одно факсимиле может стоять у нескольких строк.
+  var drawingId = 0;
+  XmlElement draw(
+    _DocxImage img,
+    String label, {
+    required double maxWidthPt,
+    required double maxHeightPt,
+  }) => _drawing(
+    img,
+    id: ++drawingId,
+    label: label,
+    maxWidthPt: maxWidthPt,
+    maxHeightPt: maxHeightPt,
+  );
+  final drawings = stamp != null || performer != null || approver != null;
   final body = <XmlNode>[
     // Пометка — ПЕРВОЙ строкой: копия, вставленная куда угодно, несёт её с
     // собой, даже если колонтитул потерялся.
@@ -509,14 +651,28 @@ String _document(
         _run('Заключение: ', bold: true),
         _run(c.conclusion!),
       ], before: 80),
-    // Подписанты — из РЕЗУЛЬТАТА (снимка), с линией для подписи.
+    // Подписанты — из РЕЗУЛЬТАТА (снимка), с линией для подписи; у
+    // исполнителя и утвердившего с найденным факсимиле — факсимиле вместо
+    // линии, высотой 30 pt, как на PDF.
     for (final (i, s) in c.signers.indexed)
       _p(<XmlElement>[
         _run('${s.label}: ', bold: true),
         _run(s.text, color: s.known ? null : _red),
-        _run('    ____________________'),
+        if (_facsimileFor(s, performer, approver) case final img?) ...[
+          _run('    '),
+          draw(img, 'Факсимиле', maxWidthPt: 220, maxHeightPt: 30),
+        ] else
+          _run('    ____________________'),
       ], before: i == 0 ? 240 : 120),
-    _p(<XmlElement>[_run('М.П.', color: _sub)], before: 120),
+    // Печать клиники — на месте «М.П.» (рамка 80×62 pt, как на PDF), под
+    // ней мелкая «М.П.», как у PDF; печати нет — «М.П.» для печати от руки.
+    if (stamp != null) ...<XmlNode>[
+      _p(<XmlElement>[
+        draw(stamp, 'Печать', maxWidthPt: 80, maxHeightPt: 62),
+      ], before: 120),
+      _p(<XmlElement>[_run('М.П.', color: _sub, size: 16)]),
+    ] else
+      _p(<XmlElement>[_run('М.П.', color: _sub)], before: 120),
     _p(<XmlElement>[_run('Бланк № ${c.number}', bold: true)], before: 120),
     if (c.issuedLine != null)
       _p(<XmlElement>[_run(c.issuedLine!, size: 18, color: _sub)]),
@@ -534,7 +690,11 @@ String _document(
   return _xml(
     _el(
       'w:document',
-      const <String, String>{'xmlns:w': _nsW, 'xmlns:r': _nsR},
+      <String, String>{
+        'xmlns:w': _nsW,
+        'xmlns:r': _nsR,
+        if (drawings) ..._drawingNs,
+      },
       <XmlNode>[_el('w:body', const <String, String>{}, body)],
     ),
   );
@@ -692,3 +852,228 @@ String _clean(String s) => s
     .replaceAll('\r', '\n')
     .replaceAll('\t', ' ')
     .replaceAll(RegExp(r'[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]'), '');
+
+// ─────────────────────────── картинки ──────────────────────────────────────
+
+/// Формат картинки Word-копии: только PNG и JPEG — их открывают и Word, и
+/// LibreOffice, и только их принимает шапка PDF (`pdfLogoBytes`).
+enum LabDocxImageKind {
+  png('png', 'image/png'),
+  jpeg('jpeg', 'image/jpeg');
+
+  const LabDocxImageKind(this.ext, this.contentType);
+
+  /// Расширение файла в `word/media/` и `Default` в `[Content_Types].xml`.
+  final String ext;
+  final String contentType;
+}
+
+/// Формат по подписи в первых байтах; не PNG и не JPEG — `null`.
+LabDocxImageKind? labDocxImageKind(Uint8List bytes) {
+  if (bytes.length >= 8 &&
+      bytes[0] == 0x89 &&
+      bytes[1] == 0x50 &&
+      bytes[2] == 0x4E &&
+      bytes[3] == 0x47) {
+    return LabDocxImageKind.png;
+  }
+  if (bytes.length >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8) {
+    return LabDocxImageKind.jpeg;
+  }
+  return null;
+}
+
+/// Размер картинки в пикселях (ширина, высота) — из заголовка, без
+/// расшифровки: PNG — блок IHDR (байты 16–23), JPEG — маркер SOFn. Не
+/// нашёлся — `null`: такая картинка в копию не ставится (без размера не
+/// сохранить пропорции, а растянутая печать хуже, чем «М.П.»).
+(int, int)? labDocxImagePixelSize(Uint8List bytes) {
+  switch (labDocxImageKind(bytes)) {
+    case LabDocxImageKind.png:
+      if (bytes.length < 24) return null;
+      // IHDR — первый блок: длина (4), тип (4), ширина (4), высота (4).
+      if (String.fromCharCodes(bytes.sublist(12, 16)) != 'IHDR') return null;
+      final w = _be32(bytes, 16);
+      final h = _be32(bytes, 20);
+      return w > 0 && h > 0 ? (w, h) : null;
+    case LabDocxImageKind.jpeg:
+      var i = 2;
+      while (i + 4 <= bytes.length) {
+        if (bytes[i] != 0xFF) return null;
+        final marker = bytes[i + 1];
+        // Заполнитель 0xFF и маркеры без длины (TEM, RSTn).
+        if (marker == 0xFF) {
+          i++;
+          continue;
+        }
+        if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) {
+          i += 2;
+          continue;
+        }
+        // Конец файла или начало данных — а размера так и не было.
+        if (marker == 0xD9 || marker == 0xDA) return null;
+        final len = (bytes[i + 2] << 8) | bytes[i + 3];
+        if (len < 2) return null;
+        // SOF0–SOF15, кроме DHT (C4), JPG (C8) и DAC (CC).
+        final sof =
+            marker >= 0xC0 &&
+            marker <= 0xCF &&
+            marker != 0xC4 &&
+            marker != 0xC8 &&
+            marker != 0xCC;
+        if (sof) {
+          if (i + 9 > bytes.length) return null;
+          final h = (bytes[i + 5] << 8) | bytes[i + 6];
+          final w = (bytes[i + 7] << 8) | bytes[i + 8];
+          return w > 0 && h > 0 ? (w, h) : null;
+        }
+        i += 2 + len;
+      }
+      return null;
+    case null:
+      return null;
+  }
+}
+
+int _be32(Uint8List b, int o) =>
+    (b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3];
+
+/// EMU в одном пункте (единица размеров DrawingML).
+const int kDocxEmuPerPt = 12700;
+
+/// Размер рисунка в EMU: картинка [wPx]×[hPx] вписана в рамку
+/// [maxWidthPt]×[maxHeightPt] с сохранением пропорций — как `BoxFit.contain`
+/// и `pw.Image(height: …)` у PDF (и уменьшает, и увеличивает).
+(int, int) labDocxFitEmu(
+  int wPx,
+  int hPx, {
+  required double maxWidthPt,
+  required double maxHeightPt,
+}) {
+  final sw = maxWidthPt / wPx;
+  final sh = maxHeightPt / hPx;
+  final k = sw < sh ? sw : sh;
+  int emu(double pt) {
+    final v = (pt * kDocxEmuPerPt).round();
+    return v < 1 ? 1 : v;
+  }
+
+  return (emu(wPx * k), emu(hPx * k));
+}
+
+/// Картинка пакета: `word/media/<name>.<ext>` и связь `rId_<name>`.
+class _DocxImage {
+  const _DocxImage._(this.name, this.bytes, this.kind, this.wPx, this.hPx);
+
+  /// `null` — картинки нет, она не PNG/JPEG или размер не прочитан: копия
+  /// идёт без неё (как PDF без нечитаемой картинки).
+  static _DocxImage? of(String name, Uint8List? bytes) {
+    if (bytes == null) return null;
+    final kind = labDocxImageKind(bytes);
+    final size = labDocxImagePixelSize(bytes);
+    if (kind == null || size == null) return null;
+    return _DocxImage._(name, bytes, kind, size.$1, size.$2);
+  }
+
+  final String name;
+  final Uint8List bytes;
+  final LabDocxImageKind kind;
+  final int wPx;
+  final int hPx;
+
+  String get target => 'media/$name.${kind.ext}';
+  String get part => 'word/$target';
+  String get relId => 'rId_$name';
+}
+
+/// Факсимиле строки подписанта [s] — только исполнителю и утвердившему,
+/// как на PDF (у прочих подписантов — линия).
+_DocxImage? _facsimileFor(
+  LabBlankSignerLine s,
+  _DocxImage? performer,
+  _DocxImage? approver,
+) => switch (s.role) {
+  'performer' => performer,
+  'approver' => approver,
+  _ => null,
+};
+
+/// Фрагмент с картинкой [img] в строке (`wp:inline`), вписанной в рамку
+/// [maxWidthPt]×[maxHeightPt]. [id] — `wp:docPr`, уникальный в части.
+XmlElement _drawing(
+  _DocxImage img, {
+  required int id,
+  required String label,
+  required double maxWidthPt,
+  required double maxHeightPt,
+}) {
+  final (cx, cy) = labDocxFitEmu(
+    img.wPx,
+    img.hPx,
+    maxWidthPt: maxWidthPt,
+    maxHeightPt: maxHeightPt,
+  );
+  final ext = <String, String>{'cx': '$cx', 'cy': '$cy'};
+  return _el('w:r', const <String, String>{}, <XmlNode>[
+    _el('w:drawing', const <String, String>{}, <XmlNode>[
+      _el(
+        'wp:inline',
+        const <String, String>{
+          'distT': '0',
+          'distB': '0',
+          'distL': '0',
+          'distR': '0',
+        },
+        <XmlNode>[
+          _el('wp:extent', ext),
+          _el('wp:effectExtent', const <String, String>{
+            'l': '0',
+            't': '0',
+            'r': '0',
+            'b': '0',
+          }),
+          _el('wp:docPr', <String, String>{'id': '$id', 'name': label}),
+          _el('wp:cNvGraphicFramePr', const <String, String>{}, <XmlNode>[
+            _el('a:graphicFrameLocks', const <String, String>{
+              'noChangeAspect': '1',
+            }),
+          ]),
+          _el('a:graphic', const <String, String>{}, <XmlNode>[
+            _el(
+              'a:graphicData',
+              const <String, String>{'uri': _nsPic},
+              <XmlNode>[
+                _el('pic:pic', const <String, String>{}, <XmlNode>[
+                  _el('pic:nvPicPr', const <String, String>{}, <XmlNode>[
+                    _el('pic:cNvPr', <String, String>{
+                      'id': '0',
+                      'name': '${img.name}.${img.kind.ext}',
+                    }),
+                    _el('pic:cNvPicPr'),
+                  ]),
+                  _el('pic:blipFill', const <String, String>{}, <XmlNode>[
+                    _el('a:blip', <String, String>{'r:embed': img.relId}),
+                    _el('a:stretch', const <String, String>{}, <XmlNode>[
+                      _el('a:fillRect'),
+                    ]),
+                  ]),
+                  _el('pic:spPr', const <String, String>{}, <XmlNode>[
+                    _el('a:xfrm', const <String, String>{}, <XmlNode>[
+                      _el('a:off', const <String, String>{'x': '0', 'y': '0'}),
+                      _el('a:ext', ext),
+                    ]),
+                    _el(
+                      'a:prstGeom',
+                      const <String, String>{'prst': 'rect'},
+                      <XmlNode>[_el('a:avLst')],
+                    ),
+                  ]),
+                ]),
+              ],
+            ),
+          ]),
+        ],
+      ),
+    ]),
+  ]);
+}

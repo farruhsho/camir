@@ -670,6 +670,22 @@ void main() {
       );
     });
 
+    test('картинки — как у PDF: бренд при выгрузке, факсимиле по снимку '
+        '(сверка 09.12.2026)', () {
+      expect(src, contains('brand: ref.read(pdfBrandProvider)'));
+      expect(src, contains('user: ref.read(authControllerProvider).user'));
+      expect(src, contains('logoPng: _brand.logoPng'));
+      expect(src, contains('stampPng: _brand.stampPng'));
+      expect(src, contains('performerFacsimile: facsimiles.performer'));
+      expect(src, contains('approverFacsimile: facsimiles.approver'));
+      expect(src, contains('await _docs.facsimileOf('));
+      // Факсимиле ищется ДО сборки файла и не после сохранения.
+      expect(
+        src.indexOf('await _facsimiles('),
+        lessThan(src.indexOf('buildLabBlankDocx(\n      issue.snapshot!')),
+      );
+    });
+
     test('содержание копии — та же функция, что у PDF', () {
       expect(builder, contains('labBlankContent('));
       expect(builder, isNot(contains('paperLabel')));
