@@ -31,6 +31,7 @@ import '../../reception/domain/reception_lines.dart' show labReceptionEnabled;
 import '../../staff/data/staff_repository.dart';
 import '../../staff/domain/staff_member.dart';
 import '../application/cash_providers.dart';
+import '../data/pending_payment_attempts.dart';
 import '../data/cash_adjustments_repository.dart';
 import '../data/cash_register_repository.dart';
 import '../data/cash_repository.dart'
@@ -338,6 +339,7 @@ class PaymentsScreen extends ConsumerWidget {
                               ((user?.can('payments.create') ?? false) ||
                                   (user?.can('kkm.manage') ?? false)),
                           canAdjust: user?.can('cash.adjust') ?? false,
+                          canOverride: user?.can('cash.override') ?? false,
                           onRefund: (p, access) =>
                               startCashRefund(context, ref, p, access),
                           onAttachFiscal: (p) => _attachFiscal(context, ref, p),
@@ -1094,6 +1096,7 @@ class _CashBody extends StatelessWidget {
     required this.kkmOn,
     required this.canFiscalize,
     required this.canAdjust,
+    this.canOverride = false,
     required this.onRefund,
     required this.onAttachFiscal,
     required this.onVoid,
@@ -1109,6 +1112,7 @@ class _CashBody extends StatelessWidget {
   final bool kkmOn;
   final bool canFiscalize;
   final bool canAdjust;
+  final bool canOverride;
   final void Function(Payment p, RefundAccess access) onRefund;
   final void Function(Payment p) onAttachFiscal;
   final void Function(LedgerOperation op) onVoid;
@@ -1394,7 +1398,15 @@ class _CashBody extends StatelessWidget {
                   canAdjust &&
                       !op.voided &&
                       (op.collection == 'cash_expenses' ||
-                          op.collection == 'cash_withdrawals')
+                          op.collection == 'cash_withdrawals') &&
+                      // Как в правилах (voidShiftOk): сторно — только в
+                      // открытой смене самой записи; запись «без смены» —
+                      // только исключением cash.override.
+                      (op.shiftId == null
+                          ? canOverride
+                          : shift != null &&
+                                shift.isOpen &&
+                                op.shiftId == shift.id)
                   ? TextButton(
                       onPressed: () => onVoid(op),
                       style: TextButton.styleFrom(
@@ -2492,8 +2504,47 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
       splits = null;
     }
     setState(() => _saving = true);
+    // Повтор ПОСЛЕ ПЕРЕЗАГРУЗКИ (сверка 09.12.2026): id попытки жил только в
+    // этом окне, и продажа, ушедшая без ответа сервера, после перезагрузки
+    // проводилась заново с новым id — второй платёж. Теперь id отправленной
+    // попытки записан в хранилище рабочего места под ключом содержимого
+    // продажи; та же продажа уходит с тем же id, и сервер второй не пишет.
+    final store = ref.read(pendingPaymentAttemptsStoreProvider);
+    final clinic = ClinicScope.current;
+    String? saleKey;
+    var paymentId = _paymentId;
     try {
       final items = _itemsWithPerformer();
+      if (clinic != null) {
+        final today = clinicTodayIso();
+        saleKey = freeSaleKey(
+          day: today,
+          patientId: _patientId,
+          patientName: _name.text,
+          items: [
+            for (final i in items)
+              (service: i.service, price: i.price, qty: i.qty),
+          ],
+          total: _total,
+        );
+        final saved = await store.find(clinic, saleKey);
+        if (saved != null) {
+          paymentId = saved.attemptId;
+        } else {
+          await store.put(
+            PendingVisitPayment(
+              clinicId: clinic,
+              visitId: saleKey,
+              attemptId: paymentId,
+              amount: _total,
+              patientName: _name.text.trim(),
+              queueNumber: 0,
+              day: today,
+              startedAt: DateTime.now(),
+            ),
+          );
+        }
+      }
 
       // Контроллер способа — до ожидания: окно могут закрыть, пока идёт
       // проведение, и ref после этого читать уже нельзя.
@@ -2509,11 +2560,15 @@ class _NewPaymentDialogState extends ConsumerState<_NewPaymentDialog> {
             method: method,
             splits: splits,
             note: _note.text,
-            paymentId: _paymentId,
+            paymentId: paymentId,
             overrideReason: widget.overrideMode
                 ? _overrideReason.text.trim()
                 : null,
           );
+      // Сервер подтвердил — попытка завершена.
+      if (clinic != null && saleKey != null) {
+        await store.remove(clinic, saleKey);
+      }
       // Запоминаем способ только для оплаты одним способом и только после
       // проведения: смешанная разбивка — частный случай, а не привычка кассы.
       if (method != kPayMixed) lastMethod.state = method;

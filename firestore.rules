@@ -557,6 +557,26 @@ service cloud.firestore {
     function cashOpenOk(d) {
       return lockedShiftOk(d) || overrideOk(d);
     }
+    // КАССА КЛИНИКИ ОТКРЫТА СЕЙЧАС — для действий над уже существующим
+    // документом, которые сами денег не двигают, но меняют расчёты (списание
+    // долга, сверка 09.12.2026, PLAN вопрос 4). Касса — та, на которой
+    // выставлен документ (у старых документов без register_id — основная).
+    // Смена — любая открытая на ней: долг прошлой смены списывают в текущей.
+    // Без открытой смены — только исключение: cash.override и флаг клиники,
+    // как у overrideOk.
+    function cashNowOpenOk(d) {
+      let rid = d.get('register_id', '') is string
+                && d.get('register_id', '') != ''
+                ? d.register_id : d.clinic_id + '__main';
+      let reg = get(/databases/$(database)/documents/cash_registers/$(rid)).data;
+      let sid = reg.get('open_shift_id', null);
+      return (sid is string && sid != ''
+              && reg.get('clinic_id', '') == d.clinic_id
+              && shiftDoc(sid).get('status', '') == 'open')
+        || (permNow('cash.override')
+            && clinicFlag(d.clinic_id, 'cash_override_allowed', true)
+                 != false);
+    }
     // Документ d ссылается на ОТКРЫТУЮ смену, которую держит касса его
     // клиники. Клиника кассы сравнивается с d.clinic_id: каждое правило, где
     // это вызывается, отдельно требует createSameClinic(), так что это та же
@@ -3211,7 +3231,8 @@ service cloud.firestore {
         && request.resource.data.get('cancelled_by', '') == request.auth.uid
         && request.resource.data.get('cancelled_at', null) == request.time
         && hasPerm('payments.create') && moduleOn('debts') && sameClinic()
-        && permNow('payments.discount');
+        && permNow('payments.discount')
+        && cashNowOpenOk(resource.data);
       // Счёт не удаляется даже супер-админом: он основание для долга, и
       // бесследно убрать его значит переписать историю расчётов.
       allow delete: if false;
@@ -4016,6 +4037,25 @@ service cloud.firestore {
         && request.resource.data.voided_by == request.auth.uid
         && request.resource.data.voided_at == request.time;
     }
+    // СТОРНО ТОЛЬКО В ОТКРЫТОЙ СМЕНЕ САМОЙ ЗАПИСИ (сверка 09.12.2026).
+    // РАНЬШЕ сторно проходило при закрытой кассе: расход закрытой смены
+    // выбывал из её сумм после сдачи, и замороженный снимок отчёта смены
+    // расходился с документами. Ошибку, найденную после закрытия, правит
+    // «поправка закрытой смены» (cash_adjustments, target_shift_id), а не
+    // сторно. Запись без смены (исключение overrideOk) гасится тем же
+    // исключением: право cash.override и флаг клиники.
+    function voidShiftOk(d) {
+      let rid = d.get('register_id', '');
+      let sid = d.get('shift_id', null);
+      return sid == null
+        ? permNow('cash.override')
+          && clinicFlag(d.clinic_id, 'cash_override_allowed', true) != false
+        : rid is string && rid != '' && sid is string && sid != ''
+          && registerHolds(
+               get(/databases/$(database)/documents/cash_registers/$(rid)).data,
+               sid, d.clinic_id)
+          && shiftDoc(sid).get('status', '') == 'open';
+    }
 
     // ---- касса: изъятия наличных ----
     // Раньше сумма не проверялась ни на знак, ни на тип (отрицательное
@@ -4040,7 +4080,8 @@ service cloud.firestore {
       // Единственная правка — сторно (см. cashVoiding).
       allow update: if cashVoiding()
         && hasPerm('cash.adjust') && moduleOn('payments')
-        && sameClinic();
+        && sameClinic()
+        && voidShiftOk(resource.data);
       // УДАЛЕНИЕ ЗАКРЫТО ВСЕМ, включая супер-админа клиники: удалённое
       // изъятие делает сверку смены «сходящейся», и доказать, что деньги
       // вынимали, становится нечем. Ошибочное изъятие гасится сторно.
@@ -4094,7 +4135,8 @@ service cloud.firestore {
       // Единственная правка — сторно (см. cashVoiding).
       allow update: if cashVoiding()
         && hasPerm('cash.adjust') && moduleOn('payments')
-        && sameClinic();
+        && sameClinic()
+        && voidShiftOk(resource.data);
       // УДАЛЕНИЕ ЗАКРЫТО ВСЕМ, включая супер-админа клиники: ошибочный
       // расход гасится сторно, а не стиранием.
       allow delete: if false;

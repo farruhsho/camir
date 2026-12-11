@@ -104,14 +104,45 @@ class PendingVisitPayment {
     );
   }
 
+  /// Попытка свободной продажи в «Кассе» (ключ [freeSaleKey]), а не
+  /// оплаты посещения.
+  bool get isFreeSale => visitId.startsWith(kFreeSalePrefix);
+
   /// «Оплата приёма № 7 (Асанова Айгуль) на 1 200 сом от 04.12.2026».
   String get label {
     final no = queueNumber > 0 ? ' № $queueNumber' : '';
     final name = patientName.trim().isEmpty ? '' : ' (${patientName.trim()})';
     final p = day.split('-');
     final d = p.length == 3 ? ' от ${p[2]}.${p[1]}.${p[0]}' : '';
-    return 'Оплата приёма$no$name на ${formatMoney(amount.toString())}$d';
+    final what = isFreeSale ? 'Продажа в кассе' : 'Оплата приёма$no';
+    return '$what$name на ${formatMoney(amount.toString())}$d';
   }
+}
+
+/// Префикс ключа свободной продажи в поле `visitId` попытки.
+const String kFreeSalePrefix = 'free:';
+
+/// Ключ СВОБОДНОЙ ПРОДАЖИ в «Кассе» для хранилища попыток (сверка
+/// 09.12.2026). У продажи нет посещения, по которому узнать повтор, поэтому
+/// ключ — её содержимое: день, карта (или ФИО), позиции и итог. Та же продажа,
+/// набранная заново после перезагрузки страницы, даёт тот же ключ — и уходит
+/// с id первой попытки: второго платежа сервер не запишет. Другая продажа
+/// (другой пациент, позиция или сумма) — другой ключ.
+String freeSaleKey({
+  required String day,
+  required String? patientId,
+  required String patientName,
+  required List<({String service, num price, int qty})> items,
+  required num total,
+}) {
+  final who = (patientId ?? '').trim().isNotEmpty
+      ? 'id:${patientId!.trim()}'
+      : 'name:${patientName.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ')}';
+  final lines = [
+    for (final i in items)
+      '${i.service.trim().toLowerCase()}|${i.price}|${i.qty}',
+  ]..sort();
+  return '$kFreeSalePrefix$day|$who|${lines.join(';')}|$total';
 }
 
 /// Прочитанные попытки клиники.

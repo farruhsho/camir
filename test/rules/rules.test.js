@@ -3855,6 +3855,16 @@ describe('Аннулирование счёта под отдельным пра
       await setDoc(doc(db, 'invoices', 'inv-cancel'), invoice());
       await setDoc(doc(db, 'invoices', 'inv-cancel2'), invoice());
       await setDoc(doc(db, 'invoices', 'inv-pay'), invoice());
+      // Касса без открытой смены и счёт, выставленный на ней.
+      await setDoc(doc(db, 'cash_registers', `${CLINIC_A}__inv-closed`), {
+        clinic_id: CLINIC_A, name: 'Закрытая', open_shift_id: null,
+      });
+      await setDoc(doc(db, 'invoices', 'inv-closed-reg'), invoice({
+        register_id: `${CLINIC_A}__inv-closed`,
+      }));
+      await setDoc(doc(db, 'invoices', 'inv-closed-reg2'), invoice({
+        register_id: `${CLINIC_A}__inv-closed`,
+      }));
     });
   });
 
@@ -3886,6 +3896,23 @@ describe('Аннулирование счёта под отдельным пра
   // РАНЬШЕ cancelled_by/cancelled_at не сверялись: автором списания долга
   // через REST записывали коллегу, а журнал аудита при прямой записи не
   // пишется — кто списал, по данным было не установить.
+  // Сверка 09.12.2026 (PLAN, вопрос 4): РАНЬШЕ долг списывался и при
+  // закрытой кассе. «Касса закрыта — финансовые операции не завершаются».
+  it('при закрытой кассе долг не списать; исключение — cash.override', async () => {
+    await assertFails(
+      updateDoc(doc(ctx('cashierDiscountA'), 'invoices', 'inv-closed-reg'), {
+        status: 'cancelled', cancel_reason: 'безнадёжный долг',
+        ...by('cashierDiscountA'),
+      }),
+    );
+    await assertSucceeds(
+      updateDoc(doc(ctx('adminA'), 'invoices', 'inv-closed-reg2'), {
+        status: 'cancelled', cancel_reason: 'безнадёжный долг',
+        ...by('adminA'),
+      }),
+    );
+  });
+
   it('автор и время списания — вошедший и серверное время', async () => {
     await assertFails(
       updateDoc(doc(ctx('cashierDiscountA'), 'invoices', 'inv-cancel'), {
@@ -5138,11 +5165,27 @@ describe('Касса: расходы, изъятия и сторно', () => {
       const db = c.firestore();
       await setDoc(doc(db, 'cash_expenses', 'ex-void'), {
         clinic_id: CLINIC_A, amount: 700, category: 'Хозтовары', method: 'cash',
-        day: dayKey(), created_by: 'cashierA', shift_id: SH_A,
+        day: dayKey(), created_by: 'cashierA', ...inShiftA,
       });
       await setDoc(doc(db, 'cash_withdrawals', 'wd-void'), {
         clinic_id: CLINIC_A, amount: 500, reason: 'инкассация',
-        day: dayKey(), created_by: 'cashierA', shift_id: SH_A,
+        day: dayKey(), created_by: 'cashierA', ...inShiftA,
+      });
+      // Расход ЗАКРЫТОЙ смены той же кассы: касса держит уже другую смену.
+      await setDoc(doc(db, 'cash_shifts', 'sh-void-closed'), {
+        clinic_id: CLINIC_A, register_id: REG_A, day: dayKey(-1),
+        status: 'closed', opened_by: 'cashierA',
+      });
+      await setDoc(doc(db, 'cash_expenses', 'ex-void-closed'), {
+        clinic_id: CLINIC_A, amount: 700, category: 'Хозтовары', method: 'cash',
+        day: dayKey(-1), created_by: 'cashierA',
+        register_id: REG_A, shift_id: 'sh-void-closed',
+      });
+      // Изъятие по исключению «без смены».
+      await setDoc(doc(db, 'cash_withdrawals', 'wd-void-ov'), {
+        clinic_id: CLINIC_A, amount: 500, reason: 'инкассация',
+        day: dayKey(), created_by: 'adminA', register_id: REG_A,
+        override_reason: 'Инкассация после закрытия кассы',
       });
       await setDoc(doc(db, 'cash_expenses', 'ex-void-b'), {
         clinic_id: CLINIC_B, amount: 700, category: 'Хозтовары', method: 'cash',
@@ -5212,6 +5255,33 @@ describe('Касса: расходы, изъятия и сторно', () => {
     );
     await assertFails(
       updateDoc(doc(ctx('directorA'), 'cash_expenses', 'ex-void-b'),
+        voidPatch('directorA')),
+    );
+  });
+
+  // Сверка 09.12.2026: РАНЬШЕ сторно проходило и после закрытия смены —
+  // расход выбывал из сумм уже сданной смены, и её замороженный отчёт
+  // расходился с документами. Ошибку закрытой смены правит поправка
+  // закрытой смены (cash_adjustments), а не сторно.
+  it('сторно записи ЗАКРЫТОЙ смены не проходит ни у кого', async () => {
+    await assertFails(
+      updateDoc(doc(ctx('accountantA'), 'cash_expenses', 'ex-void-closed'),
+        voidPatch('accountantA')),
+    );
+    await assertFails(
+      updateDoc(doc(ctx('directorA'), 'cash_expenses', 'ex-void-closed'),
+        voidPatch('directorA')),
+    );
+  });
+
+  it('сторно записи «без смены» — только тем же исключением cash.override', async () => {
+    // У бухгалтера cash.adjust есть, а исключения нет.
+    await assertFails(
+      updateDoc(doc(ctx('accountantA'), 'cash_withdrawals', 'wd-void-ov'),
+        voidPatch('accountantA')),
+    );
+    await assertSucceeds(
+      updateDoc(doc(ctx('directorA'), 'cash_withdrawals', 'wd-void-ov'),
         voidPatch('directorA')),
     );
   });

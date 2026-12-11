@@ -420,7 +420,20 @@ class InvoicesRepository {
     final balance = await balanceOf(invoiceId);
     final block = invoiceCancelBlock(balance);
     if (block != null) throw PaymentException(block);
-    await updateConfirmed(_col.doc(invoiceId), update, what: 'аннулирование');
+    try {
+      await updateConfirmed(_col.doc(invoiceId), update, what: 'аннулирование');
+    } on FirebaseException catch (e) {
+      // Правила (cashNowOpenOk, сверка 09.12.2026): списание долга — только
+      // при открытой кассе или исключением cash.override. Отказ базы без
+      // объяснения кассир прочёл бы как «нет прав».
+      if (e.code == 'permission-denied') {
+        throw const PaymentException(
+          'Списать долг нельзя: касса закрыта или не хватает права скидки. '
+          'Откройте смену кассы и повторите.',
+        );
+      }
+      rethrow;
+    }
     await logAudit(
       module: 'payments',
       entity: 'invoice',
