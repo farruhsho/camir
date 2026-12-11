@@ -8,6 +8,7 @@ import 'package:pdf/widgets.dart' as pw;
 import '../../../core/pdf/pdf_brand.dart';
 import '../../../core/pdf/pdf_header.dart';
 import 'report_engine.dart';
+import '../../../core/pdf/pdf_fonts.dart';
 
 /// Выгрузка отчёта: книга Excel и PDF — из той же [ReportTable], что на
 /// экране.
@@ -657,7 +658,7 @@ Future<Uint8List> buildReportPdf({
   final doc = pw.Document(
     title: meta.title,
     author: meta.generatedBy,
-    theme: pw.ThemeData.withFont(base: font, bold: font, italic: font),
+    theme: pdfThemeWith(font),
   );
 
   final cell = pw.TextStyle(fontSize: size);

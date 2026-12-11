@@ -10,6 +10,7 @@ import '../domain/analysis_record.dart';
 import '../domain/analysis_result_view.dart';
 import '../domain/lab_revision.dart' show SupersededChains;
 import '../domain/result_status.dart';
+import '../../../core/pdf/pdf_fonts.dart';
 
 /// Печать / экспорт ЖУРНАЛА анализов за период (в дополнение к бланку одного
 /// результата из [analysis_pdf.dart]).
@@ -33,6 +34,7 @@ pw.Font? _cyrillicFont;
 Future<pw.Font> _loadCyrillic() async {
   final cached = _cyrillicFont;
   if (cached != null) return cached;
+  await loadPdfBoldFont();
   final data = await rootBundle.load('fonts/GolosText.ttf');
   final font = pw.Font.ttf(data);
   _cyrillicFont = font;
@@ -70,7 +72,7 @@ Future<void> printAnalysesJournal({
 }) async {
   final font = await _loadCyrillic();
   final doc = pw.Document();
-  final theme = pw.ThemeData.withFont(base: font, bold: font, italic: font);
+  final theme = pdfThemeWith(font);
 
   const headers = <String>['Дата', 'ФИО', 'Г.р.', 'Вид анализа', 'Результат'];
   // Чем кончается ряд редакций заменённых (ревью D3): «ЗАМЕНЁН» ряда «не

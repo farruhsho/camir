@@ -11,6 +11,7 @@ import '../../../core/pdf/pdf_signature.dart';
 import '../../analysis_types/domain/analysis_type.dart';
 import '../domain/analysis_record.dart';
 import '../domain/analysis_result_view.dart';
+import '../../../core/pdf/pdf_fonts.dart';
 
 /// Печать / экспорт бланка результата анализа (задача 8).
 ///
@@ -38,6 +39,7 @@ pw.Font? _cyrillicFont;
 Future<pw.Font> _loadCyrillic() async {
   final cached = _cyrillicFont;
   if (cached != null) return cached;
+  await loadPdfBoldFont();
   final data = await rootBundle.load('fonts/GolosText.ttf');
   final font = pw.Font.ttf(data);
   _cyrillicFont = font;
@@ -259,7 +261,7 @@ Future<Uint8List> buildAnalysisPdf(
   required String printedDateLabel,
 }) async {
   final doc = pw.Document();
-  final theme = pw.ThemeData.withFont(base: font, bold: font, italic: font);
+  final theme = pdfThemeWith(font);
 
   pw.Widget page(pw.Context context) => pw.Column(
     crossAxisAlignment: pw.CrossAxisAlignment.stretch,

@@ -26,6 +26,7 @@ import '../../analyses/domain/analysis_value.dart' show kFlagAbnormalOption;
 import '../../patients/domain/patient.dart' show kSexLabels;
 import '../domain/lab_blank_snapshot.dart';
 import '../domain/lab_issue_record.dart';
+import '../../../core/pdf/pdf_fonts.dart';
 
 /// Водяной знак и строка предварительного бланка (PLAN §2.6).
 const String kLabBlankDraftWatermark = 'ПРЕДВАРИТЕЛЬНЫЙ, НЕ УТВЕРЖДЁН';
@@ -618,7 +619,7 @@ Future<Uint8List> buildLabBlankPdf(
   String? approverFacsimile,
 }) async {
   final doc = pw.Document();
-  final theme = pw.ThemeData.withFont(base: font, bold: font, italic: font);
+  final theme = pdfThemeWith(font);
 
   doc.addPage(
     pw.MultiPage(

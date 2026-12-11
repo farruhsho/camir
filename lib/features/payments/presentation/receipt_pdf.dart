@@ -34,6 +34,7 @@ import '../../../core/pdf/pdf_header.dart';
 import '../../../core/storage/workstation_prefs.dart';
 import '../domain/receipt.dart';
 import 'cash_ui_logic.dart' show cashMoney;
+import '../../../core/pdf/pdf_fonts.dart';
 
 /// Строка «подпись — значение» (суммы — справа).
 class ReceiptPair {
@@ -327,15 +328,7 @@ Future<ReceiptPdf> buildReceiptPdf(
   int copies = 1,
 }) async {
   final text = receiptText(d, brand);
-  final doc = pw.Document(
-    title: receiptFileName(d),
-    theme: pw.ThemeData.withFont(
-      base: font,
-      bold: font,
-      italic: font,
-      boldItalic: font,
-    ),
-  );
+  final doc = pw.Document(title: receiptFileName(d), theme: pdfThemeWith(font));
   final n = copies < 1 ? 1 : (copies > 2 ? 2 : copies);
   final format = receiptPageFormat(paper);
   for (var i = 0; i < n; i++) {

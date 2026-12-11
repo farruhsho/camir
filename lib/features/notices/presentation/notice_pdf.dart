@@ -5,6 +5,7 @@ import 'package:printing/printing.dart';
 
 import '../../../core/pdf/pdf_brand.dart';
 import '../domain/emergency_notice.dart';
+import '../../../core/pdf/pdf_fonts.dart';
 
 /// Печать бланка ф. 058/у — экстренного извещения.
 ///
@@ -20,6 +21,7 @@ Future<void> printEmergencyNotice(
   EmergencyNotice n, {
   required PdfBrand brand,
 }) async {
+  await loadPdfBoldFont();
   final data = await rootBundle.load('fonts/GolosText.ttf');
   final font = pw.Font.ttf(data);
   final doc = pw.Document();
@@ -27,7 +29,7 @@ Future<void> printEmergencyNotice(
   doc.addPage(
     pw.Page(
       pageFormat: PdfPageFormat.a4,
-      theme: pw.ThemeData.withFont(base: font, bold: font, italic: font),
+      theme: pdfThemeWith(font),
       build: (_) => pw.Column(
         crossAxisAlignment: pw.CrossAxisAlignment.stretch,
         children: [

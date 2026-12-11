@@ -144,7 +144,8 @@ const String kUnblockAuditTail =
 /// Сообщение после «Завершить все сеансы» сотрудника [who]: верно на этот
 /// момент; при исходе V1, отличном от «держит», — с оговоркой.
 String endSessionsDoneText(String who, {AuthTimeCheck v1 = kAuthTimeCheckV1}) {
-  final head = 'Сеансы «$who» завершены: входам до этого момента база '
+  final head =
+      'Сеансы «$who» завершены: входам до этого момента база '
       'отказывает.';
   if (v1 == AuthTimeCheck.keeps) return head;
   return '$head Новый вход сотрудника где-либо может оживить старый — при '

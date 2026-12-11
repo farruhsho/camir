@@ -7,6 +7,7 @@ import '../../../core/auth/clinic_types.dart' show kClinicUtcOffset;
 import '../domain/lab_order.dart';
 import '../domain/specimen_code.dart';
 import '../domain/study_number.dart';
+import '../../../core/pdf/pdf_fonts.dart';
 
 /// Печать этикеток на пробирки — лабораторный мост, этап 1.
 ///
@@ -32,6 +33,7 @@ pw.Font? _cyrillicFont;
 Future<pw.Font> _loadCyrillic() async {
   final cached = _cyrillicFont;
   if (cached != null) return cached;
+  await loadPdfBoldFont();
   final data = await rootBundle.load('fonts/GolosText.ttf');
   final font = pw.Font.ttf(data);
   _cyrillicFont = font;
@@ -120,7 +122,7 @@ Future<void> printSpecimenLabels(
     doc.addPage(
       pw.Page(
         pageFormat: format,
-        theme: pw.ThemeData.withFont(base: font, bold: font, italic: font),
+        theme: pdfThemeWith(font),
         build: (_) => _label(o, style),
       ),
     );

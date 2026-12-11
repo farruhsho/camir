@@ -122,6 +122,12 @@ flutter:
       fonts:
         - asset: fonts/GolosText.ttf
 
+  # Статическое жирное начертание Golos Text — ТОЛЬКО для PDF (пакет `pdf` не
+  # понимает оси переменного шрифта; см. lib/core/pdf/pdf_fonts.dart). Не
+  # семейство: в интерфейсе жирность по-прежнему даёт переменный шрифт.
+  assets:
+    - fonts/GolosText-Bold.ttf
+
   # To add assets to your application, add an assets section, like this:
   # assets:
   #   - images/a_dot_burr.jpeg

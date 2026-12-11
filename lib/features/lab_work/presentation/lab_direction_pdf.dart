@@ -136,7 +136,7 @@ Future<Uint8List> buildLabDirectionPdf({
     pw.MultiPage(
       pageFormat: PdfPageFormat.a4,
       margin: const pw.EdgeInsets.all(32),
-      theme: pw.ThemeData.withFont(base: font, bold: font, italic: font),
+      theme: pdfThemeWith(font),
       build: (_) => [
         pdfBrandHeader(brand),
         pw.SizedBox(height: 14),

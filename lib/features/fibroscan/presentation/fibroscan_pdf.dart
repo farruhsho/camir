@@ -8,6 +8,7 @@ import '../../../core/pdf/pdf_header.dart';
 import '../../../core/pdf/pdf_signature.dart';
 import '../../fibroscan_refs/domain/fibro_ref.dart';
 import '../domain/fibroscan_record.dart';
+import '../../../core/pdf/pdf_fonts.dart';
 
 /// Печать / экспорт заключения фиброскана (эластографии печени) — задача (3).
 ///
@@ -23,6 +24,7 @@ pw.Font? _cyrillicFont;
 Future<pw.Font> _loadCyrillic() async {
   final cached = _cyrillicFont;
   if (cached != null) return cached;
+  await loadPdfBoldFont();
   final data = await rootBundle.load('fonts/GolosText.ttf');
   final font = pw.Font.ttf(data);
   _cyrillicFont = font;
@@ -74,7 +76,7 @@ Future<void> printFibroscanReport(
 }) async {
   final font = await _loadCyrillic();
   final doc = pw.Document();
-  final theme = pw.ThemeData.withFont(base: font, bold: font, italic: font);
+  final theme = pdfThemeWith(font);
 
   final lsm = record.lsm;
   final cap = record.cap;

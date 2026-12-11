@@ -7,6 +7,7 @@ import '../../../core/pdf/pdf_brand.dart';
 import '../../../core/pdf/pdf_header.dart';
 import '../../fibroscan_refs/domain/fibro_ref.dart';
 import '../domain/fibroscan_record.dart';
+import '../../../core/pdf/pdf_fonts.dart';
 
 /// Журнальный отчёт по фиброскану: таблица исследований за период (в дополнение
 /// к per-record заключению из [printFibroscanReport], см. fibroscan_pdf.dart).
@@ -24,6 +25,7 @@ pw.Font? _cyrillicFont;
 Future<pw.Font> _loadCyrillic() async {
   final cached = _cyrillicFont;
   if (cached != null) return cached;
+  await loadPdfBoldFont();
   final data = await rootBundle.load('fonts/GolosText.ttf');
   final font = pw.Font.ttf(data);
   _cyrillicFont = font;
@@ -91,7 +93,7 @@ Future<void> printFibroscanJournal({
 }) async {
   final font = await _loadCyrillic();
   final doc = pw.Document();
-  final theme = pw.ThemeData.withFont(base: font, bold: font, italic: font);
+  final theme = pdfThemeWith(font);
 
   const teal = PdfColor.fromInt(0xFF0B7468);
   const sub = PdfColor.fromInt(0xFF5C6F6A);
