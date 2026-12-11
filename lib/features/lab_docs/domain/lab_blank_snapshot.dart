@@ -59,6 +59,7 @@ class LabBlankPatient {
     this.birthYear,
     this.sex,
     this.mrn,
+    this.address,
   });
 
   /// Из карты пациента (на момент выдачи — после всех исправлений карты).
@@ -68,6 +69,7 @@ class LabBlankPatient {
     birthYear: p.birthYear > 0 ? p.birthYear : null,
     sex: kSexValues.contains(p.sex) ? p.sex : null,
     mrn: p.mrn.trim().isEmpty ? null : p.mrn.trim(),
+    address: (p.address ?? '').trim().isEmpty ? null : p.address!.trim(),
   );
 
   /// Карты нет (или её не прочитали) — только то, что записано в самом
@@ -85,6 +87,10 @@ class LabBlankPatient {
   /// `m` / `f` / `null` — не указан.
   final String? sex;
   final String? mrn;
+
+  /// Адрес из карты — на бланк попадает, только если шаблон просит поле
+  /// шапки «Адрес» ([labBlankHeader]).
+  final String? address;
 }
 
 /// Клиника на бланке: строки шапки на момент выдачи.
@@ -163,7 +169,91 @@ Map<String, dynamic> labBlankSnapshot({
     'lab_comment': record.labComment,
     'conclusion': record.conclusion,
     'signers': labBlankSigners(record),
+    // Поля шапки и дополнительные подписи шаблона (сверка 09.12.2026). Как
+    // `correction`: пусто — ключа нет, и снимок бланка без шапки и без
+    // лишних подписей байт в байт прежний.
+    'header': _nonEmpty(labBlankHeader(record, template, patient)),
+    'sign_lines': _nonEmpty(labBlankSignLines(template, brand)),
   });
+}
+
+List<Map<String, dynamic>>? _nonEmpty(List<Map<String, dynamic>> l) =>
+    l.isEmpty ? null : l;
+
+/// Поля шапки бланка в порядке шаблона (`header_fields` утверждённой
+/// версии) — подпись и значение словами.
+///
+/// ЗАЧЕМ (сверка 09.12.2026). Поля шапки настраивались в шаблоне, но их
+/// нельзя было ни ввести, ни увидеть на бланке. Теперь:
+///  * «Адрес» — из карты пациента на момент выдачи (вводить его заново в
+///    лаборатории незачем);
+///  * «Биоматериал» — не здесь: он уже печатается из шаблона
+///    (`analysis.material`), второй строкой он был бы дублем;
+///  * остальные — то, что внесла лаборатория ([AnalysisRecord.header]).
+/// Нет значения — ключа `value` нет, и бланк пишет «не указано» словами:
+/// что поле положено, но не заполнено, должно быть видно.
+List<Map<String, dynamic>> labBlankHeader(
+  AnalysisRecord record,
+  AnalysisType? template,
+  LabBlankPatient patient,
+) {
+  if (template == null) return const <Map<String, dynamic>>[];
+  final seen = <String>{};
+  return <Map<String, dynamic>>[
+    for (final key in template.headerFields)
+      if (key != 'material' && seen.add(key))
+        _compact(<String, dynamic>{
+          'key': key,
+          'label': kLabHeaderFieldLabels[key] ?? key,
+          'value': key == kLabHeaderAddress
+              ? patient.address
+              : _blankOrNull(record.header[key]),
+        }),
+  ];
+}
+
+/// Подпись шаблона ставит ИСПОЛНИТЕЛЬ: «Исполнитель лаборант», «Анализ
+/// проводил(а)», «Исследование провела», «Подпись» (единственная строка
+/// подписи на бумажном бланке — подпись выполнившего).
+bool labSignLabelIsPerformer(String label) {
+  final l = label.trim().toLowerCase();
+  return l.startsWith('исполнитель') ||
+      l.contains('выполнил') ||
+      l.contains('провод') ||
+      l.contains('провел') ||
+      l.contains('провёл') ||
+      l.startsWith('лаборант') ||
+      l == 'подпись';
+}
+
+/// Подпись шаблона ставит УТВЕРДИВШИЙ («Утвердил», «Утвердила»).
+bool labSignLabelIsApprover(String label) =>
+    label.trim().toLowerCase().startsWith('утверд');
+
+/// Дополнительные подписи шаблона — те, что НЕ исполнитель и НЕ
+/// утвердивший (их печатает [labBlankSigners] из записи): «Директор» с
+/// бланков мочи и почечных тестов. РАНЬШЕ подписи шаблона на бланк не
+/// попадали вовсе. Для «Директор…» — ФИО директора из реквизитов клиники
+/// (если заведено), иначе пустая строка под подпись от руки.
+List<Map<String, dynamic>> labBlankSignLines(
+  AnalysisType? template,
+  PdfBrand brand,
+) {
+  if (template == null) return const <Map<String, dynamic>>[];
+  final seen = <String>{};
+  return <Map<String, dynamic>>[
+    for (final raw in template.signers)
+      if (raw.trim().isNotEmpty &&
+          !labSignLabelIsPerformer(raw) &&
+          !labSignLabelIsApprover(raw) &&
+          seen.add(raw.trim().toLowerCase()))
+        _compact(<String, dynamic>{
+          'label': raw.trim(),
+          'name': raw.toLowerCase().contains('директор')
+              ? _blankOrNull(brand.directorName)
+              : null,
+        }),
+  ];
 }
 
 /// Редакция на бланке (решения владельца после 4а, D2): номер редакции и
@@ -265,6 +355,21 @@ List<String> labSnapshotMismatches(
   }
   if (snapshot['conclusion'] != r.conclusion) out.add('заключение');
   if (!_same(snapshot['signers'], labBlankSigners(r))) out.add('подписанты');
+  // Поля шапки (сверка 09.12.2026) — как строка редакции: нет ключа —
+  // снимок выдан до них или шапки нет, сверять не с чем. Есть — каждое
+  // внесённое лабораторией значение обязано совпасть с записью (адрес — из
+  // карты на момент выдачи, его законно не сверяют, как и карту).
+  final header = snapshot['header'];
+  if (header != null && !labSnapshotHeaderOk(header, r)) out.add('шапка');
+  // Дополнительные подписи шаблона: их состав задаёт шаблон версии, а ФИО
+  // директора — реквизиты клиники (их, как и шапку клиники, не с чем
+  // сверить). Сверяется форма: только подписи «не исполнителя и не
+  // утвердившего» и ФИО — только у «Директора». Иначе изменённый клиент
+  // дописал бы в выдачу «Главный врач: Подставной» под настоящим номером.
+  final signLines = snapshot['sign_lines'];
+  if (signLines != null && !labSnapshotSignLinesOk(signLines)) {
+    out.add('подписи шаблона');
+  }
 
   // Значения — по коду, независимо от раздела (разделы и порядок — из
   // шаблона версии, а сверяется содержание).
@@ -305,6 +410,62 @@ List<String> labSnapshotMismatches(
   }
   if (!valuesOk) out.add('значения');
   return out;
+}
+
+/// Поля шапки снимка [header] согласны с записью [r] (ревью сверки
+/// 09.12.2026): список карт; ключ — известное поле шапки (не «Биоматериал»,
+/// без повторов), подпись — его подпись из справочника; внесённое
+/// лабораторией значение — ровно как в записи. «Адрес» — из карты на
+/// момент выдачи (как и карту, его законно не сверяют). Поле записи, которого
+/// в снимке нет, не отказ: снимок печатает поля, которые просит шаблон
+/// версии, а не всё, что лежит в записи (выпавшее поле — недостача, а не
+/// подставленное слово).
+bool labSnapshotHeaderOk(Object? header, AnalysisRecord r) {
+  if (header is! List) return false;
+  final seen = <String>{};
+  for (final e in header) {
+    if (e is! Map) return false;
+    final key = e['key'];
+    if (key is! String ||
+        key == 'material' ||
+        !kLabHeaderFieldLabels.containsKey(key) ||
+        !seen.add(key)) {
+      return false;
+    }
+    if (e['label'] != kLabHeaderFieldLabels[key]) return false;
+    if (e.keys.any((k) => k != 'key' && k != 'label' && k != 'value')) {
+      return false;
+    }
+    final value = e['value'];
+    if (value != null && value is! String) return false;
+    if (key != kLabHeaderAddress && value != _blankOrNull(r.header[key])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// Дополнительные подписи снимка [lines] — правильной формы (см.
+/// [labSnapshotMismatches]).
+bool labSnapshotSignLinesOk(Object? lines) {
+  if (lines is! List) return false;
+  for (final e in lines) {
+    if (e is! Map) return false;
+    final label = e['label'];
+    if (label is! String ||
+        label.trim().isEmpty ||
+        labSignLabelIsPerformer(label) ||
+        labSignLabelIsApprover(label)) {
+      return false;
+    }
+    if (e.keys.any((k) => k != 'label' && k != 'name')) return false;
+    final name = e['name'];
+    if (name != null &&
+        (name is! String || !label.toLowerCase().contains('директор'))) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /// Глубокое равенство значений снимка (карты, списки, числа: 1 и 1.0 —

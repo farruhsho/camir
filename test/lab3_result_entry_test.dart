@@ -80,6 +80,7 @@ class _FakeRepo implements AnalysesRepository {
     AnalysisValue? resultValue,
     bool clearResultValue = false,
     String? labComment,
+    Map<String, String>? header,
     Duration ackTimeout = kServerAckTimeout,
   }) async {
     saves.add(_SaveCall(done, order, existing, result, labComment));

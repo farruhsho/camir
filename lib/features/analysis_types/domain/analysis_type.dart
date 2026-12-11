@@ -41,6 +41,25 @@ const List<String> kLabHeaderFields = <String>[
   'material',
   'method',
   'analyzer',
+  // «Адрес» пациента — с бланка сахара (фото 7). Берётся из карты при
+  // выдаче, лаборатория его не вводит (сверка 09.12.2026). Строкой, а не
+  // константой: сторож rules_modules_guard_test сверяет список с правилами
+  // по тексту.
+  'address',
+];
+
+/// Ключ поля шапки «Адрес» (из карты пациента).
+const String kLabHeaderAddress = 'address';
+
+/// Поля шапки, которые ВНОСИТ лаборатория при вводе результата
+/// ([AnalysisRecord.header]): «Биоматериал» печатается из шаблона, «Адрес» —
+/// из карты пациента.
+const List<String> kLabHeaderEntered = <String>[
+  'referred_by',
+  'institution',
+  'registered_at',
+  'method',
+  'analyzer',
 ];
 
 /// Ключ поля шапки → подпись в редакторе и на бланке.
@@ -51,6 +70,7 @@ const Map<String, String> kLabHeaderFieldLabels = <String, String>{
   'material': 'Биоматериал',
   'method': 'Метод',
   'analyzer': 'Анализатор',
+  kLabHeaderAddress: 'Адрес',
 };
 
 /// Пределы полей шаблона бланка — те же, что проверяют правила Firestore у

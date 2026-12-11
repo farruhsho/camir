@@ -499,7 +499,9 @@ String _header(String note, LabBlankContent c, {_DocxImage? logo}) {
           _p(<XmlElement>[
             _drawing(
               logo,
-              id: 1,
+              // wp:docPr уникален во ВСЁМ документе, колонтитулы включая
+              // (ECMA-376): тело нумерует рисунки с 1, логотипу — свой номер.
+              id: kLabDocxLogoDocPrId,
               label: 'Логотип',
               maxWidthPt: 56,
               maxHeightPt: 56,
@@ -529,6 +531,9 @@ String _header(String note, LabBlankContent c, {_DocxImage? logo}) {
     ),
   );
 }
+
+/// Номер `wp:docPr` логотипа в колонтитуле — вне ряда номеров тела (1…).
+const int kLabDocxLogoDocPrId = 1000;
 
 /// Пометки бланка для каждой страницы — те же, что в подвале PDF, кроме
 /// номера (он уже в строке пациента колонтитула): «Выдан взамен № …»,
@@ -935,6 +940,52 @@ LabDocxImageKind? labDocxImageKind(Uint8List bytes) {
   }
 }
 
+/// Поворот JPEG по EXIF (тег Orientation, 1–8); нет тега, не JPEG или
+/// не читается — 1 («как есть»).
+///
+/// ЗАЧЕМ (ревью сверки 09.12.2026). PDF (пакет `pdf`) поворачивает JPEG
+/// по EXIF сам, а Word по связи с картинкой — нет: факсимиле, снятое
+/// телефоном боком (Orientation 6/8), в копии легло бы на бок и с
+/// перепутанными сторонами. Поворот задаётся в `a:xfrm` ([_drawing]).
+int labDocxJpegOrientation(Uint8List b) {
+  if (labDocxImageKind(b) != LabDocxImageKind.jpeg) return 1;
+  var i = 2;
+  while (i + 4 <= b.length) {
+    if (b[i] != 0xFF) return 1;
+    final marker = b[i + 1];
+    if (marker == 0xD9 || marker == 0xDA) return 1;
+    final len = (b[i + 2] << 8) | b[i + 3];
+    if (len < 2 || i + 2 + len > b.length) return 1;
+    // APP1 «Exif\0\0» + TIFF.
+    if (marker == 0xE1 &&
+        len >= 16 &&
+        String.fromCharCodes(b.sublist(i + 4, i + 8)) == 'Exif') {
+      final t = i + 10; // начало TIFF
+      final little = b[t] == 0x49 && b[t + 1] == 0x49;
+      int u16(int o) =>
+          little ? b[o] | (b[o + 1] << 8) : (b[o] << 8) | b[o + 1];
+      int u32(int o) => little
+          ? b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)
+          : _be32(b, o);
+      final end = i + 2 + len;
+      final ifd = t + u32(t + 4);
+      if (ifd + 2 > end) return 1;
+      final n = u16(ifd);
+      for (var k = 0; k < n; k++) {
+        final e = ifd + 2 + k * 12;
+        if (e + 12 > end) return 1;
+        if (u16(e) == 0x0112) {
+          final v = u16(e + 8);
+          return v >= 1 && v <= 8 ? v : 1;
+        }
+      }
+      return 1;
+    }
+    i += 2 + len;
+  }
+  return 1;
+}
+
 int _be32(Uint8List b, int o) =>
     (b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3];
 
@@ -963,7 +1014,14 @@ const int kDocxEmuPerPt = 12700;
 
 /// Картинка пакета: `word/media/<name>.<ext>` и связь `rId_<name>`.
 class _DocxImage {
-  const _DocxImage._(this.name, this.bytes, this.kind, this.wPx, this.hPx);
+  const _DocxImage._(
+    this.name,
+    this.bytes,
+    this.kind,
+    this.wPx,
+    this.hPx,
+    this.orientation,
+  );
 
   /// `null` — картинки нет, она не PNG/JPEG или размер не прочитан: копия
   /// идёт без неё (как PDF без нечитаемой картинки).
@@ -972,7 +1030,14 @@ class _DocxImage {
     final kind = labDocxImageKind(bytes);
     final size = labDocxImagePixelSize(bytes);
     if (kind == null || size == null) return null;
-    return _DocxImage._(name, bytes, kind, size.$1, size.$2);
+    return _DocxImage._(
+      name,
+      bytes,
+      kind,
+      size.$1,
+      size.$2,
+      labDocxJpegOrientation(bytes),
+    );
   }
 
   final String name;
@@ -981,10 +1046,29 @@ class _DocxImage {
   final int wPx;
   final int hPx;
 
+  /// EXIF Orientation (1 — как есть).
+  final int orientation;
+
+  /// Стороны меняются местами (поворот на 90°/270°: Orientation 5–8).
+  bool get quarterTurn => orientation >= 5;
+
   String get target => 'media/$name.${kind.ext}';
   String get part => 'word/$target';
   String get relId => 'rId_$name';
 }
+
+/// Атрибуты `a:xfrm` для EXIF Orientation [o]: поворот (`rot`, в 1/60000
+/// градуса по часовой) и отражение (`flipH`/`flipV`).
+Map<String, String> labDocxOrientationXfrm(int o) => switch (o) {
+  2 => const <String, String>{'flipH': '1'},
+  3 => const <String, String>{'rot': '10800000'},
+  4 => const <String, String>{'flipV': '1'},
+  5 => const <String, String>{'rot': '5400000', 'flipH': '1'},
+  6 => const <String, String>{'rot': '5400000'},
+  7 => const <String, String>{'rot': '16200000', 'flipH': '1'},
+  8 => const <String, String>{'rot': '16200000'},
+  _ => const <String, String>{},
+};
 
 /// Факсимиле строки подписанта [s] — только исполнителю и утвердившему,
 /// как на PDF (у прочих подписантов — линия).
@@ -1007,13 +1091,22 @@ XmlElement _drawing(
   required double maxWidthPt,
   required double maxHeightPt,
 }) {
-  final (cx, cy) = labDocxFitEmu(
-    img.wPx,
-    img.hPx,
+  // Рамку занимает картинка ПОСЛЕ поворота: при повороте на четверть
+  // оборота стороны меняются местами.
+  final (dw, dh) = labDocxFitEmu(
+    img.quarterTurn ? img.hPx : img.wPx,
+    img.quarterTurn ? img.wPx : img.hPx,
     maxWidthPt: maxWidthPt,
     maxHeightPt: maxHeightPt,
   );
+  // Сама фигура — неповёрнутая (cx × cy); поворот — атрибутом xfrm.
+  final (cx, cy) = img.quarterTurn ? (dh, dw) : (dw, dh);
   final ext = <String, String>{'cx': '$cx', 'cy': '$cy'};
+  final xfrm = labDocxOrientationXfrm(img.orientation);
+  // Строка резервирует место по рамке ПОСЛЕ поворота: effectExtent
+  // добавляет к неповёрнутой фигуре недостающее с каждой стороны.
+  final padX = img.quarterTurn && dw > cx ? (dw - cx) ~/ 2 : 0;
+  final padY = img.quarterTurn && dh > cy ? (dh - cy) ~/ 2 : 0;
   return _el('w:r', const <String, String>{}, <XmlNode>[
     _el('w:drawing', const <String, String>{}, <XmlNode>[
       _el(
@@ -1026,11 +1119,11 @@ XmlElement _drawing(
         },
         <XmlNode>[
           _el('wp:extent', ext),
-          _el('wp:effectExtent', const <String, String>{
-            'l': '0',
-            't': '0',
-            'r': '0',
-            'b': '0',
+          _el('wp:effectExtent', <String, String>{
+            'l': '$padX',
+            't': '$padY',
+            'r': '$padX',
+            'b': '$padY',
           }),
           _el('wp:docPr', <String, String>{'id': '$id', 'name': label}),
           _el('wp:cNvGraphicFramePr', const <String, String>{}, <XmlNode>[
@@ -1058,7 +1151,7 @@ XmlElement _drawing(
                     ]),
                   ]),
                   _el('pic:spPr', const <String, String>{}, <XmlNode>[
-                    _el('a:xfrm', const <String, String>{}, <XmlNode>[
+                    _el('a:xfrm', xfrm, <XmlNode>[
                       _el('a:off', const <String, String>{'x': '0', 'y': '0'}),
                       _el('a:ext', ext),
                     ]),

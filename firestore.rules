@@ -1881,7 +1881,7 @@ service cloud.firestore {
               'conclusion', 'conclusion_by', 'conclusion_at', 'value_editors',
               'supersedes_id', 'superseded_by_id', 'superseded_at',
               'superseded_by', 'revision', 'correction_reason',
-              'issued_ancestor_id'];
+              'issued_ancestor_id', 'header'];
     }
     // Не меняются после записи результата лаборатории: личность записи
     // (автор, пациент, вид, назначение, номер исследования, взятие) и
@@ -1958,6 +1958,7 @@ service cloud.firestore {
             : !d.keys().hasAny(['performed_by', 'performed_by_name',
                                 'performed_at']))
         && labNoteOk(d, d.keys(), 'lab_comment', 2000)
+        && labHeaderOk(d)
         && (d.get('supersedes_id', null) == null
             ? (d.get('revision', null) in [null, 1]
                && d.get('correction_reason', null) == null
@@ -2187,7 +2188,28 @@ service cloud.firestore {
       return ['status', 'result', 'results', 'result_value', 'value_editors',
               'performed_by', 'performed_by_name', 'performed_at',
               'lab_comment', 'lab_comment_by', 'lab_comment_at',
-              'updated_by', 'updated_at'];
+              'updated_by', 'updated_at', 'header'];
+    }
+    // Поля шапки бланка (сверка 09.12.2026), `header`: карта из ключей,
+    // которые вносит лаборатория (kLabHeaderEntered), значения — строки до
+    // 200 знаков без перевода строки. Нет ключа — проверять нечего.
+    // Правится вместе со значениями в «черновике» и «готово» (labWorkKeys);
+    // проверка, утверждение и гашение держат закрытые наборы ключей, так
+    // что с проверки («проверено») шапка заморожена вместе со значениями.
+    // Значения склеиваются через U+001F и сверяются одним шаблоном (не
+    // textList): шапку несёт и редакция — самый узкий путь лаборатории
+    // (замер: «Готово» с комментарием и полной шапкой — 17, худший режим
+    // «срок 14 ч, все права временные» — 11 при пороге 10; textList — 10,
+    // join+split — 15). Пустая карта не проходит шаблон. Число вместо
+    // строки join склеит текстом и пропустит — клиент читает только строки
+    // (labHeaderValuesOf), такое поле на бланке «не указано». Значение с U+001F внутри пройдёт как два куска,
+    // но кусков не больше пяти по 200 — длина ограничена, клиент так не пишет.
+    function labHeaderOk(d) {
+      return !('header' in d)
+        || (d.header.keys().hasOnly(['referred_by', 'institution',
+                 'registered_at', 'method', 'analyzer'])
+            && d.header.values().join('\u001f')
+                 .matches('[^\n\u001f]{1,200}(\u001f[^\n\u001f]{1,200}){0,4}'));
     }
     function labWorkOk() {
       let d = request.resource.data;
@@ -2210,7 +2232,8 @@ service cloud.firestore {
             : (resource.data.get('status', '') == 'draft'
                && !keys.hasAny(['performed_by', 'performed_by_name',
                                 'performed_at'])))
-        && labNoteOk(d, keys, 'lab_comment', 2000);
+        && labNoteOk(d, keys, 'lab_comment', 2000)
+        && (!keys.hasAny(['header']) || labHeaderOk(d));
     }
     // Проверка: только статус и подпись проверившего — значения, заключение
     // и исполнитель не трогаются.
@@ -5955,7 +5978,8 @@ service cloud.firestore {
         && (d.get('header_fields', null) == null
             || (d.header_fields is list && d.header_fields.size() <= 12
                 && d.header_fields.hasOnly(['referred_by', 'institution',
-                     'registered_at', 'material', 'method', 'analyzer'])))
+                     'registered_at', 'material', 'method', 'analyzer',
+                     'address'])))
         && (d.get('signers', null) == null
             || textList(d.signers, 4, '[^\n]{0,60}(\n[^\n]{0,60})*'))
         && (d.get('components', null) == null

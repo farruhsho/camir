@@ -268,14 +268,16 @@ void main() {
       });
     });
 
-    test('wp:docPr уникальны в части; размеры — по пропорциям картинки', () {
+    test('wp:docPr уникальны в документе; размеры — по пропорциям', () {
       final doc = _xml(a, 'word/document.xml');
+      final hdr = _xml(a, 'word/header1.xml');
+      // Уникальность — во ВСЁМ документе, колонтитулы включая (ECMA-376).
       final ids = <String>[
-        for (final e in doc.findAllElements('docPr', namespace: _wp))
-          e.getAttribute('id')!,
+        for (final x in [doc, hdr])
+          for (final e in x.findAllElements('docPr', namespace: _wp))
+            e.getAttribute('id')!,
       ];
       expect(ids.toSet(), hasLength(ids.length));
-      final hdr = _xml(a, 'word/header1.xml');
       final logoExtent = hdr.findAllElements('extent', namespace: _wp).single;
       expect(logoExtent.getAttribute('cx'), '${56 * kDocxEmuPerPt}');
       expect(logoExtent.getAttribute('cy'), '${28 * kDocxEmuPerPt}');
@@ -377,5 +379,70 @@ void main() {
         contains('____________________'),
       );
     });
+  });
+
+  group('поворот JPEG по EXIF', () {
+    // APP1 Exif с одним тегом Orientation, порядок байт [little].
+    Uint8List exifJpeg(int w, int h, int orientation, {bool little = false}) {
+      List<int> u16(int v) =>
+          little ? <int>[v & 0xFF, v >> 8] : <int>[v >> 8, v & 0xFF];
+      List<int> u32(int v) => little
+          ? <int>[v & 0xFF, (v >> 8) & 0xFF, (v >> 16) & 0xFF, v >> 24]
+          : <int>[v >> 24, (v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF];
+      final tiff = <int>[
+        ...(little ? ascii.encode('II') : ascii.encode('MM')),
+        ...u16(42),
+        ...u32(8),
+        ...u16(1),
+        ...u16(0x0112), ...u16(3), ...u32(1), ...u16(orientation), 0, 0, //
+        ...u32(0),
+      ];
+      final app1 = <int>[...ascii.encode('Exif'), 0, 0, ...tiff];
+      final base = _jpeg(w, h);
+      return Uint8List.fromList(<int>[
+        0xFF, 0xD8, //
+        0xFF, 0xE1, (app1.length + 2) >> 8, (app1.length + 2) & 0xFF,
+        ...app1,
+        ...base.sublist(2),
+      ]);
+    }
+
+    test('ориентация читается в обоих порядках байт; нет тега — 1', () {
+      expect(labDocxJpegOrientation(exifJpeg(30, 10, 6)), 6);
+      expect(labDocxJpegOrientation(exifJpeg(30, 10, 8, little: true)), 8);
+      expect(labDocxJpegOrientation(_jpeg(30, 10)), 1);
+      expect(labDocxJpegOrientation(_png(3, 1)), 1);
+      expect(labDocxImagePixelSize(exifJpeg(30, 10, 6)), (30, 10));
+    });
+
+    test(
+      'повёрнутое факсимиле: xfrm rot и рамка по сторонам после поворота',
+      () {
+        final bytes = buildLabBlankDocx(
+          _snapshot(),
+          number: 'IBS-2026-000001',
+          issuedDateLabel: '05.12.2026',
+          approverFacsimile: _b64(exifJpeg(300, 100, 6)),
+        );
+        final doc = _xml(ZipDecoder().decodeBytes(bytes), 'word/document.xml');
+        final xfrm = doc.findAllElements('xfrm', namespace: _a).single;
+        expect(xfrm.getAttribute('rot'), '5400000');
+        final extent = doc.findAllElements('extent', namespace: _wp).single;
+        final ext = xfrm.findElements('ext', namespace: _a).single;
+        // В строке картинка после поворота — 1:3 (высота 30 pt, ширина
+        // 10 pt). Как пишет сам Word: wp:extent и a:ext — неповёрнутая
+        // фигура (30 × 10 pt), а недостающее по высоте добавляет
+        // effectExtent сверху и снизу.
+        expect(extent.getAttribute('cx'), '${30 * kDocxEmuPerPt}');
+        expect(extent.getAttribute('cy'), '${10 * kDocxEmuPerPt}');
+        expect(ext.getAttribute('cx'), extent.getAttribute('cx'));
+        final eff = doc.findAllElements('effectExtent', namespace: _wp).single;
+        expect(eff.getAttribute('t'), '${10 * kDocxEmuPerPt}');
+        expect(eff.getAttribute('b'), '${10 * kDocxEmuPerPt}');
+        expect(eff.getAttribute('l'), '0');
+        expect(labDocxOrientationXfrm(1), isEmpty);
+        expect(labDocxOrientationXfrm(3), <String, String>{'rot': '10800000'});
+      },
+    );
   });
 }

@@ -12310,6 +12310,8 @@ describe('Фаза 2 «Ибн Сина»: конструктор бланков 
       await assertSucceeds(updateDoc(ref, {
         header_fields: ['referred_by', 'institution', 'registered_at', 'material', 'method', 'analyzer'],
       }));
+      // «Адрес» с бланка сахара (сверка 09.12.2026).
+      await assertSucceeds(updateDoc(ref, { header_fields: ['address', 'registered_at'] }));
     });
 
     it('типы и размеры полей шаблона', async () => {
@@ -12802,9 +12804,12 @@ describe('Фаза 3 «Ибн Сина»: процесс исследовани�
       }));
       // Фаза 4 (Q2): один действующий результат на назначение — у каждого
       // теста, создающего результат, своё назначение со взятым материалом.
-      for (let i = 2; i <= 6; i++) {
+      for (let i = 2; i <= 7; i++) {
         await setDoc(doc(db, 'orders', `p3-o-n${i}`), collectedOrder(LAB, 101));
       }
+      // Поля шапки бланка (сверка 09.12.2026).
+      await setDoc(doc(db, 'analyses', 'p3-a-hdr-d'), seedRes(LAB, 'draft'));
+      await setDoc(doc(db, 'analyses', 'p3-a-hdr-v'), seedRes(LAB, 'verified'));
       await setDoc(doc(db, 'orders', 'p3-o-ip2'), collectedOrder(LAB, 202, { status: 'in_progress' }));
       await setDoc(doc(db, 'orders', 'p3-o-ordered'), order(LAB));
       // Материал взят, назначение отменено — результата по нему нет.
@@ -13395,6 +13400,39 @@ describe('Фаза 3 «Ибн Сина»: процесс исследовани�
       await assertSucceeds(create('p3_lab', 'p3-a-new5', r5({
         lab_comment: 'Гемолиз', lab_comment_by: 'p3_lab', lab_comment_at: sv(),
       })));
+    });
+
+    // Сверка 09.12.2026: поля шапки бланка («Кем направлен», «Учреждение»…)
+    // вносит лаборатория — карта header из закрытого набора ключей, строки
+    // до 200 знаков; правятся со значениями, с проверки заморожены.
+    it('шапка бланка: закрытые ключи, строки, правка до проверки', async () => {
+      const r7 = (header) => res('p3_lab', { order_id: 'p3-o-n7', header });
+      for (const bad of [
+        { address: 'ул. Ленина, 1' }, // адрес — из карты, не вносится
+        // Не строка (число) правила не ловят (join склеит его текстом, а
+        // проверка типа не влезает в запас редакции) — клиент такое значение
+        // отбрасывает (labHeaderValuesOf), на бланке «не указано».
+        {},
+        { referred_by: 'строка\nвторая' },
+        { referred_by: '' },
+        { referred_by: 'x'.repeat(201) },
+        'Иванов',
+      ]) {
+        await assertFails(create('p3_lab', 'p3-a-hdr-new', r7(bad), { lock: true }));
+      }
+      await assertSucceeds(create('p3_lab', 'p3-a-hdr-new', r7({
+        referred_by: 'Терапевт Асанова', institution: 'ЦСМ № 3',
+        registered_at: '05.12.2026', method: 'фотометрия', analyzer: 'Mindray BS-240',
+      })));
+      // Черновик: шапку правят, в том числе стирают поле.
+      await assertSucceeds(up('p3_lab', 'p3-a-hdr-d', { header: { institution: 'ЦСМ № 1' } }));
+      await assertFails(up('p3_lab', 'p3-a-hdr-d', { header: { analyzer: 'a\nb' } }));
+      // Стёрли всё — клиент удаляет поле (пустую карту правила не берут).
+      await assertFails(up('p3_lab', 'p3-a-hdr-d', { header: {} }));
+      await assertSucceeds(up('p3_lab', 'p3-a-hdr-d', { header: deleteField() }));
+      // Проверенный результат — шапка заморожена.
+      await assertFails(up('p3_lab', 'p3-a-hdr-v', { header: { institution: 'Другое' } }));
+      await assertFails(up('p3_headA', 'p3-a-hdr-v', { header: { institution: 'Другое' } }));
     });
 
     it('регистратор и врач результат не вносят', async () => {

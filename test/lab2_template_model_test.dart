@@ -380,6 +380,7 @@ void main() {
         'material',
         'method',
         'analyzer',
+        'address',
       ]);
       expect(kLabHeaderFieldLabels.keys.toList(), kLabHeaderFields);
       expect(kValueTypeLabels.keys.toList(), kValueTypes);

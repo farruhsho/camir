@@ -71,6 +71,7 @@ class AnalysisRecord {
     this.revision,
     this.correctionReason,
     this.issuedAncestorId,
+    this.header = const <String, String>{},
   });
 
   final String id;
@@ -258,6 +259,14 @@ class AnalysisRecord {
   /// бланка одного исследования, и ни один не говорил, что другой
   /// недействителен.
   final String? issuedAncestorId;
+
+  /// Поля шапки бланка, которые внесла лаборатория (`header`, сверка
+  /// 09.12.2026): ключ из `kLabHeaderFields` → текст («Кем направлен»,
+  /// «Учреждение», «Дата регистрации», «Метод», «Анализатор»). Какие поля
+  /// спрашивать, решает шаблон утверждённой версии (`header_fields`); здесь —
+  /// только внесённое. Пусто — шапку не заполняли (и у всех записей до
+  /// сверки).
+  final Map<String, String> header;
 
   /// Статус результата ведётся (ключ `status` со значением из списка).
   bool get statusTracked => status != null;
@@ -450,6 +459,7 @@ class AnalysisRecord {
     revision: revision,
     correctionReason: correctionReason,
     issuedAncestorId: issuedAncestorId,
+    header: header,
   );
 
   /// Копия БЕЗ пометок «погашено»/«заменено» — только чтобы собрать ячейку
@@ -498,6 +508,7 @@ class AnalysisRecord {
     revision: revision,
     correctionReason: correctionReason,
     issuedAncestorId: issuedAncestorId,
+    header: header,
   );
 
   /// Разбор документа Firestore.
@@ -584,6 +595,7 @@ class AnalysisRecord {
       revision: _posInt(json['revision']),
       correctionReason: _str(json['correction_reason']),
       issuedAncestorId: _str(json['issued_ancestor_id']),
+      header: labHeaderValuesOf(json['header']),
     );
   }
 
@@ -663,6 +675,7 @@ class AnalysisRecord {
     if (revision != null) 'revision': revision,
     if (correctionReason != null) 'correction_reason': correctionReason,
     if (issuedAncestorId != null) 'issued_ancestor_id': issuedAncestorId,
+    if (header.isNotEmpty) 'header': header,
   };
 }
 
@@ -708,3 +721,17 @@ const List<String> kAnalysisTypes = <String>[
   'Витамин D',
   'Ферритин',
 ];
+
+/// Поля шапки из документа: только строки с непустым текстом (битое значение
+/// — нет поля, а не «null» на бланке).
+Map<String, String> labHeaderValuesOf(Object? raw) {
+  if (raw is! Map) return const <String, String>{};
+  final out = <String, String>{};
+  for (final e in raw.entries) {
+    final v = e.value;
+    if (e.key is String && v is String && v.trim().isNotEmpty) {
+      out[e.key as String] = v.trim();
+    }
+  }
+  return out;
+}

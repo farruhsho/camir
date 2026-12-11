@@ -12,6 +12,8 @@ library;
 
 import '../../../core/auth/role_catalog.dart';
 import '../../../core/search/patient_search_index.dart' show normalizeForSearch;
+import '../../analysis_types/domain/analysis_type.dart'
+    show AnalysisType, kLabHeaderEntered;
 import '../../auth/domain/auth_user.dart';
 import 'analysis_record.dart';
 import 'analysis_value.dart';
@@ -221,6 +223,7 @@ Map<String, dynamic> labResultCreateFields({
   required ResultSigner signer,
   ResultOrderLink? order,
   String? labComment,
+  Map<String, String>? header,
   required Object serverTime,
 }) {
   if (status != kResultDraft && status != kResultDone) {
@@ -234,8 +237,38 @@ Map<String, dynamic> labResultCreateFields({
     ...?order?.resultFields(),
     if (status == kResultDone) ..._performed(signer, serverTime),
     if (comment.isNotEmpty) ..._comment(comment, signer, serverTime),
+    if (labHeaderClean(header).isNotEmpty) 'header': labHeaderClean(header),
   };
 }
+
+/// Поля шапки к записи (сверка 09.12.2026): только ключи, которые вносит
+/// лаборатория ([kLabHeaderEntered]), текст обрезан, пустые выброшены, не
+/// длиннее [kLabHeaderValueMax] — так же проверяют правила (`labHeaderOk`).
+Map<String, String> labHeaderClean(Map<String, String>? header) {
+  if (header == null) return const <String, String>{};
+  final out = <String, String>{};
+  for (final k in kLabHeaderEntered) {
+    final v = header[k]?.trim() ?? '';
+    if (v.isEmpty) continue;
+    out[k] = v.length > kLabHeaderValueMax
+        ? v.substring(0, kLabHeaderValueMax)
+        : v;
+  }
+  return out;
+}
+
+/// Поля шапки, которые шаблон [type] просит ВНЕСТИ, в порядке шаблона
+/// («Биоматериал» и «Адрес» не вносятся — см. [kLabHeaderEntered]).
+List<String> labHeaderAsked(AnalysisType type) => <String>{
+  for (final k in type.headerFields)
+    if (kLabHeaderEntered.contains(k)) k,
+}.toList();
+
+/// Предел длины значения поля шапки — тот же, что в правилах.
+const int kLabHeaderValueMax = 200;
+
+bool labHeaderSame(Map<String, String> a, Map<String, String> b) =>
+    a.length == b.length && a.entries.every((e) => b[e.key] == e.value);
 
 /// Поля фазы 3 у ПРАВКИ результата `draft`/`done` (сверх значений).
 ///
@@ -274,6 +307,8 @@ Map<String, dynamic> labResultEditFields({
   required bool valuesChanged,
   required ResultSigner signer,
   String? labComment,
+  Map<String, String>? header,
+  Object? headerCleared,
   required Object serverTime,
   required Object Function(String uid) editorAdded,
 }) {
@@ -297,6 +332,15 @@ Map<String, dynamic> labResultEditFields({
     if (becomesDone || restamp) ..._performed(signer, serverTime),
     if (valuesChanged) 'value_editors': editorAdded(signer.uid),
     if (commentChanged) ..._comment(comment, signer, serverTime),
+    // Шапка — целиком (стёртое поле уходит из карты); исполнителя не
+    // меняет: это не значения, как и комментарий. Стёрли всё — поле
+    // удаляется ([headerCleared] — FieldValue.delete()): пустую карту
+    // правила (labHeaderOk) не принимают.
+    if (header != null &&
+        !labHeaderSame(labHeaderClean(header), current.header))
+      'header': labHeaderClean(header).isEmpty && headerCleared != null
+          ? headerCleared
+          : labHeaderClean(header),
   };
 }
 
@@ -308,10 +352,12 @@ bool labResultEditIsEmpty({
   required bool markDone,
   required bool valuesChanged,
   String? labComment,
+  Map<String, String>? header,
 }) =>
     !valuesChanged &&
     !(current.status == kResultDraft && markDone) &&
-    (labComment == null || labComment.trim() == (current.labComment ?? ''));
+    (labComment == null || labComment.trim() == (current.labComment ?? '')) &&
+    (header == null || labHeaderSame(labHeaderClean(header), current.header));
 
 /// Поля шага проверки/утверждения [step] (P3).
 ///

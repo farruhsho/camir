@@ -87,6 +87,7 @@ class _FakeRepo implements AnalysesRepository {
     required String reason,
     required RevisionValues values,
     String? labComment,
+    Map<String, String>? header,
     Duration ackTimeout = kServerAckTimeout,
   }) async {
     revisions.add(_RevisionCall(old, done, reason, values, labComment));

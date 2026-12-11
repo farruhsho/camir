@@ -590,6 +590,8 @@ class AnalysesRepository {
     AnalysisValue? resultValue,
     bool clearResultValue = false,
     String? labComment,
+    // Поля шапки бланка (сверка 09.12.2026); `null` — не трогали.
+    Map<String, String>? header,
     Duration ackTimeout = kServerAckTimeout,
   }) async {
     final clinicId = ClinicScope.current;
@@ -655,6 +657,7 @@ class AnalysesRepository {
             signer: signer,
             order: order,
             labComment: labComment,
+            header: header,
             serverTime: server,
           ),
           'issued_ancestor_id': ?issuedAncestorId,
@@ -676,6 +679,8 @@ class AnalysesRepository {
           valuesChanged: valuesChanged,
           signer: signer,
           labComment: labComment,
+          header: header,
+          headerCleared: FieldValue.delete(),
           serverTime: server,
           editorAdded: (uid) => FieldValue.arrayUnion(<String>[uid]),
         ),
@@ -850,6 +855,7 @@ class AnalysesRepository {
     required String reason,
     required RevisionValues values,
     String? labComment,
+    Map<String, String>? header,
     Duration ackTimeout = kServerAckTimeout,
   }) async {
     final clinicId = ClinicScope.current;
@@ -906,6 +912,7 @@ class AnalysesRepository {
       serverTime: server,
       oldIssued: oldIssued,
       labComment: labComment,
+      header: header,
     );
     final refusal = plan.refusal;
     if (refusal != null) throw LabResultRefused(refusal);

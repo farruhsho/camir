@@ -659,12 +659,14 @@ const List<LabBlankTemplate> kLabBlankTemplates = <LabBlankTemplate>[
 
   // §4.6 Фото 7 — «Анализ кровь на сахар» (sic; поколение B). Подвал:
   // «Исследование провела» (женский род зашит в бланк). Материал (капилляр
-  // или вена, натощак) на бланке не указан — поле пустое.
+  // или вена, натощак) на бланке не указан — поле пустое. В шапке —
+  // «Адрес» пациента (сверка 09.12.2026: раньше это поле выпало).
   LabBlankTemplate(
     planSection: '4.6',
     code: 'GLU',
     name: 'Сахар крови',
     paperTitle: 'Анализ кровь на сахар',
+    headerFields: <String>[kLabHeaderAddress],
     signers: <String>['Исследование провела'],
     rows: <LabBlankRow>[
       LabBlankRow(

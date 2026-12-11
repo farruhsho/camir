@@ -187,6 +187,13 @@ class _LabResultEntryDialogState extends ConsumerState<LabResultEntryDialog> {
   final _comment = TextEditingController();
   final _birthYear = TextEditingController();
 
+  /// Поля шапки бланка, которые вносит лаборатория (сверка 09.12.2026):
+  /// показываются те, что просит шаблон версии (`header_fields`).
+  final Map<String, TextEditingController> _headerCtl =
+      <String, TextEditingController>{
+        for (final k in kLabHeaderEntered) k: TextEditingController(),
+      };
+
   bool _saving = false;
   String? _error;
 
@@ -200,6 +207,9 @@ class _LabResultEntryDialogState extends ConsumerState<LabResultEntryDialog> {
   void dispose() {
     _comment.dispose();
     _birthYear.dispose();
+    for (final c in _headerCtl.values) {
+      c.dispose();
+    }
     super.dispose();
   }
 
@@ -402,6 +412,20 @@ class _LabResultEntryDialogState extends ConsumerState<LabResultEntryDialog> {
         // Комментарий исправляемого — в редакцию как есть: лаборант правит
         // его вместе со значениями (у редакции он подписан заново).
         _comment.text = existing?.labComment ?? revisionOf?.labComment ?? '';
+        // Шапка — как записана (у редакции — как у исправляемого). У нового
+        // результата «Дата регистрации» подсказана датой взятия материала:
+        // лаборант исправит, если регистрировали в другой день.
+        final storedHeader =
+            existing?.header ?? revisionOf?.header ?? const <String, String>{};
+        for (final e in _headerCtl.entries) {
+          e.value.text = storedHeader[e.key] ?? '';
+        }
+        final collected = link?.collectedAt;
+        if (existing == null && revisionOf == null && collected != null) {
+          _headerCtl['registered_at']!.text = labMomentLabel(
+            collected,
+          ).split(' ').first;
+        }
         final y =
             patient?.birthYear ??
             existing?.birthYear ??
@@ -505,10 +529,11 @@ class _LabResultEntryDialogState extends ConsumerState<LabResultEntryDialog> {
     // Редакция без изменений не заводится (её проверяет и сборка пакета —
     // здесь, чтобы сказать до чтений с сервера).
     if (revisionChangesNothing(
-      old,
-      revisionValues,
-      labComment: _comment.text,
-    )) {
+          old,
+          revisionValues,
+          labComment: _comment.text,
+        ) &&
+        labHeaderSame(labHeaderClean(_headerValues(entry)), old.header)) {
       setState(() => _error = kRevisionUnchangedText);
       return;
     }
@@ -519,6 +544,7 @@ class _LabResultEntryDialogState extends ConsumerState<LabResultEntryDialog> {
       reason: widget.correctionReason ?? '',
       values: revisionValues,
       labComment: _comment.text,
+      header: _headerValues(entry),
     );
     ref.invalidate(labResultsWorklistProvider);
     ref.invalidate(approvalWorklistProvider);
@@ -536,6 +562,14 @@ class _LabResultEntryDialogState extends ConsumerState<LabResultEntryDialog> {
     );
     assert(id.isNotEmpty);
     navigator.pop(true);
+  }
+
+  /// Поля шапки, которые просит шаблон [entry]; `null` — шаблон шапку не
+  /// просит (ничего не трогаем: запись без шапки остаётся без неё).
+  Map<String, String>? _headerValues(AnalysisType entry) {
+    final keys = labHeaderAsked(entry);
+    if (keys.isEmpty) return null;
+    return <String, String>{for (final k in keys) k: _headerCtl[k]!.text};
   }
 
   Future<void> _save(
@@ -602,6 +636,7 @@ class _LabResultEntryDialogState extends ConsumerState<LabResultEntryDialog> {
           markDone: done,
           valuesChanged: values != null,
           labComment: _comment.text,
+          header: _headerValues(entry),
         )) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Изменений нет — ничего не записано.')),
@@ -682,6 +717,7 @@ class _LabResultEntryDialogState extends ConsumerState<LabResultEntryDialog> {
         resultValue: single,
         clearResultValue: values != null && !isPanel && single == null,
         labComment: _comment.text,
+        header: _headerValues(entry),
       );
       ref.invalidate(labResultsWorklistProvider);
       ref.invalidate(approvalWorklistProvider);
@@ -967,6 +1003,20 @@ class _LabResultEntryDialogState extends ConsumerState<LabResultEntryDialog> {
               counterText: '',
             ),
             onChanged: (_) => setState(() {}),
+          ),
+          const SizedBox(height: 8),
+        ],
+        // Поля шапки бланка — те, что просит шаблон (сверка 09.12.2026).
+        for (final k in labHeaderAsked(entry)) ...[
+          TextField(
+            key: ValueKey('lab_entry_header_$k'),
+            controller: _headerCtl[k],
+            maxLength: kLabHeaderValueMax,
+            decoration: InputDecoration(
+              labelText: '${kLabHeaderFieldLabels[k] ?? k} (на бланк)',
+              isDense: true,
+              counterText: '',
+            ),
           ),
           const SizedBox(height: 8),
         ],

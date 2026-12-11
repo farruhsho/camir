@@ -235,6 +235,7 @@ RevisionPlan buildRevisionWrites(
   required Object serverTime,
   required bool oldIssued,
   String? labComment,
+  Map<String, String>? header,
   bool requireChange = true,
 }) {
   final block = revisionBlock(old);
@@ -252,7 +253,8 @@ RevisionPlan buildRevisionWrites(
     );
   }
   if (requireChange &&
-      revisionChangesNothing(old, draftValues, labComment: labComment)) {
+      revisionChangesNothing(old, draftValues, labComment: labComment) &&
+      (header == null || labHeaderSame(labHeaderClean(header), old.header))) {
     return const RevisionPlan.refuse(kRevisionUnchangedText);
   }
   // Личность редакции — личность исправляемого: правила сверяют назначение,
@@ -350,6 +352,10 @@ RevisionPlan buildRevisionWrites(
         signer: user,
         order: order,
         labComment: labComment,
+        // Шапка редакции — исправленная в окне или, если не трогали, как у
+        // заменяемого результата (сверка 09.12.2026): иначе бланк редакции
+        // терял бы «Кем направлен» и прочее.
+        header: header ?? old.header,
         serverTime: serverTime,
       ),
       'value_editors': revisionValueEditors(old, user.uid),

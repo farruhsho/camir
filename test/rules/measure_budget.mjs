@@ -861,6 +861,30 @@ const payItemsVisit = (n, vid) => (db) => {
 
 // Пути — ровно пакеты тестов «Пределы правил» из rules.test.js. Каждый путь
 // — [uid, функция пакета]: запрос делает сотрудник роли из каталога.
+// Редакция «Готово» с комментарием (+ поля сверх, например шапка).
+function reviseLabDoneWith(db, extra) {
+    const b = writeBatch(db);
+    b.set(doc(db, 'analyses', 'an-rev2-m'), {
+      ...labRes('done', { order_id: 'ord-res-m', study_no: 8 }), voided: false,
+      value_editors: ['gt_rec_v1paid'], created_at: serverTimestamp(),
+      performed_by: 'gt_rec_v1paid', performed_by_name: 'Ресепшен',
+      performed_at: serverTimestamp(),
+      lab_comment: 'Гемолиз, повторный забор не нужен',
+      lab_comment_by: 'gt_rec_v1paid', lab_comment_at: serverTimestamp(),
+      supersedes_id: 'an-appr2-m', revision: 2,
+      correction_reason: 'Ошибка ввода значения',
+      ...extra,
+    });
+    b.update(doc(db, 'analyses', 'an-appr2-m'), {
+      superseded_by_id: 'an-rev2-m', superseded_at: serverTimestamp(),
+      superseded_by: 'gt_rec_v1paid',
+    });
+    b.update(doc(db, 'orders', 'ord-res-m'), {
+      result_id: 'an-rev2-m', updated_by: 'gt_rec_v1paid', updated_at: serverTimestamp(),
+    });
+    return b.commit();
+}
+
 const PATHS = {
   // Оплата приёма: платёж (права, модуль, скидка, замок кассы, смена,
   // ссылка на приём) + приём (маршрут, права, модуль, платёж через
@@ -1100,27 +1124,16 @@ const PATHS = {
   // лаборатории — самый тяжёлый документ редакции (подпись исполнителя и
   // подпись комментария). Первая версия правил фазы 4а отказывала ему по
   // пределу 1000 выражений; замер первой таблицы мерил только черновик.
-  reviseLabDone: (db) => {
-    const b = writeBatch(db);
-    b.set(doc(db, 'analyses', 'an-rev2-m'), {
-      ...labRes('done', { order_id: 'ord-res-m', study_no: 8 }), voided: false,
-      value_editors: ['gt_rec_v1paid'], created_at: serverTimestamp(),
-      performed_by: 'gt_rec_v1paid', performed_by_name: 'Ресепшен',
-      performed_at: serverTimestamp(),
-      lab_comment: 'Гемолиз, повторный забор не нужен',
-      lab_comment_by: 'gt_rec_v1paid', lab_comment_at: serverTimestamp(),
-      supersedes_id: 'an-appr2-m', revision: 2,
-      correction_reason: 'Ошибка ввода значения',
-    });
-    b.update(doc(db, 'analyses', 'an-appr2-m'), {
-      superseded_by_id: 'an-rev2-m', superseded_at: serverTimestamp(),
-      superseded_by: 'gt_rec_v1paid',
-    });
-    b.update(doc(db, 'orders', 'ord-res-m'), {
-      result_id: 'an-rev2-m', updated_by: 'gt_rec_v1paid', updated_at: serverTimestamp(),
-    });
-    return b.commit();
-  },
+  reviseLabDone: (db) => reviseLabDoneWith(db, {}),
+  // Сверка 09.12.2026: редакция копирует шапку бланка (header) — самый
+  // узкий путь лаборатории с полной шапкой из пяти полей (labHeaderOk).
+  reviseLabDoneHeader: (db) => reviseLabDoneWith(db, {
+    header: {
+      referred_by: 'Терапевт Асанова А. А.', institution: 'ЦСМ № 3',
+      registered_at: '05.12.2026', method: 'фотометрия',
+      analyzer: 'Mindray BS-240',
+    },
+  }),
   // Интеграция фазы 4а: гашение черновика редакции (заведующий,
   // analyses.approve) и гашение записи «Цадмир» прежней формы — ветка
   // гашения получила различитель редакции.
@@ -1914,6 +1927,7 @@ const CASES = [
   ['Редакция «Готово» с комментарием', 'редакция', 'reviseLabDone', 'analysesCreateLab', 'lab'],
   ['Редакция «Готово» с комментарием', 'заменённый', 'reviseLabDone', 'analysesSupersede', 'lab'],
   ['Редакция «Готово» с комментарием', 'назначение', 'reviseLabDone', 'orderUpdateLab', 'lab'],
+  ['Редакция «Готово» с комментарием и шапкой', 'редакция', 'reviseLabDoneHeader', 'analysesCreateLab', 'lab'],
   ['Гашение черновика редакции', 'результат', 'voidRevision', 'analysesVoidApproved', 'lab'],
   ['«Цадмир»: гашение результата', 'результат', 'voidOld', 'analysesVoidOld', 'base'],
   // Ревью фазы 4а: результат заново после погашенного выданного.

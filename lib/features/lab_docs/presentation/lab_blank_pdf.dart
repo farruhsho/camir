@@ -21,6 +21,7 @@ import 'package:pdf/widgets.dart' as pw;
 import '../../../core/pdf/pdf_brand.dart';
 import '../../../core/pdf/pdf_header.dart';
 import '../../../core/pdf/pdf_signature.dart';
+import '../../analysis_types/domain/analysis_type.dart' show kLabHeaderAddress;
 import '../../analysis_types/domain/ref_rule.dart';
 import '../../analyses/domain/analysis_value.dart' show kFlagAbnormalOption;
 import '../../patients/domain/patient.dart' show kSexLabels;
@@ -163,6 +164,10 @@ class LabBlankSection {
   final String? name;
   final List<LabBlankRow> rows;
 }
+
+/// Роль дополнительной подписи шаблона («Директор») — не исполнитель и не
+/// утвердивший; факсимиле у неё нет.
+const String kLabBlankExtraSigner = 'extra';
 
 /// Подписант: подпись «Исполнитель» / «Утвердил» и текст за ней.
 class LabBlankSignerLine {
@@ -471,6 +476,35 @@ LabBlankContent labBlankContent(
     );
   }
 
+  // Дополнительные подписи шаблона («Директор») — сверка 09.12.2026. Нет
+  // ключа — снимок до них или шаблон без них: бланк как раньше. Без ФИО —
+  // пустая строка под подпись от руки; факсимиле у них нет (как и раньше у
+  // «прочих» ролей в подвале).
+  for (final raw in _list(snapshot['sign_lines'])) {
+    final s = _map(raw);
+    final label = _s(s['label']);
+    if (label == null) continue;
+    signers.add(
+      LabBlankSignerLine(
+        role: kLabBlankExtraSigner,
+        label: label,
+        text: _s(s['name']) ?? '',
+      ),
+    );
+  }
+
+  // Поля шапки шаблона (сверка 09.12.2026): «Адрес» — к данным пациента,
+  // остальные — к данным исследования. Нет значения — «не указано».
+  final headerPatient = <(String, String)>[];
+  final headerStudy = <(String, String)>[];
+  for (final raw in _list(snapshot['header'])) {
+    final h = _map(raw);
+    final label = _s(h['label']) ?? _s(h['key']);
+    if (label == null) continue;
+    final row = ('$label:', _s(h['value']) ?? 'не указано');
+    (_s(h['key']) == kLabHeaderAddress ? headerPatient : headerStudy).add(row);
+  }
+
   final effectiveNumber = draft ? null : _s(number);
   final replaces = draft ? null : _s(replacesNumber);
   final replacement = draft ? null : replaced;
@@ -498,9 +532,11 @@ LabBlankContent labBlankContent(
       ..._birthRows(patient),
       ('Пол:', kSexLabels[_s(patient['sex'])] ?? 'не указан'),
       ('№ карты:', _s(patient['mrn']) ?? 'не указан'),
+      ...headerPatient,
     ],
     studyRows: <(String, String)>[
       if (material != null) ('Биоматериал:', material),
+      ...headerStudy,
       ('Взятие материала:', _s(dates['collected']) ?? 'не отмечено'),
       ('Выполнено:', _s(dates['performed']) ?? 'не отмечено'),
       (
