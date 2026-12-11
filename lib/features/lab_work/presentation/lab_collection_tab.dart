@@ -8,7 +8,6 @@ import '../../../core/auth/module_access.dart';
 import '../../../core/pdf/pdf_brand.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/utils/error_messages.dart';
-import '../../../core/utils/error_reporter.dart';
 import '../../../core/widgets/koz_widgets.dart';
 import '../../../core/widgets/reason_dialog.dart';
 import '../../analyses/presentation/lab_result_entry.dart';
@@ -21,7 +20,7 @@ import '../../orders/presentation/specimen_style.dart';
 import '../../visits/domain/visit.dart';
 import '../data/lab_work_providers.dart';
 import '../domain/lab_queue.dart';
-import 'lab_direction_pdf.dart';
+import 'lab_direction_print.dart';
 
 /// «Этикетки» группы, у которой ни одно назначение не получило номер
 /// исследования (материал взят прежним путём, до модуля): этикетку без
@@ -403,22 +402,14 @@ class _LabCollectionTabState extends ConsumerState<LabCollectionTab> {
     }
     // Все назначения посещения, а не только взятые из этой вкладки: иначе
     // направление молча теряло не взятые и отменённые (labDirectionContent).
-    List<LabOrder>? all;
-    final vid = g.visitId;
-    if (vid != null) {
-      try {
-        all = await ref.read(ordersRepositoryProvider).listForVisit(vid);
-      } catch (e) {
-        all = null;
-        unawaited(
-          reportError(e, module: 'orders', operation: 'lab_direction_orders'),
-        );
-      }
-    }
+    // Та же дорога, что у Регистратуры (lab_direction_print.dart).
+    final content = await loadLabDirectionContent(
+      ref.read(ordersRepositoryProvider),
+      g,
+    );
     if (!mounted) return;
-    final content = labDirectionContent(g, all);
     try {
-      await printLabDirection(
+      await ref.read(labDirectionPrinterProvider)(
         brand: ref.read(pdfBrandProvider),
         group: content.group,
         style: style,

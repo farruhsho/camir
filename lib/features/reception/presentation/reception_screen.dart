@@ -27,6 +27,8 @@ import '../../clinics/data/clinics_repository.dart';
 import '../../clinics/domain/clinic.dart';
 import '../../lab_refs/domain/lab_workflow_gate.dart'
     show labWorkflowOnProvider;
+import '../../lab_work/domain/lab_queue.dart' show LabVisitGroup;
+import '../../lab_work/presentation/lab_direction_print.dart';
 import '../../orders/domain/visit_lab_orders.dart';
 import '../../orders/presentation/reception_lab_orders.dart';
 import '../../patients/data/patients_repository.dart';
@@ -3527,6 +3529,15 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
                     _withReceipt(
                       v,
                       canPrintReceipt,
+                      // «Печать направления» — только где назначения дня
+                      // читаются (клиника с «Лабораторным процессом», см.
+                      // [receptionShowsLabOrders]); у «Цадмир» её нет.
+                      receptionCanPrintDirection(v, paymentsOn: paymentsOn)
+                          ? receptionDirectionGroup(
+                              v,
+                              labOrders?.valueOrNull?[v.id],
+                            )
+                          : null,
                       VisitTile(
                         visit: v,
                         referralKinds: referralKinds,
@@ -3630,24 +3641,43 @@ class _ReceptionScreenState extends ConsumerState<ReceptionScreen>
   /// платёж по нему известен (`payment_id` ставится тем же пакетом, что и
   /// платёж). Пациент вернулся за чеком, бумага замялась — регистратору не
   /// нужно идти в Кассу искать платёж в списке.
-  Widget _withReceipt(Visit v, bool canPrint, Widget tile) {
+  ///
+  /// [direction] — группа для «Печать направления» (оплаченное посещение с
+  /// назначениями в лабораторию); `null` — кнопки нет.
+  Widget _withReceipt(
+    Visit v,
+    bool canPrint,
+    LabVisitGroup? direction,
+    Widget tile,
+  ) {
     final pid = v.paymentId;
-    if (!canPrint || pid == null || pid.isEmpty || !(v.isPaid || v.isDone)) {
-      return tile;
-    }
+    final receipt =
+        canPrint && pid != null && pid.isNotEmpty && (v.isPaid || v.isDone);
+    if (!receipt && direction == null) return tile;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         tile,
         Padding(
           padding: const EdgeInsets.only(bottom: 6),
-          child: Align(
-            alignment: Alignment.centerRight,
-            child: ReceiptPrintButton(
-              key: Key('reception-receipt-${v.id}'),
-              label: 'Печать чека',
-              onPrint: (c) => printPaymentReceiptById(c, pid),
-            ),
+          child: Wrap(
+            alignment: WrapAlignment.end,
+            spacing: 8,
+            children: [
+              // Направление в лабораторию со стойки (сверка 09.12, §3):
+              // тот же лист, что во «Взятии», без похода в Лабораторию.
+              if (direction != null)
+                ReceptionDirectionButton(
+                  key: Key('reception-direction-${v.id}'),
+                  group: direction,
+                ),
+              if (receipt)
+                ReceiptPrintButton(
+                  key: Key('reception-receipt-${v.id}'),
+                  label: 'Печать чека',
+                  onPrint: (c) => printPaymentReceiptById(c, pid),
+                ),
+            ],
           ),
         ),
       ],
