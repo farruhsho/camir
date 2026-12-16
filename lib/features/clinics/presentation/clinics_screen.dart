@@ -872,16 +872,27 @@ String _notWorking(Clinic c) {
         (m) =>
             c.storedModules.contains(m.key) &&
             (!c.has(m.key) ||
-                moduleWorksWithMissing(m.key, c.modules).isNotEmpty),
+                moduleWorksWithMissing(m.key, c.modules).isNotEmpty ||
+                _overriddenBy(m.key, c.modules) != null),
       )
       .map((m) => '${m.label} (${_missingDeps(m, c.modules)})')
       .join(', ');
 }
 
+/// Модуль, который ВЫКЛЮЧАЕТ [key] своим присутствием: «Бланк без
+/// утверждения» не действует рядом с «Лабораторным процессом»
+/// ([labBlankSimpleOn]). Без строки владелец видел бы оба «работающими».
+String? _overriddenBy(String key, Set<String> working) =>
+    key == kModLabBlank && working.contains(kModLabWorkflow)
+    ? kModLabWorkflow
+    : null;
+
 /// Чего не хватает модулю [m] при работающих модулях [working]:
 /// «нет «Касса»» / «нужен один из: «Лаборатория», «Фиброскан»».
 String _missingDeps(ModuleInfo m, Set<String> working) {
   String q(String k) => '«${kModuleLabels[k] ?? k}»';
+  final over = _overriddenBy(m.key, working);
+  if (over != null) return 'включён ${q(over)}';
   final missing = moduleRequiresAll(
     m,
   ).where((k) => !working.contains(k)).toList();

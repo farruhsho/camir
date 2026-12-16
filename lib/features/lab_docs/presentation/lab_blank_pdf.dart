@@ -383,7 +383,10 @@ LabBlankContent labBlankContent(
   final study = _map(snapshot['study']);
   final analysis = _map(snapshot['analysis']);
   final dates = _map(snapshot['dates']);
-  final normsApproved = analysis['template_version'] is num;
+  // Простой режим (модуль `lab_blank`): нормы — справочника, процесса
+  // (взятие, проверка, утверждение) нет, дата одна — дата исследования.
+  final simple = snapshot[kLabBlankSimpleKey] == true;
+  final normsApproved = analysis['template_version'] is num || simple;
   // Строка редакции — только если она в снимке ЕСТЬ (D2): нет ключа (или
   // null) — первая запись или снимок, выданный до D2, и бланк печатается
   // ровно как раньше. Есть, но не карта (повреждён) — строка всё равно
@@ -517,7 +520,9 @@ LabBlankContent labBlankContent(
     brand: brand,
     labNameLine: brand.labName == null ? null : 'Лаборатория: ${brand.labName}',
     analysisTitle: title,
-    studyLine: studyNo == null
+    studyLine: simple
+        ? 'Дата исследования: ${_s(dates['performed']) ?? 'не указана'}'
+        : studyNo == null
         ? 'Номер исследования не присвоен'
         : 'Исследование № $studyNo',
     duplicateLine: mode == LabBlankMode.duplicate && effectiveNumber != null
@@ -537,12 +542,14 @@ LabBlankContent labBlankContent(
     studyRows: <(String, String)>[
       if (material != null) ('Биоматериал:', material),
       ...headerStudy,
-      ('Взятие материала:', _s(dates['collected']) ?? 'не отмечено'),
-      ('Выполнено:', _s(dates['performed']) ?? 'не отмечено'),
-      (
-        'Утверждено:',
-        _s(dates['approved']) ?? (draft ? 'не утверждено' : 'не отмечено'),
-      ),
+      if (!simple) ...[
+        ('Взятие материала:', _s(dates['collected']) ?? 'не отмечено'),
+        ('Выполнено:', _s(dates['performed']) ?? 'не отмечено'),
+        (
+          'Утверждено:',
+          _s(dates['approved']) ?? (draft ? 'не утверждено' : 'не отмечено'),
+        ),
+      ],
     ],
     sections: sections,
     legend: anyMark ? kLabBlankMarksLegend : null,

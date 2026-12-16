@@ -137,6 +137,7 @@ final List<ProviderOrFamily> kClinicScopedProviders = <ProviderOrFamily>[
   // получить флаги «по утверждённой версии» прежней клиники ни на мгновение.
   labWorkflowOnProvider,
   labWorkflowStateProvider,
+  labBlankSimpleProvider,
   // Утверждённые версии норм (фаза 2): нормы и источники ЭТОЙ клиники,
   // keep-alive семейства — их читают и в пути записи результата.
   approvedVersionProvider,

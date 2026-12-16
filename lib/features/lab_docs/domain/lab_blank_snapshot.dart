@@ -658,3 +658,60 @@ Map<String, dynamic> _compact(Map<String, dynamic> m) => <String, dynamic>{
     if (e.value != null && !(e.value is String && (e.value as String).isEmpty))
       e.key: e.value,
 };
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Простой режим бланка (модуль `lab_blank`, решение владельца 16.12.2026)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Ключ снимка: бланк простого режима — без процесса (взятие, проверка,
+/// утверждение) и с нормами справочника. Его читает [labBlankContent]:
+/// нормы и отклонения печатаются, строки дат процесса — нет.
+const String kLabBlankSimpleKey = 'simple';
+
+/// Снимок бланка простого режима: тот же [labBlankSnapshot] по шаблону
+/// СПРАВОЧНИКА [template] (не версии норм — её в простом режиме нет), но
+///  * подписант один — исполнитель, тот, кто печатает (в простом режиме
+///    вносит и выдаёт один человек; «Утвердил» на бумаге было бы неправдой);
+///  * из дат — только дата исследования из записи;
+///  * статуса нет (у записи прежней формы его нет).
+/// Нормы и флаги — из значений самой записи: их при вводе поставила панель по
+/// нормам справочника.
+Map<String, dynamic> labBlankSimpleSnapshot({
+  required AnalysisRecord record,
+  required AnalysisType template,
+  required LabBlankPatient patient,
+  required PdfBrand brand,
+  String? shortCode,
+  String? performerUid,
+  String? performerName,
+  String? performerPosition,
+}) {
+  final s = labBlankSnapshot(
+    record: record,
+    template: template,
+    patient: patient,
+    brand: brand,
+    shortCode: shortCode,
+  );
+  s[kLabBlankSimpleKey] = true;
+  s.remove('status');
+  s['dates'] = _compact(<String, dynamic>{
+    'performed': labIsoDayLabel(record.date),
+  });
+  s['signers'] = <Map<String, dynamic>>[
+    _compact(<String, dynamic>{
+      'role': 'performer',
+      'label': 'Исполнитель',
+      'uid': _blankOrNull(performerUid),
+      'name': _blankOrNull(performerName),
+      'position': _blankOrNull(performerPosition),
+    }),
+  ];
+  return s;
+}
+
+/// `2026-12-16` → `16.12.2026`; не дата — как есть.
+String labIsoDayLabel(String iso) {
+  final m = RegExp(r'^(\d{4})-(\d{2})-(\d{2})').firstMatch(iso.trim());
+  return m == null ? iso.trim() : '${m.group(3)}.${m.group(2)}.${m.group(1)}';
+}

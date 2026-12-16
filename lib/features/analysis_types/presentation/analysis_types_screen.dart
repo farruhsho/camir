@@ -69,6 +69,10 @@ class AnalysisTypesScreen extends ConsumerWidget {
     // клиника, нельзя предлагать и её — иначе у «Ибн Сина» в первые секунды
     // после входа нормы из кода записались бы в справочник одним нажатием.
     final lab = ref.watch(labWorkflowOnProvider);
+    // Простой режим («Бланк без утверждения»): наполнение — бланками
+    // лаборатории, как у «Лабораторного процесса», а не гепатологическим
+    // списком «Цадмир»; утверждения норм нет.
+    final simple = !lab && ref.watch(labBlankSimpleProvider);
     final clinicAsync = ref.watch(currentClinicProvider);
     // Документа нет (`null`) — тоже «неизвестно»: currentClinicProvider
     // отвечает null и офлайн с пустым кэшем, и тогда на новом устройстве
@@ -102,8 +106,9 @@ class AnalysisTypesScreen extends ConsumerWidget {
           onRetry: () => _refresh(ref),
           builder: (items) {
             if (items.isEmpty) {
-              if (lab) {
+              if (lab || simple) {
                 return _LabEmptyState(
+                  simple: simple,
                   onSeed: () => _seedLab(context, ref, items),
                 );
               }
@@ -130,8 +135,9 @@ class AnalysisTypesScreen extends ConsumerWidget {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        if (lab)
+                        if (lab || simple)
                           _LabBanner(
+                            simple: simple,
                             onSeed: () => _seedLab(context, ref, items),
                           ),
                         for (final t in live)
@@ -202,13 +208,18 @@ class AnalysisTypesScreen extends ConsumerWidget {
     AnalysisType? existing,
   ) async {
     final lab = ref.read(labWorkflowOnProvider);
+    // Простой режим («Бланк без утверждения»): поля бланка (шапка, подписи,
+    // разделы) в редакторе панели видны — бланк печатается настоящим, — но
+    // без утверждения норм.
+    final simple = ref.read(labBlankSimpleProvider);
     final all =
         ref.read(analysisTypesProvider).valueOrNull ?? const <AnalysisType>[];
     if (existing != null && existing.isPanel) {
       final saved = await openPanelTemplateEditor(
         context,
         existing: existing,
-        lab: lab,
+        lab: lab || simple,
+        normsNote: lab,
         allTypes: all,
       );
       if (saved && context.mounted) {
@@ -226,7 +237,8 @@ class AnalysisTypesScreen extends ConsumerWidget {
       final saved = await openPanelTemplateEditor(
         context,
         initialName: result.name,
-        lab: lab,
+        lab: lab || simple,
+        normsNote: lab,
         allTypes: all,
       );
       if (saved && context.mounted) {
@@ -428,9 +440,12 @@ class _EmptyState extends StatelessWidget {
 /// Клиника с «Лабораторным процессом» и пустым справочником: стандартного
 /// списка с нормами из кода нет — только черновики бумажных бланков.
 class _LabEmptyState extends StatelessWidget {
-  const _LabEmptyState({required this.onSeed});
+  const _LabEmptyState({required this.onSeed, this.simple = false});
 
   final VoidCallback onSeed;
+
+  /// Простой режим: нормы без утверждения.
+  final bool simple;
 
   @override
   Widget build(BuildContext context) {
@@ -454,10 +469,15 @@ class _LabEmptyState extends StatelessWidget {
               ),
             ),
             const SizedBox(height: 6),
-            const Text(
-              'Заведите бланки лаборатории черновиками (без норм) или '
-              'добавьте вид вручную кнопкой «Вид анализа». Нормы действуют '
-              'только после утверждения версии заведующим лабораторией.',
+            Text(
+              simple
+                  ? 'Заведите бланки лаборатории (без норм) или добавьте вид '
+                        'вручную кнопкой «Вид анализа». Нормы впишите в бланк '
+                        '— они печатаются сразу, без утверждения.'
+                  : 'Заведите бланки лаборатории черновиками (без норм) или '
+                        'добавьте вид вручную кнопкой «Вид анализа». Нормы '
+                        'действуют только после утверждения версии '
+                        'заведующим лабораторией.',
               textAlign: TextAlign.center,
               style: TextStyle(color: AppColors.sub),
             ),
@@ -508,9 +528,12 @@ class _ClinicLoadingState extends StatelessWidget {
 
 /// Полоса над списком в клинике с «Лабораторным процессом».
 class _LabBanner extends StatelessWidget {
-  const _LabBanner({required this.onSeed});
+  const _LabBanner({required this.onSeed, this.simple = false});
 
   final VoidCallback onSeed;
+
+  /// Простой режим: нормы без утверждения.
+  final bool simple;
 
   @override
   Widget build(BuildContext context) {
@@ -525,10 +548,14 @@ class _LabBanner extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Text(
-            'Нормы и флаг «вне нормы» действуют только из версии, которую '
-            'утвердил заведующий лабораторией. Правка вида меняет черновик.',
-            style: TextStyle(fontSize: 12.5, color: AppColors.ink),
+          Text(
+            simple
+                ? 'Нормы и флаг «вне нормы» берутся из справочника — утверждения нет '
+            '(«Бланк без утверждения»). Правка вида сразу меняет бланк.'
+                : 'Нормы и флаг «вне нормы» действуют только из версии, '
+                      'которую утвердил заведующий лабораторией. Правка вида '
+                      'меняет черновик.',
+            style: const TextStyle(fontSize: 12.5, color: AppColors.ink),
           ),
           const SizedBox(height: 8),
           OutlinedButton.icon(

@@ -13721,6 +13721,36 @@ describe('Фаза 3 «Ибн Сина»: процесс исследовани�
       await assertSucceeds(updateDoc(doc(ctx('p3_labLive'), 'analyses', 'p3-a-live'), { result: '42' }));
     });
 
+    it('простой режим («Бланк без утверждения»): шапка бланка у записи прежней формы — с проверкой labHeaderOk, после создания не меняется', async () => {
+      const base = (id, over) => setDoc(doc(ctx('p3_labLive'), 'analyses', id), {
+        clinic_id: LIVE, patient_id: 'p3-pat', full_name: 'Асанова А.', birth_year: 1984,
+        analysis_type: 'АСТ', results: [], date: T,
+        created_by: 'p3_labLive', created_at: sv(), ...over,
+      });
+      await assertSucceeds(base('p3-a-simple-h1',
+        { header: { referred_by: 'Терапевт', method: 'ИФА' } }));
+      // Чужой ключ, пустая карта, пустое значение, перевод строки, длиннее 200.
+      for (const header of [
+        { address: 'ул. Ленина' }, {}, { referred_by: '' },
+        { referred_by: 'a\nb' }, { method: 'x'.repeat(201) },
+      ]) {
+        await assertFails(base('p3-a-simple-bad', { header }));
+      }
+      // Шапка — не лазейка для остальных ключей процесса.
+      await assertFails(base('p3-a-simple-bad',
+        { header: { method: 'ИФА' }, approved_by: 'p3_labLive' }));
+      // После создания шапка не правится (обычная правка держит ключи процесса).
+      const ref = doc(ctx('p3_labLive'), 'analyses', 'p3-a-simple-h1');
+      await assertFails(updateDoc(ref, { header: { method: 'ПЦР' } }));
+      await assertSucceeds(updateDoc(ref, { result: '1', updated_by: 'p3_labLive', updated_at: sv() }));
+      // В лаборатории с «Лабораторным процессом» прежней формы нет и с шапкой.
+      await assertFails(setDoc(doc(ctx('p3_lab'), 'analyses', 'p3-a-simple-lab'), {
+        clinic_id: LAB, patient_id: 'p3-pat', full_name: 'Асанова А.', birth_year: 1984,
+        analysis_type: 'АСТ', results: [], date: T, header: { method: 'ИФА' },
+        created_by: 'p3_lab', created_at: sv(),
+      }));
+    });
+
     it('«Цадмир»: ключи процесса не пишет никто — ни создание, ни правка', async () => {
       const live = (over) => ({
         clinic_id: LIVE, patient_id: 'p3-pat', analysis_type: 'АСТ', result: '30', date: T,

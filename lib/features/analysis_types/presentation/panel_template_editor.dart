@@ -61,6 +61,7 @@ Future<bool> openPanelTemplateEditor(
   String? initialName,
   required bool lab,
   required List<AnalysisType> allTypes,
+  bool normsNote = true,
 }) async {
   final saved = await Navigator.of(context).push<bool>(
     MaterialPageRoute<bool>(
@@ -70,6 +71,7 @@ Future<bool> openPanelTemplateEditor(
         initialName: initialName,
         lab: lab,
         allTypes: allTypes,
+        normsNote: normsNote,
       ),
     ),
   );
@@ -90,12 +92,18 @@ class PanelTemplateEditor extends ConsumerStatefulWidget {
     this.initialName,
     required this.lab,
     required this.allTypes,
+    this.normsNote = true,
   });
 
   final AnalysisType? existing;
   final String? initialName;
   final bool lab;
   final List<AnalysisType> allTypes;
+
+  /// Плашка «нормы не утверждены / действует версия N». В простом режиме
+  /// (модуль «Бланк без утверждения») поля бланка видны, а утверждения норм
+  /// нет вовсе — плашка была бы неправдой.
+  final bool normsNote;
 
   @override
   ConsumerState<PanelTemplateEditor> createState() =>
@@ -459,7 +467,7 @@ class _PanelTemplateEditorState extends ConsumerState<PanelTemplateEditor> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    if (_lab) _normsNote(e),
+                    if (_lab && widget.normsNote) _normsNote(e),
                     if (_errors.isNotEmpty) _errorBox(),
                     _headerCard(),
                     if (_lab) ...[

@@ -218,3 +218,25 @@ final labWorkflowOnProvider = Provider<bool>((ref) {
     sessionClinicId: ClinicScope.current,
   );
 });
+
+/// Простой режим бланка ([kModLabBlank]) у клиники сессии: модуль включён,
+/// «Лабораторного процесса» нет. ЗАКРЫТО ПРИ НЕИЗВЕСТНОСТИ, как
+/// [labWorkflowEnabled]: пока документ клиники не загружен (или он другой
+/// клиники), запись печатается прежним бланком, а не бланком чужой клиники.
+bool labBlankSimpleEnabled({
+  required Clinic? clinic,
+  required String? sessionClinicId,
+}) =>
+    clinic != null &&
+    sessionClinicId != null &&
+    clinic.id == sessionClinicId &&
+    labBlankSimpleOn(clinic.modules);
+
+/// [labBlankSimpleEnabled] для клиники текущей сессии.
+final labBlankSimpleProvider = Provider<bool>((ref) {
+  final clinic = ref.watch(currentClinicProvider).valueOrNull;
+  return labBlankSimpleEnabled(
+    clinic: clinic,
+    sessionClinicId: ClinicScope.current,
+  );
+});

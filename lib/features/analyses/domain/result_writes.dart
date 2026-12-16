@@ -860,3 +860,16 @@ const String kLabCreateDeniedText =
     'результат уже внесли на другом рабочем месте, пока бланк был открыт '
     '(действующий результат по назначению — один). Ничего не записано: '
     'обновите список «Результаты» и откройте назначение заново.';
+
+/// Дополнительные поля создания результата: поля процесса лаборатории
+/// [labFields] и поля шапки бланка [header] простого режима (модуль «Бланк
+/// без утверждения»). Шапка чистится [labHeaderClean] — правила проверяют её
+/// той же меркой (labHeaderOk: 1..200 знаков, только свои ключи), — и
+/// ПУСТАЯ не пишется вовсе: пустая карта не прошла бы labHeaderOk.
+Map<String, dynamic> analysisCreateExtra({
+  Map<String, dynamic> labFields = const <String, dynamic>{},
+  Map<String, String> header = const <String, String>{},
+}) {
+  final h = labHeaderClean(header);
+  return <String, dynamic>{...labFields, if (h.isNotEmpty) 'header': h};
+}

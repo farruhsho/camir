@@ -30,6 +30,7 @@ import '../../auth/application/auth_controller.dart';
 import '../../auth/domain/auth_user.dart';
 import '../../clinics/data/clinics_repository.dart';
 import '../../lab_docs/presentation/lab_blank_print.dart';
+import '../../lab_docs/presentation/lab_blank_simple_print.dart';
 import '../../lab_refs/domain/lab_workflow_gate.dart';
 import '../../orders/data/orders_repository.dart';
 import '../../orders/domain/lab_order.dart';
@@ -44,6 +45,7 @@ import '../domain/fibrosis_index.dart';
 import '../domain/lab_revision.dart';
 import '../domain/lab_values.dart';
 import '../domain/result_status.dart';
+import '../domain/result_writes.dart' show labHeaderAsked, labHeaderClean;
 import 'analyses_journal_pdf.dart';
 import 'analysis_pdf.dart';
 import 'lab_norms_watch.dart';
@@ -128,6 +130,30 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
   bool _saving = false;
   String? _error;
 
+  /// Поля шапки бланка в простом режиме («Кем направлен», «Метод», …) —
+  /// по ключу поля. После сохранения НЕ очищаются: метод и анализатор те же
+  /// у следующего анализа того же пациента. Смена пациента очищает поля
+  /// пациента ([kPatientHeaderKeys]): шапка после записи не правится, и
+  /// «Кем направлен» прежнего пациента осталась бы на бланке нового навсегда.
+  final Map<String, TextEditingController> _headerCtl =
+      <String, TextEditingController>{};
+
+  TextEditingController _headerField(String key) =>
+      _headerCtl.putIfAbsent(key, TextEditingController.new);
+
+  /// Поля шапки, которые относятся к пациенту, а не к прибору.
+  static const Set<String> kPatientHeaderKeys = <String>{
+    'referred_by',
+    'institution',
+    'registered_at',
+  };
+
+  void _clearPatientHeader() {
+    for (final k in kPatientHeaderKeys) {
+      _headerCtl[k]?.clear();
+    }
+  }
+
   /// Журнал показывает только записи без карты за окно «Наблюдения», а не
   /// последние [kAnalysesJournalLimit] записей. Иначе ручная запись старше
   /// окна журнала была недостижима: ни найти, ни привязать к карте.
@@ -197,6 +223,9 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
     _phone.dispose();
     _result.dispose();
     _date.dispose();
+    for (final c in _headerCtl.values) {
+      c.dispose();
+    }
     super.dispose();
   }
 
@@ -253,7 +282,10 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
       // Смена пациента пересоздаёт сетку панели (ключ поля включает id) —
       // и она приходит пустой. Значения предыдущего пациента нельзя оставить
       // в памяти формы: «Сохранить» без правки сетки записал бы их новому.
-      if (p.id != _patientId) _panelValues = const <AnalysisValue>[];
+      if (p.id != _patientId) {
+        _panelValues = const <AnalysisValue>[];
+        _clearPatientHeader();
+      }
       _patientId = p.id;
       _fullName.text = p.fullName;
       _birthYear.text = p.birthYear > 0 ? p.birthYear.toString() : '';
@@ -273,6 +305,7 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
       // Сетка панели пересоздастся пустой (ключ поля включает id пациента) —
       // вместе с ней забываем и значения, введённые прежнему пациенту.
       if (_patientId != null) _panelValues = const <AnalysisValue>[];
+      _clearPatientHeader();
       _patientId = null;
       _fullName.clear();
       _birthYear.clear();
@@ -354,6 +387,16 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
     }
     final link = newResultTemplateLink(labOn: labOn, norms: labNorms);
     final isPanel = selectedType?.isPanel ?? false;
+    // Простой режим: запись по виду-панели несёт поля шапки бланка и сразу
+    // печатается бланком лаборатории.
+    final simpleBlank =
+        !labOn && isPanel && ref.read(labBlankSimpleProvider);
+    final header = simpleBlank
+        ? labHeaderClean(<String, String>{
+            for (final k in labHeaderAsked(selectedType!))
+              k: _headerField(k).text,
+          })
+        : const <String, String>{};
     // Одиночный вид в клинике с модулем вводится строкой бланка: его снимок
     // (единица, норма, флаг, квалификатор) — в `result_value`.
     final labSingle = labOn && !isPanel && _panelValues.isNotEmpty
@@ -411,6 +454,7 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
             trackTemplate: link.trackTemplate,
             templateVersion: link.templateVersion,
             resultValue: labOn && !isPanel ? labSingle : null,
+            header: header,
           );
 
       var closed = false;
@@ -459,9 +503,17 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
           error: shortage,
           // Пациент ждёт бланк у окна: раньше ради печати свежую запись
           // искали в журнале и открывали меню из трёх точек.
-          action: SnackBarAction(label: 'Печать', onPressed: printSaved),
-          duration: const Duration(seconds: 6),
+          // Простой режим печатает сам (ниже): кнопка «Печать» здесь взяла
+          // бы ВТОРОЙ номер на тот же результат. Повторная печать — из
+          // карточки записи, осознанно.
+          action: simpleBlank
+              ? null
+              : SnackBarAction(label: 'Печать', onPressed: printSaved),
+          duration: Duration(seconds: simpleBlank ? 3 : 6),
         );
+        // Простой режим: бланк — сразу после «Сохранить», без лишнего
+        // нажатия (пациент ждёт его у окна).
+        if (simpleBlank) unawaited(printSaved());
       }
     } catch (e) {
       if (mounted) setState(() => _error = friendlyError(e));
@@ -1095,6 +1147,13 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
     final labPrinter = labState == LabWorkflowState.on
         ? labBlankPrinter(context, ref)
         : null;
+    // Простой режим (модуль «Бланк без утверждения»): запись прежней формы
+    // по виду-панели печатается настоящим бланком лаборатории. Закрыт, пока
+    // документ клиники неизвестен, — тогда печать прежняя.
+    final simplePrinter =
+        labState == LabWorkflowState.off && ref.read(labBlankSimpleProvider)
+        ? labBlankSimplePrinter(context, ref)
+        : null;
     return (r, type) async {
       // Последний рубеж: кнопок печати у погашенной записи нет, но бланк с
       // номером и подписью без единой пометки о гашении выглядел бы как
@@ -1146,6 +1205,12 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
         return;
       }
       final labOn = route == AnalysisPrintRoute.lab;
+      if (!labOn &&
+          simplePrinter != null &&
+          labBlankSimplePrints(r, type)) {
+        await simplePrinter.print(r, type!);
+        return;
+      }
       // Клиника с «Лабораторным процессом» (или запись из неё, пока ворота
       // неизвестны) — бланк лаборатории; он сам решает, номерной или
       // предварительный, и пишет журнал доступа (P5).
@@ -2018,10 +2083,12 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
     final labState = ref.watch(labWorkflowStateProvider);
     final labOn = labState == LabWorkflowState.on;
     final labUnknown = labState == LabWorkflowState.unknown;
+    // Простой режим («Бланк без утверждения») — тоже лаборатория: пустой
+    // справочник там «не заполнен», а не повод для списка «Цадмир».
     final names = entryAnalysisTypeNames(
       activeTypes,
       _analysisType,
-      labWorkflow: labOn || labUnknown,
+      labWorkflow: labOn || labUnknown || ref.watch(labBlankSimpleProvider),
     );
     final selectedType = findAnalysisType(activeTypes, _analysisType);
 
@@ -2206,6 +2273,7 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
               ),
               validator: (v) => _parseDate() == null ? 'Неверная дата' : null,
             ),
+            ..._simpleHeaderFields(selectedType),
             const SizedBox(height: 12),
             _createResultField(selectedType),
             if (_error != null) ...[
@@ -2226,6 +2294,32 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
         ),
       ),
     );
+  }
+
+  /// Поля шапки бланка в простом режиме — те, что шаблон вида просит
+  /// ВНЕСТИ (`labHeaderAsked`); «Адрес» берётся из карты, «Биоматериал» — из
+  /// шаблона. Вне простого режима — ничего.
+  List<Widget> _simpleHeaderFields(AnalysisType? type) {
+    if (type == null || !type.isPanel) return const <Widget>[];
+    if (ref.watch(labWorkflowStateProvider) != LabWorkflowState.off) {
+      return const <Widget>[];
+    }
+    if (!ref.watch(labBlankSimpleProvider)) return const <Widget>[];
+    return <Widget>[
+      for (final k in labHeaderAsked(type)) ...[
+        const SizedBox(height: 12),
+        TextFormField(
+          key: ValueKey('simple_header_$k'),
+          controller: _headerField(k),
+          maxLength: 200,
+          decoration: InputDecoration(
+            labelText: '${kLabHeaderFieldLabels[k] ?? k} (на бланк)',
+            isDense: true,
+            counterText: '',
+          ),
+        ),
+      ],
+    ];
   }
 
   /// Поле результата, зависящее от вида анализа (задача 3):

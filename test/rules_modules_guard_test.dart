@@ -778,7 +778,8 @@ void main() {
     //    проверки и утверждения.
     const analysesOld =
         "      allow create: if !('status' in request.resource.data)\n"
-        '        && !request.resource.data.keys().hasAny(labResultKeys())\n'
+        "        && !request.resource.data.keys().removeAll(['header'])\n"
+        '              .hasAny(labResultKeys())\n'
         '$closer'
         "        && hasPerm('analyses.write')";
     expect(

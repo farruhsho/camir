@@ -1705,12 +1705,19 @@ service cloud.firestore {
       // литерал labResultKeys() (с фазы 4а — 28 ключей; замер: документ
       // редакции терял на этой ветке запас, которого у него мало). Смысл
       // тот же: status и так в labResultKeys().
+      // Поля шапки бланка (`header`) — и у записи прежней формы: простой
+      // режим лаборатории («Бланк без утверждения», решение владельца
+      // 16.12.2026) печатает по ним настоящий бланк. Проверка — та же, что у
+      // лаборатории (labHeaderOk); после создания шапка не меняется (ветка
+      // правки ниже держит header в labResultKeys()).
       allow create: if !('status' in request.resource.data)
-        && !request.resource.data.keys().hasAny(labResultKeys())
+        && !request.resource.data.keys().removeAll(['header'])
+              .hasAny(labResultKeys())
         && !labWorkflowListed(myClinic())
         && hasPerm('analyses.write') && moduleOn('analyses')
         && createSameClinic()
-        && analysisTemplateOk(request.resource.data);
+        && analysisTemplateOk(request.resource.data)
+        && labHeaderOk(request.resource.data);
       // Результат лаборатории рождается черновиком или выполненным — по
       // назначению со взятым материалом (labResultBornOk), занимая замок
       // назначения result_id тем же пакетом (фаза 4, orderLockOk). Редакция

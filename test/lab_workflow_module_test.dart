@@ -51,6 +51,8 @@ void main() {
       expect(info.requiresAny, isEmpty);
       expect(kClientOnlyRequires, <String, Set<String>>{
         kModLabWorkflow: <String>{kModAnalyses},
+        // «Бланк без утверждения» — тоже только клиентский (как «Финансы»).
+        kModLabBlank: <String>{kModAnalyses},
       });
     });
 

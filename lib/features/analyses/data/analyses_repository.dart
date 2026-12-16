@@ -277,6 +277,7 @@ class AnalysesRepository {
     int? templateVersion,
     AnalysisValue? resultValue,
     Map<String, dynamic> labFields = const <String, dynamic>{},
+    Map<String, String> header = const <String, String>{},
   }) async {
     // Номер версии без модуля не пишется никогда: у клиники без
     // «Лабораторного процесса» нормы берутся из справочника, и ссылка на
@@ -304,7 +305,7 @@ class AnalysesRepository {
         trackTemplate: trackTemplate,
         templateVersion: templateVersion,
         resultValue: resultValue,
-        extra: labFields,
+        extra: analysisCreateExtra(labFields: labFields, header: header),
         serverTime: FieldValue.serverTimestamp(),
       ),
     );
