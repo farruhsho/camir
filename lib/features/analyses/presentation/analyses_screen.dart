@@ -35,7 +35,11 @@ import '../../lab_refs/domain/lab_workflow_gate.dart';
 import '../../orders/data/orders_repository.dart';
 import '../../orders/domain/lab_order.dart';
 import '../../patients/data/patients_repository.dart';
+import '../../../core/search/patient_search_index.dart' show normalizeForSearch;
 import '../../patients/domain/patient.dart';
+import '../../patients/domain/patient_duplicates.dart';
+import '../../patients/presentation/birth_date_field.dart';
+import '../../patients/presentation/patient_duplicates_dialog.dart';
 import '../data/analyses_repository.dart';
 import '../domain/analysis_record.dart';
 import '../domain/analysis_result_view.dart';
@@ -122,6 +126,18 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
   /// остаются null, и показатели с разными нормами по полу оценку не получают.
   String? _patientSex;
   int? _patientAge;
+
+  /// Дата рождения при вводе пациента вручную в простом режиме («Бланк без
+  /// утверждения»): по ней заводится карта, и бланк печатает полную дату.
+  DateTime? _birthDate;
+
+  /// Ошибка под полем даты рождения (простой режим, ввод вручную).
+  String? _birthDateError;
+
+  /// Карта, заведённая (или выбранная в окне дублей) при сохранении, которое
+  /// не дошло до записи анализа: повторное «Сохранить» берёт её, а не
+  /// заводит вторую карту того же человека.
+  Patient? _pendingCard;
 
   /// Год рождения пришёл из карты (а не пуст в ней). Пока пациент выбран из
   /// картотеки, ФИО и такой год только для чтения — см. поля формы.
@@ -287,6 +303,7 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
         _clearPatientHeader();
       }
       _patientId = p.id;
+      _pendingCard = null;
       _fullName.text = p.fullName;
       _birthYear.text = p.birthYear > 0 ? p.birthYear.toString() : '';
       _birthYearFromCard = p.birthYear > 0;
@@ -313,6 +330,105 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
       _phone.clear();
       _patientSex = null;
       _patientAge = null;
+      _birthDate = null;
+      _birthDateError = null;
+      _pendingCard = null;
+    });
+  }
+
+  /// Простой режим, пациент вписан вручную: дата рождения и пол — поля
+  /// карты, которую заведёт «Сохранить».
+  bool get _simpleManualPatient =>
+      _patientId == null && ref.read(labBlankSimpleProvider);
+
+  /// Заводит карту пациента, вписанного вручную (простой режим): клиника
+  /// работает только в «Анализах», и без карты сохранённого пациента не
+  /// найти поиском. Дубли — тем же окном, что в «Пациентах». `ok == false`
+  /// — сохранение надо остановить (отмена или ошибка ввода); `card` —
+  /// заведённая или выбранная карта (`null` — карта не нужна или нет права).
+  ///
+  /// Форму карта НЕ переключает ([_selectPatient] очистил бы введённые
+  /// значения панели) — это делает [_attachCard] после сохранения.
+  Future<({bool ok, Patient? card})> _ensureSimplePatientCard() async {
+    const stop = (ok: false, card: null);
+    const noCard = (ok: true, card: null);
+    if (!_simpleManualPatient) return noCard;
+    // Дата рождения обязательна и без права заводить карты: поле года в
+    // простом режиме скрыто, год берётся из неё.
+    final birth = _birthDate;
+    if (birth == null) {
+      setState(() => _birthDateError = 'Укажите дату рождения (ДД.ММ.ГГГГ)');
+      return stop;
+    }
+    final me = ref.read(authControllerProvider).user;
+    // Без права заводить карты запись уходит, как раньше, без карты (под
+    // полем даты об этом написано).
+    if (me == null || !me.can('patients.create')) return noCard;
+    final pending = _pendingCard;
+    if (pending != null &&
+        pending.birthDate == birth &&
+        normalizeForSearch(pending.fullName) ==
+            normalizeForSearch(_fullName.text)) {
+      return (ok: true, card: pending);
+    }
+    final draft = simplePatientDraft(
+      fullName: _fullName.text,
+      birthDate: birth,
+      phone: assembleUzPhone(_phone.text),
+    );
+    if (draft == null) {
+      setState(() => _error = 'Впишите фамилию и имя пациента');
+      return stop;
+    }
+    final decision = await resolvePatientDuplicates(context, ref, draft);
+    if (!mounted || decision == null) return stop;
+    final Patient card;
+    if (decision.existing != null) {
+      card = decision.existing!;
+    } else {
+      card = await ref
+          .read(patientsRepositoryProvider)
+          .create(
+            lastName: draft.lastName,
+            firstName: draft.firstName,
+            middleName: draft.middleName,
+            sex: _patientSex,
+            birthYear: birth.year,
+            birthDate: birth,
+            phone: draft.phone,
+            duplicateNote: decision.auditNote,
+          );
+    }
+    if (!mounted) return stop;
+    _pendingCard = card;
+    // Выбрана карта с другим полом: значения оценены по введённому полу —
+    // поправляем пол, и лаборант сохраняет ещё раз (флаги пересчитаются).
+    if (card.sex != null && card.sex != _patientSex) {
+      setState(() {
+        _patientSex = card.sex;
+        _error =
+            'В карте пациента пол «${kSexLabels[card.sex] ?? card.sex}». '
+            'Пол исправлен — проверьте и нажмите «Сохранить» ещё раз.';
+      });
+      return stop;
+    }
+    return (ok: true, card: card);
+  }
+
+  /// Привязывает форму к карте [p], заведённой при сохранении: следующий
+  /// анализ уйдёт этому же пациенту, а поиск его найдёт.
+  void _attachCard(Patient p) {
+    setState(() {
+      _patientId = p.id;
+      _fullName.text = p.fullName;
+      _birthYear.text = p.birthYear > 0 ? p.birthYear.toString() : '';
+      _birthYearFromCard = p.birthYear > 0;
+      _phone.text = extractUzPhoneLocal(p.phone);
+      _patientSex = p.sex;
+      _patientAge = p.age;
+      _birthDate = null;
+      _birthDateError = null;
+      _pendingCard = null;
     });
   }
 
@@ -389,8 +505,7 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
     final isPanel = selectedType?.isPanel ?? false;
     // Простой режим: запись по виду-панели несёт поля шапки бланка и сразу
     // печатается бланком лаборатории.
-    final simpleBlank =
-        !labOn && isPanel && ref.read(labBlankSimpleProvider);
+    final simpleBlank = !labOn && isPanel && ref.read(labBlankSimpleProvider);
     final header = simpleBlank
         ? labHeaderClean(<String, String>{
             for (final k in labHeaderAsked(selectedType!))
@@ -407,6 +522,13 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
       _error = null;
     });
     try {
+      // Простой режим: пациент, вписанный вручную, получает карту — её
+      // находит поиск, а бланк печатает дату рождения и пол.
+      // Значения панели — до карты: окно дублей перестраивает форму.
+      final panelValues = _panelValues;
+      final simpleCard = await _ensureSimplePatientCard();
+      if (!simpleCard.ok) return;
+      final patientId = simpleCard.card?.id ?? _patientId;
       // Если у пациента есть ровно одно открытое назначение на этот вид
       // исследования — результат закрывает именно его. Несколько одинаковых
       // назначений не разрешаем автоматически: угадывать, какое из них закрыл
@@ -419,10 +541,10 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
       final writeOffOn = ref.read(moduleOnProvider(kModCosting));
       final ordersRepo = ref.read(ordersRepositoryProvider);
       LabOrder? match;
-      if (ordersOn && _patientId != null && _patientId!.isNotEmpty) {
+      if (ordersOn && patientId != null && patientId.isNotEmpty) {
         try {
           match = await ordersRepo.findOpenMatch(
-            patientId: _patientId!,
+            patientId: patientId,
             analysisTypeName: _analysisType!,
           );
         } catch (e) {
@@ -435,15 +557,17 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
       final created = await ref
           .read(analysesRepositoryProvider)
           .create(
-            patientId: _patientId,
-            fullName: _fullName.text.trim(),
-            birthYear: int.parse(_birthYear.text.trim()),
+            patientId: patientId,
+            fullName: simpleCard.card?.fullName ?? _fullName.text.trim(),
+            birthYear: (simpleCard.card?.birthYear ?? 0) > 0
+                ? simpleCard.card!.birthYear
+                : int.parse(_birthYear.text.trim()),
             phone: assembleUzPhone(_phone.text),
             analysisType: _analysisType!,
             result: labOn
                 ? (labSingle == null ? null : labResultString(labSingle))
                 : _resultFor(selectedType),
-            results: isPanel ? _panelValues : const <AnalysisValue>[],
+            results: isPanel ? panelValues : const <AnalysisValue>[],
             orderId: match?.id,
             date: iso,
             // Связь по id — у новой записи любой клиники, когда вид из
@@ -476,6 +600,7 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
 
       _invalidateAfterMutation();
       if (mounted) {
+        if (simpleCard.card != null) _attachCard(simpleCard.card!);
         _resetForm();
         // О нехватке на складе говорим ОТДЕЛЬНЫМ сообщением и красным: это
         // расхождение между остатком в системе и остатком на полке, и увидеть
@@ -1205,9 +1330,7 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
         return;
       }
       final labOn = route == AnalysisPrintRoute.lab;
-      if (!labOn &&
-          simplePrinter != null &&
-          labBlankSimplePrints(r, type)) {
+      if (!labOn && simplePrinter != null && labBlankSimplePrints(r, type)) {
         await simplePrinter.print(r, type!);
         return;
       }
@@ -2193,23 +2316,27 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
             Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Expanded(
-                  child: TextFormField(
-                    controller: _birthYear,
-                    // Год без значения в карте остаётся редактируемым: иначе
-                    // пациента без года рождения было бы не сохранить вовсе.
-                    readOnly: _patientId != null && _birthYearFromCard,
-                    keyboardType: TextInputType.number,
-                    inputFormatters: digitsOnly(4),
-                    decoration: const InputDecoration(
-                      labelText: 'Год рождения',
-                      hintText: 'ГГГГ',
-                      isDense: true,
+                // Простой режим, ввод вручную: вместо года — полная дата
+                // рождения ниже (год берётся из неё).
+                if (!(_patientId == null && ref.watch(labBlankSimpleProvider)))
+                  Expanded(
+                    child: TextFormField(
+                      controller: _birthYear,
+                      // Год без значения в карте остаётся редактируемым: иначе
+                      // пациента без года рождения было бы не сохранить вовсе.
+                      readOnly: _patientId != null && _birthYearFromCard,
+                      keyboardType: TextInputType.number,
+                      inputFormatters: digitsOnly(4),
+                      decoration: const InputDecoration(
+                        labelText: 'Год рождения',
+                        hintText: 'ГГГГ',
+                        isDense: true,
+                      ),
+                      validator: _validateYear,
                     ),
-                    validator: _validateYear,
                   ),
-                ),
-                const SizedBox(width: 12),
+                if (!(_patientId == null && ref.watch(labBlankSimpleProvider)))
+                  const SizedBox(width: 12),
                 Expanded(
                   child: TextFormField(
                     controller: _phone,
@@ -2225,6 +2352,7 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
                 ),
               ],
             ),
+            ..._simplePatientFields(),
             const SizedBox(height: 12),
             if (labOn && names.isEmpty)
               const _CatalogEmptyNotice()
@@ -2294,6 +2422,62 @@ class _AnalysesScreenState extends ConsumerState<AnalysesScreen> {
         ),
       ),
     );
+  }
+
+  /// Простой режим, пациент вписан вручную: дата рождения (ДД.ММ.ГГГГ) и
+  /// пол. По ним «Сохранить» заводит карту, а норма выбирается по полу.
+  List<Widget> _simplePatientFields() {
+    if (_patientId != null || !ref.watch(labBlankSimpleProvider)) {
+      return const <Widget>[];
+    }
+    final me = ref.watch(authControllerProvider).user;
+    final canCreate = me != null && me.can('patients.create');
+    return <Widget>[
+      const SizedBox(height: 12),
+      if (!canCreate) ...[
+        const Text(
+          'Нет права «Пациенты: создание» — пациент НЕ сохранится в картотеке '
+          '(поиск его не найдёт). Право даёт администратор клиники.',
+          style: TextStyle(fontSize: 12.5, color: AppColors.red),
+        ),
+        const SizedBox(height: 8),
+      ],
+      BirthDateField(
+        key: ValueKey('simple_birth_$_formGen'),
+        value: _birthDate,
+        isDense: true,
+        errorText: _birthDateError,
+        onChanged: (d) => setState(() {
+          _birthDate = d;
+          _birthDateError = null;
+          if (d != null) {
+            _birthYear.text = d.year.toString();
+            final now = DateTime.now();
+            var years = now.year - d.year;
+            if (now.month < d.month ||
+                (now.month == d.month && now.day < d.day)) {
+              years--;
+            }
+            _patientAge = years < 0 ? 0 : years;
+          }
+        }),
+      ),
+      const SizedBox(height: 12),
+      Wrap(
+        spacing: 8,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          const Text('Пол:'),
+          for (final sx in const <String>[kSexMale, kSexFemale])
+            ChoiceChip(
+              key: ValueKey('simple_sex_$sx'),
+              label: Text(kSexLabels[sx] ?? sx),
+              selected: _patientSex == sx,
+              onSelected: (on) => setState(() => _patientSex = on ? sx : null),
+            ),
+        ],
+      ),
+    ];
   }
 
   /// Поля шапки бланка в простом режиме — те, что шаблон вида просит
@@ -3852,4 +4036,27 @@ enum _VoidChoice {
 
   /// Результат не этого пациента — бланки ряда «Недействителен».
   wrongPatient,
+}
+
+/// Карта пациента из ФИО одной строкой (простой режим, ввод вручную):
+/// «Фамилия Имя Отчество…». `null` — нет хотя бы фамилии и имени.
+@visibleForTesting
+PatientDraft? simplePatientDraft({
+  required String fullName,
+  required DateTime birthDate,
+  String? phone,
+}) {
+  final parts = fullName
+      .trim()
+      .split(RegExp(r'\s+'))
+      .where((w) => w.isNotEmpty)
+      .toList();
+  if (parts.length < 2) return null;
+  return PatientDraft(
+    lastName: parts[0],
+    firstName: parts[1],
+    middleName: parts.length > 2 ? parts.sublist(2).join(' ') : null,
+    birthDate: birthDate,
+    phone: phone,
+  );
 }

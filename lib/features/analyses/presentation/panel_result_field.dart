@@ -182,6 +182,20 @@ class _PanelResultFieldState extends State<PanelResultField> {
     widget.onChanged(_collect());
   }
 
+  /// Пол или возраст пациента сменились, когда значения уже введены (ввод
+  /// вручную: дату рождения и пол вписали после чисел) — флаги и норма по
+  /// полу пересчитываются и уходят наружу. Иначе в запись ушли бы значения,
+  /// оценённые без пола. Наружу — после кадра: родитель сейчас строится.
+  @override
+  void didUpdateWidget(covariant PanelResultField old) {
+    super.didUpdateWidget(old);
+    if (old.patientSex == widget.patientSex && old.age == widget.age) return;
+    if (old.type.id != widget.type.id) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) widget.onChanged(_collect());
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final values = _collect();

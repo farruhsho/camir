@@ -109,7 +109,9 @@ class AnalysisTypesScreen extends ConsumerWidget {
               if (lab || simple) {
                 return _LabEmptyState(
                   simple: simple,
-                  onSeed: () => _seedLab(context, ref, items),
+                  onSeed: () => simple
+                      ? _seedSimple(context, ref)
+                      : _seedLab(context, ref, items),
                 );
               }
               if (!clinicKnown) {
@@ -138,7 +140,9 @@ class AnalysisTypesScreen extends ConsumerWidget {
                         if (lab || simple)
                           _LabBanner(
                             simple: simple,
-                            onSeed: () => _seedLab(context, ref, items),
+                            onSeed: () => simple
+                                ? _seedSimple(context, ref)
+                                : _seedLab(context, ref, items),
                           ),
                         for (final t in live)
                           Padding(
@@ -258,6 +262,31 @@ class AnalysisTypesScreen extends ConsumerWidget {
 
   /// «Заполнить черновики бланков лаборатории» — только в клинике с
   /// «Лабораторным процессом». Пишется только то, что отмечено в диалоге.
+  /// Простой режим: бланки клиники и анализы прайса — сразу с нормами
+  /// бумажных бланков; видам без норм нормы дописываются.
+  Future<void> _seedSimple(BuildContext context, WidgetRef ref) async {
+    try {
+      final r = await ref
+          .read(analysisTypesRepositoryProvider)
+          .seedLabSimpleCatalog();
+      if (!context.mounted) return;
+      _refresh(ref);
+      final parts = <String>[
+        if (r.added.isNotEmpty) 'Заведено видов: ${r.added.length}',
+        if (r.normsFilled.isNotEmpty)
+          'нормы с бланков дописаны: ${r.normsFilled.join(', ')}',
+        if (r.skipped.isNotEmpty)
+          'уже есть в справочнике (не заведены): ${r.skipped.join(', ')}',
+      ];
+      _snack(
+        context,
+        parts.isEmpty ? 'Справочник уже заполнен' : parts.join('; '),
+      );
+    } catch (e) {
+      if (context.mounted) _snack(context, friendlyError(e), error: true);
+    }
+  }
+
   Future<void> _seedLab(
     BuildContext context,
     WidgetRef ref,
@@ -485,7 +514,7 @@ class _LabEmptyState extends StatelessWidget {
             SizedBox(
               width: 340,
               child: GradientButton(
-                label: kLabBlankSeedLabel,
+                label: simple ? kLabSimpleSeedLabel : kLabBlankSeedLabel,
                 icon: Icons.playlist_add,
                 onPressed: onSeed,
               ),
@@ -526,6 +555,9 @@ class _ClinicLoadingState extends StatelessWidget {
   }
 }
 
+/// Кнопка наполнения в простом режиме.
+const String kLabSimpleSeedLabel = 'Заполнить справочник: бланки, прайс, нормы';
+
 /// Полоса над списком в клинике с «Лабораторным процессом».
 class _LabBanner extends StatelessWidget {
   const _LabBanner({required this.onSeed, this.simple = false});
@@ -550,8 +582,10 @@ class _LabBanner extends StatelessWidget {
         children: [
           Text(
             simple
-                ? 'Нормы и флаг «вне нормы» берутся из справочника — утверждения нет '
-            '(«Бланк без утверждения»). Правка вида сразу меняет бланк.'
+                ? 'Нормы и флаг «вне нормы» берутся из справочника — '
+                      'утверждения нет («Бланк без утверждения»). Правка вида '
+                      'сразу меняет бланк. Кнопка ниже заводит анализы прайса '
+                      'и нормы с бумажных бланков.'
                 : 'Нормы и флаг «вне нормы» действуют только из версии, '
                       'которую утвердил заведующий лабораторией. Правка вида '
                       'меняет черновик.',
@@ -561,7 +595,7 @@ class _LabBanner extends StatelessWidget {
           OutlinedButton.icon(
             onPressed: onSeed,
             icon: const Icon(Icons.playlist_add, size: 18),
-            label: const Text(kLabBlankSeedLabel),
+            label: Text(simple ? kLabSimpleSeedLabel : kLabBlankSeedLabel),
           ),
         ],
       ),

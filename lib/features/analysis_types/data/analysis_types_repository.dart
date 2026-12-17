@@ -10,6 +10,7 @@ import '../domain/analysis_component.dart';
 import '../domain/analysis_type.dart';
 import '../domain/cbc_panel.dart';
 import '../domain/lab_blank_templates.dart';
+import '../domain/lab_blank_simple_catalog.dart';
 
 final analysisTypesRepositoryProvider = Provider<AnalysisTypesRepository>(
   (ref) => AnalysisTypesRepository(FirebaseFirestore.instance),
@@ -366,6 +367,79 @@ class AnalysisTypesRepository {
     return LabBlankSeedResult(added: added, skipped: skipped);
   }
 
+  /// Справочник ПРОСТОГО режима («Бланк без утверждения»): заводит бланки
+  /// клиники и анализы прайса, которых ещё нет, — сразу с нормами бумажных
+  /// бланков ([labSimpleCatalog]), и дописывает нормы бумаги видам, где их
+  /// нет совсем ([fillPaperNorms]). Норму, которую лаборатория уже вписала,
+  /// не трогает; вид, найденный по коду или названию, не дублирует
+  /// ([planLabBlankSeed]).
+  Future<LabSimpleSeedResult> seedLabSimpleCatalog() async {
+    final clinic = ClinicScope.current;
+    if (clinic == null || clinic.isEmpty) {
+      throw StateError('Клиника сессии не определена');
+    }
+    final fresh = await list();
+    final byCode = <String, AnalysisType>{
+      for (final e in labSimpleCatalog()) e.code: e.type,
+    };
+    final plan = planLabBlankSeed(
+      fresh,
+      templates: <LabBlankTemplate>[
+        ...kLabBlankTemplates,
+        ...kLabPriceTemplates,
+      ],
+      clinicId: clinic,
+    );
+    final uid = _uid;
+    final added = <String>[];
+    final skipped = <String>[];
+    final batch = _db.batch();
+    for (final r in plan) {
+      if (r.alreadyThere) {
+        // Свой бланк клиники, уже заведённый, — не новость; о позиции прайса,
+        // совпавшей с другим видом по названию, говорим.
+        if (r.existing!.id != labBlankDocId(clinic, r.template.code)) {
+          skipped.add(r.template.name);
+        }
+        continue;
+      }
+      final t = byCode[r.template.code]!;
+      batch.set(
+        _col.doc(labBlankDocId(clinic, r.template.code)),
+        <String, dynamic>{
+          'clinic_id': clinic,
+          ...templateCreateFields(t),
+          'active': true,
+          'created_by': uid,
+          'created_at': FieldValue.serverTimestamp(),
+        },
+      );
+      added.add(t.name);
+    }
+    if (added.isNotEmpty) await batch.commit();
+    final filled = <String>[];
+    for (final e in fresh) {
+      if (!e.isPanel || !paperNormsMissing(e)) continue;
+      await saveTemplate(e, fillPaperNorms(e));
+      filled.add(e.name);
+    }
+    if (added.isNotEmpty) {
+      await logAudit(
+        module: 'analysis_types',
+        entity: 'analysis_type',
+        action: 'create',
+        summary:
+            'Справочник простого режима: заведено видов ${added.length} '
+            '(${added.join(', ')}); нормы — с бумажных бланков клиники.',
+      );
+    }
+    return LabSimpleSeedResult(
+      added: added,
+      normsFilled: filled,
+      skipped: skipped,
+    );
+  }
+
   // ── Внутреннее ──────────────────────────────────────────────────────────────
 
   /// Собирает общие поля документа из параметров. При [clearMissing] пустые
@@ -479,4 +553,22 @@ class TemplateUpdate {
 
   final Map<String, dynamic> set;
   final Set<String> clear;
+}
+
+/// Итог [AnalysisTypesRepository.seedLabSimpleCatalog].
+class LabSimpleSeedResult {
+  const LabSimpleSeedResult({
+    required this.added,
+    required this.normsFilled,
+    this.skipped = const <String>[],
+  });
+
+  /// Позиции, не заведённые: вид с тем же кодом или названием уже есть.
+  final List<String> skipped;
+
+  /// Заведённые виды.
+  final List<String> added;
+
+  /// Виды, которым дописаны нормы бумажных бланков.
+  final List<String> normsFilled;
 }
