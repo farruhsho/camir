@@ -42,8 +42,17 @@ import 'dart:typed_data';
 import 'package:archive/archive.dart';
 import 'package:xml/xml.dart';
 
+import '../../../core/pdf/clinic_letterhead.dart';
 import '../../../core/pdf/pdf_header.dart'
-    show pdfBrandHeaderLines, pdfLogoBytes;
+    show
+        kLetterheadLogoSize,
+        kLetterheadName,
+        kLetterheadRule,
+        kLetterheadRuleWidth,
+        letterheadEmailLine,
+        letterheadPhoneLine,
+        pdfBrandHeaderLines,
+        pdfLogoBytes;
 import '../../../core/pdf/pdf_signature.dart' show printableImage;
 import '../domain/lab_blank_snapshot.dart' show labDateLabel;
 import '../domain/lab_issue_record.dart' show LabBlankReplacement;
@@ -162,7 +171,11 @@ Uint8List buildLabBlankDocxFromContent(
   final note = labBlankDocxNote(number, replaced: c.replaced);
   // Те же проверки, что у PDF: логотип — pdfLogoBytes, остальное —
   // printableImage (картинка, которую PDF смог бы нарисовать).
-  final logo = _DocxImage.of('logo', pdfLogoBytes(c.brand.logoPng));
+  // У клиники с фирменной шапкой логотип — её, а не из настроек.
+  final logo = _DocxImage.of(
+    'logo',
+    pdfLogoBytes(c.brand.letterhead?.logoPng ?? c.brand.logoPng),
+  );
   final stamp = _DocxImage.of('stamp', printableImage(c.brand.stampPng));
   final performer = _DocxImage.of(
     'facsimile_performer',
@@ -487,15 +500,20 @@ String _styles() => _xml(
 /// того и делают, чтобы вставлять в другие документы.
 ///
 /// Логотип клиники — первой строкой колонтитула, в рамке 56×56 pt, как в
-/// шапке PDF (`pdfBrandHeader`).
+/// шапке PDF (`pdfBrandHeader`). У клиники с фирменной шапкой вместо него
+/// вся шапка ([_letterhead]): в колонтитуле она повторяется на каждой
+/// странице, как на PDF.
 String _header(String note, LabBlankContent c, {_DocxImage? logo}) {
   final status = labBlankStatusLine(c);
+  final letterhead = c.brand.letterhead;
   return _xml(
     _el(
       'w:hdr',
       <String, String>{'xmlns:w': _nsW, if (logo != null) ..._drawingNs},
       <XmlNode>[
-        if (logo != null)
+        if (letterhead != null)
+          _letterhead(letterhead, letterheadPhoneLine(c.brand), logo)
+        else if (logo != null)
           _p(<XmlElement>[
             _drawing(
               logo,
@@ -507,9 +525,11 @@ String _header(String note, LabBlankContent c, {_DocxImage? logo}) {
               maxHeightPt: 56,
             ),
           ]),
-        _p(<XmlElement>[
-          _run(note, bold: true, color: _red, size: 16),
-        ], align: 'center'),
+        _p(
+          <XmlElement>[_run(note, bold: true, color: _red, size: 16)],
+          align: 'center',
+          before: letterhead == null ? null : 80,
+        ),
         if (c.runningHeader.trim().isNotEmpty)
           _p(<XmlElement>[
             _run(c.runningHeader, color: _sub, size: 16),
@@ -530,6 +550,80 @@ String _header(String note, LabBlankContent c, {_DocxImage? logo}) {
       ],
     ),
   );
+}
+
+/// Фирменная шапка — та же, что на PDF (`pdfLabHeader`): слева логотип
+/// 24 мм, справа название и реквизиты, под ними линия 0,6 мм. [phone] нет —
+/// строка под него остаётся пустой.
+XmlElement _letterhead(ClinicLetterhead l, String? phone, _DocxImage? logo) {
+  String hex(int argb) =>
+      (argb & 0xFFFFFF).toRadixString(16).padLeft(6, '0').toUpperCase();
+  const small = '3F4A38';
+  XmlElement line(
+    String text, {
+    int size = 17,
+    bool bold = false,
+    int? color,
+  }) => _p(<XmlElement>[
+    _run(
+      text,
+      size: size,
+      bold: bold,
+      color: color == null ? small : hex(color),
+    ),
+  ], after: 0);
+  XmlElement cell(int width, List<XmlNode> children) =>
+      _el('w:tc', const <String, String>{}, <XmlNode>[
+        _el('w:tcPr', const <String, String>{}, <XmlNode>[
+          _el('w:tcW', <String, String>{'w:w': '$width', 'w:type': 'dxa'}),
+          _el('w:vAlign', const <String, String>{'w:val': 'center'}),
+        ]),
+        ...children,
+      ]);
+  const widths = <int>[1600, 8300];
+  return _el('w:tbl', const <String, String>{}, <XmlNode>[
+    _el('w:tblPr', const <String, String>{}, <XmlNode>[
+      _el('w:tblW', <String, String>{
+        'w:w': '${widths[0] + widths[1]}',
+        'w:type': 'dxa',
+      }),
+      _el('w:tblBorders', const <String, String>{}, <XmlNode>[
+        _el('w:bottom', <String, String>{
+          'w:val': 'single',
+          // Толщина — в восьмых долях пункта.
+          'w:sz': '${(kLetterheadRuleWidth * 8).round()}',
+          'w:space': '0',
+          'w:color': hex(kLetterheadRule),
+        }),
+      ]),
+      _el('w:tblLayout', const <String, String>{'w:type': 'fixed'}),
+    ]),
+    _el('w:tblGrid', const <String, String>{}, <XmlNode>[
+      for (final w in widths) _el('w:gridCol', <String, String>{'w:w': '$w'}),
+    ]),
+    _el('w:tr', const <String, String>{}, <XmlNode>[
+      cell(widths[0], <XmlNode>[
+        _p(<XmlElement>[
+          if (logo != null)
+            _drawing(
+              logo,
+              id: kLabDocxLogoDocPrId,
+              label: 'Логотип',
+              maxWidthPt: kLetterheadLogoSize,
+              maxHeightPt: kLetterheadLogoSize,
+            ),
+        ], after: 60),
+      ]),
+      cell(widths[1], <XmlNode>[
+        line(l.legalForm),
+        line(l.name, size: 44, bold: true, color: kLetterheadName),
+        // Неразрывный пробел: иначе номер дома переносится один на строку.
+        line(l.address.replaceFirst(', 1', ',\u00A01', l.address.length - 3)),
+        line(letterheadEmailLine(l)),
+        line(phone ?? ''),
+      ]),
+    ]),
+  ]);
 }
 
 /// Номер `wp:docPr` логотипа в колонтитуле — вне ряда номеров тела (1…).
@@ -577,16 +671,18 @@ String _document(
     // Пометка — ПЕРВОЙ строкой: копия, вставленная куда угодно, несёт её с
     // собой, даже если колонтитул потерялся.
     _p(<XmlElement>[_run(note, bold: true, color: _red)], align: 'center'),
-    // Шапка клиники — строки из снимка на момент выдачи.
-    for (final (i, line) in pdfBrandHeaderLines(c.brand).indexed)
-      _p(<XmlElement>[
-        _run(
-          line,
-          bold: i == 0,
-          size: i == 0 ? 28 : 18,
-          color: i == 0 ? null : _sub,
-        ),
-      ]),
+    // Шапка клиники — строки из снимка на момент выдачи. Фирменная шапка
+    // стоит в колонтитуле ([_header]) — второй раз её не печатаем.
+    if (c.brand.letterhead == null)
+      for (final (i, line) in pdfBrandHeaderLines(c.brand).indexed)
+        _p(<XmlElement>[
+          _run(
+            line,
+            bold: i == 0,
+            size: i == 0 ? 28 : 18,
+            color: i == 0 ? null : _sub,
+          ),
+        ]),
     if (c.labNameLine != null)
       _p(<XmlElement>[_run(c.labNameLine!, size: 18, color: _sub)]),
     _p(
@@ -802,19 +898,23 @@ XmlElement _table(LabBlankSection s) {
   ]);
 }
 
-/// Абзац из [runs]. [align] — `center` и т. п.; [before] — отступ сверху
-/// (twip/20); [keepNext] — не отрывать от следующего (заголовок раздела от
+/// Абзац из [runs]. [align] — `center` и т. п.; [before], [after] — отступы
+/// сверху и снизу (twip/20); [keepNext] — не отрывать от следующего (заголовок раздела от
 /// своей таблицы).
 XmlElement _p(
   List<XmlElement> runs, {
   String? align,
   int? before,
+  int? after,
   bool keepNext = false,
 }) {
   final pPr = <XmlNode>[
     if (keepNext) _el('w:keepNext'),
-    if (before != null)
-      _el('w:spacing', <String, String>{'w:before': '$before'}),
+    if (before != null || after != null)
+      _el('w:spacing', <String, String>{
+        if (before != null) 'w:before': '$before',
+        if (after != null) 'w:after': '$after',
+      }),
     if (align != null) _el('w:jc', <String, String>{'w:val': align}),
   ];
   return _el('w:p', const <String, String>{}, <XmlNode>[

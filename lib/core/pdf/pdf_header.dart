@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 
+import 'clinic_letterhead.dart';
 import 'pdf_brand.dart';
 import 'pdf_signature.dart' show decodeFacsimile, printableImage;
 
@@ -90,6 +91,168 @@ pw.Widget pdfBrandHeader(PdfBrand brand) {
       pw.SizedBox(height: 4),
       pw.Divider(thickness: 1, color: PdfColor.fromInt(kPdfTeal)),
     ],
+  );
+}
+
+// ─────────────────────── общая шапка анализов ─────────────────────────────
+
+/// Цвета фирменной шапки ОсОО «Зеленый Мир».
+const int kLetterheadName = 0xFF3A521B;
+const int kLetterheadRule = 0xFF466221;
+
+/// Логотип — 24 мм, линия под шапкой — 0,6 мм (размеры задал владелец).
+const double kLetterheadLogoSize = 24 * PdfPageFormat.mm;
+const double kLetterheadRuleWidth = 0.6 * PdfPageFormat.mm;
+
+/// Строка почты и строка телефона; без телефона — `null`.
+String letterheadEmailLine(ClinicLetterhead l) => 'Эл. почта: ${l.email}';
+String? letterheadPhoneLine(PdfBrand brand) {
+  final p = brand.phone?.trim() ?? '';
+  return p.isEmpty ? null : 'Тел.: $p';
+}
+
+/// Строки шапки АНАЛИЗА сверху вниз — то, что рисует [pdfLabHeader].
+List<String> pdfLabHeaderLines(PdfBrand brand) {
+  final l = brand.letterhead;
+  if (l == null) return pdfBrandHeaderLines(brand);
+  return <String>[
+    l.legalForm,
+    l.name,
+    l.address,
+    letterheadEmailLine(l),
+    ?letterheadPhoneLine(brand),
+  ];
+}
+
+/// Общая шапка всех анализов: бланк результата, одиночный анализ, журнал,
+/// направление, фиброскан. У клиники без фирменной шапки — прежняя
+/// [pdfBrandHeader].
+pw.Widget pdfLabHeader(PdfBrand brand) {
+  final l = brand.letterhead;
+  if (l == null) return pdfBrandHeader(brand);
+  const small = pw.TextStyle(
+    fontSize: 8.5,
+    color: PdfColor.fromInt(0xFF3F4A38),
+  );
+  return pw.Column(
+    crossAxisAlignment: pw.CrossAxisAlignment.stretch,
+    children: [
+      pw.Row(
+        crossAxisAlignment: pw.CrossAxisAlignment.center,
+        children: [
+          pw.SvgImage(
+            svg: l.logoSvg,
+            width: kLetterheadLogoSize,
+            height: kLetterheadLogoSize,
+          ),
+          pw.SizedBox(width: 12),
+          pw.Expanded(
+            child: pw.Column(
+              crossAxisAlignment: pw.CrossAxisAlignment.start,
+              children: [
+                pw.Text(l.legalForm, style: small),
+                pw.Text(
+                  l.name,
+                  style: pw.TextStyle(
+                    fontSize: 22,
+                    fontWeight: pw.FontWeight.bold,
+                    color: const PdfColor.fromInt(kLetterheadName),
+                  ),
+                ),
+                pw.Text(l.address, style: small),
+                pw.Text(letterheadEmailLine(l), style: small),
+                // Место под телефон: строка держит высоту и пока номера нет,
+                // чтобы с его появлением бланк не «поехал».
+                pw.Text(letterheadPhoneLine(brand) ?? ' ', style: small),
+              ],
+            ),
+          ),
+        ],
+      ),
+      pw.SizedBox(height: 5),
+      pw.Container(
+        height: kLetterheadRuleWidth,
+        color: const PdfColor.fromInt(kLetterheadRule),
+      ),
+    ],
+  );
+}
+
+/// Шапка анализа в НАЧАЛЕ содержания `MultiPage`. У клиники с фирменной
+/// шапкой пусто: её на каждой странице печатает [pdfLabPageHeader].
+List<pw.Widget> pdfLabBodyHeader(PdfBrand brand) =>
+    brand.letterhead == null ? [pdfBrandHeader(brand)] : const [];
+
+/// Колонтитул `MultiPage` анализа: фирменная шапка на КАЖДОЙ странице, а со
+/// второй — ещё и [continuation] (чей это лист). У клиники без фирменной
+/// шапки — только [continuation], как и раньше.
+pw.Widget pdfLabPageHeader(
+  PdfBrand brand,
+  pw.Context context, {
+  pw.Widget? continuation,
+}) {
+  final next = context.pageNumber == 1 ? null : continuation;
+  if (brand.letterhead == null) return next ?? pw.SizedBox();
+  return pw.Column(
+    crossAxisAlignment: pw.CrossAxisAlignment.stretch,
+    children: [pdfLabHeader(brand), pw.SizedBox(height: 6), ?next],
+  );
+}
+
+/// Анализ на листе A4. У клиники без фирменной шапки — одна страница, как
+/// раньше; с фирменной — столько, сколько нужно, и шапка на каждой: длинная
+/// панель под высокой шапкой на одной странице обрезалась бы снизу вместе с
+/// подписью.
+///
+/// [body] — содержание под шапкой, [continuation] — чей это лист (со второй
+/// страницы).
+pw.Page pdfLabSheet(
+  PdfBrand brand, {
+  required pw.ThemeData theme,
+  required List<pw.Widget> Function(pw.Context context) body,
+  required String continuation,
+  pw.BuildCallback? background,
+}) {
+  final pageTheme = pw.PageTheme(
+    pageFormat: PdfPageFormat.a4,
+    theme: theme,
+    buildBackground: background,
+  );
+  if (brand.letterhead == null) {
+    return pw.Page(
+      pageTheme: pageTheme,
+      build: (context) => pw.Column(
+        crossAxisAlignment: pw.CrossAxisAlignment.stretch,
+        children: [pdfBrandHeader(brand), ...body(context)],
+      ),
+    );
+  }
+  const note = pw.TextStyle(fontSize: 8, color: PdfColor.fromInt(kPdfSub));
+  return pw.MultiPage(
+    pageTheme: pageTheme,
+    crossAxisAlignment: pw.CrossAxisAlignment.stretch,
+    header: (context) => pdfLabPageHeader(
+      brand,
+      context,
+      continuation: pw.Padding(
+        padding: const pw.EdgeInsets.only(bottom: 6),
+        child: pw.Text(continuation, style: note),
+      ),
+    ),
+    // Строка занимает место и на единственной странице: при раскладке первой
+    // страницы их всегда «одна», и место под номер, не занятое сразу, потом
+    // досталось бы таблице — номер лёг бы поверх последней строки.
+    footer: (context) => pw.Container(
+      alignment: pw.Alignment.centerRight,
+      margin: const pw.EdgeInsets.only(top: 6),
+      child: pw.Text(
+        context.pagesCount == 1
+            ? ' '
+            : 'Стр. ${context.pageNumber} из ${context.pagesCount}',
+        style: note,
+      ),
+    ),
+    build: body,
   );
 }
 

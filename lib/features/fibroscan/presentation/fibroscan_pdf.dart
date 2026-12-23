@@ -120,128 +120,117 @@ Future<void> printFibroscanReport(
   );
 
   doc.addPage(
-    pw.Page(
-      pageFormat: PdfPageFormat.a4,
+    // Шапка клиники — реквизиты активного арендатора, не хардкод.
+    pdfLabSheet(
+      brand,
       theme: theme,
-      build: (context) {
-        return pw.Column(
-          crossAxisAlignment: pw.CrossAxisAlignment.stretch,
-          children: [
-            // Шапка клиники (реквизиты активного арендатора, не хардкод).
-            pdfBrandHeader(brand),
-            pw.SizedBox(height: 14),
-            pw.Center(
-              child: pw.Text(
-                'Заключение эластографии печени (фиброскан)',
-                style: pw.TextStyle(
-                  fontSize: 14,
-                  fontWeight: pw.FontWeight.bold,
-                ),
-              ),
-            ),
-            pw.SizedBox(height: 18),
+      continuation: '${record.fullName} · Фиброскан · ${_dmy(record.date)}',
+      body: (context) => [
+        pw.SizedBox(height: 14),
+        pw.Center(
+          child: pw.Text(
+            'Заключение эластографии печени (фиброскан)',
+            style: pw.TextStyle(fontSize: 14, fontWeight: pw.FontWeight.bold),
+          ),
+        ),
+        pw.SizedBox(height: 18),
 
-            // Данные пациента.
-            _row('Пациент (ФИО):', record.fullName),
-            if (record.birthYear > 0)
-              _row('Год рождения:', record.birthYear.toString()),
-            _row('Дата исследования:', _dmy(record.date)),
-            _row('Диагноз:', record.diagnosis),
-            pw.SizedBox(height: 12),
+        // Данные пациента.
+        _row('Пациент (ФИО):', record.fullName),
+        if (record.birthYear > 0)
+          _row('Год рождения:', record.birthYear.toString()),
+        _row('Дата исследования:', _dmy(record.date)),
+        _row('Диагноз:', record.diagnosis),
+        pw.SizedBox(height: 12),
 
-            // Результаты измерений.
-            pw.Text(
-              'Результаты измерений',
-              style: pw.TextStyle(
-                fontSize: 12,
-                fontWeight: pw.FontWeight.bold,
-                color: PdfColor.fromInt(0xFF0B7468),
-              ),
-            ),
-            pw.SizedBox(height: 6),
-            _row(
-              'LSM (жёсткость):',
-              lsm != null
-                  ? '${_num(lsm)} кПа'
-                        '${stage.isNotEmpty ? '   ·   стадия фиброза $stage' : ''}'
-                  : 'не измерялось',
-              strong: lsm != null,
-            ),
-            _row(
-              'CAP (стеатоз):',
-              cap != null
-                  ? '${_num(cap)} дБ/м'
-                        '${grade.isNotEmpty ? '   ·   степень стеатоза $grade' : ''}'
-                  : 'не измерялось',
-              strong: cap != null,
-            ),
-            if (iqr != null)
-              _row(
-                'IQR/Med:',
-                '${_num(iqr)} %   ·   ${fibroReliabilityLabel(iqr)}',
-              ),
-            if (valid != null) _row('Валидных измерений:', valid.toString()),
+        // Результаты измерений.
+        pw.Text(
+          'Результаты измерений',
+          style: pw.TextStyle(
+            fontSize: 12,
+            fontWeight: pw.FontWeight.bold,
+            color: PdfColor.fromInt(0xFF0B7468),
+          ),
+        ),
+        pw.SizedBox(height: 6),
+        _row(
+          'LSM (жёсткость):',
+          lsm != null
+              ? '${_num(lsm)} кПа'
+                    '${stage.isNotEmpty ? '   ·   стадия фиброза $stage' : ''}'
+              : 'не измерялось',
+          strong: lsm != null,
+        ),
+        _row(
+          'CAP (стеатоз):',
+          cap != null
+              ? '${_num(cap)} дБ/м'
+                    '${grade.isNotEmpty ? '   ·   степень стеатоза $grade' : ''}'
+              : 'не измерялось',
+          strong: cap != null,
+        ),
+        if (iqr != null)
+          _row(
+            'IQR/Med:',
+            '${_num(iqr)} %   ·   ${fibroReliabilityLabel(iqr)}',
+          ),
+        if (valid != null) _row('Валидных измерений:', valid.toString()),
 
-            pw.SizedBox(height: 14),
-            // Интерпретация текстом.
-            pw.Text(
-              'Интерпретация',
-              style: pw.TextStyle(
-                fontSize: 12,
-                fontWeight: pw.FontWeight.bold,
-                color: PdfColor.fromInt(0xFF0B7468),
-              ),
+        pw.SizedBox(height: 14),
+        // Интерпретация текстом.
+        pw.Text(
+          'Интерпретация',
+          style: pw.TextStyle(
+            fontSize: 12,
+            fontWeight: pw.FontWeight.bold,
+            color: PdfColor.fromInt(0xFF0B7468),
+          ),
+        ),
+        pw.SizedBox(height: 6),
+        pw.Container(
+          padding: const pw.EdgeInsets.all(10),
+          decoration: pw.BoxDecoration(
+            color: PdfColor.fromInt(0xFFF2F7F6),
+            borderRadius: pw.BorderRadius.circular(6),
+          ),
+          child: pw.Text(
+            interpretation,
+            style: const pw.TextStyle(fontSize: 11, lineSpacing: 2),
+          ),
+        ),
+        if (derivedLive) ...[
+          pw.SizedBox(height: 8),
+          pw.Text(
+            'Стадия выведена по ДЕЙСТВУЮЩИМ сейчас порогам справочника: '
+            'запись сделана до того, как заключение стало фиксироваться '
+            'в момент выдачи. Если пороги с тех пор правились, стадия '
+            'могла измениться — сверьте с выданным ранее бланком.',
+            style: pw.TextStyle(
+              fontSize: 9,
+              fontWeight: pw.FontWeight.bold,
+              color: PdfColor.fromInt(0xFF9A3412),
             ),
-            pw.SizedBox(height: 6),
-            pw.Container(
-              padding: const pw.EdgeInsets.all(10),
-              decoration: pw.BoxDecoration(
-                color: PdfColor.fromInt(0xFFF2F7F6),
-                borderRadius: pw.BorderRadius.circular(6),
-              ),
-              child: pw.Text(
-                interpretation,
-                style: const pw.TextStyle(fontSize: 11, lineSpacing: 2),
-              ),
-            ),
-            if (derivedLive) ...[
-              pw.SizedBox(height: 8),
-              pw.Text(
-                'Стадия выведена по ДЕЙСТВУЮЩИМ сейчас порогам справочника: '
-                'запись сделана до того, как заключение стало фиксироваться '
-                'в момент выдачи. Если пороги с тех пор правились, стадия '
-                'могла измениться — сверьте с выданным ранее бланком.',
-                style: pw.TextStyle(
-                  fontSize: 9,
-                  fontWeight: pw.FontWeight.bold,
-                  color: PdfColor.fromInt(0xFF9A3412),
-                ),
-              ),
-            ],
-            pw.SizedBox(height: 10),
-            pw.Text(
-              'Стадии фиброза: F0–F1 (норма/мин.) · F2 (умеренный) · '
-              'F3 (выраженный) · F4 (цирроз). Степени стеатоза: '
-              'S0–S3. Заключение носит справочный характер и '
-              'интерпретируется лечащим врачом.',
-              style: pw.TextStyle(
-                fontSize: 9,
-                color: PdfColor.fromInt(0xFF8C9C97),
-              ),
-            ),
+          ),
+        ],
+        pw.SizedBox(height: 10),
+        pw.Text(
+          'Стадии фиброза: F0–F1 (норма/мин.) · F2 (умеренный) · '
+          'F3 (выраженный) · F4 (цирроз). Степени стеатоза: '
+          'S0–S3. Заключение носит справочный характер и '
+          'интерпретируется лечащим врачом.',
+          style: pw.TextStyle(fontSize: 9, color: PdfColor.fromInt(0xFF8C9C97)),
+        ),
 
-            pw.Spacer(),
-            pdfSignatureBlock(
-              brand: brand,
-              specialistName: specialistName,
-              specialistPosition: specialistPosition,
-              signaturePng: signaturePng,
-              documentNumber: documentNumber,
-              printedDateLabel: _dmy(_todayIso()),
-            ),
-          ],
-        );
-      },
+        pw.Spacer(),
+        pdfSignatureBlock(
+          brand: brand,
+          specialistName: specialistName,
+          specialistPosition: specialistPosition,
+          signaturePng: signaturePng,
+          documentNumber: documentNumber,
+          printedDateLabel: _dmy(_todayIso()),
+        ),
+      ],
     ),
   );
 

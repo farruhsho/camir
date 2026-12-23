@@ -1150,7 +1150,9 @@ class _Sidebar extends ConsumerWidget {
                       children: [
                         Text(
                           title,
-                          maxLines: 1,
+                          // Две строки: «ОсОО «Зеленый Мир»» в одну не
+                          // помещается и обрывалось бы многоточием.
+                          maxLines: 2,
                           overflow: TextOverflow.ellipsis,
                           style: AppTypography.number(17, color: Colors.white),
                         ),

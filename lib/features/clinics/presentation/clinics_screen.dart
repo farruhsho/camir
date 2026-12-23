@@ -1520,7 +1520,12 @@ class _EditClinicDialogState extends ConsumerState<_EditClinicDialog> {
           .read(clinicsRepositoryProvider)
           .updateClinic(
             widget.clinic.id,
-            name: _name.text,
+            // Не тронутое название не пишем: в поле стоит исправленное при
+            // чтении (correctClinicName), и сохранение одного телефона
+            // молча переименовало бы клинику в базе.
+            name: _name.text.trim() == widget.clinic.name.trim()
+                ? null
+                : _name.text,
             // Тип передаём только при реальной смене — чтобы не сбрасывать
             // ручную настройку модулей при простом переименовании.
             type: typeChanged ? _type : null,

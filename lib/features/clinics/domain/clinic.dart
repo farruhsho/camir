@@ -2,6 +2,7 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 
 import '../../../core/auth/clinic_types.dart';
 import '../../../core/auth/session_verdict.dart' show sessionMaxHoursOf;
+import '../../../core/pdf/clinic_letterhead.dart' show correctClinicName;
 
 /// Регистратура: регистрация платного приёма сразу проводит оплату тем же
 /// шагом — без отдельного «Оплатить» (так хочет главная клиника).
@@ -252,7 +253,9 @@ class Clinic {
 
     return Clinic(
       id: map['id']?.toString() ?? '',
-      name: map['name']?.toString() ?? '',
+      // «Ибн Сина» — неверное название в базе; программа везде показывает
+      // правильное (см. correctClinicName).
+      name: correctClinicName(map['name']?.toString() ?? ''),
       type: typeInfo.key,
       subtitle: (rawSubtitle == null || rawSubtitle.trim().isEmpty)
           ? typeInfo.subtitle

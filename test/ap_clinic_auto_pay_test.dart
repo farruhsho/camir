@@ -46,6 +46,20 @@ class FakeClinicsRepo implements ClinicsRepository {
     return true;
   }
 
+  /// С каким названием форма реквизитов просила сохранить клинику.
+  final names = <String?>[];
+
+  @override
+  Future<void> updateClinic(
+    String id, {
+    String? name,
+    String? type,
+    String? address,
+    String? phone,
+    String? licenseNo,
+    String? stampPng,
+  }) async => names.add(name);
+
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
@@ -278,6 +292,30 @@ void main() {
       await tester.tap(find.text(kAutoPayTitle));
       await tester.pumpAndSettle();
     }
+
+    testWidgets('реквизиты: нетронутое название не пишется (в базе прежнее, '
+        'на экране — исправленное), изменённое — пишется', (tester) async {
+      final repo = FakeClinicsRepo();
+      final c = Clinic.fromMap(const <String, dynamic>{
+        'id': kClinicId,
+        'name': 'Ибн Сина',
+        'type': 'hepatology',
+      });
+      await tester.pumpWidget(screen(kOwner, repo, c));
+      await tester.pumpAndSettle();
+      for (final rename in <String?>[null, 'Новое название']) {
+        await tester.tap(find.byIcon(Icons.more_vert));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Переименовать / сменить тип'));
+        await tester.pumpAndSettle();
+        final name = find.widgetWithText(TextFormField, 'ОсОО «Зеленый Мир»');
+        expect(name, findsOneWidget);
+        if (rename != null) await tester.enterText(name, rename);
+        await tester.tap(find.widgetWithText(FilledButton, 'Сохранить'));
+        await tester.pumpAndSettle();
+      }
+      expect(repo.names, <String?>[null, 'Новое название']);
+    });
 
     testWidgets('супер-админ клиники (не владелец платформы) — ни раздела, '
         'ни переключателя', (tester) async {

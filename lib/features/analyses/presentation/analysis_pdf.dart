@@ -263,127 +263,121 @@ Future<Uint8List> buildAnalysisPdf(
   final doc = pw.Document();
   final theme = pdfThemeWith(font);
 
-  pw.Widget page(pw.Context context) => pw.Column(
-    crossAxisAlignment: pw.CrossAxisAlignment.stretch,
-    children: [
-      // Шапка клиники (реквизиты активного арендатора, не хардкод).
-      pdfBrandHeader(brand),
-      pw.SizedBox(height: 14),
+  List<pw.Widget> body(pw.Context context) => [
+    pw.SizedBox(height: 14),
+    pw.Center(
+      child: pw.Text(
+        AnalysisPdfContent.title,
+        style: pw.TextStyle(fontSize: 14, fontWeight: pw.FontWeight.bold),
+      ),
+    ),
+    if (c.draft) ...[
+      pw.SizedBox(height: 6),
+      // Знак ещё и строкой под заголовком: диагональная надпись бледная и
+      // на ксерокопии пропадает, а строка останется.
       pw.Center(
         child: pw.Text(
-          AnalysisPdfContent.title,
-          style: pw.TextStyle(fontSize: 14, fontWeight: pw.FontWeight.bold),
+          kAnalysisDraftWatermark,
+          style: pw.TextStyle(
+            fontSize: 11,
+            fontWeight: pw.FontWeight.bold,
+            color: PdfColor.fromInt(0xFFC0392B),
+          ),
         ),
       ),
-      if (c.draft) ...[
-        pw.SizedBox(height: 6),
-        // Знак ещё и строкой под заголовком: диагональная надпись бледная и
-        // на ксерокопии пропадает, а строка останется.
-        pw.Center(
-          child: pw.Text(
-            kAnalysisDraftWatermark,
-            style: pw.TextStyle(
-              fontSize: 11,
-              fontWeight: pw.FontWeight.bold,
-              color: PdfColor.fromInt(0xFFC0392B),
-            ),
+    ],
+    pw.SizedBox(height: 18),
+
+    // Данные пациента.
+    for (final r in c.patientRows) _row(r.label, r.value, strong: r.strong),
+    pw.SizedBox(height: 10),
+
+    // Данные анализа.
+    for (final r in c.analysisRows) _row(r.label, r.value, strong: r.strong),
+
+    // ПАНЕЛЬ печатается таблицей: показатель · результат · норма ·
+    // отклонение. Референс и флаг берутся из СНИМКА, сохранённого при
+    // выпуске, а не пересчитываются от текущего справочника — бланк
+    // обязан оставаться таким же, каким его выдали пациенту.
+    if (c.isPanel) ...[
+      pw.SizedBox(height: 6),
+      _panelTable(c.panel, withNorms: !c.draft),
+      if (c.criticalNote != null) ...[
+        pw.SizedBox(height: 8),
+        pw.Text(
+          c.criticalNote!,
+          style: pw.TextStyle(
+            fontSize: 11,
+            fontWeight: pw.FontWeight.bold,
+            color: PdfColor.fromInt(0xFFC0392B),
           ),
         ),
       ],
-      pw.SizedBox(height: 18),
+    ] else
+      for (final r in c.resultRows) _row(r.label, r.value, strong: r.strong),
+    for (final n in c.notes) ...[
+      pw.SizedBox(height: 6),
+      pw.Text(
+        n,
+        style: pw.TextStyle(fontSize: 10, color: PdfColor.fromInt(0xFF5C6F6A)),
+      ),
+    ],
 
-      // Данные пациента.
-      for (final r in c.patientRows) _row(r.label, r.value, strong: r.strong),
-      pw.SizedBox(height: 10),
-
-      // Данные анализа.
-      for (final r in c.analysisRows) _row(r.label, r.value, strong: r.strong),
-
-      // ПАНЕЛЬ печатается таблицей: показатель · результат · норма ·
-      // отклонение. Референс и флаг берутся из СНИМКА, сохранённого при
-      // выпуске, а не пересчитываются от текущего справочника — бланк
-      // обязан оставаться таким же, каким его выдали пациенту.
-      if (c.isPanel) ...[
-        pw.SizedBox(height: 6),
-        _panelTable(c.panel, withNorms: !c.draft),
-        if (c.criticalNote != null) ...[
-          pw.SizedBox(height: 8),
+    pw.Spacer(),
+    if (c.draft)
+      // Ни номера, ни подписи, ни QR: подписанный «черновик» с номером
+      // выглядел бы выданным документом.
+      pw.Column(
+        crossAxisAlignment: pw.CrossAxisAlignment.stretch,
+        children: [
+          pw.Divider(color: PdfColor.fromInt(0xFFE4EAE7)),
           pw.Text(
-            c.criticalNote!,
+            kAnalysisDraftFooter,
             style: pw.TextStyle(
-              fontSize: 11,
-              fontWeight: pw.FontWeight.bold,
+              fontSize: 9,
               color: PdfColor.fromInt(0xFFC0392B),
+            ),
+          ),
+          pw.Text(
+            'Дата печати: $printedDateLabel',
+            style: pw.TextStyle(
+              fontSize: 9,
+              color: PdfColor.fromInt(0xFF5C6F6A),
             ),
           ),
         ],
-      ] else
-        for (final r in c.resultRows) _row(r.label, r.value, strong: r.strong),
-      for (final n in c.notes) ...[
-        pw.SizedBox(height: 6),
-        pw.Text(
-          n,
-          style: pw.TextStyle(
-            fontSize: 10,
-            color: PdfColor.fromInt(0xFF5C6F6A),
-          ),
-        ),
-      ],
-
-      pw.Spacer(),
-      if (c.draft)
-        // Ни номера, ни подписи, ни QR: подписанный «черновик» с номером
-        // выглядел бы выданным документом.
-        pw.Column(
-          crossAxisAlignment: pw.CrossAxisAlignment.stretch,
-          children: [
-            pw.Divider(color: PdfColor.fromInt(0xFFE4EAE7)),
-            pw.Text(
-              kAnalysisDraftFooter,
-              style: pw.TextStyle(
-                fontSize: 9,
-                color: PdfColor.fromInt(0xFFC0392B),
-              ),
-            ),
-            pw.Text(
-              'Дата печати: $printedDateLabel',
-              style: pw.TextStyle(
-                fontSize: 9,
-                color: PdfColor.fromInt(0xFF5C6F6A),
-              ),
-            ),
-          ],
-        )
-      else
-        pdfSignatureBlock(
-          brand: brand,
-          specialistName: specialistName,
-          specialistPosition: specialistPosition,
-          signaturePng: signaturePng,
-          documentNumber: c.documentNumber,
-          printedDateLabel: printedDateLabel,
-        ),
-    ],
-  );
+      )
+    else
+      pdfSignatureBlock(
+        brand: brand,
+        specialistName: specialistName,
+        specialistPosition: specialistPosition,
+        signaturePng: signaturePng,
+        documentNumber: c.documentNumber,
+        printedDateLabel: printedDateLabel,
+      ),
+  ];
 
   doc.addPage(
-    c.draft
-        ? pw.Page(
-            pageTheme: pw.PageTheme(
-              pageFormat: PdfPageFormat.a4,
-              theme: theme,
-              // ПОД текстом: знак поверх таблицы закрыл бы значения.
-              buildBackground: (context) => pw.Watermark.text(
-                kAnalysisDraftWatermark,
-                style: pw.TextStyle(
-                  color: PdfColor.fromInt(0xFFF6D5D1),
-                  fontWeight: pw.FontWeight.bold,
-                ),
+    // Шапка клиники — реквизиты активного арендатора, не хардкод.
+    pdfLabSheet(
+      brand,
+      theme: theme,
+      body: body,
+      continuation: [
+        for (final r in [...c.patientRows.take(1), ...c.analysisRows]) r.value,
+      ].join(' · '),
+      // ПОД текстом: знак поверх таблицы закрыл бы значения.
+      background: c.draft
+          ? (context) => pw.Watermark.text(
+              kAnalysisDraftWatermark,
+              style: pw.TextStyle(
+                color: PdfColor.fromInt(0xFFF6D5D1),
+                fontWeight: pw.FontWeight.bold,
               ),
-            ),
-            build: page,
-          )
-        : pw.Page(pageFormat: PdfPageFormat.a4, theme: theme, build: page),
+            )
+          : null,
+    ),
   );
   return doc.save();
 }
@@ -470,6 +464,8 @@ pw.Widget _panelTable(
     },
     children: [
       pw.TableRow(
+        // Повтор на каждой странице, если панель не поместилась на одну.
+        repeat: true,
         decoration: const pw.BoxDecoration(color: PdfColor.fromInt(0xFFEAF4F2)),
         children: [
           cell('Показатель', bold: true),

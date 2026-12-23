@@ -277,7 +277,7 @@ String? validateClinicShortCode(String? raw) {
   final v = (raw ?? '').trim();
   if (v.isEmpty) return null;
   if (!kClinicShortCodePattern.hasMatch(v)) {
-    return 'От 2 до 6 заглавных латинских букв и цифр, например IBS';
+    return 'От 2 до 6 заглавных латинских букв и цифр, например ZMIR';
   }
   return null;
 }

@@ -131,15 +131,17 @@ Future<void> printFibroscanJournal({
       pageFormat: PdfPageFormat.a4.landscape,
       theme: theme,
       margin: const pw.EdgeInsets.all(28),
-      header: (context) => context.pageNumber == 1
-          ? pw.SizedBox()
-          : pw.Padding(
-              padding: const pw.EdgeInsets.only(bottom: 8),
-              child: pw.Text(
-                'Журнал исследований фиброскана · ${brand.title} · $periodText',
-                style: pw.TextStyle(fontSize: 9, color: sub),
-              ),
-            ),
+      header: (context) => pdfLabPageHeader(
+        brand,
+        context,
+        continuation: pw.Padding(
+          padding: const pw.EdgeInsets.only(bottom: 8),
+          child: pw.Text(
+            'Журнал исследований фиброскана · ${brand.title} · $periodText',
+            style: pw.TextStyle(fontSize: 9, color: sub),
+          ),
+        ),
+      ),
       footer: (context) => pw.Align(
         alignment: pw.Alignment.centerRight,
         child: pw.Text(
@@ -149,7 +151,7 @@ Future<void> printFibroscanJournal({
       ),
       build: (context) => [
         // Шапка клиники (реквизиты активного арендатора, не хардкод).
-        pdfBrandHeader(brand),
+        ...pdfLabBodyHeader(brand),
         pw.SizedBox(height: 10),
         pw.Row(
           mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,

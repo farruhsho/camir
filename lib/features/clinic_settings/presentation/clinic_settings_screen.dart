@@ -468,7 +468,7 @@ class _SettingsFormState extends ConsumerState<_SettingsForm> {
                     _field(
                       'short_code',
                       'Короткий код клиники',
-                      hint: 'для QR и кода пробирки, например IBS',
+                      hint: 'для QR и кода пробирки, например ZMIR',
                       upper: true,
                       validator: validateClinicShortCode,
                     ),

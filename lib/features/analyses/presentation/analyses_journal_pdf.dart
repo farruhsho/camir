@@ -98,6 +98,7 @@ Future<void> printAnalysesJournal({
     pw.MultiPage(
       pageFormat: PdfPageFormat.a4,
       theme: theme,
+      header: (context) => pdfLabPageHeader(brand, context),
       footer: (context) => pw.Container(
         alignment: pw.Alignment.centerRight,
         margin: const pw.EdgeInsets.only(top: 8),
@@ -239,7 +240,7 @@ pw.Widget _header(PdfBrand brand, String periodLabel, int total) {
   return pw.Column(
     crossAxisAlignment: pw.CrossAxisAlignment.stretch,
     children: [
-      pdfBrandHeader(brand),
+      ...pdfLabBodyHeader(brand),
       pw.SizedBox(height: 10),
       pw.Center(
         child: pw.Text(

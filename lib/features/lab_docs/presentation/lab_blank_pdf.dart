@@ -18,6 +18,7 @@ import 'dart:typed_data';
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 
+import '../../../core/pdf/clinic_letterhead.dart' show correctClinicName;
 import '../../../core/pdf/pdf_brand.dart';
 import '../../../core/pdf/pdf_header.dart';
 import '../../../core/pdf/pdf_signature.dart';
@@ -279,7 +280,7 @@ class LabBlankContent {
   /// Весь текст бланка — для проверки, что на бумагу не попало лишнего и
   /// попало нужное.
   List<String> get allText => <String>[
-    ...pdfBrandHeaderLines(brand),
+    ...pdfLabHeaderLines(brand),
     ?labNameLine,
     kLabBlankTitle,
     analysisTitle,
@@ -397,16 +398,23 @@ LabBlankContent labBlankContent(
       ? null
       : labBlankRevisionLine(_map(correction));
 
+  String? fixed(String? v) => v == null ? null : correctClinicName(v);
+  final storedTitle = _s(clinic['title']) ?? PdfBrand.fallback.title;
+  // Снимок старого бланка хранит «Ибн Сина»; сам снимок не меняется, а
+  // печатается правильное название.
+  final clinicTitle = correctClinicName(storedTitle);
   final brand = PdfBrand(
-    title: _s(clinic['title']) ?? PdfBrand.fallback.title,
+    title: clinicTitle,
     subtitle: _s(clinic['subtitle']) ?? '',
-    legalName: _s(clinic['legal_name']),
+    legalName: fixed(_s(clinic['legal_name'])),
     inn: _s(clinic['inn']),
     address: _s(clinic['address']),
-    phone: _s(clinic['phone']),
+    // В снимок под прежним названием попадал телефон из карточки клиники —
+    // в новой шапке его нет (как в pdfBrandFor), место остаётся пустым.
+    phone: clinicTitle == storedTitle ? _s(clinic['phone']) : null,
     email: _s(clinic['email']),
     licenseNo: _s(clinic['license_no']),
-    labName: _s(clinic['lab_name']),
+    labName: fixed(_s(clinic['lab_name'])),
     logoPng: logoPng,
     stampPng: stampPng,
   );
@@ -685,15 +693,17 @@ Future<Uint8List> buildLabBlankPdf(
       ),
       // Вторая и следующие страницы: чей это бланк — лист, отделившийся от
       // первого, не должен становиться анонимным.
-      header: (context) => context.pageNumber == 1
-          ? pw.SizedBox()
-          : pw.Container(
-              margin: const pw.EdgeInsets.only(bottom: 8),
-              child: pw.Text(
-                c.runningHeader,
-                style: const pw.TextStyle(fontSize: 8, color: _sub),
-              ),
-            ),
+      header: (context) => pdfLabPageHeader(
+        c.brand,
+        context,
+        continuation: pw.Container(
+          margin: const pw.EdgeInsets.only(bottom: 8),
+          child: pw.Text(
+            c.runningHeader,
+            style: const pw.TextStyle(fontSize: 8, color: _sub),
+          ),
+        ),
+      ),
       footer: (context) => pw.Container(
         margin: const pw.EdgeInsets.only(top: 6),
         child: pw.Row(
@@ -723,7 +733,7 @@ Future<Uint8List> buildLabBlankPdf(
         ),
       ),
       build: (context) => <pw.Widget>[
-        pdfBrandHeader(c.brand),
+        ...pdfLabBodyHeader(c.brand),
         if (c.labNameLine != null)
           pw.Text(
             c.labNameLine!,

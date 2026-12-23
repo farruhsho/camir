@@ -202,9 +202,9 @@ Patient cardIvanov() => Patient.fromMap(const <String, dynamic>{
 
 /// Бренд «Ибн Сина» со всеми реквизитами.
 const PdfBrand kIbnBrand = PdfBrand(
-  title: 'Ибн Сина',
+  title: 'Клиника Тест',
   subtitle: 'Лабораторная клиника',
-  legalName: 'ОсОО «Ибн Сина»',
+  legalName: 'ОсОО «Клиника Тест»',
   inn: '01234567890123',
   address: 'Бишкек, ул. Тестовая, 1',
   phone: '+996 555 000 000',

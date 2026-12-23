@@ -5,6 +5,7 @@ import '../../features/clinic_settings/domain/clinic_settings.dart';
 import '../../features/clinics/data/clinics_repository.dart';
 import '../../features/clinics/domain/clinic.dart';
 import '../auth/clinic_scope.dart';
+import 'clinic_letterhead.dart';
 
 /// Бренд печатных бланков — шапка и подвал, одинаковые для всех PDF.
 ///
@@ -80,6 +81,11 @@ class PdfBrand {
   /// Строка внизу чека.
   final String? receiptFooter;
 
+  /// Фирменная шапка АНАЛИЗОВ — только у ОсОО «Зеленый Мир», у прочих клиник
+  /// `null`. Выводится из названия, а не передаётся: бланк, собранный из
+  /// старого снимка выдачи (в нём ещё «Ибн Сина»), получает ту же шапку.
+  ClinicLetterhead? get letterhead => clinicLetterheadFor(title);
+
   /// Контактная строка «адрес · телефон · e-mail» (пустая, если реквизитов
   /// нет).
   String get contactLine =>
@@ -129,21 +135,30 @@ PdfBrand pdfBrandFor({
       ? settings
       : null;
   final phones = s?.phones ?? const <String>[];
+  final title = correctClinicName(clinic.name);
+  // У клиники с фирменной шапкой адрес и почта — из шапки: снимок выдачи и
+  // чек должны нести те же реквизиты, что напечатаны на анализе.
+  final letterhead = clinicLetterheadFor(title);
+  String? fixed(String? v) => v == null ? null : correctClinicName(v);
   return PdfBrand(
-    title: clinic.name.trim().isEmpty ? PdfBrand.fallback.title : clinic.name,
+    title: title.trim().isEmpty ? PdfBrand.fallback.title : title,
     subtitle: clinic.subtitle,
-    address: s?.address ?? clinic.address,
-    phone: phones.isNotEmpty ? phones.join(', ') : clinic.phone,
+    address: letterhead?.address ?? s?.address ?? clinic.address,
+    // Телефона у «Зеленый Мир» пока нет: место в шапке занимает только номер
+    // из «Настроек клиники», а не старый из карточки клиники.
+    phone: phones.isNotEmpty
+        ? phones.join(', ')
+        : (letterhead == null ? clinic.phone : null),
     licenseNo: s?.licenseNo ?? clinic.licenseNo,
     stampPng: clinic.stampPng,
     logoPng: s?.logoPng,
-    legalName: s?.legalName,
+    legalName: fixed(s?.legalName),
     inn: s?.inn,
-    email: s?.email,
+    email: letterhead?.email ?? s?.email,
     headName: s?.headName,
     directorName: s?.directorName,
-    labName: s?.labName,
-    receiptFooter: s?.receiptFooter,
+    labName: fixed(s?.labName),
+    receiptFooter: fixed(s?.receiptFooter),
   );
 }
 

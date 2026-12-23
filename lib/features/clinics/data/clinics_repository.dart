@@ -9,6 +9,7 @@ import '../../../core/auth/role_catalog.dart';
 import '../../../core/auth/session_clock.dart'
     show kSessionMaxHoursMax, kSessionMaxHoursMin;
 import '../../../core/auth/session_verdict.dart' show sessionMaxHoursOf;
+import '../../../core/pdf/clinic_letterhead.dart' show correctClinicName;
 import '../../../firebase_options.dart';
 import '../../audit/data/audit_repository.dart';
 import '../../audit/data/audit_writer.dart';
@@ -489,7 +490,7 @@ class ClinicsRepository {
       entityId: clinicId,
       action: 'update',
       summary: receptionAutoPayAuditSummary(
-        current?['name']?.toString(),
+        correctClinicName(current?['name']?.toString() ?? ''),
         on: on,
         was: was,
       ),
@@ -711,7 +712,7 @@ class ClinicsRepository {
   /// Название клиники в кавычках с ведущим пробелом — для строки журнала
   /// (пусто, если названия нет).
   String _nameOf(Map<String, dynamic>? data) {
-    final n = data?['name']?.toString().trim() ?? '';
+    final n = correctClinicName(data?['name']?.toString().trim() ?? '');
     return n.isEmpty ? '' : ' «$n»';
   }
 

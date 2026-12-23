@@ -38,7 +38,7 @@ const Clinic _main = Clinic(
 
 const Clinic _ibs = Clinic(
   id: 'ibs',
-  name: 'Ибн Сина',
+  name: 'Клиника Тест',
   type: 'laboratory',
   subtitle: 'Лаборатория',
   modules: <String>{},
@@ -46,7 +46,7 @@ const Clinic _ibs = Clinic(
 
 const ClinicSettings _ibsSettings = ClinicSettings(
   clinicId: 'ibs',
-  legalName: 'ОсОО «Ибн Сина»',
+  legalName: 'ОсОО «Клиника Тест»',
   inn: '01234567890123',
   licenseNo: 'ИС-7',
   address: 'Ош, ул. Ленина, 5',
@@ -142,7 +142,7 @@ void main() {
         ...receiptText(_doc(), b).allText,
       ].join('\n');
       for (final s in <String>[
-        'Ибн Сина',
+        'Клиника Тест',
         '01234567890123',
         'lab@ibnsina.kg',
         'Ош',
@@ -188,14 +188,14 @@ void main() {
         sessionClinicId: 'ibs',
       );
       expect(pdfBrandHeaderLines(b), <String>[
-        'Ибн Сина',
+        'Клиника Тест',
         'Лаборатория',
-        'ОсОО «Ибн Сина» · ИНН 01234567890123',
+        'ОсОО «Клиника Тест» · ИНН 01234567890123',
         'Ош, ул. Ленина, 5 · +996 700 111 222, +996 555 333 444 · '
             'lab@ibnsina.kg',
       ]);
       final t = receiptText(_doc(), b);
-      expect(t.header, contains('ОсОО «Ибн Сина» · ИНН 01234567890123'));
+      expect(t.header, contains('ОсОО «Клиника Тест» · ИНН 01234567890123'));
       expect(t.header, contains('E-mail: lab@ibnsina.kg'));
       expect(t.notes.last, 'Спасибо!');
       expect(t.license, 'Лицензия № ИС-7');

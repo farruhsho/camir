@@ -159,8 +159,9 @@ Future<Uint8List> buildLabDirectionPdf({
       pageFormat: PdfPageFormat.a4,
       margin: const pw.EdgeInsets.all(32),
       theme: pdfThemeWith(font),
+      header: (context) => pdfLabPageHeader(brand, context),
       build: (_) => [
-        pdfBrandHeader(brand),
+        ...pdfLabBodyHeader(brand),
         pw.SizedBox(height: 14),
         pw.Text(
           'Направление в лабораторию',
