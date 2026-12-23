@@ -4,6 +4,8 @@ import 'dart:io';
 
 import 'package:cadmir/core/pdf/pdf_fonts.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:pdf/pdf.dart';
+import 'package:pdf/widgets.dart' as pw;
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -26,5 +28,29 @@ void main() {
       }
     }
     expect(offenders, isEmpty);
+  });
+
+  test('в шрифтах бланка есть все знаки каталога анализов', () async {
+    // «×10⁹/л» печаталось квадратом: девятки-индекса в шрифте не было.
+    final texts = <String>[
+      '⁰¹²³⁴⁵⁶⁷⁸⁹',
+      for (final f in <String>[
+        'lib/features/analysis_types/domain/cbc_panel.dart',
+        'lib/features/analysis_types/domain/lab_blank_simple_catalog.dart',
+      ])
+        File(f).readAsStringSync().replaceAll(RegExp(r'\s'), ''),
+    ];
+    final context = pw.Context(document: PdfDocument());
+    for (final font in <pw.Font>[
+      await loadPdfCyrillicFont(),
+      (await loadPdfBoldFont())!,
+    ]) {
+      final pdfFont = font.getFont(context);
+      final missing = <String>{
+        for (final r in texts.join().runes)
+          if (!pdfFont.isRuneSupported(r)) String.fromCharCode(r),
+      };
+      expect(missing, isEmpty);
+    }
   });
 }
